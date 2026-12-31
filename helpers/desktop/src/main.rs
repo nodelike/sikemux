@@ -90,8 +90,7 @@ impl LeasePool {
 
     fn release(&self, lease_id: u64) -> bool {
         if let Ok(mut guard) = self.state.lock() {
-            guard.active.remove(&lease_id);
-            if guard.active.is_empty() {
+            if guard.active.remove(&lease_id) && guard.active.is_empty() {
                 guard.idle_since = Some(Instant::now());
                 return true;
             }
@@ -99,6 +98,7 @@ impl LeasePool {
         false
     }
 
+    #[cfg(target_os = "macos")]
     fn has_active_leases(&self) -> bool {
         self.state
             .lock()
@@ -564,4 +564,34 @@ fn watch_parent(_backend: Arc<Backend>, leases: Arc<LeasePool>) {
         std::thread::sleep(std::time::Duration::from_secs(2));
         leases.reap_idle();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_pool_release_is_idempotent_and_ignores_unknown_ids() {
+        let pool = LeasePool::new(AbortSignal::default());
+        assert!(!pool.release(999), "releasing unknown ID must not drain");
+        {
+            let mut guard = pool.state.lock().expect("lock");
+            guard.active.insert(1);
+            guard.active.insert(2);
+        }
+        assert!(
+            !pool.release(999),
+            "releasing unknown ID while active must not drain"
+        );
+        assert!(!pool.release(1), "releasing 1 of 2 leases must not drain");
+        assert!(
+            !pool.release(1),
+            "duplicate release of lease 1 must not drain"
+        );
+        assert!(pool.release(2), "releasing the final lease must drain");
+        assert!(
+            !pool.release(2),
+            "duplicate release of final lease must not spuriously re-drain"
+        );
+    }
 }

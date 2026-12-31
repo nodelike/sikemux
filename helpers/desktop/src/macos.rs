@@ -547,10 +547,11 @@ impl Backend {
         );
     }
 
-    pub fn restore_virtual_display_lease_windows(&self) {
+    pub fn restore_virtual_display_lease_windows_for_epoch(&self, epoch: u64) {
         self.virtual_displays.restore_lease_windows(
             &|wid| self.lookup_window_by_id(wid),
             &set_window_frame_for_virtual_display,
+            &|| self.lease_epoch.load(Ordering::SeqCst) == epoch,
         );
     }
 
@@ -562,7 +563,7 @@ impl Backend {
         if self.lease_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
-        self.restore_virtual_display_lease_windows();
+        self.restore_virtual_display_lease_windows_for_epoch(epoch);
         self.observer_registry.clear_all();
     }
 
@@ -1199,11 +1200,29 @@ impl Backend {
                         && !w.minimized
                         && started.elapsed() >= Duration::from_millis(350)
                     {
+                        if let Some(blocker) = active_os_auth_surface() {
+                            return Err(HelperError::new(
+                                "blocked_surface",
+                                format!(
+                                    "Refusing to activate '{}' while OS authentication/security surface '{}' is active.",
+                                    window.app, blocker
+                                ),
+                            ));
+                        }
                         retried_window_menu = true;
                         let _ = bring_window_to_current_space_non_disruptive(w);
                     }
                 }
             } else if !retried_ax_frontmost && started.elapsed() >= Duration::from_millis(350) {
+                if let Some(blocker) = active_os_auth_surface() {
+                    return Err(HelperError::new(
+                        "blocked_surface",
+                        format!(
+                            "Refusing to activate '{}' while OS authentication/security surface '{}' is active.",
+                            window.app, blocker
+                        ),
+                    ));
+                }
                 retried_ax_frontmost = true;
                 let _ = set_pid_ax_frontmost(window.pid);
                 if let Some(ref w) = live {
@@ -2231,6 +2250,11 @@ impl Backend {
                 }))
             }
             "paste_text" => {
+                if req.vault_fill {
+                    return Err(HelperError::invalid(
+                        "vault_fill is not permitted with paste_text (must never touch clipboard)",
+                    ));
+                }
                 // SAFETY: IsSecureEventInputEnabled takes no arguments.
                 if unsafe { IsSecureEventInputEnabled() != 0 } {
                     return Err(HelperError::secure_input());
@@ -2256,7 +2280,9 @@ impl Backend {
                         .filter(|el| !ax_is_secure_element(el))
                 };
                 let mut verify_before = verify_el.as_ref().and_then(ax_read_string_value);
-                let mut verify_is_text = verify_el.as_ref().is_some_and(ax_is_text_input_control);
+                let mut verify_input_kind = verify_el
+                    .as_ref()
+                    .map_or(TextInputKind::None, ax_text_input_kind);
 
                 let (mut effective, mut route) = self.deliver_paste_from_clipboard(
                     &window,
@@ -2273,14 +2299,15 @@ impl Backend {
                     "ax_menu_paste",
                     "transient_paste",
                 )?;
-                if !verify_is_text {
+                if verify_input_kind == TextInputKind::None {
                     if let Some(focused) = ax_focused_element_for_pid(window.pid)
                         .filter(|el| !ax_is_secure_element(el))
                     {
-                        if ax_is_text_input_control(&focused) {
+                        let focused_kind = ax_text_input_kind(&focused);
+                        if focused_kind != TextInputKind::None {
                             verify_el = Some(focused);
                             verify_before = None;
-                            verify_is_text = true;
+                            verify_input_kind = focused_kind;
                         }
                     }
                 }
@@ -2290,7 +2317,7 @@ impl Backend {
                         text,
                         req.replace,
                         verify_before.as_deref(),
-                        verify_is_text,
+                        verify_input_kind,
                         false,
                         &self.abort,
                         agent_id,
@@ -2322,7 +2349,7 @@ impl Backend {
                             text,
                             req.replace,
                             verify_before.as_deref(),
-                            verify_is_text,
+                            verify_input_kind,
                             false,
                             &self.abort,
                             agent_id,
@@ -2333,6 +2360,32 @@ impl Backend {
                         && effective == Delivery::Foreground
                         && !text.is_empty()
                     {
+                        self.abort.check(agent_id, started_tok)?;
+                        // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                        if unsafe { IsSecureEventInputEnabled() != 0 } {
+                            return Err(HelperError::secure_input());
+                        }
+                        if let Some(blocker) = active_os_auth_surface() {
+                            return Err(HelperError::new(
+                                "blocked_surface",
+                                format!(
+                                    "Refusing to paste into '{}' while OS authentication/security surface '{}' is active.",
+                                    window.app, blocker
+                                ),
+                            ));
+                        }
+                        let probe = MacPreflightProbe { backend: self };
+                        let retry_report = evaluate_focus_preflight(
+                            &probe,
+                            &FocusPreflightInput {
+                                window: &window,
+                                action_kind: "paste_text",
+                                delivery: Delivery::Foreground,
+                            },
+                        );
+                        if !retry_report.ok {
+                            return Err(HelperError::preflight(&retry_report));
+                        }
                         let snapshot = snapshot_pasteboard();
                         let change_count = write_pasteboard_text(text, true)?;
                         let _restore_guard =
@@ -2348,6 +2401,11 @@ impl Backend {
                                 )?;
                             }
                             std::thread::sleep(Duration::from_millis(15));
+                            self.abort.check(agent_id, started_tok)?;
+                            // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                            if unsafe { IsSecureEventInputEnabled() != 0 } {
+                                return Err(HelperError::secure_input());
+                            }
                         }
                         if try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
                             route = "ax_menu_paste";
@@ -2366,7 +2424,7 @@ impl Backend {
                             text,
                             req.replace,
                             verify_before.as_deref(),
-                            verify_is_text,
+                            verify_input_kind,
                             false,
                             &self.abort,
                             agent_id,
@@ -2514,7 +2572,9 @@ impl Backend {
                         .filter(|el| !ax_is_secure_element(el))
                 };
                 let verify_before = verify_el.as_ref().and_then(ax_read_string_value);
-                let verify_is_text = verify_el.as_ref().is_some_and(ax_is_text_input_control);
+                let verify_input_kind = verify_el
+                    .as_ref()
+                    .map_or(TextInputKind::None, ax_text_input_kind);
 
                 if should_use_transient_paste(text, req.vault_fill) {
                     let (mut effective, mut route) = self.deliver_paste_from_clipboard(
@@ -2538,7 +2598,7 @@ impl Backend {
                             text,
                             replace_existing,
                             verify_before.as_deref(),
-                            verify_is_text,
+                            verify_input_kind,
                             is_sensitive,
                             &self.abort,
                             agent_id,
@@ -2570,7 +2630,7 @@ impl Backend {
                                 text,
                                 replace_existing,
                                 verify_before.as_deref(),
-                                verify_is_text,
+                                verify_input_kind,
                                 is_sensitive,
                                 &self.abort,
                                 agent_id,
@@ -2674,7 +2734,7 @@ impl Backend {
                         text,
                         replace_existing,
                         verify_before.as_deref(),
-                        verify_is_text,
+                        verify_input_kind,
                         is_sensitive,
                         &self.abort,
                         agent_id,
@@ -2687,6 +2747,17 @@ impl Backend {
                         dispatch_delivery = Delivery::Foreground;
                         set_effective_delivery(dispatch_delivery);
                         window = self.activate_and_wait(&window)?;
+                        let esc_report = evaluate_focus_preflight(
+                            &probe,
+                            &FocusPreflightInput {
+                                window: &window,
+                                action_kind: &req.kind,
+                                delivery: Delivery::Foreground,
+                            },
+                        );
+                        if !esc_report.ok {
+                            return Err(HelperError::preflight(&esc_report));
+                        }
                         self.ensure_target_element_focused(
                             &window,
                             target_el.as_ref(),
@@ -2695,6 +2766,20 @@ impl Backend {
                             agent_id,
                             started_tok,
                         )?;
+                        self.abort.check(agent_id, started_tok)?;
+                        // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                        if !req.vault_fill && unsafe { IsSecureEventInputEnabled() != 0 } {
+                            return Err(HelperError::secure_input());
+                        }
+                        if let Some(blocker) = active_os_auth_surface() {
+                            return Err(HelperError::new(
+                                "blocked_surface",
+                                format!(
+                                    "Refusing to type into '{}' while OS authentication/security surface '{}' is active.",
+                                    window.app, blocker
+                                ),
+                            ));
+                        }
                         if replace_existing {
                             send_key_combo(
                                 &window,
@@ -2704,6 +2789,7 @@ impl Backend {
                                 &held,
                             )?;
                             std::thread::sleep(Duration::from_millis(15));
+                            self.abort.check(agent_id, started_tok)?;
                             send_key_combo(&window, dispatch_delivery, "backspace", &[], &held)?;
                             std::thread::sleep(Duration::from_millis(15));
                         }
@@ -2722,7 +2808,7 @@ impl Backend {
                             text,
                             replace_existing,
                             verify_before.as_deref(),
-                            verify_is_text,
+                            verify_input_kind,
                             is_sensitive,
                             &self.abort,
                             agent_id,
@@ -2756,7 +2842,7 @@ impl Backend {
                             text,
                             replace_existing,
                             verify_before.as_deref(),
-                            verify_is_text,
+                            verify_input_kind,
                             is_sensitive,
                             &self.abort,
                             agent_id,
@@ -6426,17 +6512,33 @@ fn ax_is_secure_element(el: &CFType) -> bool {
     role.as_deref() == Some("AXSecureTextField") || subrole.as_deref() == Some("AXSecureTextField")
 }
 
-fn ax_is_text_input_control(el: &CFType) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextInputKind {
+    None,
+    /// Single-line / structured fields that reliably expose AXValue when populated.
+    Field,
+    /// Multi-line / contenteditable areas whose AXValue may remain None even after text lands.
+    TextArea,
+}
+
+fn ax_text_input_kind(el: &CFType) -> TextInputKind {
     let role = ax_copy_attr(el, "AXRole")
         .and_then(|v| v.downcast::<CFString>())
         .map(|s| s.to_string());
     let subrole = ax_copy_attr(el, "AXSubrole")
         .and_then(|v| v.downcast::<CFString>())
         .map(|s| s.to_string());
-    matches!(
+    if matches!(
         role.as_deref(),
-        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+        Some("AXTextField" | "AXComboBox" | "AXSearchField")
     ) || matches!(subrole.as_deref(), Some("AXSearchField" | "AXTextField"))
+    {
+        TextInputKind::Field
+    } else if role.as_deref() == Some("AXTextArea") {
+        TextInputKind::TextArea
+    } else {
+        TextInputKind::None
+    }
 }
 
 fn ax_focused_element_for_pid(pid: u32) -> Option<CFType> {
@@ -6466,10 +6568,9 @@ fn wait_for_focused_text_input(
     loop {
         abort.check(agent_id, started_tok)?;
         let focused = ax_focused_element_for_pid(pid);
-        if focused
-            .as_ref()
-            .is_some_and(|el| ax_is_secure_element(el) || ax_is_text_input_control(el))
-            || Instant::now() >= deadline
+        if focused.as_ref().is_some_and(|el| {
+            ax_is_secure_element(el) || ax_text_input_kind(el) != TextInputKind::None
+        }) || Instant::now() >= deadline
         {
             return Ok(focused);
         }
@@ -6490,7 +6591,7 @@ fn verify_interactive_text_write(
     before: Option<&str>,
     after: Option<&str>,
     placeholder: Option<&str>,
-    is_text_control: bool,
+    input_kind: TextInputKind,
     is_sensitive: bool,
 ) -> TextWriteVerification {
     if is_sensitive {
@@ -6526,9 +6627,18 @@ fn verify_interactive_text_write(
         }
         return TextWriteVerification::Applied;
     }
-    // If the field exposes a string value (or is a known text input control), seeing zero
-    // change or an empty/None value means the text did not land.
-    if before.is_some() || effective_after.is_some() || is_text_control {
+    // Formatted, masked, or max-length-truncated fields (e.g. phone/currency masks) legitimately
+    // transform the typed string into a different non-empty, non-placeholder value; treat any
+    // such observable change as Applied so we never false-fail or double-type.
+    if effective_after.is_some_and(|rb| !rb.is_empty()) && effective_after != before {
+        return TextWriteVerification::Applied;
+    }
+    // Contenteditable / rich AXTextArea nodes often omit AXValue (None -> None) even when input
+    // landed; keep strict None -> None => NotApplied only for structured single-line fields.
+    if before.is_none() && effective_after.is_none() && input_kind == TextInputKind::TextArea {
+        return TextWriteVerification::Unverifiable;
+    }
+    if before.is_some() || effective_after.is_some() || input_kind == TextInputKind::Field {
         return TextWriteVerification::NotApplied;
     }
     TextWriteVerification::Unverifiable
@@ -6540,7 +6650,7 @@ fn poll_verify_text_write(
     expected: &str,
     replace_existing: bool,
     before: Option<&str>,
-    is_text_control: bool,
+    input_kind: TextInputKind,
     is_sensitive: bool,
     abort: &AbortSignal,
     agent_id: Option<&str>,
@@ -6560,7 +6670,7 @@ fn poll_verify_text_write(
             before,
             after.as_deref(),
             placeholder.as_deref(),
-            is_text_control,
+            input_kind,
             false,
         );
         if outcome != TextWriteVerification::NotApplied || Instant::now() >= deadline {
@@ -9549,10 +9659,18 @@ mod tests {
             Delivery::Foreground
         );
 
-        // 2. Catalyst AXSearchField (is_text_control=true) with None -> None reports NotApplied
+        // 2. Catalyst AXSearchField (TextInputKind::Field) with None -> None reports NotApplied
         //    instead of falsely succeeding, while None -> Some("Kishore") reports Applied.
         assert_eq!(
-            verify_interactive_text_write("Kishore", true, None, None, None, true, false),
+            verify_interactive_text_write(
+                "Kishore",
+                true,
+                None,
+                None,
+                None,
+                TextInputKind::Field,
+                false
+            ),
             TextWriteVerification::NotApplied
         );
         assert_eq!(
@@ -9562,7 +9680,7 @@ mod tests {
                 None,
                 Some("Kishore"),
                 None,
-                true,
+                TextInputKind::Field,
                 false
             ),
             TextWriteVerification::Applied
@@ -9574,7 +9692,7 @@ mod tests {
                 Some("Kishore"),
                 Some("Kishore"),
                 None,
-                true,
+                TextInputKind::Field,
                 false
             ),
             TextWriteVerification::NotApplied
@@ -9586,24 +9704,79 @@ mod tests {
                 None,
                 Some("Search"),
                 Some("Search"),
-                true,
+                TextInputKind::Field,
                 false
             ),
             TextWriteVerification::NotApplied
         );
 
-        // 3. Non-text custom containers that never expose AXValue report Unverifiable rather than
-        //    false-failing, and sensitive fields skip read-back and report Applied.
+        // 3. Contenteditable AXTextArea (None -> None) reports Unverifiable, and formatted or
+        //    truncated fields with a non-empty non-placeholder change report Applied (no double-write).
         assert_eq!(
-            verify_interactive_text_write("hello", true, None, None, None, false, false),
+            verify_interactive_text_write(
+                "hello",
+                false,
+                None,
+                None,
+                None,
+                TextInputKind::TextArea,
+                false
+            ),
             TextWriteVerification::Unverifiable
         );
         assert_eq!(
-            verify_interactive_text_write("s3cr3t", true, None, None, None, true, true),
+            verify_interactive_text_write(
+                "5551234",
+                false,
+                None,
+                Some("(555) 123-4"),
+                None,
+                TextInputKind::Field,
+                false
+            ),
+            TextWriteVerification::Applied
+        );
+        assert_eq!(
+            verify_interactive_text_write(
+                "123456",
+                true,
+                Some("99"),
+                Some("1234"),
+                None,
+                TextInputKind::Field,
+                false
+            ),
             TextWriteVerification::Applied
         );
 
-        // 4. Honest error code distinguishes explicit Background vs Auto/Foreground failures.
+        // 4. Non-text custom containers that never expose AXValue report Unverifiable rather than
+        //    false-failing, and sensitive fields skip read-back and report Applied.
+        assert_eq!(
+            verify_interactive_text_write(
+                "hello",
+                true,
+                None,
+                None,
+                None,
+                TextInputKind::None,
+                false
+            ),
+            TextWriteVerification::Unverifiable
+        );
+        assert_eq!(
+            verify_interactive_text_write(
+                "s3cr3t",
+                true,
+                None,
+                None,
+                None,
+                TextInputKind::Field,
+                true
+            ),
+            TextWriteVerification::Applied
+        );
+
+        // 5. Honest error code distinguishes explicit Background vs Auto/Foreground failures.
         assert_eq!(
             text_input_not_applied_error("WhatsApp", "fill", Delivery::Background).code,
             "background_unavailable"

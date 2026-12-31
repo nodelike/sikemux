@@ -120,6 +120,7 @@ struct VirtualDisplaySession {
     width: u32,
     height: u32,
     bounds: Rect,
+    lease_created: bool,
     _handle: VirtualDisplayHandle,
 }
 
@@ -136,7 +137,63 @@ struct ParkedWindow {
 struct VirtualDisplayState {
     sessions: HashMap<String, VirtualDisplaySession>,
     parked: HashMap<u64, ParkedWindow>,
+    parking_in_flight: HashMap<String, usize>,
     next_id: u64,
+}
+
+enum SessionPrunePolicy {
+    Explicit(Vec<String>),
+    AllEmpty,
+    LeaseOwned,
+    CandidatesOnly,
+}
+
+struct InFlightParkGuard<'a> {
+    mgr: &'a VirtualDisplayManager,
+    session_id: Option<String>,
+}
+
+impl<'a> InFlightParkGuard<'a> {
+    fn enter(mgr: &'a VirtualDisplayManager, session_id: String) -> HelperResult<Self> {
+        let mut guard = mgr
+            .state
+            .lock()
+            .map_err(|_| HelperError::new("lock_failed", "virtual display mutex poisoned"))?;
+        *guard
+            .parking_in_flight
+            .entry(session_id.clone())
+            .or_insert(0) += 1;
+        Ok(Self {
+            mgr,
+            session_id: Some(session_id),
+        })
+    }
+
+    fn finish_locked(&mut self, guard: &mut VirtualDisplayState) {
+        if let Some(sid) = self.session_id.take() {
+            decrement_in_flight(&mut guard.parking_in_flight, &sid);
+        }
+    }
+}
+
+impl Drop for InFlightParkGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sid) = self.session_id.take() {
+            if let Ok(mut guard) = self.mgr.state.lock() {
+                decrement_in_flight(&mut guard.parking_in_flight, &sid);
+            }
+        }
+    }
+}
+
+fn decrement_in_flight(map: &mut HashMap<String, usize>, session_id: &str) {
+    if let Some(count) = map.get_mut(session_id) {
+        if *count <= 1 {
+            map.remove(session_id);
+        } else {
+            *count -= 1;
+        }
+    }
 }
 
 pub struct VirtualDisplayManager {
@@ -648,13 +705,26 @@ impl VirtualDisplayManager {
         width: Option<u32>,
         height: Option<u32>,
     ) -> HelperResult<Value> {
+        self.create_session_with_origin(requested_id, width, height, false)
+    }
+
+    fn create_session_with_origin(
+        &self,
+        requested_id: Option<&str>,
+        width: Option<u32>,
+        height: Option<u32>,
+        lease_created: bool,
+    ) -> HelperResult<Value> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| HelperError::new("lock_failed", "virtual display mutex poisoned"))?;
 
         if let Some(id) = requested_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(existing) = guard.sessions.get(id) {
+            if let Some(existing) = guard.sessions.get_mut(id) {
+                if !lease_created {
+                    existing.lease_created = false;
+                }
                 return Ok(json!({
                     "sessionId": existing.id,
                     "displayId": existing.display_id,
@@ -700,6 +770,7 @@ impl VirtualDisplayManager {
             width: w,
             height: h,
             bounds,
+            lease_created,
             _handle: handle,
         };
         guard.sessions.insert(session_id.clone(), session);
@@ -790,6 +861,7 @@ impl VirtualDisplayManager {
                 "default".to_owned()
             }
         };
+        let mut in_flight = InFlightParkGuard::enter(self, target_session_id.clone())?;
 
         // Ensure the target virtual display session exists.
         let (display_id, display_rect) = {
@@ -801,7 +873,12 @@ impl VirtualDisplayManager {
             if let Some(pair) = existing {
                 pair
             } else {
-                let created = self.create_session(Some(&target_session_id), None, None)?;
+                let created = self.create_session_with_origin(
+                    Some(&target_session_id),
+                    None,
+                    None,
+                    lease_scoped,
+                )?;
                 let did = created
                     .get("displayId")
                     .and_then(Value::as_u64)
@@ -883,6 +960,11 @@ impl VirtualDisplayManager {
         }
 
         if let Ok(mut guard) = self.state.lock() {
+            if !lease_scoped {
+                if let Some(sess) = guard.sessions.get_mut(&target_session_id) {
+                    sess.lease_created = false;
+                }
+            }
             guard
                 .parked
                 .entry(window.window_id)
@@ -899,6 +981,7 @@ impl VirtualDisplayManager {
                     original_bounds,
                     lease_scoped,
                 });
+            in_flight.finish_locked(&mut guard);
         }
 
         let mut payload = json!({
@@ -918,18 +1001,20 @@ impl VirtualDisplayManager {
         Ok(payload)
     }
 
-    fn restore_entries_and_prune_sessions<L, S>(
+    #[allow(clippy::too_many_arguments)]
+    fn restore_entries_and_prune_sessions<L, S, P>(
         &self,
         entries: Vec<ParkedWindow>,
         virtual_ids: &HashSet<u32>,
-        explicit_close_ids: Option<Vec<String>>,
-        close_all_empty_sessions: bool,
+        policy: SessionPrunePolicy,
+        can_prune: &P,
         lookup_window: &L,
         set_frame: &S,
     ) -> (usize, usize)
     where
         L: Fn(u64) -> Option<WindowInfo>,
         S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
+        P: Fn() -> bool,
     {
         let physical = physical_display_bounds(virtual_ids);
         let mut candidate_sessions: HashSet<String> = HashSet::new();
@@ -953,9 +1038,10 @@ impl VirtualDisplayManager {
             }
         }
 
-        // Step 2: Tear down any virtual display session that is explicitly closed or now has
-        // zero remaining parked windows, so phantom displays never linger after drive completion.
-        let dropped_handles: Vec<VirtualDisplaySession> = {
+        // Step 2: Tear down any virtual display session that is explicitly closed or eligible
+        // under `policy`, skipping any session with parked windows or in-flight parks, and
+        // aborting pruning if a newer lease epoch superseded this cleanup.
+        let (dropped_handles, remaining_virtual_ids): (Vec<VirtualDisplaySession>, HashSet<u32>) = {
             let Ok(mut guard) = self.state.lock() else {
                 return (restored_count, 0);
             };
@@ -964,22 +1050,46 @@ impl VirtualDisplayManager {
                 .values()
                 .map(|p| p.session_id.clone())
                 .collect();
-            let to_close: Vec<String> = if let Some(explicit) = explicit_close_ids {
-                explicit
-            } else if close_all_empty_sessions {
-                guard
-                    .sessions
-                    .keys()
-                    .filter(|sid| !occupied_sessions.contains(*sid))
-                    .cloned()
-                    .collect()
-            } else {
-                candidate_sessions
-                    .into_iter()
-                    .filter(|sid| {
-                        guard.sessions.contains_key(sid) && !occupied_sessions.contains(sid)
-                    })
-                    .collect()
+            let is_busy = |sid: &str| {
+                occupied_sessions.contains(sid)
+                    || guard.parking_in_flight.get(sid).copied().unwrap_or(0) > 0
+            };
+            let to_close: Vec<String> = match policy {
+                SessionPrunePolicy::Explicit(explicit) => explicit,
+                SessionPrunePolicy::AllEmpty => {
+                    if can_prune() {
+                        guard
+                            .sessions
+                            .keys()
+                            .filter(|sid| !is_busy(sid))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SessionPrunePolicy::LeaseOwned => {
+                    if can_prune() {
+                        guard
+                            .sessions
+                            .iter()
+                            .filter(|(sid, sess)| sess.lease_created && !is_busy(sid))
+                            .map(|(sid, _)| sid.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                SessionPrunePolicy::CandidatesOnly => {
+                    if can_prune() {
+                        candidate_sessions
+                            .into_iter()
+                            .filter(|sid| guard.sessions.contains_key(sid) && !is_busy(sid))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
             };
             let mut removed = Vec::with_capacity(to_close.len());
             for sid in to_close {
@@ -987,7 +1097,9 @@ impl VirtualDisplayManager {
                     removed.push(sess);
                 }
             }
-            removed
+            let remaining_ids: HashSet<u32> =
+                guard.sessions.values().map(|s| s.display_id).collect();
+            (removed, remaining_ids)
         };
 
         let closed_count = dropped_handles.len();
@@ -996,12 +1108,13 @@ impl VirtualDisplayManager {
 
         // Step 3: If a virtual display was torn down and WindowServer/Catalyst nudged a restored
         // window partially off the physical screen while the virtual display was still attached,
-        // re-apply its physical-display frame once the display is gone.
+        // re-apply its physical-display frame once the display is gone (excluding any surviving
+        // persistent virtual displays from the physical-monitor pool).
         if closed_count > 0 && !restored_targets.is_empty() {
             if dropped_real_display {
                 std::thread::sleep(POST_DROP_SETTLE);
             }
-            let live_physical = physical_display_bounds(&HashSet::new());
+            let live_physical = physical_display_bounds(&remaining_virtual_ids);
             let bounds_pool = if live_physical.is_empty() {
                 &physical
             } else {
@@ -1050,25 +1163,33 @@ impl VirtualDisplayManager {
         let (restored, _) = self.restore_entries_and_prune_sessions(
             vec![entry],
             &virtual_ids,
-            None,
-            false,
+            SessionPrunePolicy::CandidatesOnly,
+            &|| true,
             lookup_window,
             set_frame,
         );
         Ok(restored > 0)
     }
 
-    pub fn restore_lease_windows<L, S>(&self, lookup_window: &L, set_frame: &S)
-    where
+    pub fn restore_lease_windows<L, S, P>(
+        &self,
+        lookup_window: &L,
+        set_frame: &S,
+        epoch_matches: &P,
+    ) where
         L: Fn(u64) -> Option<WindowInfo>,
         S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
+        P: Fn() -> bool,
     {
-        let (to_restore, virtual_ids, has_sessions) = {
+        let (to_restore, virtual_ids, has_lease_sessions) = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
+            if !epoch_matches() {
+                return;
+            }
             let virtual_ids: HashSet<u32> = guard.sessions.values().map(|s| s.display_id).collect();
-            let has_sessions = !guard.sessions.is_empty();
+            let has_lease_sessions = guard.sessions.values().any(|s| s.lease_created);
             let lease_wids: Vec<u64> = guard
                 .parked
                 .values()
@@ -1081,17 +1202,17 @@ impl VirtualDisplayManager {
                     items.push(p);
                 }
             }
-            (items, virtual_ids, has_sessions)
+            (items, virtual_ids, has_lease_sessions)
         };
 
-        if to_restore.is_empty() && !has_sessions {
+        if to_restore.is_empty() && !has_lease_sessions {
             return;
         }
         let _ = self.restore_entries_and_prune_sessions(
             to_restore,
             &virtual_ids,
-            None,
-            true,
+            SessionPrunePolicy::LeaseOwned,
+            epoch_matches,
             lookup_window,
             set_frame,
         );
@@ -1114,8 +1235,8 @@ impl VirtualDisplayManager {
         let (restored, _) = self.restore_entries_and_prune_sessions(
             to_restore,
             &virtual_ids,
-            None,
-            true,
+            SessionPrunePolicy::AllEmpty,
+            &|| true,
             lookup_window,
             set_frame,
         );
@@ -1195,8 +1316,8 @@ impl VirtualDisplayManager {
         let (restored_count, closed) = self.restore_entries_and_prune_sessions(
             to_restore,
             &virtual_ids,
-            Some(target_ids),
-            false,
+            SessionPrunePolicy::Explicit(target_ids),
+            &|| true,
             lookup_window,
             set_frame,
         );
@@ -1289,20 +1410,32 @@ mod tests {
         assert!(res.is_err());
     }
 
-    fn insert_test_session(mgr: &VirtualDisplayManager, id: &str, bounds: Rect) {
+    fn insert_test_session_with_origin(
+        mgr: &VirtualDisplayManager,
+        id: &str,
+        bounds: Rect,
+        lease_created: bool,
+        display_id: u32,
+    ) {
         let mut guard = mgr.state.lock().expect("lock");
+        let slot = guard.sessions.len() as u32;
         guard.sessions.insert(
             id.to_owned(),
             VirtualDisplaySession {
                 id: id.to_owned(),
-                slot: 0,
-                display_id: 0,
+                slot,
+                display_id,
                 width: bounds.w as u32,
                 height: bounds.h as u32,
                 bounds,
+                lease_created,
                 _handle: VirtualDisplayHandle(None),
             },
         );
+    }
+
+    fn insert_test_session(mgr: &VirtualDisplayManager, id: &str, bounds: Rect) {
+        insert_test_session_with_origin(mgr, id, bounds, false, 0);
     }
 
     fn sample_window(bounds: Rect) -> WindowInfo {
@@ -1481,7 +1614,7 @@ mod tests {
             w: 1920.0,
             h: 1080.0,
         };
-        insert_test_session(&mgr, "default", vd_bounds);
+        insert_test_session_with_origin(&mgr, "default", vd_bounds, true, 0);
 
         let orig = Rect {
             x: 32.0,
@@ -1539,6 +1672,7 @@ mod tests {
                 }
                 Ok(FrameApplyOutcome::Applied)
             },
+            &|| true,
         );
 
         assert!(!mgr.is_window_parked(win.window_id));
@@ -1602,6 +1736,7 @@ mod tests {
                 live_bounds.set(frame);
                 Ok(FrameApplyOutcome::Applied)
             },
+            &|| true,
         );
         assert!(
             mgr.is_window_parked(win.window_id),
@@ -1633,5 +1768,127 @@ mod tests {
             Some(0),
             "restoring the last window on a virtual display must tear down the empty session"
         );
+    }
+
+    #[test]
+    fn lease_end_preserves_explicit_empty_sessions_in_flight_parks_and_newer_epochs() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        // Explicit `isolated create` empty persistent session (`lease_created = false`).
+        insert_test_session_with_origin(&mgr, "explicit-empty", vd_bounds, false, 9901);
+        // Lease-created session currently undergoing an in-flight park.
+        insert_test_session_with_origin(&mgr, "in-flight-lease", vd_bounds, true, 9902);
+        // Lease-created session with a parked window whose lease epoch changes mid-restore.
+        insert_test_session_with_origin(&mgr, "epoch-raced", vd_bounds, true, 9903);
+
+        let in_flight = InFlightParkGuard::enter(&mgr, "in-flight-lease".into())
+            .expect("in-flight guard enter");
+
+        let orig = Rect {
+            x: 80.0,
+            y: 60.0,
+            w: 900.0,
+            h: 700.0,
+        };
+        let win = sample_window(orig);
+        let live_bounds = std::cell::Cell::new(orig);
+        mgr.park_window(
+            Some("epoch-raced"),
+            &win,
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                Ok(FrameApplyOutcome::Applied)
+            },
+            true,
+        )
+        .expect("park into epoch-raced");
+
+        // 1. If a newer lease epoch already started before Step 0, restore_lease_windows is a no-op.
+        mgr.restore_lease_windows(
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                Ok(FrameApplyOutcome::Applied)
+            },
+            &|| false,
+        );
+        assert!(mgr.is_window_parked(win.window_id));
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(3)
+        );
+
+        // 2. If epoch flips DURING Step 1 (after window restore, before Step 2 pruning),
+        //    no session is pruned in Step 2.
+        let epoch_still_valid = std::cell::Cell::new(true);
+        mgr.restore_lease_windows(
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                epoch_still_valid.set(false);
+                Ok(FrameApplyOutcome::Applied)
+            },
+            &|| epoch_still_valid.get(),
+        );
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(3),
+            "stale epoch at Step 2 must not close sessions"
+        );
+
+        // 3. On a clean matching epoch: `epoch-raced` (empty lease-created) IS closed, while
+        //    `explicit-empty` (`lease_created = false`) AND `in-flight-lease` (park in flight)
+        //    BOTH survive!
+        mgr.restore_lease_windows(
+            &|_| None,
+            &|_, _, _| Ok(FrameApplyOutcome::Applied),
+            &|| true,
+        );
+        let remaining: Vec<String> = mgr.list_sessions()["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .filter_map(|s| s["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        assert!(remaining.contains(&"explicit-empty".to_owned()));
+        assert!(remaining.contains(&"in-flight-lease".to_owned()));
+        assert!(!remaining.contains(&"epoch-raced".to_owned()));
+
+        // 4. Once the in-flight park guard drops without inserting a parked window, the next
+        //    lease_end cleans up `in-flight-lease` while still preserving `explicit-empty`.
+        drop(in_flight);
+        mgr.restore_lease_windows(
+            &|_| None,
+            &|_, _, _| Ok(FrameApplyOutcome::Applied),
+            &|| true,
+        );
+        let final_sessions: Vec<String> = mgr.list_sessions()["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .filter_map(|s| s["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(final_sessions, vec!["explicit-empty".to_owned()]);
     }
 }

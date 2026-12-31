@@ -1181,9 +1181,9 @@ pub(crate) async fn run_tool(
     .await;
 
     // Await lease teardown (restoring parked windows & dropping empty virtual displays) before
-    // returning; LeaseGuard::drop still fires on panic or future cancellation.
-    lease.disarm();
+    // returning; disarm only afterward so future cancellation mid-await still runs LeaseGuard::drop.
     manager.end_lease_await(lease_id).await;
+    lease.disarm();
 
     let secrets = manager.blind_secrets(agent_id);
     if !secrets.is_empty() {
