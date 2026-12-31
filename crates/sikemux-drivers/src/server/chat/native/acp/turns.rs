@@ -83,6 +83,8 @@ pub(super) struct Turns {
     pub(super) embedded_context: bool,
     #[serde(skip)]
     pub(super) images: bool,
+    #[serde(default)]
+    pub(super) background_commands: super::super::antigravity::BackgroundCommands,
     #[serde(skip)]
     pub(super) compact_done: Arc<tokio::sync::Notify>,
     #[serde(skip)]

@@ -185,6 +185,7 @@ struct StubSink {
     after_compact: Mutex<Option<String>>,
     gifs: std::sync::atomic::AtomicBool,
     account_moved: std::sync::atomic::AtomicBool,
+    reloading: std::sync::atomic::AtomicBool,
     keep: Mutex<String>,
     done: tokio::sync::Notify,
 }
@@ -203,6 +204,7 @@ impl StubSink {
             after_compact: Mutex::new(None),
             gifs: std::sync::atomic::AtomicBool::new(true),
             account_moved: std::sync::atomic::AtomicBool::new(false),
+            reloading: std::sync::atomic::AtomicBool::new(false),
             keep: Mutex::new(String::new()),
             done: tokio::sync::Notify::new(),
         })
@@ -230,7 +232,7 @@ impl super::super::session::Told for StubSink {
         Ok(())
     }
     fn reloading(&self) -> bool {
-        false
+        self.reloading.load(std::sync::atomic::Ordering::Acquire)
     }
     fn hush(&self) {}
     fn loaded(&self) {}
@@ -3216,4 +3218,623 @@ async fn acp_drop_revokes_tools_token_and_release_preserves_it() {
     .expect("re-adopt acp");
     drop(readopted_acp);
     assert_eq!(identify_tools_token(&token_release, Some(&agent_id)), None);
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_surfaces_as_async_task_and_clears_on_completion() {
+    let (mut driver, sink, _rx) = test_driver();
+    let send = |driver: &mut Driver, update: Value| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-bg-1",
+                "update": update,
+            }
+        }));
+    };
+
+    // 1. Backgrounded run_command starts in_progress, then gets a repeated in_progress update.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cmd_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test -p sikemux-core",
+            "rawInput": {
+                "CommandLine": "cargo test -p sikemux-core",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run core test suite"
+            }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "in_progress"
+        }),
+    );
+    assert!(
+        sink.updates
+            .locked()
+            .iter()
+            .all(|u| u["sessionUpdate"] != "async_task_spawned"),
+        "repeated in_progress on the same call_id must not promote prematurely"
+    );
+
+    // 2. Subsequent manage_task tool_call + agent prose arrive while call_cmd_1 is still in_progress.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_manage_1",
+            "name": "manage_task",
+            "kind": "other",
+            "status": "in_progress",
+            "title": "Run manage_task"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_manage_1",
+            "status": "completed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "\n\nWaiting for the core test suite to finish in the background."
+            }
+        }),
+    );
+
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 1, "must promote exactly once: {spawned:?}");
+    assert_eq!(spawned[0]["asyncTaskId"], "call_cmd_1");
+    assert_eq!(spawned[0]["toolCallId"], "call_cmd_1");
+    assert_eq!(spawned[0]["taskType"], "shell");
+    assert_eq!(spawned[0]["name"], "Run core test suite");
+    assert_eq!(spawned[0]["description"], "Run core test suite");
+    assert_eq!(spawned[0]["showInTranscript"], true);
+    assert_eq!(spawned[0]["canStop"], false);
+
+    // Verify end-to-end with sikemux-fold: pre-text work folds behind prose (live_work == None),
+    // yet head.tasks surfaces the running shell command instead of bare "Working".
+    let mut folded = sikemux_fold::Fold::new(PermissionMode::Auto);
+    let mut seq = 1u64;
+    folded.apply(
+        seq,
+        sikemux_fold::ChatEventKind::Prompt,
+        &json!({ "text": "Run tests", "paths": [] }),
+        1_000,
+    );
+    seq += 1;
+    folded.apply(
+        seq,
+        sikemux_fold::ChatEventKind::TurnStarted,
+        &json!({}),
+        1_001,
+    );
+    for update in sink.updates.locked().iter() {
+        seq += 1;
+        folded.apply(
+            seq,
+            sikemux_fold::ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "ses-bg-1", "update": update }),
+            1_000 + seq,
+        );
+    }
+    folded.flush();
+    let head = folded.view(false).head;
+    assert_eq!(head.live_work, None);
+    assert_eq!(head.tasks.len(), 1);
+    assert_eq!(head.tasks[0].async_task_id, "call_cmd_1");
+    assert_eq!(head.tasks[0].name, "Run core test suite");
+    assert_eq!(head.tasks[0].task_type, "shell");
+
+    // 3. Background command completes -> emits async_task_state_update("completed") once.
+    let before_complete = sink.updates.locked().len();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "completed",
+            "rawOutput": { "output": "ok", "exit_code": 0 }
+        }),
+    );
+    // Duplicate terminal update must be ignored.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "completed"
+        }),
+    );
+
+    let new_updates: Vec<Value> = sink.updates.locked()[before_complete..].to_vec();
+    let ended: Vec<&Value> = new_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .collect();
+    assert_eq!(ended.len(), 1, "must emit terminal state once: {ended:?}");
+    assert_eq!(ended[0]["asyncTaskId"], "call_cmd_1");
+    assert_eq!(ended[0]["state"], "completed");
+    for update in &new_updates {
+        seq += 1;
+        folded.apply(
+            seq,
+            sikemux_fold::ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "ses-bg-1", "update": update }),
+            1_000 + seq,
+        );
+    }
+    folded.flush();
+    assert!(
+        folded.view(false).head.tasks.is_empty(),
+        "completed task must clear from head.tasks"
+    );
+
+    // 4. Promotion directly via agent_message_chunk (no intervening tool) + failed completion.
+    let start_idx = sink.updates.locked().len();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cmd_2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo clippy --all-targets"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Clippy is still running." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_2",
+            "status": "failed"
+        }),
+    );
+    let tail = &sink.updates.locked()[start_idx..];
+    let pos_spawn = tail
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "async_task_spawned" && u["asyncTaskId"] == "call_cmd_2"
+        })
+        .expect("prose must promote in_progress run_command");
+    let pos_prose = tail
+        .iter()
+        .position(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .expect("prose chunk delivered");
+    let pos_fail = tail
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "async_task_state_update"
+                && u["asyncTaskId"] == "call_cmd_2"
+                && u["state"] == "failed"
+        })
+        .expect("failed tool_call_update emits failed state");
+    assert!(pos_spawn < pos_prose, "spawn must precede prose chunk");
+    assert!(pos_prose < pos_fail);
+    assert_eq!(tail[pos_spawn]["name"], "cargo clippy --all-targets");
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_cleans_up_on_turn_end_cancel_error_and_close() {
+    let promote = |driver: &mut Driver, call_id: &str| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cleanup",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "title": format!("cmd {call_id}")
+                }
+            }
+        }));
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cleanup",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Waiting on command." }
+                }
+            }
+        }));
+    };
+
+    // 1. Normal turn end without terminal tool_call_update -> clears as "completed".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 1;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_end_turn");
+    driver
+        .finish_antigravity_turn(1, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_end_turn");
+    assert_eq!(state_updates[0]["state"], "completed");
+
+    // 2. Cancelled turn without terminal tool_call_update -> clears as "stopped".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 2;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_cancelled");
+    driver
+        .finish_antigravity_turn(2, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_cancelled");
+    assert_eq!(state_updates[0]["state"], "stopped");
+
+    // 3. Errored turn without terminal tool_call_update -> clears as "failed".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 3;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_errored");
+    driver.finish_answered(3, Err(json!({ "message": "upstream internal error" })));
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_errored");
+    assert_eq!(state_updates[0]["state"], "failed");
+
+    // 4. Process close/abort without terminal tool_call_update -> clears as "stopped".
+    let (mut driver, sink, _rx) = test_driver();
+    promote(&mut driver, "cmd_closed");
+    driver.closed();
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_closed");
+    assert_eq!(state_updates[0]["state"], "stopped");
+
+    // 5. Unpromoted run_command cleared on turn end emits NO async_task_state_update and does not leak.
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 5;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-cleanup",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd_unpromoted",
+                "name": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "title": "quick cmd"
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(5, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    // Next turn prose must not promote the abandoned cmd_unpromoted from turn 5.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-cleanup",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Fresh turn response." }
+            }
+        }
+    }));
+    assert!(
+        sink.updates.locked().iter().all(|u| {
+            u["sessionUpdate"] != "async_task_spawned"
+                && u["sessionUpdate"] != "async_task_state_update"
+        }),
+        "unpromoted command must neither emit state update nor leak into next turn"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_handles_pending_multiple_truncation_and_gating() {
+    let send = |driver: &mut Driver, update: Value| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-edge",
+                "update": update,
+            }
+        }));
+    };
+
+    // 1. Synchronous run_command completes before prose -> zero async task events.
+    let (mut driver, sink, _rx) = test_driver();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sync_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "git status"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sync_1",
+            "status": "completed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Working tree is clean." }
+        }),
+    );
+    assert!(sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
+
+    // 2. pending -> in_progress transition, generic title fallback to multiline CommandLine,
+    //    and clean UTF-8 truncation.
+    let long_cmd = format!(
+        "  \n  cargo test --workspace --features {}\nsecond line ignored",
+        "α".repeat(140)
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "pend_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "title": "Run run_command",
+            "rawInput": { "CommandLine": long_cmd }
+        }),
+    );
+    // Prose while still pending must NOT promote yet.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Waiting for permission." }
+        }),
+    );
+    assert!(sink
+        .updates
+        .locked()
+        .iter()
+        .all(|u| u["sessionUpdate"] != "async_task_spawned"));
+    // Transition pending -> in_progress (update omits name/rawInput).
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "pend_1",
+            "status": "in_progress"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Now running in background." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "pend_1",
+            "status": "cancelled"
+        }),
+    );
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 1);
+    let label = spawned[0]["description"].as_str().expect("description");
+    assert!(label.starts_with("cargo test --workspace --features α"));
+    assert!(label.ends_with('…'));
+    assert!(label.chars().count() <= 120);
+    assert!(!label.contains('\n'));
+    let ended: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["asyncTaskId"], "pend_1");
+    assert_eq!(ended[0]["state"], "stopped");
+
+    // 3. Multiple simultaneous backgrounded run_commands finishing out of order.
+    let (mut driver, sink, _rx) = test_driver();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "multi_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "cargo test -p a", "toolSummary": "Test crate A" }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "multi_2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Both commands are running." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "multi_2",
+            "status": "failed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "multi_1",
+            "status": "completed"
+        }),
+    );
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 2);
+    assert_eq!(spawned[0]["asyncTaskId"], "multi_1");
+    assert_eq!(spawned[0]["name"], "Test crate A");
+    assert_eq!(spawned[1]["asyncTaskId"], "multi_2");
+    assert_eq!(spawned[1]["name"], "Shell");
+    let ended: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(ended.len(), 2);
+    assert_eq!(ended[0]["asyncTaskId"], "multi_2");
+    assert_eq!(ended[0]["state"], "failed");
+    assert_eq!(ended[1]["asyncTaskId"], "multi_1");
+    assert_eq!(ended[1]["state"], "completed");
+
+    // 4. Non-Antigravity ACP adapters must NOT synthesize async_task_spawned.
+    let (mut other_driver, other_sink, _rx) = test_driver();
+    other_driver.antigravity = false;
+    send(
+        &mut other_driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "other_cmd",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test"
+        }),
+    );
+    send(
+        &mut other_driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Running..." }
+        }),
+    );
+    assert!(other_sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
+
+    // 5. History replay (reloading == true) must NOT synthesize async tasks.
+    let (mut reload_driver, reload_sink, _rx) = test_driver();
+    reload_sink
+        .reloading
+        .store(true, std::sync::atomic::Ordering::Release);
+    send(
+        &mut reload_driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "replay_cmd",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test"
+        }),
+    );
+    send(
+        &mut reload_driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Historical prose." }
+        }),
+    );
+    assert!(reload_sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
 }

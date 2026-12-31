@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sikemux_corekit::cli::manifest::GATEWAY_CALL;
 use sikemux_fold::update::{
@@ -35,6 +36,254 @@ use crate::sessions::antigravity::{
 const PRINTED: &str = "Command output:\n";
 const MAX_GATEWAY_CALLS: usize = 256;
 const MAX_ASKED_QUESTIONS: usize = 16;
+const MAX_BACKGROUND_COMMAND_LABEL: usize = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TrackedCommand {
+    call_id: String,
+    session_id: String,
+    label: Option<String>,
+    in_progress: bool,
+    promoted: bool,
+}
+
+#[derive(Default)]
+pub(super) struct BackgroundCommandEvents {
+    pub(super) before: Vec<(String, Value)>,
+    pub(super) after: Vec<(String, Value)>,
+}
+
+/// Tracks active Antigravity `run_command` tool calls and promotes any command that remains
+/// `in_progress` once a later tool call or agent prose streams to a background task.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+pub(super) struct BackgroundCommands {
+    active: Vec<TrackedCommand>,
+}
+
+impl BackgroundCommands {
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    pub(super) fn observe(&mut self, session_id: &str, update: &Value) -> BackgroundCommandEvents {
+        let mut events = BackgroundCommandEvents::default();
+        let Some(kind) = UpdateKind::of(update) else {
+            return events;
+        };
+        match kind {
+            UpdateKind::AgentMessageChunk => {
+                let has_text = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty());
+                if has_text {
+                    events.before.extend(self.promote_all(None));
+                }
+            }
+            UpdateKind::ToolCall => {
+                let call_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let status = update.get("status").and_then(Value::as_str);
+                if let Some(id) = call_id {
+                    if let Some(pos) = self.active.iter().position(|entry| entry.call_id == id) {
+                        if let Some(outcome) = status.and_then(states::outcome) {
+                            let entry = self.active.remove(pos);
+                            if entry.promoted {
+                                events.after.push((
+                                    entry.session_id,
+                                    states::Task::from(outcome).update(&entry.call_id),
+                                ));
+                            }
+                        } else if let Some(entry) = self.active.get_mut(pos) {
+                            if entry.label.is_none() {
+                                entry.label = command_label(update);
+                            }
+                            if is_active_command_status(status) {
+                                entry.in_progress = true;
+                            }
+                        }
+                        return events;
+                    }
+                    events.before.extend(self.promote_all(Some(id)));
+                    if is_shell_command_tool(update) && status.and_then(states::outcome).is_none() {
+                        let in_progress = status.is_none()
+                            || status == Some("")
+                            || is_active_command_status(status);
+                        self.active.push(TrackedCommand {
+                            call_id: id.to_owned(),
+                            session_id: session_id.to_owned(),
+                            label: command_label(update),
+                            in_progress,
+                            promoted: false,
+                        });
+                    }
+                } else {
+                    events.before.extend(self.promote_all(None));
+                }
+            }
+            UpdateKind::ToolCallUpdate => {
+                let Some(id) = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    return events;
+                };
+                let status = update.get("status").and_then(Value::as_str);
+                if let Some(pos) = self.active.iter().position(|entry| entry.call_id == id) {
+                    if let Some(outcome) = status.and_then(states::outcome) {
+                        let entry = self.active.remove(pos);
+                        if entry.promoted {
+                            events.after.push((
+                                entry.session_id,
+                                states::Task::from(outcome).update(&entry.call_id),
+                            ));
+                        }
+                    } else if let Some(entry) = self.active.get_mut(pos) {
+                        if entry.label.is_none() {
+                            entry.label = command_label(update);
+                        }
+                        if is_active_command_status(status) {
+                            entry.in_progress = true;
+                        }
+                    }
+                } else if is_shell_command_tool(update) && is_active_command_status(status) {
+                    self.active.push(TrackedCommand {
+                        call_id: id.to_owned(),
+                        session_id: session_id.to_owned(),
+                        label: command_label(update),
+                        in_progress: true,
+                        promoted: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn promote_all(&mut self, exclude_id: Option<&str>) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for entry in &mut self.active {
+            if !entry.in_progress || entry.promoted || exclude_id == Some(entry.call_id.as_str()) {
+                continue;
+            }
+            entry.promoted = true;
+            let label = entry.label.as_deref().unwrap_or("Shell");
+            out.push((
+                entry.session_id.clone(),
+                json!({
+                    "sessionUpdate": UpdateKind::AsyncTaskSpawned,
+                    "asyncTaskId": entry.call_id,
+                    "name": label,
+                    "taskType": "shell",
+                    "description": label,
+                    "showInTranscript": true,
+                    "canStop": false,
+                    "toolCallId": entry.call_id,
+                }),
+            ));
+        }
+        out
+    }
+
+    pub(super) fn finish_all(&mut self, state: states::Task) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        for entry in self.active.drain(..) {
+            if entry.promoted {
+                out.push((entry.session_id, state.update(&entry.call_id)));
+            }
+        }
+        out
+    }
+}
+
+fn is_active_command_status(status: Option<&str>) -> bool {
+    matches!(status, Some("in_progress" | "inProgress" | "running"))
+}
+
+fn is_shell_command_tool(update: &Value) -> bool {
+    if let Some(name) = update
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if name == "run_command" {
+            return true;
+        }
+        if name.starts_with("mcp_") || name == "call_mcp_tool" || name == "manage_task" {
+            return false;
+        }
+    }
+    update.get("kind").and_then(Value::as_str) == Some("execute")
+}
+
+fn is_generic_command_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.eq_ignore_ascii_case("run_command")
+        || trimmed.eq_ignore_ascii_case("run run_command")
+        || trimmed.eq_ignore_ascii_case("shell")
+        || trimmed.eq_ignore_ascii_case("terminal")
+}
+
+fn clean_command_label(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= MAX_BACKGROUND_COMMAND_LABEL {
+        return Some(collapsed);
+    }
+    let prefix: String = collapsed
+        .chars()
+        .take(MAX_BACKGROUND_COMMAND_LABEL - 1)
+        .collect();
+    Some(format!("{}…", prefix.trim_end()))
+}
+
+fn command_label(update: &Value) -> Option<String> {
+    for pointer in [
+        "/rawInput/toolSummary",
+        "/rawInput/description",
+        "/args/toolSummary",
+        "/args/description",
+    ] {
+        if let Some(label) = update
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .and_then(clean_command_label)
+        {
+            return Some(label);
+        }
+    }
+    if let Some(title) = update
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|title| !is_generic_command_title(title))
+        .and_then(clean_command_label)
+    {
+        return Some(title);
+    }
+    for pointer in [
+        "/rawInput/CommandLine",
+        "/rawInput/command",
+        "/args/CommandLine",
+        "/args/command",
+    ] {
+        if let Some(label) = update
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .and_then(clean_command_label)
+        {
+            return Some(label);
+        }
+    }
+    None
+}
 
 /// Appended to Antigravity's system prompt so Sikemux's tools win over colliding Antigravity
 /// built-ins (`schedule`, `<artifacts>`/`brain/`, `file://` links, `send_message`, `swarm`).

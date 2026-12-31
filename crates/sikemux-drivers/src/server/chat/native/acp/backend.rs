@@ -20,7 +20,7 @@ use crate::launch::PermissionMode;
 use crate::server::chat::prompt::prompt_blocks;
 use sikemux_wire::protocol::ChatLaunch;
 
-use super::super::super::Respond;
+use super::super::super::{states, Respond};
 use super::super::antigravity;
 use super::super::pending::{Purpose, STOPPED_BEFORE_ANSWERING};
 use super::super::process::{self, Lines, Process, Reading, Released, Writer};
@@ -951,6 +951,8 @@ impl Backend for Acp {
             turns.prompt_settled.notify_waiters();
         }
         if std::mem::take(&mut self.driver.turns.locked().unprompted) {
+            self.driver
+                .finish_background_commands(states::Task::Stopped);
             self.driver.sink.work_ended(StopReason::Cancelled);
         }
         sent
@@ -1138,12 +1140,13 @@ impl Backend for Acp {
             driver.sink.compaction_over();
         }
         if adopted.stale_unprompted {
+            driver.finish_background_commands(states::Task::Stopped);
             driver.sink.work_ended(StopReason::Cancelled);
         }
         if let Some((turn, end)) = adopted.orphaned_turn {
             let ending = driver.clone();
             sikemux_base::runtime::spawn_task(async move {
-                ending.sink.end_turn(turn, end);
+                ending.finish_turn(turn, end);
             });
         }
         Ok(Self {

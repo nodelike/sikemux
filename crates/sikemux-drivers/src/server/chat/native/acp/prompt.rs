@@ -12,6 +12,7 @@ use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 use crate::server::chat::prompt::{command_parts, prompt_blocks};
 use crate::sessions;
 
+use super::super::super::states;
 use super::super::antigravity;
 use super::super::pending::Purpose;
 use super::super::rpc::{error_text, Rpc, Sent};
@@ -48,6 +49,28 @@ pub(super) struct PromptTarget {
 }
 
 impl Driver {
+    pub(super) fn finish_turn(&self, turn: u64, end: TurnEnd) {
+        if self.antigravity {
+            let state = match &end {
+                TurnEnd::Completed(response) | TurnEnd::CompletedAndRebind(response) => {
+                    if response.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
+                        states::Task::Stopped
+                    } else {
+                        states::Task::Completed
+                    }
+                }
+                TurnEnd::Broken(_) => states::Task::Stopped,
+                TurnEnd::Failed { .. }
+                | TurnEnd::FailedAndRebind { .. }
+                | TurnEnd::Refused(_)
+                | TurnEnd::RestartSession { .. }
+                | TurnEnd::PoisonedSession { .. } => states::Task::Failed,
+            };
+            self.finish_background_commands(state);
+        }
+        self.sink.end_turn(turn, end);
+    }
+
     pub(super) async fn call(
         &self,
         method: &str,
@@ -82,6 +105,7 @@ impl Driver {
         )?;
         let blocks = with_pictures(blocks, images);
         let request = params(PromptRequest::new(session_id.clone(), blocks))?;
+        self.finish_background_commands(states::Task::Stopped);
         let (compact_done, defer) = {
             let mut turns = self.turns.locked();
             turns.prompted = turn;
@@ -145,7 +169,7 @@ impl Driver {
             turns.gone
         };
         if !gone {
-            self.sink.end_turn(
+            self.finish_turn(
                 turn,
                 TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
             );
@@ -165,7 +189,7 @@ impl Driver {
             turns.gone
         };
         if !gone {
-            self.sink.end_turn(turn, TurnEnd::Refused(error));
+            self.finish_turn(turn, TurnEnd::Refused(error));
         }
     }
 
@@ -256,6 +280,7 @@ impl Driver {
                     }
                     self.sink.compaction_over();
                     if ended_unprompted {
+                        self.finish_background_commands(states::Task::Stopped);
                         self.sink.work_ended(StopReason::Cancelled);
                     }
                     let _ = tokio::time::timeout(COMPACT_CANCEL_SETTLE, compact_settled).await;
@@ -482,7 +507,7 @@ impl Driver {
                 .and_then(|request| self.send_prompt(turn, request));
             if let Err(error) = sent {
                 self.turns.locked().unanswered = 0;
-                self.sink.end_turn(turn, TurnEnd::Refused(error));
+                self.finish_turn(turn, TurnEnd::Refused(error));
             }
         } else {
             self.finish_answered(turn, answer);
@@ -681,7 +706,7 @@ impl Driver {
                 }
             }
         };
-        self.sink.end_turn(turn, end);
+        self.finish_turn(turn, end);
     }
 
     pub(super) fn note_antigravity_mid_turn_compaction(
@@ -830,7 +855,7 @@ impl Driver {
                 }
             }
         };
-        self.sink.end_turn(turn, end);
+        self.finish_turn(turn, end);
     }
 
     /// Retries an Antigravity turn once when a step dropped or paused before tool calls ran.
