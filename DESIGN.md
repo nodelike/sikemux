@@ -163,18 +163,19 @@ made for other apps.
   SSH, where only the person presses Return.
 - A permission is a part of the sheet on the message box, as questions and queued messages are:
   the sheet's own fill, a hairline between parts, and amber only on the shield at the right. It
-  says who asks, then what: a command wraps in a sunken mono well, a path in medium ink. Past 162
-  tall it scrolls, or sooner (down to 54) in a short pane or beside other requests, cut mid-line
-  and fading so a cut never reads as its end. Tab reaches a text that scrolls, with the focus
-  ring, for the arrows, Page Up, Page Down, Home and End.
+  says who asks, then what: a command wraps in a sunken mono well with no joined characters, a
+  path in medium ink. Past 162 tall it scrolls, or sooner (down to 54) in a short pane or beside
+  other requests, cut mid-line and fading so a cut never reads as its end. Tab reaches a text
+  that scrolls, with the focus ring, for the arrows, Page Up, Page Down, Home and End.
 - A permission's answers run in from the right, the main one last at the edge: `No`, `Yes, and
   don't ask again`, then `Yes`. The main one is the agent's first answer, passing over one that
   lasts for good, and is ink-filled as Send is, on the top request only. The other ways to say
   yes are quietly filled and no is bare. When they don't fit on one row they are full-width lines,
-  the main one on top.
+  names at the left, the main one on top.
 - When the requests are too tall for the pane they alone scroll, down to one line, and the bar
   shows while part of one is out of sight; questions, queued messages and the message box stay
-  put. Only a pane too short for that line cuts the message box.
+  put. Only a pane too short for that line cuts the message box. A sheet under 160 wide halves
+  its side space so short words stay whole.
 - A filed report is one line over the composer. Under 500 wide it is two: the issue as only its
   number, then the title, with × over a Copy link icon at the right. Under 220 the title goes.
 - A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
