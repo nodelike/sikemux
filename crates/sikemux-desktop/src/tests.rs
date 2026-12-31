@@ -1729,18 +1729,40 @@ async fn excluded_window_ids_and_enriched_acting_events_flow_to_helper_and_host(
     }
 
     let script = r#"
+replayed_excluded=false
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
+    *'"type":"set_excluded_windows"'*)
+      case "$line" in
+        *'"windowIds":[777,888]'*) replayed_excluded=true ;;
+      esac
+      printf '{"id":%s,"type":"result","ok":true}\n' "$id"
+      ;;
     *'"type":"windows"'*)
       printf '{"id":%s,"type":"result","windows":[{"windowId":42,"pid":555,"app":"Calculator","bundleId":"com.apple.calculator","title":"Main","bounds":{"x":10,"y":20,"w":400,"h":300},"scale":2.0,"frontmost":false,"onCurrentSpace":true,"minimized":false,"elevated":false}]}\n' "$id"
       ;;
     *'"type":"ocr"'*)
       has_excluded=false
+      has_injected=false
       case "$line" in
         *'"excludedWindowIds":[777,888]'*) has_excluded=true ;;
       esac
-      printf '{"id":%s,"type":"result","windowId":42,"width":400,"height":300,"bounds":{"x":10,"y":20,"w":400,"h":300},"observations":[],"text":"","elapsedMs":1,"sawExcluded":%s}\n' "$id" "$has_excluded"
+      case "$line" in
+        *9999*) has_injected=true ;;
+      esac
+      printf '{"id":%s,"type":"result","windowId":42,"width":400,"height":300,"bounds":{"x":10,"y":20,"w":400,"h":300},"observations":[],"text":"","elapsedMs":1,"sawExcluded":%s,"sawInjected":%s,"replayedExcluded":%s}\n' "$id" "$has_excluded" "$has_injected" "$replayed_excluded"
+      ;;
+    *'"type":"screenshot"'*)
+      has_excluded=false
+      has_injected=false
+      case "$line" in
+        *'"excludedWindowIds":[777,888]'*) has_excluded=true ;;
+      esac
+      case "$line" in
+        *9999*) has_injected=true ;;
+      esac
+      printf '{"id":%s,"type":"result","windowId":42,"width":10,"height":10,"scale":1.0,"bounds":{"x":10,"y":20,"w":400,"h":300},"mimeType":"image/png","sha256":"abc","data":"iVBORw0KGgo=","sawExcluded":%s,"sawInjected":%s}\n' "$id" "$has_excluded" "$has_injected"
       ;;
     *'"type":"act"'*)
       has_iso=false
@@ -1748,9 +1770,6 @@ while IFS= read -r line; do
         *'"isolatedDesktop":true'*) has_iso=true ;;
       esac
       printf '{"id":%s,"type":"result","ok":true,"delivery":"background","sawIsolated":%s}\n' "$id" "$has_iso"
-      ;;
-    *'"type":"set_excluded_windows"'*)
-      printf '{"id":%s,"type":"result","ok":true}\n' "$id"
       ;;
   esac
 done
@@ -1770,6 +1789,7 @@ done
     assert_eq!(manager.excluded_window_ids(), vec![777, 888]);
 
     let check = allow_all_check();
+    // Script-injected excludedWindowIds MUST be ignored; only host-trusted [777, 888] may reach the helper.
     let ocr = run_primitive(
         &manager,
         "agent-hud",
@@ -1777,10 +1797,25 @@ done
         &*check,
         None,
         "ocr",
-        &json!({ "windowId": 42 }),
+        &json!({ "windowId": 42, "excludedWindowIds": [42, 9999] }),
     )
     .await?;
     assert_eq!(ocr["sawExcluded"], json!(true));
+    assert_eq!(ocr["sawInjected"], json!(false));
+    assert_eq!(ocr["replayedExcluded"], json!(true));
+
+    let shot = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "screenshot",
+        &json!({ "windowId": 42, "excludedWindowIds": [42, 9999] }),
+    )
+    .await?;
+    assert_eq!(shot["sawExcluded"], json!(true));
+    assert_eq!(shot["sawInjected"], json!(false));
 
     let act = run_primitive(
         &manager,

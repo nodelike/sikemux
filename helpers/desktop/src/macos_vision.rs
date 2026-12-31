@@ -1,19 +1,19 @@
 //! Built-in Apple Vision OCR (`Vision.framework` via `dlopen` + `objc2`, +0 B DMG)
 //! and hardened macOS window capture (SingleFlight + cross-process `flock` lease,
-//! `SLSHWCaptureWindowList` fast path -> `SCScreenshotManager` fallback with
-//! `SCContentFilter(display:excludingWindows:)` HUD exclusion, 1536px long-edge cap,
-//! and pre-encode raw BGRA/RGBA pixel hashing).
+//! `SLSHWCaptureWindowList` fast path -> `SCScreenshotManager` window-scoped fallback,
+//! 1536px long-edge cap, and pre-encode raw RGBA pixel hashing).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
-use image::{DynamicImage, GenericImageView, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, RgbaImage};
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
@@ -347,7 +347,11 @@ pub fn recognize_text_from_cgimage(
             let mut raw_obs: Vec<(Rect, Rect, String, f32)> = Vec::with_capacity(count);
 
             for idx in 0..count {
-                let item: Retained<AnyObject> = msg_send![&*results, objectAtIndex: idx];
+                let Some(item): Option<Retained<AnyObject>> =
+                    msg_send![&*results, objectAtIndex: idx]
+                else {
+                    continue;
+                };
                 let is_obs: bool = msg_send![&*item, isKindOfClass: obs_cls];
                 if !is_obs {
                     continue;
@@ -365,7 +369,11 @@ pub fn recognize_text_from_cgimage(
                 if cand_count == 0 {
                     continue;
                 }
-                let cand: Retained<AnyObject> = msg_send![&*candidates, objectAtIndex: 0usize];
+                let Some(cand): Option<Retained<AnyObject>> =
+                    msg_send![&*candidates, objectAtIndex: 0usize]
+                else {
+                    continue;
+                };
                 let is_text: bool = msg_send![&*cand, isKindOfClass: text_cls];
                 if !is_text {
                     continue;
@@ -451,20 +459,69 @@ struct CrossProcessCaptureLease {
     fd: libc::c_int,
 }
 
+fn ensure_private_lock_dir(dir: &Path, euid: libc::uid_t) -> bool {
+    let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // Ensure parent directories exist when using ~/Library/Caches/com.nodelike.sikemux.
+    if let Some(parent) = dir.parent() {
+        if !parent.exists() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    // SAFETY: creating private 0700 directory; EEXIST is verified via lstat below.
+    let rc = unsafe { libc::mkdir(c_dir.as_ptr(), 0o700) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        return false;
+    }
+    // SAFETY: libc::stat is a C POD struct valid when zero-initialized.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: lstat on path to verify it is a real directory (not a symlink) owned by euid.
+    let lstat_rc = unsafe { libc::lstat(c_dir.as_ptr(), &mut st) };
+    if lstat_rc != 0 {
+        return false;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != euid {
+        return false;
+    }
+    // SAFETY: tighten permissions to 0700 on our verified directory.
+    let _ = unsafe { libc::chmod(c_dir.as_ptr(), 0o700) };
+    true
+}
+
+fn capture_lock_path() -> HelperResult<PathBuf> {
+    // SAFETY: geteuid has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let caches_dir = PathBuf::from(home).join("Library/Caches/com.nodelike.sikemux");
+        if ensure_private_lock_dir(&caches_dir, euid) {
+            return Ok(caches_dir.join("sikemux-desktop-capture.lock"));
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("sikemux-capture-{euid}"));
+    if ensure_private_lock_dir(&tmp_dir, euid) {
+        return Ok(tmp_dir.join("sikemux-desktop-capture.lock"));
+    }
+    Err(HelperError::new(
+        "capture_failed",
+        "could not prepare private per-user capture lock directory",
+    ))
+}
+
 impl CrossProcessCaptureLease {
     fn acquire(
         abort: &AbortSignal,
         agent_id: Option<&str>,
         token: AbortToken,
     ) -> HelperResult<Self> {
-        let lock_path = std::env::temp_dir().join("sikemux-desktop-capture.lock");
+        let lock_path = capture_lock_path()?;
         let c_path = CString::new(lock_path.as_os_str().as_bytes())
             .map_err(|_| HelperError::new("capture_failed", "invalid capture lock path"))?;
-        // SAFETY: opening advisory lock file with O_CREAT | O_RDWR and 0600 permissions.
+        // SAFETY: opening advisory lock file with O_NOFOLLOW | O_CLOEXEC and 0600 permissions.
         let fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+                libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 0o600 as libc::c_uint,
             )
         };
@@ -472,6 +529,21 @@ impl CrossProcessCaptureLease {
             return Err(HelperError::new(
                 "capture_failed",
                 "could not open cross-process capture lock file",
+            ));
+        }
+
+        // SAFETY: libc::stat is a C POD struct valid when zero-initialized.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: geteuid has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        // SAFETY: fstat on the open descriptor verifies regular file owned by effective UID.
+        let fstat_rc = unsafe { libc::fstat(fd, &mut st) };
+        if fstat_rc != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != euid {
+            // SAFETY: closing rejected descriptor before returning error.
+            unsafe { libc::close(fd) };
+            return Err(HelperError::new(
+                "capture_failed",
+                "cross-process capture lock file failed ownership/type verification",
             ));
         }
 
@@ -678,7 +750,7 @@ impl CaptureCoordinator {
         let outcome: HelperResult<CapturedFrame> = (|| {
             let _flock = CrossProcessCaptureLease::acquire(abort, agent_id, token)?;
             abort.check(agent_id, token)?;
-            capture_window_cascade(window, max_dimension, &excluded)
+            capture_window_cascade(window, max_dimension)
         })();
 
         let shared_outcome: FlightOutcome = match &outcome {
@@ -709,7 +781,6 @@ fn static_capture_code(code: &str) -> &'static str {
 fn capture_window_cascade(
     window: &WindowInfo,
     max_dimension: Option<u32>,
-    excluded_window_ids: &[u64],
 ) -> HelperResult<CapturedFrame> {
     let cap_dim = max_dimension
         .unwrap_or(DEFAULT_CAPTURE_MAX_DIM)
@@ -718,20 +789,20 @@ fn capture_window_cascade(
     // Path 1: Fast direct backing-store capture via SLSHWCaptureWindowList (~20-50ms,
     // works across Spaces with zero focus change, and captures only `window.window_id`
     // so Sikemux's HUD overlay window is never included).
-    if let Some(frame) = try_capture_window_skylight(window) {
+    if let Some(frame) = try_capture_window_skylight(window, cap_dim) {
         return Ok(frame);
     }
 
-    // Path 2: Bounded ScreenCaptureKit fallback with 1536px long-edge cap and HUD exclusion.
+    // Path 2: Bounded window-scoped ScreenCaptureKit fallback with 1536px long-edge cap.
     if !sck_loaded() {
         return Err(HelperError::unsupported(
             "ScreenCaptureKit requires macOS 14 or later.",
         ));
     }
-    capture_window_sck(window, cap_dim, excluded_window_ids)
+    capture_window_sck(window, cap_dim)
 }
 
-fn try_capture_window_skylight(window: &WindowInfo) -> Option<CapturedFrame> {
+fn try_capture_window_skylight(window: &WindowInfo, cap_dim: u32) -> Option<CapturedFrame> {
     let sl = skylight_capture();
     let (Some(main_cid), Some(hw_capture)) = (sl.main_cid, sl.hw_capture) else {
         return None;
@@ -764,8 +835,17 @@ fn try_capture_window_skylight(window: &WindowInfo) -> Option<CapturedFrame> {
     let owned = OwnedCgImage::retain(raw_ptr.cast::<CGImage>())?;
     // SAFETY: owned holds a retained valid CGImageRef.
     let cg_ref = unsafe { &*owned.as_ptr() };
-    let (img, raw_sha256) = cgimage_to_rgba_and_hash(cg_ref).ok()?;
-    let (pw, _ph) = img.dimensions();
+    let (mut img, mut raw_sha256) = cgimage_to_rgba_and_hash(cg_ref).ok()?;
+    let (mut pw, ph) = img.dimensions();
+    let longest = pw.max(ph);
+    if longest > cap_dim && longest > 0 {
+        let ratio = f64::from(cap_dim) / f64::from(longest);
+        let nw = ((f64::from(pw) * ratio).round() as u32).max(1);
+        let nh = ((f64::from(ph) * ratio).round() as u32).max(1);
+        img = img.resize_exact(nw, nh, FilterType::Triangle);
+        raw_sha256 = hex::encode(Sha256::digest(img.to_rgba8().as_raw()));
+        pw = nw;
+    }
     let scale = if window.bounds.w > 1.0 {
         (f64::from(pw) / window.bounds.w).clamp(0.25, 4.0)
     } else {
@@ -778,38 +858,26 @@ fn try_capture_window_skylight(window: &WindowInfo) -> Option<CapturedFrame> {
     })
 }
 
-fn capture_window_sck(
-    window: &WindowInfo,
-    max_dim: u32,
-    excluded_window_ids: &[u64],
-) -> HelperResult<CapturedFrame> {
+fn capture_window_sck(window: &WindowInfo, max_dim: u32) -> HelperResult<CapturedFrame> {
     let (tx, rx) = mpsc::channel::<Result<CapturedFrame, String>>();
     let target_wid = window.window_id as u32;
-    let target_bounds = window.bounds;
-    let excluded_set: HashSet<u32> = excluded_window_ids
-        .iter()
-        .filter_map(|&id| u32::try_from(id).ok())
-        .collect();
 
     let handler = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
-        let tx = tx.clone();
-        let excluded_clone = excluded_set.clone();
-        autoreleasepool(|_| {
-            // SAFETY: ScreenCaptureKit invokes completion handler with SCShareableContent or NSError.
-            if let Err(err) = unsafe {
-                capture_sck_window(
-                    content,
-                    error,
-                    target_wid,
-                    target_bounds,
-                    max_dim,
-                    &excluded_clone,
-                    tx.clone(),
-                )
-            } {
-                let _ = tx.send(Err(err));
-            }
-        });
+        let tx_panic = tx.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tx = tx.clone();
+            autoreleasepool(|_| {
+                // SAFETY: ScreenCaptureKit invokes completion handler with SCShareableContent or NSError.
+                let res =
+                    unsafe { capture_sck_window(content, error, target_wid, max_dim, tx.clone()) };
+                if let Err(err) = res {
+                    let _ = tx.send(Err(err));
+                }
+            });
+        }));
+        if caught.is_err() {
+            let _ = tx_panic.send(Err("ScreenCaptureKit completion callback panicked".into()));
+        }
     });
 
     let Some(cls) = AnyClass::get(c"SCShareableContent") else {
@@ -830,95 +898,13 @@ fn capture_window_sck(
         .map_err(|msg| HelperError::new("capture_failed", msg))
 }
 
-/// Builds an `SCContentFilter(display:excludingWindows:)` excluding any Sikemux HUD window IDs.
-/// Used when display-level capture is needed as fallback if desktop-independent window capture
-/// is unavailable for a target window.
-///
-/// # Safety
-/// `content` must be a valid `SCShareableContent` reference.
-unsafe fn build_display_excluding_filter(
-    content: &AnyObject,
-    target_bounds: Rect,
-    excluded_wids: &HashSet<u32>,
-) -> Option<(Retained<AnyObject>, f64, NSRect)> {
-    let filter_cls = AnyClass::get(c"SCContentFilter")?;
-    // SAFETY: reading SCShareableContent.displays NSArray.
-    let displays: Retained<AnyObject> = unsafe { msg_send![content, displays] };
-    // SAFETY: NSArray.count on displays.
-    let disp_count: usize = unsafe { msg_send![&*displays, count] };
-    if disp_count == 0 {
-        return None;
-    }
-
-    let (cx, cy) = target_bounds.center();
-    let mut best_display: Option<(Retained<AnyObject>, NSRect)> = None;
-    for i in 0..disp_count {
-        // SAFETY: i < disp_count on valid SCDisplay NSArray.
-        let disp: Retained<AnyObject> = unsafe { msg_send![&*displays, objectAtIndex: i] };
-        // SAFETY: SCDisplay.frame returns NSRect.
-        let frame: NSRect = unsafe { msg_send![&*disp, frame] };
-        let contains = cx >= frame.origin.x
-            && cx <= frame.origin.x + frame.size.width
-            && cy >= frame.origin.y
-            && cy <= frame.origin.y + frame.size.height;
-        if contains {
-            best_display = Some((disp, frame));
-            break;
-        }
-        if best_display.is_none() {
-            best_display = Some((disp, frame));
-        }
-    }
-    let (display, disp_frame) = best_display?;
-
-    // SAFETY: reading SCShareableContent.windows NSArray.
-    let windows: Retained<AnyObject> = unsafe { msg_send![content, windows] };
-    // SAFETY: NSArray.count on windows.
-    let win_count: usize = unsafe { msg_send![&*windows, count] };
-    let mut excluded_objs: Vec<Retained<AnyObject>> = Vec::new();
-    for i in 0..win_count {
-        // SAFETY: i < win_count on valid SCWindow NSArray.
-        let w: Retained<AnyObject> = unsafe { msg_send![&*windows, objectAtIndex: i] };
-        // SAFETY: SCWindow.windowID returns CGWindowID (u32).
-        let wid: u32 = unsafe { msg_send![&*w, windowID] };
-        if excluded_wids.contains(&wid) {
-            excluded_objs.push(w);
-        }
-    }
-    let excluded_ns = NSArray::from_retained_slice(&excluded_objs);
-    // SAFETY: allocating SCContentFilter.
-    let alloc: Allocated<AnyObject> = unsafe { msg_send![filter_cls, alloc] };
-    // SAFETY: initializing SCContentFilter with display and excluded SCWindow NSArray.
-    let filter: Option<Retained<AnyObject>> = unsafe {
-        msg_send![
-            alloc,
-            initWithDisplay: &*display,
-            excludingWindows: &*excluded_ns
-        ]
-    };
-    let filter = filter?;
-    // SAFETY: SCContentFilter.pointPixelScale returns f32.
-    let native_scale: f32 = unsafe { msg_send![&*filter, pointPixelScale] };
-    let local_rect = NSRect::new(
-        objc2_foundation::NSPoint::new(
-            (target_bounds.x - disp_frame.origin.x).max(0.0),
-            (target_bounds.y - disp_frame.origin.y).max(0.0),
-        ),
-        objc2_foundation::NSSize::new(target_bounds.w, target_bounds.h),
-    );
-    Some((filter, f64::from(native_scale).max(1.0), local_rect))
-}
-
 /// # Safety
 /// `content` must be a valid `SCShareableContent*` or null; `error` must be `NSError*` or null.
-#[allow(clippy::too_many_arguments)]
 unsafe fn capture_sck_window(
     content: *mut AnyObject,
     error: *mut AnyObject,
     target_wid: u32,
-    target_bounds: Rect,
     max_dim: u32,
-    excluded_wids: &HashSet<u32>,
     tx: mpsc::Sender<Result<CapturedFrame, String>>,
 ) -> Result<(), String> {
     // SAFETY: caller ensures content is SCShareableContent* or null.
@@ -926,20 +912,34 @@ unsafe fn capture_sck_window(
         // SAFETY: caller ensures error is NSError* or null.
         return Err(unsafe { describe_nserror(error) });
     };
-    // SAFETY: reading SCShareableContent.windows NSArray.
-    let windows: Retained<AnyObject> = unsafe { msg_send![content, windows] };
+    // SAFETY: reading SCShareableContent.windows NSArray (nil-safe).
+    let Some(windows): Option<Retained<AnyObject>> = (unsafe { msg_send![content, windows] })
+    else {
+        return Err("SCShareableContent.windows returned nil".into());
+    };
     // SAFETY: NSArray.count on windows.
     let count: usize = unsafe { msg_send![&*windows, count] };
-    let sc_window = (0..count)
-        .map(|i| -> Retained<AnyObject> {
-            // SAFETY: i < count on valid SCWindow NSArray.
-            unsafe { msg_send![&*windows, objectAtIndex: i] }
-        })
-        .find(|w| {
-            // SAFETY: SCWindow.windowID returns CGWindowID (u32).
-            let wid: u32 = unsafe { msg_send![&**w, windowID] };
-            wid == target_wid
-        });
+    let mut sc_window: Option<Retained<AnyObject>> = None;
+    for i in 0..count {
+        // SAFETY: i < count on valid SCWindow NSArray (nil-safe).
+        let Some(w): Option<Retained<AnyObject>> =
+            (unsafe { msg_send![&*windows, objectAtIndex: i] })
+        else {
+            continue;
+        };
+        // SAFETY: SCWindow.windowID returns CGWindowID (u32).
+        let wid: u32 = unsafe { msg_send![&*w, windowID] };
+        if wid == target_wid {
+            sc_window = Some(w);
+            break;
+        }
+    }
+
+    let Some(sc_window) = sc_window else {
+        return Err(format!(
+            "window {target_wid} is no longer available to ScreenCaptureKit"
+        ));
+    };
 
     let (Some(filter_cls), Some(cfg_cls), Some(mgr_cls)) = (
         AnyClass::get(c"SCContentFilter"),
@@ -949,59 +949,25 @@ unsafe fn capture_sck_window(
         return Err("ScreenCaptureKit classes missing".into());
     };
 
-    // Prefer single-window desktop-independent filter (inherently excludes HUD overlays and
-    // works even when covered). If unavailable, fall back to display filter explicitly excluding
-    // all registered HUD / excluded window IDs via `initWithDisplay:excludingWindows:`.
-    let (filter, raw_w, raw_h, native_scale, source_rect_opt): (
-        Retained<AnyObject>,
-        f64,
-        f64,
-        f64,
-        Option<NSRect>,
-    ) = if let Some(sc_window) = sc_window {
-        // SAFETY: allocating SCContentFilter.
-        let alloc: Allocated<AnyObject> = unsafe { msg_send![filter_cls, alloc] };
-        // SAFETY: initializing SCContentFilter for a single SCWindow.
-        let Some(filter): Option<Retained<AnyObject>> =
-            (unsafe { msg_send![alloc, initWithDesktopIndependentWindow: &*sc_window] })
-        else {
-            return Err(format!(
-                "SCContentFilter rejected window {target_wid} (may have closed or moved)"
-            ));
-        };
-        // SAFETY: SCWindow.frame returns NSRect.
-        let frame: NSRect = unsafe { msg_send![&*sc_window, frame] };
-        // SAFETY: SCContentFilter.pointPixelScale returns f32.
-        let scale: f32 = unsafe { msg_send![&*filter, pointPixelScale] };
-        let scale = f64::from(scale).max(1.0);
-        (
-            filter,
-            frame.size.width * scale,
-            frame.size.height * scale,
-            scale,
-            None,
-        )
-    } else if target_bounds.is_valid() {
-        // SAFETY: `content` is a valid SCShareableContent reference.
-        let Some((filter, scale, local_rect)) =
-            (unsafe { build_display_excluding_filter(content, target_bounds, excluded_wids) })
-        else {
-            return Err(format!(
-                "window {target_wid} is no longer available to ScreenCaptureKit"
-            ));
-        };
-        (
-            filter,
-            target_bounds.w * scale,
-            target_bounds.h * scale,
-            scale,
-            Some(local_rect),
-        )
-    } else {
+    // Always use single-window desktop-independent filter (inherently excludes HUD overlays
+    // and never leaks occluded security/blocked surfaces from display coordinates).
+    // SAFETY: allocating SCContentFilter.
+    let alloc: Allocated<AnyObject> = unsafe { msg_send![filter_cls, alloc] };
+    // SAFETY: initializing SCContentFilter for a single SCWindow.
+    let Some(filter): Option<Retained<AnyObject>> =
+        (unsafe { msg_send![alloc, initWithDesktopIndependentWindow: &*sc_window] })
+    else {
         return Err(format!(
-            "window {target_wid} is no longer available to ScreenCaptureKit"
+            "SCContentFilter rejected window {target_wid} (may have closed or moved)"
         ));
     };
+    // SAFETY: SCWindow.frame returns NSRect.
+    let frame: NSRect = unsafe { msg_send![&*sc_window, frame] };
+    // SAFETY: SCContentFilter.pointPixelScale returns f32.
+    let scale: f32 = unsafe { msg_send![&*filter, pointPixelScale] };
+    let native_scale = f64::from(scale).max(1.0);
+    let raw_w = frame.size.width * native_scale;
+    let raw_h = frame.size.height * native_scale;
 
     // Enforce long-edge cap (1536px default) right at capture time to minimize GPU/CPU cost.
     let longest = raw_w.max(raw_h).max(1.0);
@@ -1014,32 +980,37 @@ unsafe fn capture_sck_window(
     let height = (raw_h * cap_ratio).round().max(1.0) as usize;
     let effective_scale = native_scale * cap_ratio;
 
-    // SAFETY: creating SCStreamConfiguration instance.
-    let config: Retained<AnyObject> = unsafe { msg_send![cfg_cls, new] };
-    // SAFETY: setting capture dimensions, cursor visibility, and optional sourceRect.
+    // SAFETY: creating SCStreamConfiguration instance (nil-safe).
+    let Some(config): Option<Retained<AnyObject>> = (unsafe { msg_send![cfg_cls, new] }) else {
+        return Err("SCStreamConfiguration new returned nil".into());
+    };
+    // SAFETY: setting capture dimensions and cursor visibility.
     unsafe {
         let _: () = msg_send![&*config, setWidth: width];
         let _: () = msg_send![&*config, setHeight: height];
         let _: () = msg_send![&*config, setShowsCursor: false];
-        if let Some(src_rect) = source_rect_opt {
-            let _: () = msg_send![&*config, setSourceRect: src_rect];
-        }
     }
 
     let taken = RcBlock::new(move |image: *mut CGImage, err: *mut AnyObject| {
-        autoreleasepool(|_| {
-            // SAFETY: image is a CGImage* or null from SCScreenshotManager.
-            let decoded = match unsafe { image.as_ref() } {
-                Some(cg) => cgimage_to_rgba_and_hash(cg),
-                // SAFETY: err is an NSError* or null when image is null.
-                None => Err(unsafe { describe_nserror(err) }),
-            };
-            let _ = tx.send(decoded.map(|(img, raw_sha256)| CapturedFrame {
-                image: Arc::new(img),
-                scale: effective_scale,
-                raw_sha256,
-            }));
-        });
+        let tx_panic = tx.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            autoreleasepool(|_| {
+                // SAFETY: image is a CGImage* or null from SCScreenshotManager.
+                let decoded = match unsafe { image.as_ref() } {
+                    Some(cg) => cgimage_to_rgba_and_hash(cg),
+                    // SAFETY: err is an NSError* or null when image is null.
+                    None => Err(unsafe { describe_nserror(err) }),
+                };
+                let _ = tx.send(decoded.map(|(img, raw_sha256)| CapturedFrame {
+                    image: Arc::new(img),
+                    scale: effective_scale,
+                    raw_sha256,
+                }));
+            });
+        }));
+        if caught.is_err() {
+            let _ = tx_panic.send(Err("ScreenCaptureKit image callback panicked".into()));
+        }
     });
 
     // SAFETY: capturing screenshot with valid filter, config, and block.
@@ -1081,7 +1052,8 @@ unsafe fn describe_nserror(error: *mut AnyObject) -> String {
 /// Renders a `CGImage` into a tightly packed RGBA buffer and hashes the raw pixels
 /// pre-encode so identical frames skip PNG/JPEG encoding (<1ms dedup).
 pub fn cgimage_to_rgba_and_hash(image: &CGImage) -> Result<(DynamicImage, String), String> {
-    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 6;
+    // CGImageAlphaInfo::kCGImageAlphaNoneSkipLast == 5 (RGBA / RGBX, 8 bits/channel).
+    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 5;
     let ptr: *const CGImage = image;
     // SAFETY: reading width from a valid CGImage reference.
     let width = unsafe { CGImageGetWidth(ptr) };
@@ -1142,6 +1114,21 @@ mod tests {
     #[test]
     fn vision_framework_loads_cleanly_on_macos() {
         assert!(vision_loaded());
+    }
+
+    #[test]
+    fn cgimage_to_rgba_preserves_rgb_channels() {
+        let src = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([0x12, 0x78, 0xDE, 255]),
+        ));
+        let cg = dynamic_image_to_cgimage(&src).expect("cgimage created");
+        // SAFETY: cg holds a valid retained CGImageRef.
+        let (decoded, hash) = cgimage_to_rgba_and_hash(unsafe { &*cg.as_ptr() }).expect("decoded");
+        assert!(!hash.is_empty());
+        let px = decoded.to_rgba8().get_pixel(4, 4).0;
+        assert_eq!(px, [0x12, 0x78, 0xDE, 255]);
     }
 
     #[test]

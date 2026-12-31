@@ -143,11 +143,19 @@ impl AbortSignal {
 
     pub fn trigger_escape(&self) {
         self.escape_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(slot) = self.on_escape.lock() {
-            if let Some(ref hook) = *slot {
-                hook();
-            }
+        let hook = self
+            .on_escape
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(hook) = hook {
+            hook();
         }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn bump_escape_gen_quiet(&self) {
+        self.escape_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn trigger_agent(&self, agent_id: &str) {

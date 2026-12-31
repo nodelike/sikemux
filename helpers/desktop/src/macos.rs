@@ -198,7 +198,7 @@ extern "C" {
     fn AXUIElementPerformAction(element: CFTypeRef, action: CFStringRef) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
-    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
     fn AXValueCreate(kind: u32, value_ptr: *const c_void) -> CFTypeRef;
 }
 
@@ -443,6 +443,7 @@ struct PendingClipboardRestore {
 
 pub struct Backend {
     abort: AbortSignal,
+    shutdown_started: AtomicBool,
     next_state_gen: AtomicU64,
     element_cache: Mutex<AxElementCache>,
     probed_ax_procs: Mutex<HashSet<(u32, u64, u64)>>,
@@ -476,6 +477,7 @@ impl Backend {
         }
         Self {
             abort,
+            shutdown_started: AtomicBool::new(false),
             next_state_gen: AtomicU64::new(0),
             element_cache: Mutex::new(AxElementCache::default()),
             probed_ax_procs: Mutex::new(HashSet::new()),
@@ -491,7 +493,11 @@ impl Backend {
     }
 
     pub fn shutdown(&self) {
-        self.abort.trigger_escape();
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Bump escape generation quietly without spawning the escape hook thread.
+        self.abort.bump_escape_gen_quiet();
         self.virtual_displays
             .shutdown(|wid| self.lookup_window_by_id(wid), set_window_frame);
         self.observer_registry.shutdown();
@@ -499,6 +505,21 @@ impl Backend {
         if let Ok(mut cache) = self.element_cache.lock() {
             cache.clear();
         }
+    }
+
+    /// Non-blocking best-effort virtual-display restore safe to run from a panic hook.
+    pub fn panic_restore_virtual_displays(&self) {
+        self.abort.bump_escape_gen_quiet();
+        self.virtual_displays.try_restore_all_windows_nonblocking(
+            |wid| self.lookup_window_by_id(wid),
+            set_window_frame,
+        );
+    }
+
+    pub fn restore_all_virtual_display_windows(&self) {
+        let _ = self
+            .virtual_displays
+            .restore_all_windows(&|wid| self.lookup_window_by_id(wid), &set_window_frame);
     }
 
     pub fn restore_virtual_display_lease_windows(&self) {
@@ -1200,6 +1221,7 @@ impl Backend {
         self.abort.check(agent_id, token)?;
 
         let window = self.resolve_window(req.window_id, req.pid)?;
+        check_capture_target_allowed(&window)?;
         let cap_dim = req
             .max_dimension
             .unwrap_or(DEFAULT_CAPTURE_MAX_DIM)
@@ -1295,6 +1317,10 @@ impl Backend {
         if is_session_locked() {
             return Err(HelperError::session_locked());
         }
+        // SAFETY: IsSecureEventInputEnabled takes no arguments.
+        if unsafe { IsSecureEventInputEnabled() != 0 } {
+            return Err(HelperError::secure_input());
+        }
         // SAFETY: read-only TCC preflight check.
         if !unsafe { CGPreflightScreenCaptureAccess() } {
             return Err(HelperError::permission(
@@ -1307,6 +1333,7 @@ impl Backend {
         self.abort.check(agent_id, token)?;
 
         let window = self.resolve_window(req.window_id, req.pid)?;
+        check_capture_target_allowed(&window)?;
         let frame = self.capture.capture_window(
             &window,
             Some(DEFAULT_CAPTURE_MAX_DIM),
@@ -1316,18 +1343,18 @@ impl Backend {
             token,
         )?;
 
-        let img_for_ocr = if let Some(c) = req.crop {
+        let safe_scale = if frame.scale.is_finite() && frame.scale > 0.0 {
+            frame.scale
+        } else {
+            1.0
+        };
+        let mut img_for_ocr = if let Some(c) = req.crop {
             if !c.is_valid() {
                 return Err(HelperError::invalid(
                     "crop width and height must be positive",
                 ));
             }
             let (orig_w, orig_h) = frame.image.dimensions();
-            let safe_scale = if frame.scale.is_finite() && frame.scale > 0.0 {
-                frame.scale
-            } else {
-                1.0
-            };
             let px = ((c.x * safe_scale).round().max(0.0) as u32).min(orig_w.saturating_sub(1));
             let py = ((c.y * safe_scale).round().max(0.0) as u32).min(orig_h.saturating_sub(1));
             let pw = ((c.w * safe_scale).round().max(1.0) as u32).min(orig_w.saturating_sub(px));
@@ -1341,6 +1368,19 @@ impl Backend {
         } else {
             (*frame.image).clone()
         };
+
+        // Mask any AXSecureTextField bounding rects in the target window before OCR so password
+        // fields can never be read via Vision OCR.
+        let secure_rects = collect_secure_text_field_rects(&window);
+        if !secure_rects.is_empty() {
+            let region_origin = match req.crop {
+                Some(c) if c.is_valid() => (window.bounds.x + c.x, window.bounds.y + c.y),
+                _ => (window.bounds.x, window.bounds.y),
+            };
+            let mut rgba = img_for_ocr.to_rgba8();
+            redact_rects_on_image(&mut rgba, region_origin, safe_scale, &secure_rects);
+            img_for_ocr = image::DynamicImage::ImageRgba8(rgba);
+        }
 
         let (ocr_w, ocr_h) = img_for_ocr.dimensions();
         let cg = dynamic_image_to_cgimage(&img_for_ocr)?;
@@ -1381,15 +1421,26 @@ impl Backend {
         // Invalidate any live cached AX snapshot for this window as soon as an action runs.
         self.observer_registry.mark_window_dirty(window.window_id);
         // Opt-in virtual display parking: keeps window actively composited off the main monitor
-        // when `isolatedDesktop: true` is requested, and restores bounds cleanly on lease end / Esc.
+        // when `isolatedDesktop: true` is requested, and translates coordinates/bounds onto the
+        // relocated frame before preflight and dispatch.
+        let mut translated_req: Option<ActRequest> = None;
         if req.isolated_desktop && req.kind != "activate" && virtual_display_available() {
+            let old_bounds = window.bounds;
             let _ = self
                 .virtual_displays
                 .park_window(None, &window, &set_window_frame, true)?;
             if let Some(fresh) = self.lookup_window_by_id(window.window_id) {
+                if fresh.bounds != old_bounds {
+                    translated_req = Some(translate_act_request_for_frame(
+                        req,
+                        old_bounds,
+                        fresh.bounds,
+                    ));
+                }
                 window = fresh;
             }
         }
+        let req = translated_req.as_ref().unwrap_or(req);
         let agent_id = req.agent_id.as_deref();
         let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
@@ -2342,12 +2393,19 @@ impl Backend {
         if is_session_locked() {
             return Err(HelperError::session_locked());
         }
-        let expected_pid = req.pid;
+        // Only apply the caller's PID filter to single-window park/restore requests;
+        // session close and restore-all must be able to restore windows across every PID.
+        let filter_pid =
+            if req.operation == "park" || (req.operation == "restore" && req.window_id.is_some()) {
+                req.pid
+            } else {
+                None
+            };
         self.virtual_displays.handle_request(
             req,
             |wid| {
                 self.lookup_window_by_id(wid)
-                    .filter(|w| expected_pid.is_none_or(|p| w.pid == p))
+                    .filter(|w| filter_pid.is_none_or(|p| w.pid == p))
             },
             set_window_frame,
         )
@@ -4384,7 +4442,7 @@ fn read_ax_point(val: CFTypeRef) -> Option<CGPoint> {
     }
     let mut pt = CGPoint { x: 0.0, y: 0.0 };
     // SAFETY: val is verified to be an AXValueRef; AXValueGetValue checks AX_POINT before writing.
-    let ok = unsafe { AXValueGetValue(val, AX_POINT, (&mut pt as *mut CGPoint).cast()) };
+    let ok = unsafe { AXValueGetValue(val, AX_POINT, (&mut pt as *mut CGPoint).cast()) != 0 };
     ok.then_some(pt)
 }
 
@@ -4401,8 +4459,207 @@ fn read_ax_size(val: CFTypeRef) -> Option<CGSize> {
         height: 0.0,
     };
     // SAFETY: val is verified to be an AXValueRef; AXValueGetValue checks AX_SIZE before writing.
-    let ok = unsafe { AXValueGetValue(val, AX_SIZE, (&mut sz as *mut CGSize).cast()) };
+    let ok = unsafe { AXValueGetValue(val, AX_SIZE, (&mut sz as *mut CGSize).cast()) != 0 };
     ok.then_some(sz)
+}
+
+fn check_capture_target_allowed(window: &WindowInfo) -> HelperResult<()> {
+    if window.pid == std::process::id() {
+        return Err(HelperError::new(
+            "blocked_surface",
+            "Refusing to capture Sikemux's own helper process.",
+        ));
+    }
+    if is_security_or_password_owner(&window.app)
+        || is_blocked_launch_identity(&window.app, window.bundle_id.as_deref())
+    {
+        return Err(HelperError::new(
+            "blocked_surface",
+            format!(
+                "Refusing to capture protected application '{}'.",
+                window.app
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_secure_text_field_rects(window: &WindowInfo) -> Vec<Rect> {
+    // SAFETY: read-only TCC preflight check.
+    if !unsafe { AXIsProcessTrusted() } {
+        return Vec::new();
+    }
+    // SAFETY: creates retained AXUIElementRef for target PID.
+    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    if app_raw.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: wraps newly created AXUIElementRef.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: enforces per-element timeout on app_el.
+    unsafe {
+        AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
+    }
+    let Some(win_el) = find_ax_window(&app_el, window) else {
+        return Vec::new();
+    };
+
+    const MAX_SCAN_NODES: usize = 256;
+    const ATTRS: &[&str] = &["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXChildren"];
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut queue: VecDeque<CFType> = VecDeque::new();
+    queue.push_back(win_el);
+    let mut visited = 0usize;
+    let mut rects = Vec::new();
+
+    while let Some(el) = queue.pop_front() {
+        if visited >= MAX_SCAN_NODES || Instant::now() >= deadline {
+            break;
+        }
+        visited += 1;
+        let Some(vals) = ax_copy_multiple(&el, ATTRS) else {
+            continue;
+        };
+        let role = vals
+            .get(0)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let subrole = vals
+            .get(1)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string());
+        if role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
+            let pos = vals.get(2).and_then(|v| read_ax_point(v.as_CFTypeRef()));
+            let size = vals.get(3).and_then(|v| read_ax_size(v.as_CFTypeRef()));
+            if let (Some(p), Some(s)) = (pos, size) {
+                let r = Rect {
+                    x: p.x,
+                    y: p.y,
+                    w: s.width,
+                    h: s.height,
+                };
+                if r.is_valid() {
+                    rects.push(r);
+                }
+            }
+        }
+        if let Some(children_arr) = vals.get(4).and_then(|v| v.downcast::<CFArray>()) {
+            for i in 0..children_arr.len() {
+                if visited + queue.len() >= MAX_SCAN_NODES {
+                    break;
+                }
+                if let Some(ptr_ref) = children_arr.get(i) {
+                    let ptr: *const c_void = *ptr_ref;
+                    if !ptr.is_null() {
+                        // SAFETY: child element from live AXChildren CFArray.
+                        let child = unsafe { CFType::wrap_under_get_rule(ptr) };
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+    rects
+}
+
+fn redact_rects_on_image(
+    rgba: &mut image::RgbaImage,
+    region_origin: (f64, f64),
+    scale: f64,
+    rects: &[Rect],
+) {
+    let (img_w, img_h) = rgba.dimensions();
+    if img_w == 0 || img_h == 0 || !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
+    for r in rects {
+        if !r.is_valid() {
+            continue;
+        }
+        let x0 = ((r.x - region_origin.0) * scale).floor();
+        let y0 = ((r.y - region_origin.1) * scale).floor();
+        let x1 = ((r.x + r.w - region_origin.0) * scale).ceil();
+        let y1 = ((r.y + r.h - region_origin.1) * scale).ceil();
+        if x1 <= 0.0 || y1 <= 0.0 || x0 >= f64::from(img_w) || y0 >= f64::from(img_h) {
+            continue;
+        }
+        let px0 = (x0.max(0.0) as u32).min(img_w);
+        let py0 = (y0.max(0.0) as u32).min(img_h);
+        let px1 = (x1.max(0.0) as u32).min(img_w);
+        let py1 = (y1.max(0.0) as u32).min(img_h);
+        for py in py0..py1 {
+            for px in px0..px1 {
+                rgba.put_pixel(px, py, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+    }
+}
+
+fn translate_point_between_frames(
+    x: f64,
+    y: f64,
+    old_bounds: Rect,
+    new_bounds: Rect,
+) -> (f64, f64) {
+    if old_bounds.w > 0.0 && old_bounds.h > 0.0 && new_bounds.w > 0.0 && new_bounds.h > 0.0 {
+        let sx = new_bounds.w / old_bounds.w;
+        let sy = new_bounds.h / old_bounds.h;
+        (
+            new_bounds.x + (x - old_bounds.x) * sx,
+            new_bounds.y + (y - old_bounds.y) * sy,
+        )
+    } else {
+        (
+            x + (new_bounds.x - old_bounds.x),
+            y + (new_bounds.y - old_bounds.y),
+        )
+    }
+}
+
+fn translate_rect_between_frames(r: Rect, old_bounds: Rect, new_bounds: Rect) -> Rect {
+    let (nx, ny) = translate_point_between_frames(r.x, r.y, old_bounds, new_bounds);
+    let (sx, sy) =
+        if old_bounds.w > 0.0 && old_bounds.h > 0.0 && new_bounds.w > 0.0 && new_bounds.h > 0.0 {
+            (new_bounds.w / old_bounds.w, new_bounds.h / old_bounds.h)
+        } else {
+            (1.0, 1.0)
+        };
+    Rect {
+        x: nx,
+        y: ny,
+        w: r.w * sx,
+        h: r.h * sy,
+    }
+}
+
+fn translate_act_request_for_frame(
+    req: &ActRequest,
+    old_bounds: Rect,
+    new_bounds: Rect,
+) -> ActRequest {
+    let mut out = req.clone();
+    if old_bounds == new_bounds {
+        return out;
+    }
+    if let (Some(x), Some(y)) = (req.x, req.y) {
+        let (nx, ny) = translate_point_between_frames(x, y, old_bounds, new_bounds);
+        out.x = Some(nx);
+        out.y = Some(ny);
+    }
+    if let (Some(tx), Some(ty)) = (req.to_x, req.to_y) {
+        let (ntx, nty) = translate_point_between_frames(tx, ty, old_bounds, new_bounds);
+        out.to_x = Some(ntx);
+        out.to_y = Some(nty);
+    }
+    if let Some(nb) = req.node_bounds {
+        out.node_bounds = Some(translate_rect_between_frames(nb, old_bounds, new_bounds));
+    }
+    if let Some(eb) = req.expected_window_bounds {
+        out.expected_window_bounds =
+            Some(translate_rect_between_frames(eb, old_bounds, new_bounds));
+    }
+    out
 }
 
 fn ax_copy_multiple(element: &CFType, names: &[&'static str]) -> Option<CFArray<CFType>> {
@@ -5691,5 +5948,92 @@ mod tests {
                 "expected Catalyst match for {bid}"
             );
         }
+    }
+
+    #[test]
+    fn translate_act_request_for_parked_frame_shifts_and_scales_coordinates() {
+        let old_bounds = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 1000.0,
+            h: 800.0,
+        };
+        let new_bounds = Rect {
+            x: 2000.0,
+            y: 0.0,
+            w: 500.0,
+            h: 400.0,
+        };
+        let req: ActRequest = serde_json::from_value(json!({
+            "kind": "drag",
+            "x": 300.0,
+            "y": 250.0,
+            "toX": 700.0,
+            "toY": 450.0,
+            "nodeBounds": { "x": 200.0, "y": 150.0, "w": 100.0, "h": 40.0 },
+            "expectedWindowBounds": { "x": 100.0, "y": 50.0, "w": 1000.0, "h": 800.0 }
+        }))
+        .expect("parse ActRequest");
+
+        let translated = translate_act_request_for_frame(&req, old_bounds, new_bounds);
+        assert_eq!(translated.x, Some(2100.0));
+        assert_eq!(translated.y, Some(100.0));
+        assert_eq!(translated.to_x, Some(2300.0));
+        assert_eq!(translated.to_y, Some(200.0));
+        assert_eq!(
+            translated.node_bounds,
+            Some(Rect {
+                x: 2050.0,
+                y: 50.0,
+                w: 50.0,
+                h: 20.0
+            })
+        );
+        assert_eq!(translated.expected_window_bounds, Some(new_bounds));
+    }
+
+    #[test]
+    fn capture_target_guard_and_secure_field_redaction_work() {
+        let blocked = WindowInfo {
+            window_id: 11,
+            pid: 99999,
+            app: "1Password".into(),
+            bundle_id: Some("com.1password.1password".into()),
+            title: "Vault".into(),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 400.0,
+                h: 300.0,
+            },
+            scale: 2.0,
+            frontmost: false,
+            on_current_space: true,
+            minimized: false,
+            elevated: false,
+        };
+        assert!(check_capture_target_allowed(&blocked).is_err());
+
+        let allowed = WindowInfo {
+            app: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            ..blocked
+        };
+        assert!(check_capture_target_allowed(&allowed).is_ok());
+
+        let mut img = image::RgbaImage::from_pixel(100, 100, image::Rgba([255, 255, 255, 255]));
+        redact_rects_on_image(
+            &mut img,
+            (10.0, 20.0),
+            2.0,
+            &[Rect {
+                x: 15.0,
+                y: 25.0,
+                w: 10.0,
+                h: 5.0,
+            }],
+        );
+        assert_eq!(img.get_pixel(12, 12).0, [0, 0, 0, 255]);
+        assert_eq!(img.get_pixel(2, 2).0, [255, 255, 255, 255]);
     }
 }

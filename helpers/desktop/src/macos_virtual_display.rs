@@ -13,9 +13,15 @@
 //! - Fixed vendor/product/serial identifiers prevent ColorSync profile accumulation.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use core_foundation::array::{CFArray, CFArrayRef};
+use core_foundation::base::{CFType, CFTypeRef, TCFType};
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
+use core_foundation::string::{CFString, CFStringRef};
 use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
@@ -64,8 +70,22 @@ extern "C" {
     fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32;
 }
 
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFPreferencesCopyKeyList(
+        application_id: CFStringRef,
+        user_name: CFStringRef,
+        host_name: CFStringRef,
+    ) -> CFArrayRef;
+    fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
+    fn CFPreferencesSetAppValue(key: CFStringRef, value: CFTypeRef, application_id: CFStringRef);
+    fn CFPreferencesAppSynchronize(application_id: CFStringRef) -> u8;
+    static kCFPreferencesCurrentUser: CFStringRef;
+    static kCFPreferencesAnyHost: CFStringRef;
+}
+
 /// Thread-safe owner for a retained `CGVirtualDisplay` Objective-C object.
-struct VirtualDisplayHandle(Retained<AnyObject>);
+struct VirtualDisplayHandle(Option<Retained<AnyObject>>);
 
 // SAFETY: `CGVirtualDisplay` is an immutable handle whose lifetime keeps the virtual
 // display alive in WindowServer; all access is serialized through `VirtualDisplayManager`'s mutex
@@ -75,8 +95,8 @@ unsafe impl Send for VirtualDisplayHandle {}
 impl Drop for VirtualDisplayHandle {
     fn drop(&mut self) {
         autoreleasepool(|_| {
-            // Ensure the ObjC object is released inside an active autorelease pool.
-            let _ = &self.0;
+            // Release the ObjC object strictly inside an active autorelease pool.
+            drop(self.0.take());
         });
     }
 }
@@ -376,7 +396,7 @@ fn create_cg_virtual_display(
                     "CGVirtualDisplay returned invalid displayID 0",
                 ));
             }
-            Ok((display_id, VirtualDisplayHandle(display)))
+            Ok((display_id, VirtualDisplayHandle(Some(display))))
         }
     })?;
 
@@ -387,79 +407,131 @@ fn create_cg_virtual_display(
         std::thread::sleep(Duration::from_millis(20));
         bounds = display_bounds(display_id);
     }
-    let resolved_bounds = bounds.unwrap_or(Rect {
-        x: 0.0,
-        y: 0.0,
-        w: f64::from(width),
-        h: f64::from(height),
-    });
+    let Some(resolved_bounds) = bounds else {
+        return Err(HelperError::new(
+            "virtual_display_failed",
+            "virtual display did not report valid bounds in time",
+        ));
+    };
     Ok((display_id, resolved_bounds, handle))
 }
 
-/// Best-effort cleanup of ColorSync custom monitor entries matching Sikemux's virtual display
-/// vendor/product prefix so repeated sessions do not accumulate stale profile keys.
-fn prune_stale_colorsync_entries() {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let plist_path = std::path::PathBuf::from(home)
-        .join("Library/Preferences/com.apple.ColorSync.Devices.plist");
-    if !plist_path.is_file() {
-        return;
+fn cf_value_matches_sikemux_virtual_display(val: &CFType, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
     }
-    autoreleasepool(|_| {
-        let (Some(dict_cls), Some(str_cls)) = (
-            AnyClass::get(c"NSMutableDictionary"),
-            AnyClass::get(c"NSString"),
-        ) else {
-            return;
-        };
-        let path_ns = NSString::from_str(&plist_path.to_string_lossy());
-        // SAFETY: NSMutableDictionary dictionaryWithContentsOfFile: returns a valid mutable dict or nil.
-        let Some(dict): Option<Retained<AnyObject>> =
-            (unsafe { msg_send![dict_cls, dictionaryWithContentsOfFile: &*path_ns] })
-        else {
-            return;
-        };
-        // SAFETY: checking isKindOfClass before invoking NSMutableDictionary selectors.
-        let is_dict: bool = unsafe { msg_send![&*dict, isKindOfClass: dict_cls] };
-        if !is_dict {
-            return;
-        }
-        // SAFETY: NSMutableDictionary.allKeys returns an NSArray of keys.
-        let Some(keys): Option<Retained<AnyObject>> = (unsafe { msg_send![&*dict, allKeys] })
-        else {
-            return;
-        };
-        // SAFETY: NSArray.count on valid allKeys array.
-        let count: usize = unsafe { msg_send![&*keys, count] };
-        let mut to_remove: Vec<Retained<AnyObject>> = Vec::new();
-        for idx in 0..count {
-            // SAFETY: idx < count on valid NSArray.
-            let key: Retained<AnyObject> = unsafe { msg_send![&*keys, objectAtIndex: idx] };
-            // SAFETY: checking isKindOfClass: before casting to NSString.
-            let is_str: bool = unsafe { msg_send![&*key, isKindOfClass: str_cls] };
-            if !is_str {
+    if let Some(s) = val.downcast::<CFString>() {
+        return s.to_string().contains("Sikemux Agent Desk");
+    }
+    if let Some(dict) = val.downcast::<CFDictionary>() {
+        // SAFETY: downcast verified `dict` is a CFDictionaryRef.
+        let typed: CFDictionary<CFType, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef()) };
+        let (keys, vals) = typed.get_keys_and_values();
+        let mut saw_vendor = false;
+        let mut saw_product = false;
+        for (k_ptr, v_ptr) in keys.into_iter().zip(vals) {
+            if k_ptr.is_null() || v_ptr.is_null() {
                 continue;
             }
-            // SAFETY: verified isKindOfClass: NSString above.
-            let key_ns: &NSString = unsafe { &*((&*key as *const AnyObject).cast::<NSString>()) };
-            let key_s = key_ns.to_string();
-            if key_s.starts_with("Device.mntr.")
-                && (key_s.contains("Sikemux") || key_s.contains("534B"))
-            {
-                to_remove.push(key);
+            // SAFETY: pointers come from CFDictionaryGetKeysAndValues on a live dictionary.
+            let key_cf = unsafe { CFType::wrap_under_get_rule(k_ptr) };
+            // SAFETY: pointers come from CFDictionaryGetKeysAndValues on a live dictionary.
+            let val_cf = unsafe { CFType::wrap_under_get_rule(v_ptr) };
+            if let Some(k_str) = key_cf.downcast::<CFString>() {
+                let k = k_str.to_string();
+                if matches!(k.as_str(), "VendorID" | "DisplayVendorID") {
+                    if let Some(num) = val_cf.downcast::<CFNumber>().and_then(|n| n.to_i64()) {
+                        if num == i64::from(SIKEMUX_VIRTUAL_VENDOR_ID) {
+                            saw_vendor = true;
+                        }
+                    }
+                } else if matches!(k.as_str(), "ProductID" | "DisplayProductID") {
+                    if let Some(num) = val_cf.downcast::<CFNumber>().and_then(|n| n.to_i64()) {
+                        if num == i64::from(SIKEMUX_VIRTUAL_PRODUCT_ID) || num == 0x534D {
+                            saw_product = true;
+                        }
+                    }
+                }
+            }
+            if cf_value_matches_sikemux_virtual_display(&val_cf, depth + 1) {
+                return true;
             }
         }
-        if !to_remove.is_empty() {
-            for key in &to_remove {
-                // SAFETY: key is a valid NSString present in NSMutableDictionary.
-                let _: () = unsafe { msg_send![&*dict, removeObjectForKey: &**key] };
+        return saw_vendor && saw_product;
+    }
+    if let Some(arr) = val.downcast::<CFArray>() {
+        for i in 0..arr.len() {
+            if let Some(item_ref) = arr.get(i) {
+                let ptr: *const c_void = *item_ref;
+                if !ptr.is_null() {
+                    // SAFETY: element comes from live CFArray.
+                    let item = unsafe { CFType::wrap_under_get_rule(ptr) };
+                    if cf_value_matches_sikemux_virtual_display(&item, depth + 1) {
+                        return true;
+                    }
+                }
             }
-            // SAFETY: writing back cleaned preferences dictionary atomically.
-            let _: bool = unsafe { msg_send![&*dict, writeToFile: &*path_ns, atomically: true] };
         }
-    });
+    }
+    false
+}
+
+/// Best-effort cleanup of ColorSync custom monitor entries via `CFPreferences` (safe with
+/// `cfprefsd`), inspecting each `Device.mntr.*` value dictionary so unrelated displays are
+/// never removed.
+fn prune_stale_colorsync_entries() {
+    let app_id = CFString::from_static_string("com.apple.ColorSync.Devices");
+    // SAFETY: CFPreferencesCopyKeyList returns a retained CFArrayRef of CFStringRef keys or null.
+    let keys_ref = unsafe {
+        CFPreferencesCopyKeyList(
+            app_id.as_concrete_TypeRef(),
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost,
+        )
+    };
+    if keys_ref.is_null() {
+        return;
+    }
+    // SAFETY: keys_ref is a retained CFArrayRef of CFStringRef keys.
+    let keys: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(keys_ref) };
+    let mut removed_any = false;
+    for i in 0..keys.len() {
+        let Some(item) = keys.get(i) else {
+            continue;
+        };
+        let Some(key_cf) = item.downcast::<CFString>() else {
+            continue;
+        };
+        let key_s = key_cf.to_string();
+        if !key_s.starts_with("Device.mntr.") {
+            continue;
+        }
+        // SAFETY: reading single preference value for verified key and static app_id.
+        let val_ref = unsafe {
+            CFPreferencesCopyAppValue(key_cf.as_concrete_TypeRef(), app_id.as_concrete_TypeRef())
+        };
+        if val_ref.is_null() {
+            continue;
+        }
+        // SAFETY: val_ref is a retained CFPropertyListRef owned by this call.
+        let val_cf = unsafe { CFType::wrap_under_create_rule(val_ref) };
+        if cf_value_matches_sikemux_virtual_display(&val_cf, 0) {
+            // SAFETY: passing NULL value removes only this matching key via cfprefsd.
+            unsafe {
+                CFPreferencesSetAppValue(
+                    key_cf.as_concrete_TypeRef(),
+                    std::ptr::null(),
+                    app_id.as_concrete_TypeRef(),
+                );
+            }
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        // SAFETY: synchronizes updated ColorSync preferences cleanly through cfprefsd.
+        let _ = unsafe { CFPreferencesAppSynchronize(app_id.as_concrete_TypeRef()) };
+    }
 }
 
 impl VirtualDisplayManager {
@@ -815,6 +887,33 @@ impl VirtualDisplayManager {
             }
         }
         count
+    }
+
+    /// Best-effort non-blocking restore safe for panic hooks (never blocks on mutexes or joins threads).
+    pub fn try_restore_all_windows_nonblocking<L, S>(&self, lookup_window: L, set_frame: S)
+    where
+        L: Fn(u64) -> Option<WindowInfo>,
+        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+    {
+        let Ok(mut guard) = self.state.try_lock() else {
+            return;
+        };
+        let virtual_ids: HashSet<u32> = guard.sessions.values().map(|s| s.display_id).collect();
+        let to_restore: Vec<ParkedWindow> = guard.parked.drain().map(|(_, p)| p).collect();
+        drop(guard);
+
+        if to_restore.is_empty() {
+            return;
+        }
+        let physical = physical_display_bounds(&virtual_ids);
+        for entry in to_restore {
+            let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
+            if let Some(win) = lookup_window(entry.window_id) {
+                if win.pid == entry.pid {
+                    let _ = set_frame(&win, safe_bounds);
+                }
+            }
+        }
     }
 
     pub fn close_session<L, S>(

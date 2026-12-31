@@ -89,7 +89,7 @@ extern "C" {
     ) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
-    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> u8;
     fn AXObserverCreate(
         application: i32,
         callback: unsafe extern "C" fn(*mut c_void, CFTypeRef, CFStringRef, *mut c_void),
@@ -193,7 +193,7 @@ fn read_ax_point(val: CFTypeRef) -> Option<(f64, f64)> {
             return None;
         }
         let mut pt = CGPoint { x: 0.0, y: 0.0 };
-        if AXValueGetValue(val, AX_POINT_TYPE, (&mut pt as *mut CGPoint).cast()) {
+        if AXValueGetValue(val, AX_POINT_TYPE, (&mut pt as *mut CGPoint).cast()) != 0 {
             Some((pt.x, pt.y))
         } else {
             None
@@ -214,7 +214,7 @@ fn read_ax_size(val: CFTypeRef) -> Option<(f64, f64)> {
             width: 0.0,
             height: 0.0,
         };
-        if AXValueGetValue(val, AX_SIZE_TYPE, (&mut sz as *mut CGSize).cast()) {
+        if AXValueGetValue(val, AX_SIZE_TYPE, (&mut sz as *mut CGSize).cast()) != 0 {
             Some((sz.width, sz.height))
         } else {
             None
@@ -572,6 +572,10 @@ enum ObserverCmd {
         state: Arc<WindowDirtyState>,
         ack: mpsc::Sender<bool>,
     },
+    Unobserve {
+        pid: u32,
+        window_id: u64,
+    },
     UnobserveAll,
     Stop,
 }
@@ -681,11 +685,14 @@ struct ObserverRunner {
     thread: Option<JoinHandle<()>>,
 }
 
+type ObserverStateMap = HashMap<(u32, u64), (Arc<WindowDirtyState>, Instant)>;
+type UpsertStateResult = (Arc<WindowDirtyState>, Option<(u32, u64)>);
+
 /// Manages live per-`(pid, window_id)` `AXObserver`s on a single dedicated CFRunLoop thread
 /// plus a live snapshot cache invalidated instantaneously on AX mutations.
 pub struct AxObserverRegistry {
     runner: Mutex<Option<ObserverRunner>>,
-    states: Mutex<HashMap<(u32, u64), Arc<WindowDirtyState>>>,
+    states: Arc<Mutex<ObserverStateMap>>,
     snapshots: Mutex<HashMap<SnapshotCacheKey, CachedSnapshotEntry>>,
 }
 
@@ -693,9 +700,84 @@ impl Default for AxObserverRegistry {
     fn default() -> Self {
         Self {
             runner: Mutex::new(None),
-            states: Mutex::new(HashMap::new()),
+            states: Arc::new(Mutex::new(HashMap::new())),
             snapshots: Mutex::new(HashMap::new()),
         }
+    }
+}
+
+fn handle_observer_cmd(
+    cmd: ObserverCmd,
+    entries: &mut HashMap<(u32, u64), ObserverEntry>,
+    states_shared: &Arc<Mutex<ObserverStateMap>>,
+    rl: *mut c_void,
+) -> bool {
+    match cmd {
+        ObserverCmd::Observe {
+            pid,
+            window_id,
+            state,
+            ack,
+        } => {
+            let key = (pid, window_id);
+            let want_refcon = Arc::as_ptr(&state) as *mut c_void;
+            if let Some(existing) = entries.get_mut(&key) {
+                if existing.refcon == want_refcon {
+                    existing.last_used = Instant::now();
+                    let _ = ack.send(true);
+                    return true;
+                }
+                if let Some(stale) = entries.remove(&key) {
+                    stale.teardown(rl);
+                }
+            }
+            if entries.len() >= MAX_ACTIVE_OBSERVERS {
+                if let Some(oldest_key) = entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| *k)
+                {
+                    if let Some(old) = entries.remove(&oldest_key) {
+                        old.teardown(rl);
+                    }
+                    if let Ok(mut states) = states_shared.lock() {
+                        states.remove(&oldest_key);
+                    }
+                }
+            }
+            let created = create_observer_entry(pid, Arc::clone(&state), rl);
+            match created {
+                Some(entry) => {
+                    entries.insert(key, entry);
+                    let _ = ack.send(true);
+                }
+                None => {
+                    if let Ok(mut states) = states_shared.lock() {
+                        if states
+                            .get(&key)
+                            .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &state))
+                        {
+                            states.remove(&key);
+                        }
+                    }
+                    let _ = ack.send(false);
+                }
+            }
+            true
+        }
+        ObserverCmd::Unobserve { pid, window_id } => {
+            if let Some(old) = entries.remove(&(pid, window_id)) {
+                old.teardown(rl);
+            }
+            true
+        }
+        ObserverCmd::UnobserveAll => {
+            for (_, entry) in entries.drain() {
+                entry.teardown(rl);
+            }
+            true
+        }
+        ObserverCmd::Stop => false,
     }
 }
 
@@ -709,6 +791,7 @@ impl AxObserverRegistry {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ObserverCmd>();
         let run_loop_ptr = Arc::new(Mutex::new(0usize));
         let rl_slot = Arc::clone(&run_loop_ptr);
+        let states_shared = Arc::clone(&self.states);
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
 
         let handle = thread::Builder::new()
@@ -729,55 +812,32 @@ impl AxObserverRegistry {
                 let mut last_sweep = Instant::now();
 
                 'outer: loop {
-                    // Drain all queued commands before pumping the runloop.
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        match cmd {
-                            ObserverCmd::Observe {
-                                pid,
-                                window_id,
-                                state,
-                                ack,
-                            } => {
-                                let key = (pid, window_id);
-                                if let Some(existing) = entries.get_mut(&key) {
-                                    existing.last_used = Instant::now();
-                                    let _ = ack.send(true);
-                                    continue;
-                                }
-                                if entries.len() >= MAX_ACTIVE_OBSERVERS {
-                                    if let Some(oldest_key) = entries
-                                        .iter()
-                                        .min_by_key(|(_, e)| e.last_used)
-                                        .map(|(k, _)| *k)
-                                    {
-                                        if let Some(old) = entries.remove(&oldest_key) {
-                                            old.teardown(rl);
-                                        }
-                                    }
-                                }
-                                let created = create_observer_entry(pid, state, rl);
-                                match created {
-                                    Some(entry) => {
-                                        entries.insert(key, entry);
-                                        let _ = ack.send(true);
-                                    }
-                                    None => {
-                                        let _ = ack.send(false);
-                                    }
+                    // When no observers are registered, block on cmd_rx instead of calling
+                    // CFRunLoopRunInMode on an empty runloop (which returns immediately and
+                    // would busy-spin a full CPU core).
+                    if entries.is_empty() {
+                        match cmd_rx.recv() {
+                            Ok(cmd) => {
+                                if !handle_observer_cmd(cmd, &mut entries, &states_shared, rl) {
+                                    break 'outer;
                                 }
                             }
-                            ObserverCmd::UnobserveAll => {
-                                for (_, entry) in entries.drain() {
-                                    entry.teardown(rl);
-                                }
-                            }
-                            ObserverCmd::Stop => {
-                                break 'outer;
-                            }
+                            Err(_) => break 'outer,
                         }
                     }
 
-                    // Periodically prune observers for exited PIDs.
+                    // Drain all queued commands before pumping the runloop.
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        if !handle_observer_cmd(cmd, &mut entries, &states_shared, rl) {
+                            break 'outer;
+                        }
+                    }
+
+                    if entries.is_empty() {
+                        continue;
+                    }
+
+                    // Periodically prune observers for exited PIDs in lockstep with `states`.
                     if last_sweep.elapsed() >= Duration::from_secs(2) {
                         last_sweep = Instant::now();
                         let dead: Vec<(u32, u64)> = entries
@@ -785,11 +845,22 @@ impl AxObserverRegistry {
                             .filter(|(_, e)| !pid_is_alive(e.pid))
                             .map(|(k, _)| *k)
                             .collect();
-                        for key in dead {
-                            if let Some(entry) = entries.remove(&key) {
-                                entry.teardown(rl);
+                        if !dead.is_empty() {
+                            for key in &dead {
+                                if let Some(entry) = entries.remove(key) {
+                                    entry.teardown(rl);
+                                }
+                            }
+                            if let Ok(mut states) = states_shared.lock() {
+                                for key in &dead {
+                                    states.remove(key);
+                                }
                             }
                         }
+                    }
+
+                    if entries.is_empty() {
+                        continue;
                     }
 
                     // Pump CFRunLoop briefly so AXObserver callbacks deliver promptly while still
@@ -833,18 +904,41 @@ impl AxObserverRegistry {
         }
     }
 
+    fn upsert_state_entry(&self, key: (u32, u64)) -> Option<UpsertStateResult> {
+        let mut states = self.states.lock().ok()?;
+        let now = Instant::now();
+        if let Some((existing, last_used)) = states.get_mut(&key) {
+            *last_used = now;
+            return Some((Arc::clone(existing), None));
+        }
+        let mut evicted = None;
+        if states.len() >= MAX_ACTIVE_OBSERVERS {
+            if let Some(oldest_key) = states
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+            {
+                states.remove(&oldest_key);
+                evicted = Some(oldest_key);
+            }
+        }
+        let state = Arc::new(WindowDirtyState::default());
+        states.insert(key, (Arc::clone(&state), now));
+        Some((state, evicted))
+    }
+
     /// Ensures an `AXObserver` is active for `(pid, window_id)` and returns its shared state.
     pub fn ensure_observing(&self, pid: u32, window_id: u64) -> Option<Arc<WindowDirtyState>> {
         let key = (pid, window_id);
-        let state = {
-            let mut states = self.states.lock().ok()?;
-            if states.len() >= MAX_ACTIVE_OBSERVERS && !states.contains_key(&key) {
-                states.clear();
-            }
-            Arc::clone(states.entry(key).or_default())
-        };
+        let (state, evicted) = self.upsert_state_entry(key)?;
 
         let (cmd_tx, rl_ptr) = self.ensure_runner()?;
+        if let Some((ev_pid, ev_wid)) = evicted {
+            let _ = cmd_tx.send(ObserverCmd::Unobserve {
+                pid: ev_pid,
+                window_id: ev_wid,
+            });
+        }
         let (ack_tx, ack_rx) = mpsc::channel();
         if cmd_tx
             .send(ObserverCmd::Observe {
@@ -867,7 +961,7 @@ impl AxObserverRegistry {
     /// Marks any cached snapshot for `window_id` dirty immediately (e.g. after a mutating action).
     pub fn mark_window_dirty(&self, window_id: u64) {
         if let Ok(states) = self.states.lock() {
-            for ((_, wid), state) in states.iter() {
+            for ((_, wid), (state, _)) in states.iter() {
                 if *wid == window_id {
                     state.mark_dirty(false);
                 }
@@ -1102,7 +1196,40 @@ mod tests {
     #[test]
     fn observer_registry_shuts_down_cleanly() {
         let reg = AxObserverRegistry::default();
+        // Spin up the runner thread with 0 entries so it blocks on cmd_rx.recv() rather than spinning.
+        assert!(reg.ensure_runner().is_some());
+        std::thread::sleep(Duration::from_millis(20));
         reg.clear_all();
         reg.shutdown();
+    }
+
+    #[test]
+    fn observer_states_evict_single_oldest_entry_without_clearing_active_entries() {
+        let reg = AxObserverRegistry::default();
+        let mut first_states = Vec::new();
+        for i in 0..MAX_ACTIVE_OBSERVERS {
+            let (st, evicted) = reg
+                .upsert_state_entry((1000 + i as u32, i as u64))
+                .expect("upsert");
+            assert!(evicted.is_none());
+            first_states.push(st);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Adding one more entry evicts ONLY the oldest entry (1000, 0), leaving the other 15 intact.
+        let (_newest, evicted) = reg.upsert_state_entry((2000, 99)).expect("upsert past cap");
+        assert_eq!(evicted, Some((1000, 0)));
+
+        let map = reg.states.lock().expect("states lock");
+        assert_eq!(map.len(), MAX_ACTIVE_OBSERVERS);
+        assert!(!map.contains_key(&(1000, 0)));
+        assert!(map.contains_key(&(2000, 99)));
+        for (idx, st) in first_states.iter().enumerate().skip(1) {
+            let (stored, _) = map.get(&(1000 + idx as u32, idx as u64)).expect("kept");
+            assert!(
+                Arc::ptr_eq(stored, st),
+                "existing WindowDirtyState Arc pointer must stay identical for refcon lockstep"
+            );
+        }
     }
 }

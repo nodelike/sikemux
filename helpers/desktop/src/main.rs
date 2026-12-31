@@ -161,14 +161,17 @@ fn main() {
         let escape_backend = Arc::downgrade(&backend);
         abort.set_on_escape(Arc::new(move || {
             if let Some(b) = escape_backend.upgrade() {
-                std::thread::spawn(move || b.restore_virtual_display_lease_windows());
+                // Physical Escape unconditionally returns every parked window (lease-scoped
+                // and explicitly parked) to a physical monitor.
+                std::thread::spawn(move || b.restore_all_virtual_display_windows());
             }
         }));
         let panic_backend = Arc::downgrade(&backend);
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if let Some(b) = panic_backend.upgrade() {
-                b.shutdown();
+                // Best-effort non-blocking restore only (zero blocking mutex lock or thread join).
+                b.panic_restore_virtual_displays();
             }
             prev_hook(info);
         }));

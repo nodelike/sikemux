@@ -916,7 +916,7 @@ async fn handle_screenshot(
     if let Some(max_dim) = params.get("maxDimension").and_then(Value::as_u64) {
         req.insert("maxDimension".into(), json!(max_dim));
     }
-    let excluded = merge_excluded_window_ids(manager, params);
+    let excluded = manager.excluded_window_ids();
     if !excluded.is_empty() {
         req.insert("excludedWindowIds".into(), json!(excluded));
     }
@@ -941,22 +941,6 @@ async fn handle_screenshot(
         }
     }
     Ok(shot)
-}
-
-fn merge_excluded_window_ids(manager: &DesktopManager, params: &Value) -> Vec<u64> {
-    let mut ids = manager.excluded_window_ids();
-    if let Some(extra) = params.get("excludedWindowIds").and_then(Value::as_array) {
-        for v in extra {
-            if let Some(id) = v.as_u64() {
-                if id != 0 && !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
-    ids
 }
 
 async fn handle_ocr(
@@ -995,7 +979,7 @@ async fn handle_ocr(
     if let Some(accurate) = params.get("accurate").and_then(Value::as_bool) {
         req.insert("accurate".into(), json!(accurate));
     }
-    let excluded = merge_excluded_window_ids(manager, params);
+    let excluded = manager.excluded_window_ids();
     if !excluded.is_empty() {
         req.insert("excludedWindowIds".into(), json!(excluded));
     }

@@ -102,6 +102,7 @@ pub struct HelperClient {
     helper: Arc<Mutex<Option<Helper>>>,
     next_id: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
+    excluded_window_ids: Arc<Mutex<Vec<u64>>>,
 }
 
 impl HelperClient {
@@ -192,9 +193,10 @@ impl HelperClient {
         let _ = helper.writer.send(line);
     }
 
-    /// Sends a non-blocking `set_excluded_windows` frame to an already-running helper so
-    /// Sikemux HUD/overlay window IDs are excluded from ScreenCaptureKit captures.
+    /// Records host-trusted excluded window IDs (replayed on future helper spawns/restarts)
+    /// and sends a non-blocking `set_excluded_windows` frame to an already-running helper.
     pub fn set_excluded_windows_if_running(&self, window_ids: &[u64]) {
+        *self.excluded_window_ids.locked() = window_ids.to_vec();
         let slot = self.helper.locked();
         let Some(helper) = slot.as_ref() else {
             return;
@@ -364,6 +366,16 @@ impl HelperClient {
                 }
             }
         });
+
+        let excluded = self.excluded_window_ids.locked().clone();
+        if !excluded.is_empty() {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let line = format!(
+                "{}\n",
+                json!({ "id": id, "type": "set_excluded_windows", "windowIds": excluded })
+            );
+            let _ = writer_tx.send(line);
+        }
 
         let waiting: Waiting = Arc::default();
         let answers = Arc::clone(&waiting);
