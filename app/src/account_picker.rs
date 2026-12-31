@@ -10,7 +10,6 @@ use gpui_kit::{
 };
 use sikemux_calls::agent_accounts::ChatAccounts;
 use sikemux_view::agent_accounts::AccountStatus;
-use sikemux_view::agent_accounts::Identity;
 use sikemux_view::agent_accounts::Profile;
 use std::rc::Rc;
 
@@ -76,12 +75,8 @@ pub fn picker(
         },
     );
     let who = |profile: &Profile| accounts::who(bench, &Place::This, profile).by_first_name();
-    let others: Vec<Identity> = (profiles.iter())
-        .filter(|profile| profile.id != current.id)
-        .map(|profile| who(profile))
-        .collect();
     let on_now = who(&current);
-    let label = on_now.short(&others);
+    let label = on_now.short();
     let about = match (&none_because, running) {
         (Some(why), _) => why.clone(),
         (None, true) => {

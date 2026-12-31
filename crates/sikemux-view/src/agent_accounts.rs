@@ -194,12 +194,10 @@ impl Identity {
         }
     }
 
-    /// The least that tells the account from `others` of its agent: its name, else its email.
-    pub fn short<'a>(&self, others: impl IntoIterator<Item = &'a Identity>) -> String {
-        match &self.name {
-            Some(name) if others.into_iter().all(|other| other.name != self.name) => name.clone(),
-            _ => self.masked_email().unwrap_or_else(|| self.label()),
-        }
+    /// The account's name, else its email, else the agent's own name. Accounts can share a name,
+    /// so tell them apart with `label`.
+    pub fn short(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.label())
     }
 }
 
@@ -847,16 +845,13 @@ mod identity_tests {
     }
 
     #[test]
-    fn a_short_name_still_tells_two_accounts_apart() {
+    fn a_short_name_is_the_name_else_the_email() {
         let who = |name, email| profile("claude").identity(Some(&account(name, email, None)));
         let one = who(Some("Sam"), Some("someone@example.com"));
-        let two = who(Some("Sam"), Some("another@example.com"));
-        let other = who(Some("Kim"), Some("kimberly@example.com"));
-        assert_eq!(one.short([&other]), "Sam");
-        assert_eq!(one.short([&two, &other]), "som…e@example.com");
+        assert_eq!(one.short(), "Sam");
         let hidden =
             profile("antigravity").identity(Some(&account(None, one.email.as_deref(), None)));
-        assert_eq!(hidden.short([]), "som…e@example.com");
+        assert_eq!(hidden.short(), "som…e@example.com");
     }
 
     #[test]
