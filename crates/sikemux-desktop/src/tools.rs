@@ -196,6 +196,9 @@ pub(crate) async fn run_primitive(
             let mut req = Map::new();
             req.insert("type".into(), json!("launch"));
             req.insert("app".into(), json!(app));
+            if let Some(bg) = params.get("background").and_then(Value::as_bool) {
+                req.insert("background".into(), json!(bg));
+            }
             manager.call_helper(req).await
         }
         "validate_path" => {
@@ -976,9 +979,11 @@ async fn handle_ocr(
     {
         req.insert("minConfidence".into(), json!(conf));
     }
-    if let Some(accurate) = params.get("accurate").and_then(Value::as_bool) {
-        req.insert("accurate".into(), json!(accurate));
-    }
+    let accurate = params
+        .get("accurate")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    req.insert("accurate".into(), json!(accurate));
     let excluded = manager.excluded_window_ids();
     if !excluded.is_empty() {
         req.insert("excludedWindowIds".into(), json!(excluded));

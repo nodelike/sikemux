@@ -1845,3 +1845,274 @@ done
     manager.drain();
     Ok(())
 }
+
+#[test]
+fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
+    use crate::safety::{
+        allowed_pasted_cache_dirs_for_test_home, validate_desktop_file_path_with_pasted_dirs,
+    };
+
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let pasted_dirs = allowed_pasted_cache_dirs_for_test_home(home);
+
+    let pasted_dir = home.join("Library/Caches/com.nodelike.sikemux/pasted");
+    let dev_pasted_dir = home.join("Library/Caches/com.nodelike.sikemux.dev/pasted");
+    let other_cache_dir = home.join("Library/Caches/com.nodelike.sikemux/other");
+    let app_support_dir = home.join("Library/Application Support/com.nodelike.sikemux");
+    std::fs::create_dir_all(&pasted_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dev_pasted_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&other_cache_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&app_support_dir).map_err(|e| e.to_string())?;
+
+    let pasted_img = pasted_dir.join("Screenshot 2026-12-30 at 6.13.39_PM.heic");
+    let dev_pasted_img = dev_pasted_dir.join("clip.png");
+    let other_cache_file = other_cache_dir.join("img.png");
+    let app_support_file = app_support_dir.join("vault.db");
+    std::fs::write(&pasted_img, b"heic").map_err(|e| e.to_string())?;
+    std::fs::write(&dev_pasted_img, b"png").map_err(|e| e.to_string())?;
+    std::fs::write(&other_cache_file, b"png").map_err(|e| e.to_string())?;
+    std::fs::write(&app_support_file, b"secret").map_err(|e| e.to_string())?;
+
+    // Read-only (paste_image / attach_file) strictly inside pasted/ is allowed.
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &pasted_img.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_ok(),
+        "expected pasted/ image to be allowed read-only"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &dev_pasted_img.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_ok(),
+        "expected dev pasted/ image to be allowed read-only"
+    );
+
+    // save_as / write into pasted/ MUST remain hard-blocked (existing or new file).
+    let save_new = pasted_dir.join("export.png");
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &save_new.to_string_lossy(),
+            true,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected save_as into pasted/ to be blocked"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &pasted_img.to_string_lossy(),
+            true,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected overwrite save_as in pasted/ to be blocked"
+    );
+
+    // All other com.nodelike.sikemux paths MUST remain hard-blocked.
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &app_support_file.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected Application Support/com.nodelike.sikemux to remain blocked"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &other_cache_file.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected Caches/com.nodelike.sikemux/other to remain blocked"
+    );
+
+    // Symlink escaping pasted/ (to sensitive or non-sensitive target, file or nested dir) MUST be blocked.
+    #[cfg(unix)]
+    {
+        let escape_vault_link = pasted_dir.join("escape-vault.png");
+        std::os::unix::fs::symlink(&app_support_file, &escape_vault_link)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_vault_link.to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected symlink to vault.db inside pasted/ to be blocked"
+        );
+
+        let outside_file = home.join("outside.png");
+        std::fs::write(&outside_file, b"out").map_err(|e| e.to_string())?;
+        let escape_out_link = pasted_dir.join("escape-out.png");
+        std::os::unix::fs::symlink(&outside_file, &escape_out_link).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_out_link.to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected symlink escaping pasted/ to outside file to be blocked"
+        );
+
+        let outside_dir = home.join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).map_err(|e| e.to_string())?;
+        std::fs::write(outside_dir.join("nested.png"), b"n").map_err(|e| e.to_string())?;
+        let escape_dir_link = pasted_dir.join("escape_sub");
+        std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_dir_link.join("nested.png").to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected dir symlink escaping pasted/ to be blocked"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_defaults_accurate() {
+    struct InspectCallsBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+        windows_present: AtomicBool,
+    }
+    impl DriveBackend for InspectCallsBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            let present = self.windows_present.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => {
+                        if present {
+                            Ok(json!({
+                                "windows": [{
+                                    "windowId": 113850,
+                                    "pid": 888,
+                                    "app": "WhatsApp",
+                                    "bundleId": "net.whatsapp.WhatsApp",
+                                    "title": "WhatsApp",
+                                    "bounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 },
+                                    "scale": 2.0,
+                                    "frontmost": false,
+                                    "onCurrentSpace": false,
+                                    "minimized": false,
+                                    "elevated": false
+                                }]
+                            }))
+                        } else {
+                            Ok(json!({ "windows": [] }))
+                        }
+                    }
+                    "desktop.launch" => {
+                        self.windows_present.store(true, Ordering::SeqCst);
+                        Ok(json!({ "ok": true }))
+                    }
+                    "desktop.ocr" => Ok(json!({
+                        "windowId": 113850,
+                        "width": 900,
+                        "height": 700,
+                        "bounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 },
+                        "observations": [],
+                        "text": "",
+                        "elapsedMs": 10,
+                        "echoAccurate": params["accurate"]
+                    })),
+                    other => Err(format!("unexpected call: {other} ({params})")),
+                }
+            })
+        }
+    }
+
+    // 1. Existing off-Space window: activate: false and isolatedDesktop: true never call desktop.act("activate"),
+    //    and win.ocr() defaults accurate: true while win.ocr({ accurate: false }) opts out.
+    let backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(true),
+    };
+    let res = run_drive(
+        &backend,
+        r#"
+            const w1 = await desktop.open("WhatsApp", { activate: false });
+            const w2 = await desktop.open("WhatsApp", { isolatedDesktop: true });
+            const ocrDefault = await w1.ocr();
+            const ocrFast = await w1.ocr({ accurate: false });
+            return {
+                id1: w1.id,
+                id2: w2.id,
+                defaultAcc: ocrDefault.echoAccurate,
+                fastAcc: ocrFast.echoAccurate
+            };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(true), "unexpected failure: {res}");
+    assert_eq!(res["value"]["id1"], json!(113850));
+    assert_eq!(res["value"]["id2"], json!(113850));
+    assert_eq!(res["value"]["defaultAcc"], json!(true));
+    assert_eq!(res["value"]["fastAcc"], json!(false));
+    let calls = backend.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|(m, _)| m == "desktop.act"),
+        "expected zero activate calls when activate:false / isolatedDesktop:true, got: {calls:?}"
+    );
+
+    // 2. Closed app with activate: false passes background: true to desktop.launch and skips activate.
+    let launch_backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(false),
+    };
+    let launch_res = run_drive(
+        &launch_backend,
+        r#"
+            const w = await desktop.open("WhatsApp", { activate: false });
+            return w.id;
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        launch_res["ok"],
+        json!(true),
+        "unexpected failure: {launch_res}"
+    );
+    assert_eq!(launch_res["value"], json!(113850));
+    let launch_calls = launch_backend.calls.lock().unwrap().clone();
+    assert!(
+        launch_calls
+            .iter()
+            .any(|(m, p)| m == "desktop.launch" && p["background"] == json!(true)),
+        "expected desktop.launch with background:true, got: {launch_calls:?}"
+    );
+    assert!(
+        !launch_calls.iter().any(|(m, _)| m == "desktop.act"),
+        "expected zero activate calls after background launch, got: {launch_calls:?}"
+    );
+}

@@ -1139,19 +1139,32 @@ mod tests {
             image::Rgba([255, 255, 255, 255]),
         ));
         let cg = dynamic_image_to_cgimage(&blank).expect("cgimage created");
-        let obs = recognize_text_from_cgimage(
-            cg.as_ptr(),
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 128.0,
-                h: 64.0,
-            },
-            None,
-            0.3,
-            false,
-        )
-        .expect("ocr succeeds");
-        assert!(obs.is_empty());
+        for accurate in [false, true] {
+            let obs = recognize_text_from_cgimage(
+                cg.as_ptr(),
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 128.0,
+                    h: 64.0,
+                },
+                None,
+                0.3,
+                accurate,
+            )
+            .expect("ocr succeeds");
+            assert!(obs.is_empty());
+        }
+    }
+
+    #[test]
+    fn ocr_request_defaults_accurate_to_true_and_allows_fast_opt_out() {
+        let default_req: crate::protocol::OcrRequest =
+            serde_json::from_str("{}").expect("parse default OcrRequest");
+        assert!(default_req.accurate);
+
+        let fast_req: crate::protocol::OcrRequest =
+            serde_json::from_str(r#"{"accurate":false}"#).expect("parse fast OcrRequest");
+        assert!(!fast_req.accurate);
     }
 }

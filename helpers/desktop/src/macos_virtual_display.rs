@@ -41,6 +41,17 @@ const SIKEMUX_VIRTUAL_VENDOR_ID: u32 = 0x534B;
 const SIKEMUX_VIRTUAL_PRODUCT_ID: u32 = 0x4456;
 const SIKEMUX_VIRTUAL_SERIAL_BASE: u32 = 0x534B_0001;
 const DISPLAY_READY_TIMEOUT: Duration = Duration::from_millis(400);
+const PARK_VERIFY_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Outcome of applying a window frame during virtual display parking or restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameApplyOutcome {
+    /// Position (and size, if requested) succeeded cleanly.
+    Applied,
+    /// Position succeeded, and size was either skipped (already fit) or rejected by the app
+    /// (for example Mac Catalyst returning `kAXErrorCannotComplete` / `-25204`).
+    PositionOnly { note: Option<String> },
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +222,7 @@ fn is_blocked_park_target(window: &WindowInfo) -> bool {
             | "coreservicesuiagent"
             | "sikemux"
             | "sikemux dev"
+            | "sikemux notch"
     )
 }
 
@@ -282,16 +294,46 @@ fn clamp_frame_to_displays(frame: Rect, displays: &[Rect]) -> Rect {
     }
 }
 
+fn window_fits_in_display(orig: Rect, display: Rect) -> bool {
+    orig.is_valid() && orig.w <= display.w && orig.h <= display.h
+}
+
+fn rect_is_on_display(bounds: Rect, display: Rect) -> bool {
+    if !bounds.is_valid() || !display.is_valid() {
+        return false;
+    }
+    let (cx, cy) = bounds.center();
+    let center_inside = cx >= display.x
+        && cx <= display.x + display.w
+        && cy >= display.y
+        && cy <= display.y + display.h;
+    if center_inside {
+        return true;
+    }
+    let origin_inside = bounds.x >= display.x - 2.0
+        && bounds.x < display.x + display.w
+        && bounds.y >= display.y - 2.0
+        && bounds.y < display.y + display.h;
+    let overlap_x = (bounds.x + bounds.w).min(display.x + display.w) - bounds.x.max(display.x);
+    let overlap_y = (bounds.y + bounds.h).min(display.y + display.h) - bounds.y.max(display.y);
+    origin_inside && overlap_x > 0.0 && overlap_y > 0.0
+}
+
 fn fit_frame_in_display(orig: Rect, display: Rect) -> Rect {
-    let w = if orig.is_valid() {
-        orig.w.min(display.w).max(320.0_f64.min(display.w))
+    let (w, h) = if window_fits_in_display(orig, display) {
+        (orig.w, orig.h)
     } else {
-        (display.w * 0.85).max(320.0_f64.min(display.w))
-    };
-    let h = if orig.is_valid() {
-        orig.h.min(display.h).max(240.0_f64.min(display.h))
-    } else {
-        (display.h * 0.85).max(240.0_f64.min(display.h))
+        let w = if orig.is_valid() {
+            orig.w.min(display.w).max(320.0_f64.min(display.w))
+        } else {
+            (display.w * 0.85).max(320.0_f64.min(display.w))
+        };
+        let h = if orig.is_valid() {
+            orig.h.min(display.h).max(240.0_f64.min(display.h))
+        } else {
+            (display.h * 0.85).max(240.0_f64.min(display.h))
+        };
+        (w, h)
     };
     let x = display.x + ((display.w - w) * 0.5).max(0.0);
     let y = display.y + ((display.h - h) * 0.5).max(0.0);
@@ -535,6 +577,13 @@ fn prune_stale_colorsync_entries() {
 }
 
 impl VirtualDisplayManager {
+    pub fn is_window_parked(&self, window_id: u64) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.parked.contains_key(&window_id))
+    }
+
     pub fn handle_request<L, S>(
         &self,
         req: &IsolatedRequest,
@@ -543,7 +592,7 @@ impl VirtualDisplayManager {
     ) -> HelperResult<Value>
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         match req.operation.as_str() {
             "create" => self.create_session(req.session_id.as_deref(), req.width, req.height),
@@ -555,7 +604,13 @@ impl VirtualDisplayManager {
                 let win = lookup_window(wid).ok_or_else(|| {
                     HelperError::not_found(format!("window {wid} not found for virtual display"))
                 })?;
-                self.park_window(req.session_id.as_deref(), &win, &set_frame, false)
+                self.park_window(
+                    req.session_id.as_deref(),
+                    &win,
+                    &lookup_window,
+                    &set_frame,
+                    false,
+                )
             }
             "restore" => {
                 if let Some(wid) = req.window_id {
@@ -686,15 +741,17 @@ impl VirtualDisplayManager {
 
     /// Parks a non-protected window onto a virtual display so it stays actively composited
     /// off the physical monitor. Records its original bounds for guaranteed restoration.
-    pub fn park_window<S>(
+    pub fn park_window<L, S>(
         &self,
         session_id: Option<&str>,
         window: &WindowInfo,
+        lookup_window: &L,
         set_frame: &S,
         lease_scoped: bool,
     ) -> HelperResult<Value>
     where
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        L: Fn(u64) -> Option<WindowInfo>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         if is_blocked_park_target(window) {
             return Err(HelperError::new(
@@ -772,8 +829,44 @@ impl VirtualDisplayManager {
                 .unwrap_or(window.bounds)
         };
 
+        // Only resize when the window does not already fit inside the virtual display.
+        let needs_resize = !window_fits_in_display(window.bounds, live_display_rect);
         let target_frame = fit_frame_in_display(original_bounds, live_display_rect);
-        set_frame(window, target_frame)?;
+        let outcome = set_frame(window, target_frame, needs_resize)?;
+
+        let mut reported_frame = target_frame;
+        let mut resize_note: Option<String> = None;
+        if let FrameApplyOutcome::PositionOnly { note: Some(note) } = outcome {
+            // `AXPosition` succeeded but `AXSize` was rejected (common on Mac Catalyst apps
+            // returning `-25204`). Verify the window's live bounds are on the virtual display
+            // before recording the park lease so `restore()` remains reliable.
+            let deadline = Instant::now() + PARK_VERIFY_TIMEOUT;
+            let mut moved_bounds: Option<Rect> = None;
+            loop {
+                if let Some(live) = lookup_window(window.window_id) {
+                    if rect_is_on_display(live.bounds, live_display_rect) {
+                        moved_bounds = Some(live.bounds);
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let Some(live_bounds) = moved_bounds else {
+                return Err(HelperError::new(
+                    "ax_failed",
+                    format!("window did not move onto virtual display ({note})"),
+                ));
+            };
+            reported_frame = live_bounds;
+            resize_note = Some(note);
+        } else if let Some(live) = lookup_window(window.window_id) {
+            if rect_is_on_display(live.bounds, live_display_rect) {
+                reported_frame = live.bounds;
+            }
+        }
 
         if let Ok(mut guard) = self.state.lock() {
             guard
@@ -794,14 +887,21 @@ impl VirtualDisplayManager {
                 });
         }
 
-        Ok(json!({
+        let mut payload = json!({
             "ok": true,
             "sessionId": target_session_id,
             "displayId": display_id,
             "windowId": window.window_id,
-            "frame": target_frame,
+            "frame": reported_frame,
             "originalBounds": original_bounds,
-        }))
+        });
+        if let Some(note) = resize_note {
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("resizeSkipped".into(), json!(true));
+                map.insert("note".into(), json!(note));
+            }
+        }
+        Ok(payload)
     }
 
     pub fn restore_window<L, S>(
@@ -812,7 +912,7 @@ impl VirtualDisplayManager {
     ) -> HelperResult<bool>
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         let (parked, virtual_ids) = {
             let mut guard = self
@@ -830,7 +930,9 @@ impl VirtualDisplayManager {
         let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
         if let Some(win) = lookup_window(entry.window_id) {
             if win.pid == entry.pid {
-                let _ = set_frame(&win, safe_bounds);
+                let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                    || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                let _ = set_frame(&win, safe_bounds, needs_resize);
                 return Ok(true);
             }
         }
@@ -840,7 +942,7 @@ impl VirtualDisplayManager {
     pub fn restore_lease_windows<L, S>(&self, lookup_window: &L, set_frame: &S)
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         let (to_restore, virtual_ids) = {
             let Ok(mut guard) = self.state.lock() else {
@@ -870,7 +972,9 @@ impl VirtualDisplayManager {
             let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
             if let Some(win) = lookup_window(entry.window_id) {
                 if win.pid == entry.pid {
-                    let _ = set_frame(&win, safe_bounds);
+                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                    let _ = set_frame(&win, safe_bounds, needs_resize);
                 }
             }
         }
@@ -879,7 +983,7 @@ impl VirtualDisplayManager {
     pub fn restore_all_windows<L, S>(&self, lookup_window: &L, set_frame: &S) -> usize
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         let (to_restore, virtual_ids) = {
             let Ok(mut guard) = self.state.lock() else {
@@ -895,8 +999,12 @@ impl VirtualDisplayManager {
         for entry in to_restore {
             let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
             if let Some(win) = lookup_window(entry.window_id) {
-                if win.pid == entry.pid && set_frame(&win, safe_bounds).is_ok() {
-                    count += 1;
+                if win.pid == entry.pid {
+                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                    if set_frame(&win, safe_bounds, needs_resize).is_ok() {
+                        count += 1;
+                    }
                 }
             }
         }
@@ -907,7 +1015,7 @@ impl VirtualDisplayManager {
     pub fn try_restore_all_windows_nonblocking<L, S>(&self, lookup_window: L, set_frame: S)
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         let Ok(mut guard) = self.state.try_lock() else {
             return;
@@ -924,7 +1032,9 @@ impl VirtualDisplayManager {
             let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
             if let Some(win) = lookup_window(entry.window_id) {
                 if win.pid == entry.pid {
-                    let _ = set_frame(&win, safe_bounds);
+                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                    let _ = set_frame(&win, safe_bounds, needs_resize);
                 }
             }
         }
@@ -938,7 +1048,7 @@ impl VirtualDisplayManager {
     ) -> HelperResult<Value>
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         // Step 1: Identify target sessions and restore every parked window BEFORE dropping any display!
         let (target_ids, to_restore, virtual_ids) = {
@@ -977,8 +1087,12 @@ impl VirtualDisplayManager {
         for entry in to_restore {
             let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
             if let Some(win) = lookup_window(entry.window_id) {
-                if win.pid == entry.pid && set_frame(&win, safe_bounds).is_ok() {
-                    restored_count += 1;
+                if win.pid == entry.pid {
+                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                    if set_frame(&win, safe_bounds, needs_resize).is_ok() {
+                        restored_count += 1;
+                    }
                 }
             }
         }
@@ -1014,7 +1128,7 @@ impl VirtualDisplayManager {
     pub fn shutdown<L, S>(&self, lookup_window: L, set_frame: S)
     where
         L: Fn(u64) -> Option<WindowInfo>,
-        S: Fn(&WindowInfo, Rect) -> HelperResult<()>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
         let _ = self.close_session(None, &lookup_window, &set_frame);
     }
@@ -1082,7 +1196,196 @@ mod tests {
         assert!(is_blocked_park_target(&blocked));
 
         let mgr = VirtualDisplayManager::default();
-        let res = mgr.park_window(None, &blocked, &|_, _| Ok(()), true);
+        let res = mgr.park_window(
+            None,
+            &blocked,
+            &|_| Some(blocked.clone()),
+            &|_, _, _| Ok(FrameApplyOutcome::Applied),
+            true,
+        );
         assert!(res.is_err());
+    }
+
+    fn insert_test_session(mgr: &VirtualDisplayManager, id: &str, bounds: Rect) {
+        let mut guard = mgr.state.lock().expect("lock");
+        guard.sessions.insert(
+            id.to_owned(),
+            VirtualDisplaySession {
+                id: id.to_owned(),
+                slot: 0,
+                display_id: 0,
+                width: bounds.w as u32,
+                height: bounds.h as u32,
+                bounds,
+                _handle: VirtualDisplayHandle(None),
+            },
+        );
+    }
+
+    fn sample_window(bounds: Rect) -> WindowInfo {
+        WindowInfo {
+            window_id: 113850,
+            pid: 4242,
+            app: "WhatsApp".into(),
+            bundle_id: Some("net.whatsapp.WhatsApp".into()),
+            title: "WhatsApp".into(),
+            bounds,
+            scale: 2.0,
+            frontmost: false,
+            on_current_space: true,
+            minimized: false,
+            elevated: false,
+        }
+    }
+
+    #[test]
+    fn park_skips_resize_when_window_already_fits_and_records_lease() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        insert_test_session(&mgr, "wa-send", vd_bounds);
+        let orig = Rect {
+            x: 100.0,
+            y: 80.0,
+            w: 1100.0,
+            h: 820.0,
+        };
+        let win = sample_window(orig);
+        let saw_resize = std::cell::Cell::new(true);
+        let moved_bounds = std::cell::Cell::new(orig);
+        let res = mgr
+            .park_window(
+                Some("wa-send"),
+                &win,
+                &|wid| {
+                    (wid == win.window_id).then(|| WindowInfo {
+                        bounds: moved_bounds.get(),
+                        ..win.clone()
+                    })
+                },
+                &|_w, frame, resize| {
+                    saw_resize.set(resize);
+                    moved_bounds.set(frame);
+                    Ok(FrameApplyOutcome::PositionOnly { note: None })
+                },
+                false,
+            )
+            .expect("park should succeed");
+        assert!(
+            !saw_resize.get(),
+            "should not resize window that already fits"
+        );
+        assert_eq!(res["ok"], json!(true));
+        assert!(mgr.is_window_parked(win.window_id));
+
+        let restored = mgr
+            .restore_window(
+                win.window_id,
+                &|wid| {
+                    (wid == win.window_id).then(|| WindowInfo {
+                        bounds: moved_bounds.get(),
+                        ..win.clone()
+                    })
+                },
+                &|_w, _frame, _resize| Ok(FrameApplyOutcome::PositionOnly { note: None }),
+            )
+            .expect("restore");
+        assert!(restored);
+        assert!(!mgr.is_window_parked(win.window_id));
+    }
+
+    #[test]
+    fn park_succeeds_and_records_lease_when_catalyst_rejects_resize_after_pos_moved() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        insert_test_session(&mgr, "wa-send", vd_bounds);
+        // Oversized Catalyst window taller than virtual display triggers resize attempt.
+        let orig = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 1400.0,
+            h: 1120.0,
+        };
+        let win = sample_window(orig);
+        let moved = Rect {
+            x: 1876.0,
+            y: 0.0,
+            w: 1400.0,
+            h: 1120.0,
+        };
+        let res = mgr
+            .park_window(
+                Some("wa-send"),
+                &win,
+                &|wid| {
+                    (wid == win.window_id).then(|| WindowInfo {
+                        bounds: moved,
+                        ..win.clone()
+                    })
+                },
+                &|_w, _frame, resize| {
+                    assert!(resize, "oversized window should attempt resize");
+                    Ok(FrameApplyOutcome::PositionOnly {
+                        note: Some(
+                            "position set (pos=0), resize rejected by app (size=-25204)".into(),
+                        ),
+                    })
+                },
+                false,
+            )
+            .expect("park should succeed when pos=0 moved onto virtual display");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["resizeSkipped"], json!(true));
+        assert!(mgr.is_window_parked(win.window_id));
+
+        let restored = mgr
+            .restore_window(
+                win.window_id,
+                &|wid| (wid == win.window_id).then(|| win.clone()),
+                &|_w, _frame, _resize| Ok(FrameApplyOutcome::PositionOnly { note: None }),
+            )
+            .expect("restore");
+        assert!(restored);
+    }
+
+    #[test]
+    fn park_fails_without_recording_lease_when_resize_rejected_and_window_did_not_move() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        insert_test_session(&mgr, "wa-send", vd_bounds);
+        let orig = Rect {
+            x: 100.0,
+            y: 50.0,
+            w: 1400.0,
+            h: 1120.0,
+        };
+        let win = sample_window(orig);
+        let res = mgr.park_window(
+            Some("wa-send"),
+            &win,
+            &|wid| (wid == win.window_id).then(|| win.clone()),
+            &|_w, _frame, _resize| {
+                Ok(FrameApplyOutcome::PositionOnly {
+                    note: Some("position set (pos=0), resize rejected by app (size=-25204)".into()),
+                })
+            },
+            false,
+        );
+        assert!(res.is_err());
+        assert!(!mgr.is_window_parked(win.window_id));
     }
 }

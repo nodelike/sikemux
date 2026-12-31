@@ -23,7 +23,9 @@ use crate::macos_observer::{
     fetch_element_attrs, AxObserverRegistry, AxPrefetchPool, PrefetchedAxAttrs, RetainedAxRef,
     SnapshotCacheKey, AX_PREFETCH_MIN_SIBLINGS,
 };
-use crate::macos_virtual_display::{virtual_display_available, VirtualDisplayManager};
+use crate::macos_virtual_display::{
+    virtual_display_available, FrameApplyOutcome, VirtualDisplayManager,
+};
 use crate::macos_vision::{
     dynamic_image_to_cgimage, recognize_text_from_cgimage, CachedEncodedScreenshot,
     CaptureCoordinator, EncodedCacheKey, DEFAULT_CAPTURE_MAX_DIM,
@@ -498,8 +500,10 @@ impl Backend {
         }
         // Bump escape generation quietly without spawning the escape hook thread.
         self.abort.bump_escape_gen_quiet();
-        self.virtual_displays
-            .shutdown(|wid| self.lookup_window_by_id(wid), set_window_frame);
+        self.virtual_displays.shutdown(
+            |wid| self.lookup_window_by_id(wid),
+            set_window_frame_for_virtual_display,
+        );
         self.observer_registry.shutdown();
         self.prefetch_pool.shutdown();
         if let Ok(mut cache) = self.element_cache.lock() {
@@ -512,19 +516,22 @@ impl Backend {
         self.abort.bump_escape_gen_quiet();
         self.virtual_displays.try_restore_all_windows_nonblocking(
             |wid| self.lookup_window_by_id(wid),
-            set_window_frame,
+            set_window_frame_for_virtual_display,
         );
     }
 
     pub fn restore_all_virtual_display_windows(&self) {
-        let _ = self
-            .virtual_displays
-            .restore_all_windows(&|wid| self.lookup_window_by_id(wid), &set_window_frame);
+        let _ = self.virtual_displays.restore_all_windows(
+            &|wid| self.lookup_window_by_id(wid),
+            &set_window_frame_for_virtual_display,
+        );
     }
 
     pub fn restore_virtual_display_lease_windows(&self) {
-        self.virtual_displays
-            .restore_lease_windows(&|wid| self.lookup_window_by_id(wid), &set_window_frame);
+        self.virtual_displays.restore_lease_windows(
+            &|wid| self.lookup_window_by_id(wid),
+            &set_window_frame_for_virtual_display,
+        );
     }
 
     pub fn on_all_leases_drained(&self) {
@@ -878,8 +885,8 @@ impl Backend {
             );
 
         let batch_attrs = build_batch_attr_array();
-        let root_el =
-            find_ax_window(&app_el, &window).ok_or_else(|| window_ax_missing_error(&window))?;
+        let root_el = find_ax_window_with_recovery(&app_el, &window)
+            .ok_or_else(|| window_ax_missing_error(&window))?;
 
         let mut walker = self.walk_window_tree(
             &app_el,
@@ -1094,6 +1101,9 @@ impl Backend {
         }
         #[allow(clippy::disallowed_methods)]
         let mut cmd = std::process::Command::new("/usr/bin/open");
+        if req.background {
+            cmd.arg("-g");
+        }
         if bundle_mode {
             cmd.arg("-b").arg(target);
         } else {
@@ -1426,9 +1436,13 @@ impl Backend {
         let mut translated_req: Option<ActRequest> = None;
         if req.isolated_desktop && req.kind != "activate" && virtual_display_available() {
             let old_bounds = window.bounds;
-            let _ = self
-                .virtual_displays
-                .park_window(None, &window, &set_window_frame, true)?;
+            let _ = self.virtual_displays.park_window(
+                None,
+                &window,
+                &|wid| self.lookup_window_by_id(wid),
+                &set_window_frame_for_virtual_display,
+                true,
+            )?;
             if let Some(fresh) = self.lookup_window_by_id(window.window_id) {
                 if fresh.bounds != old_bounds {
                     translated_req = Some(translate_act_request_for_frame(
@@ -1441,6 +1455,7 @@ impl Backend {
             }
         }
         let req = translated_req.as_ref().unwrap_or(req);
+        let window_parked = self.virtual_displays.is_window_parked(window.window_id);
         let agent_id = req.agent_id.as_deref();
         let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
@@ -1652,15 +1667,13 @@ impl Backend {
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && is_electron_like(&window)
-                    && frontmost_application_pid() != Some(window.pid);
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    false,
+                    is_electron_like(&window),
+                );
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 }
@@ -1770,15 +1783,13 @@ impl Backend {
                 };
                 let (cx, cy) = clamp_to_displays(x, y);
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && is_electron_like(&window)
-                    && frontmost_application_pid() != Some(window.pid);
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    false,
+                    is_electron_like(&window),
+                );
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 }
@@ -1852,15 +1863,13 @@ impl Backend {
                 let dx = req.delta_x.unwrap_or(0.0).round() as i32;
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && is_electron_like(&window)
-                    && frontmost_application_pid() != Some(window.pid);
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    false,
+                    is_electron_like(&window),
+                );
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 }
@@ -1940,15 +1949,13 @@ impl Backend {
                 let (sx, sy) = clamp_to_displays(x0, y0);
                 let (ex, ey) = clamp_to_displays(x1, y1);
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && is_electron_like(&window)
-                    && frontmost_application_pid() != Some(window.pid);
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    false,
+                    is_electron_like(&window),
+                );
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 }
@@ -2041,17 +2048,20 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
                 let probe = MacPreflightProbe { backend: self };
-                let effective = match requested_delivery {
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto | Delivery::Foreground => Delivery::Foreground,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    true,
+                    false,
+                );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
-                let report = evaluate_focus_preflight(
+                let mut report = evaluate_focus_preflight(
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
@@ -2059,22 +2069,62 @@ impl Backend {
                         delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_focus_preflight(
+                        &probe,
+                        &FocusPreflightInput {
+                            window: &window,
+                            action_kind: "paste_text",
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 let snapshot = snapshot_pasteboard();
                 let change_count = write_pasteboard_text(text, true)?;
+                let mut route = "transient_paste";
                 if req.replace {
-                    send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                    if effective != Delivery::Background
+                        || !try_ax_menu_item(window.pid, &["Edit", "Select All"])
+                    {
+                        send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                    }
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                if effective == Delivery::Background
+                    && try_ax_menu_item(window.pid, &["Edit", "Paste"])
+                {
+                    route = "ax_menu_paste";
+                } else if let Err(err) =
+                    send_key_combo(&window, effective, "v", &["meta".into()], &held)
+                {
+                    if requested_delivery == Delivery::Auto
+                        && effective == Delivery::Background
+                        && is_fallback_eligible_error(&err)
+                    {
+                        effective = Delivery::Foreground;
+                        set_effective_delivery(effective);
+                        window = self.activate_and_wait(&window)?;
+                        send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                    } else {
+                        self.schedule_clipboard_restore(snapshot, change_count);
+                        return Err(err);
+                    }
+                }
                 self.schedule_clipboard_restore(snapshot, change_count);
                 Ok(json!({
                     "ok": true,
                     "delivery": effective,
-                    "route": "transient_paste",
+                    "route": route,
                     "bytes": text.len(),
                 }))
             }
@@ -2097,17 +2147,20 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
                 let probe = MacPreflightProbe { backend: self };
-                let effective = match requested_delivery {
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto | Delivery::Foreground => Delivery::Foreground,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    true,
+                    false,
+                );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
-                let report = evaluate_focus_preflight(
+                let mut report = evaluate_focus_preflight(
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
@@ -2115,18 +2168,54 @@ impl Backend {
                         delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_focus_preflight(
+                        &probe,
+                        &FocusPreflightInput {
+                            window: &window,
+                            action_kind: "paste_image",
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 let snapshot = snapshot_pasteboard();
                 let change_count = write_pasteboard_image(&canonical_path, &png_bytes)?;
-                send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                let mut route = "transient_paste_image";
+                if effective == Delivery::Background
+                    && try_ax_menu_item(window.pid, &["Edit", "Paste"])
+                {
+                    route = "ax_menu_paste_image";
+                } else if let Err(err) =
+                    send_key_combo(&window, effective, "v", &["meta".into()], &held)
+                {
+                    if requested_delivery == Delivery::Auto
+                        && effective == Delivery::Background
+                        && is_fallback_eligible_error(&err)
+                    {
+                        effective = Delivery::Foreground;
+                        set_effective_delivery(effective);
+                        window = self.activate_and_wait(&window)?;
+                        send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                    } else {
+                        self.schedule_clipboard_restore(snapshot, change_count);
+                        return Err(err);
+                    }
+                }
                 self.schedule_clipboard_restore(snapshot, change_count);
                 Ok(json!({
                     "ok": true,
                     "delivery": effective,
-                    "route": "transient_paste_image",
+                    "route": route,
                     "path": canonical_path.to_string_lossy(),
                     "bytes": png_bytes.len(),
                 }))
@@ -2170,14 +2259,13 @@ impl Backend {
 
                 let use_paste = should_use_transient_paste(text, req.vault_fill);
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && (use_paste || frontmost_application_pid() != Some(window.pid));
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    true,
+                    false,
+                );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -2211,8 +2299,8 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
-                let dispatch_delivery = match effective {
-                    Delivery::Auto => Delivery::Foreground,
+                let mut dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Background,
                     other => other,
                 };
                 set_effective_delivery(dispatch_delivery);
@@ -2220,16 +2308,52 @@ impl Backend {
                 if use_paste {
                     let snapshot = snapshot_pasteboard();
                     let change_count = write_pasteboard_text(text, true)?;
+                    let mut route = "transient_paste";
                     if req.replace {
-                        send_key_combo(&window, dispatch_delivery, "a", &["meta".into()], &held)?;
+                        if dispatch_delivery != Delivery::Background
+                            || !try_ax_menu_item(window.pid, &["Edit", "Select All"])
+                        {
+                            send_key_combo(
+                                &window,
+                                dispatch_delivery,
+                                "a",
+                                &["meta".into()],
+                                &held,
+                            )?;
+                        }
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    send_key_combo(&window, dispatch_delivery, "v", &["meta".into()], &held)?;
+                    if dispatch_delivery == Delivery::Background
+                        && try_ax_menu_item(window.pid, &["Edit", "Paste"])
+                    {
+                        route = "ax_menu_paste";
+                    } else if let Err(err) =
+                        send_key_combo(&window, dispatch_delivery, "v", &["meta".into()], &held)
+                    {
+                        if requested_delivery == Delivery::Auto
+                            && dispatch_delivery == Delivery::Background
+                            && is_fallback_eligible_error(&err)
+                        {
+                            dispatch_delivery = Delivery::Foreground;
+                            set_effective_delivery(dispatch_delivery);
+                            window = self.activate_and_wait(&window)?;
+                            send_key_combo(
+                                &window,
+                                dispatch_delivery,
+                                "v",
+                                &["meta".into()],
+                                &held,
+                            )?;
+                        } else {
+                            self.schedule_clipboard_restore(snapshot, change_count);
+                            return Err(err);
+                        }
+                    }
                     self.schedule_clipboard_restore(snapshot, change_count);
                     return Ok(json!({
                         "ok": true,
                         "delivery": dispatch_delivery,
-                        "route": "transient_paste",
+                        "route": route,
                     }));
                 }
 
@@ -2240,7 +2364,7 @@ impl Backend {
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
-                send_unicode_text(
+                if let Err(err) = send_unicode_text(
                     &window,
                     dispatch_delivery,
                     text,
@@ -2248,7 +2372,27 @@ impl Backend {
                     &self.abort,
                     agent_id,
                     started_tok,
-                )?;
+                ) {
+                    if requested_delivery == Delivery::Auto
+                        && dispatch_delivery == Delivery::Background
+                        && is_fallback_eligible_error(&err)
+                    {
+                        dispatch_delivery = Delivery::Foreground;
+                        set_effective_delivery(dispatch_delivery);
+                        window = self.activate_and_wait(&window)?;
+                        send_unicode_text(
+                            &window,
+                            dispatch_delivery,
+                            text,
+                            req.vault_fill,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                    } else {
+                        return Err(err);
+                    }
+                }
                 Ok(json!({
                     "ok": true,
                     "delivery": dispatch_delivery,
@@ -2265,14 +2409,13 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
                 let probe = MacPreflightProbe { backend: self };
-                let auto_needs_fg = requested_delivery == Delivery::Auto
-                    && frontmost_application_pid() != Some(window.pid);
-                let mut effective = match requested_delivery {
-                    Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background => Delivery::Background,
-                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Auto,
-                };
+                let mut effective = resolve_auto_delivery(
+                    requested_delivery,
+                    frontmost_application_pid() == Some(window.pid),
+                    window_parked,
+                    true,
+                    false,
+                );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -2306,13 +2449,27 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
-                let dispatch_delivery = match effective {
-                    Delivery::Auto => Delivery::Foreground,
+                let mut dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Background,
                     other => other,
                 };
                 set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
-                send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)?;
+                if let Err(err) =
+                    send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)
+                {
+                    if requested_delivery == Delivery::Auto
+                        && dispatch_delivery == Delivery::Background
+                        && is_fallback_eligible_error(&err)
+                    {
+                        dispatch_delivery = Delivery::Foreground;
+                        set_effective_delivery(dispatch_delivery);
+                        window = self.activate_and_wait(&window)?;
+                        send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
                 Ok(json!({
                     "ok": true,
                     "delivery": dispatch_delivery,
@@ -2407,7 +2564,7 @@ impl Backend {
                 self.lookup_window_by_id(wid)
                     .filter(|w| filter_pid.is_none_or(|p| w.pid == p))
             },
-            set_window_frame,
+            set_window_frame_for_virtual_display,
         )
     }
 
@@ -2590,6 +2747,7 @@ impl PreflightProbe for MacPreflightProbe<'_> {
         }
         // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
         let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+        let front_pid = frontmost_application_pid();
         let mut first_non_security_occluder: Option<(u64, String, i64)> = None;
         for item in list.iter() {
             let raw = item.as_CFTypeRef();
@@ -2607,7 +2765,15 @@ impl PreflightProbe for MacPreflightProbe<'_> {
             if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
                 continue;
             }
+            if info
+                .find(CFString::from_static_string("kCGWindowIsOnscreen"))
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .is_some_and(|b| !bool::from(b))
+            {
+                continue;
+            }
             let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+            let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
             let owner = info
                 .find(CFString::from_static_string("kCGWindowOwnerName"))
                 .and_then(|v| v.downcast::<CFString>())
@@ -2618,12 +2784,6 @@ impl PreflightProbe for MacPreflightProbe<'_> {
                 .and_then(|v| v.downcast::<CFString>())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
-            let security_owner = is_security_or_password_owner(&owner);
-            if !security_owner
-                && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
-            {
-                continue;
-            }
             let Some(bounds_dict) = info
                 .find(CFString::from_static_string("kCGWindowBounds"))
                 .and_then(|v| v.downcast::<CFDictionary>())
@@ -2644,6 +2804,20 @@ impl PreflightProbe for MacPreflightProbe<'_> {
             else {
                 continue;
             };
+            let bounds = Rect {
+                x: wx,
+                y: wy,
+                w: ww,
+                h: wh,
+            };
+            let owner_is_frontmost = owner_pid.is_some() && owner_pid == front_pid;
+            let security_owner =
+                is_security_occluder_window(&owner, layer, bounds, owner_is_frontmost);
+            if !security_owner
+                && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
+            {
+                continue;
+            }
             if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
                 let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
                 if top_wid == window_id {
@@ -2708,6 +2882,41 @@ impl PreflightProbe for MacPreflightProbe<'_> {
     }
 }
 
+fn resolve_auto_delivery(
+    requested: Delivery,
+    is_frontmost: bool,
+    window_parked: bool,
+    prefer_background_in_auto: bool,
+    needs_foreground_unparked: bool,
+) -> Delivery {
+    match requested {
+        Delivery::Foreground => Delivery::Foreground,
+        Delivery::Background => Delivery::Background,
+        Delivery::Auto => {
+            if is_frontmost {
+                Delivery::Foreground
+            } else if window_parked || prefer_background_in_auto {
+                Delivery::Background
+            } else if needs_foreground_unparked {
+                Delivery::Foreground
+            } else {
+                Delivery::Auto
+            }
+        }
+    }
+}
+
+fn is_fallback_eligible_error(err: &HelperError) -> bool {
+    !matches!(
+        err.code,
+        "human_takeover"
+            | "session_locked"
+            | "secure_input"
+            | "blocked_surface"
+            | "invalid_request"
+    )
+}
+
 fn is_healable_preflight(report: &PreflightReport) -> bool {
     let security_blocked = report.checks.iter().any(|c| {
         c.check == PreflightCheck::NotOccluded
@@ -2716,7 +2925,7 @@ fn is_healable_preflight(report: &PreflightReport) -> bool {
                 d.get("securitySurface").and_then(Value::as_bool) == Some(true)
                     || d.get("occludedBy")
                         .and_then(Value::as_str)
-                        .is_some_and(is_security_or_password_owner)
+                        .is_some_and(is_security_or_password_occluder)
             })
     });
     if security_blocked {
@@ -2737,7 +2946,7 @@ fn is_healable_preflight(report: &PreflightReport) -> bool {
                 && c.details.as_ref().is_some_and(|d| {
                     d.get("hitPid").and_then(Value::as_u64).is_some()
                         && d.get("hitApp").and_then(Value::as_str).is_some_and(|app| {
-                            !app.is_empty() && !is_security_or_password_owner(app)
+                            !app.is_empty() && !is_security_or_password_occluder(app)
                         })
                 })
         }),
@@ -3163,11 +3372,12 @@ fn resolve_macos_app_identity(
     result
 }
 
-fn is_os_auth_dialog_name(name: &str) -> bool {
+const MIN_AUTH_DIALOG_DIM_PX: f64 = 50.0;
+
+fn is_strict_os_auth_owner(name: &str) -> bool {
     let lower = name.to_lowercase();
     [
         "securityagent",
-        "coreservicesuiagent",
         "localauthentication",
         "authorizationhost",
         "loginwindow",
@@ -3177,8 +3387,34 @@ fn is_os_auth_dialog_name(name: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
+fn is_coreservices_ui_agent(name: &str) -> bool {
+    name.to_lowercase().contains("coreservicesuiagent")
+}
+
+/// Only treat `CoreServicesUIAgent` as a blocking OS auth/security dialog when it owns a visible,
+/// on-screen, non-trivial (`>= 50x50`) window that is either above layer 0 (sheet/modal/alert) or
+/// currently frontmost — ignoring hidden, status-bar, or helper windows.
+fn is_blocking_os_auth_window(
+    owner: &str,
+    layer: i64,
+    bounds: Rect,
+    owner_is_frontmost: bool,
+) -> bool {
+    if is_strict_os_auth_owner(owner) {
+        return layer > 0 || owner_is_frontmost;
+    }
+    if is_coreservices_ui_agent(owner) {
+        return bounds.w >= MIN_AUTH_DIALOG_DIM_PX
+            && bounds.h >= MIN_AUTH_DIALOG_DIM_PX
+            && (layer > 0 || owner_is_frontmost);
+    }
+    false
+}
+
 fn active_os_auth_surface() -> Option<String> {
-    let mut front_blocker: Option<String> = None;
+    let mut front_strict_blocker: Option<String> = None;
+    let mut front_coreservices: Option<String> = None;
+    let mut front_pid: Option<u32> = None;
     autoreleasepool(|_| {
         let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
             return;
@@ -3188,28 +3424,36 @@ fn active_os_auth_surface() -> Option<String> {
             let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
             let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
             if let Some(app) = app {
+                let pid: i32 = msg_send![&*app, processIdentifier];
+                if pid > 0 {
+                    front_pid = Some(pid as u32);
+                }
                 let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
                 let bid: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
                 let name_str = name.map(|s| s.to_string()).unwrap_or_default();
                 let bid_str = bid.map(|s| s.to_string()).unwrap_or_default();
-                if is_os_auth_dialog_name(&name_str) || is_os_auth_dialog_name(&bid_str) {
-                    front_blocker = Some(if !name_str.is_empty() {
-                        name_str
-                    } else {
-                        bid_str
-                    });
+                let label = if !name_str.is_empty() {
+                    name_str.clone()
+                } else {
+                    bid_str.clone()
+                };
+                if is_strict_os_auth_owner(&name_str) || is_strict_os_auth_owner(&bid_str) {
+                    front_strict_blocker = Some(label);
+                } else if is_coreservices_ui_agent(&name_str) || is_coreservices_ui_agent(&bid_str)
+                {
+                    front_coreservices = Some(label);
                 }
             }
         }
     });
-    if front_blocker.is_some() {
-        return front_blocker;
+    if front_strict_blocker.is_some() {
+        return front_strict_blocker;
     }
-    // Also detect high-layer OS auth/Touch ID dialogs that float above normal apps without taking frontmostApplication.
+    // Also detect visible high-layer or frontmost OS auth / Touch ID / Gatekeeper dialogs.
     // SAFETY: CGWindowListCopyWindowInfo returns visible on-screen windows.
     let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
     if list.is_null() {
-        return None;
+        return front_coreservices;
     }
     // SAFETY: wrapping retained CFArray from CGWindowListCopyWindowInfo.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
@@ -3229,8 +3473,11 @@ fn active_os_auth_surface() -> Option<String> {
         if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
             continue;
         }
-        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
-        if layer <= 0 {
+        if info
+            .find(CFString::from_static_string("kCGWindowIsOnscreen"))
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .is_some_and(|b| !bool::from(b))
+        {
             continue;
         }
         let owner = info
@@ -3238,7 +3485,38 @@ fn active_os_auth_surface() -> Option<String> {
             .and_then(|v| v.downcast::<CFString>())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        if is_os_auth_dialog_name(&owner) {
+        if !is_strict_os_auth_owner(&owner) && !is_coreservices_ui_agent(&owner) {
+            continue;
+        }
+        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+        let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
+        let owner_is_frontmost = owner_pid.is_some() && owner_pid == front_pid;
+        let bounds = info
+            .find(CFString::from_static_string("kCGWindowBounds"))
+            .and_then(|v| v.downcast::<CFDictionary>())
+            .and_then(|b| {
+                // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+                let dict: CFDictionary<CFString, CFType> =
+                    unsafe { CFDictionary::wrap_under_get_rule(b.as_concrete_TypeRef()) };
+                let side = |key: &'static str| {
+                    dict.find(CFString::from_static_string(key))
+                        .and_then(|v| v.downcast::<CFNumber>())
+                        .and_then(|n| n.to_f64())
+                };
+                Some(Rect {
+                    x: side("X")?,
+                    y: side("Y")?,
+                    w: side("Width")?,
+                    h: side("Height")?,
+                })
+            })
+            .unwrap_or(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            });
+        if is_blocking_os_auth_window(&owner, layer, bounds, owner_is_frontmost) {
             return Some(owner);
         }
     }
@@ -3445,7 +3723,59 @@ fn write_pasteboard_image(canonical_path: &Path, png_bytes: &[u8]) -> HelperResu
     })
 }
 
-fn is_sensitive_file_path(canonical: &Path) -> bool {
+fn allowed_pasted_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let caches = PathBuf::from(home).join("Library/Caches");
+        dirs.push(caches.join("com.nodelike.sikemux/pasted"));
+        dirs.push(caches.join("com.nodelike.sikemux.dev/pasted"));
+    }
+    dirs
+}
+
+fn canonicalize_pasted_dirs(pasted_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    pasted_dirs
+        .iter()
+        .filter_map(|dir| {
+            #[allow(clippy::disallowed_methods)]
+            std::fs::canonicalize(dir).ok()
+        })
+        .collect()
+}
+
+fn is_allowed_pasted_cache_file(canonical: &Path, canon_pasted_dirs: &[PathBuf]) -> bool {
+    canon_pasted_dirs
+        .iter()
+        .any(|dir| canonical != dir.as_path() && canonical.starts_with(dir))
+}
+
+fn escapes_pasted_cache_dir(
+    expanded: &Path,
+    canonical: &Path,
+    raw_pasted_dirs: &[PathBuf],
+    canon_pasted_dirs: &[PathBuf],
+) -> bool {
+    if is_allowed_pasted_cache_file(canonical, canon_pasted_dirs) {
+        return false;
+    }
+    let started_in_pasted = expanded.ancestors().skip(1).any(|ancestor| {
+        #[allow(clippy::disallowed_methods)]
+        let ancestor_canon = std::fs::canonicalize(ancestor).ok();
+        raw_pasted_dirs
+            .iter()
+            .any(|dir| ancestor == dir.as_path() || ancestor.starts_with(dir))
+            || ancestor_canon.as_ref().is_some_and(|ac| {
+                canon_pasted_dirs
+                    .iter()
+                    .any(|dir| ac == dir || ac.starts_with(dir))
+            })
+    });
+    started_in_pasted
+}
+
+fn is_sensitive_file_path_with_pasted_dirs(canonical: &Path, pasted_dirs: &[PathBuf]) -> bool {
+    let canon_pasted_dirs = canonicalize_pasted_dirs(pasted_dirs);
+    let in_allowed_pasted = is_allowed_pasted_cache_file(canonical, &canon_pasted_dirs);
     let lower = canonical
         .to_string_lossy()
         .replace('\\', "/")
@@ -3485,6 +3815,15 @@ fn is_sensitive_file_path(canonical: &Path) -> bool {
             let seg = os_seg.to_string_lossy().to_lowercase();
             if matches!(
                 seg.as_str(),
+                "com.nodelike.sikemux" | "com.nodelike.sikemux.dev"
+            ) {
+                if !in_allowed_pasted {
+                    return true;
+                }
+                continue;
+            }
+            if matches!(
+                seg.as_str(),
                 "keychains"
                     | ".ssh"
                     | ".gnupg"
@@ -3494,7 +3833,6 @@ fn is_sensitive_file_path(canonical: &Path) -> bool {
                     | ".netrc"
                     | ".npmrc"
                     | ".pypirc"
-                    | "com.nodelike.sikemux"
                     | ".sikemux"
             ) {
                 return true;
@@ -3502,6 +3840,11 @@ fn is_sensitive_file_path(canonical: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+fn is_sensitive_file_path(canonical: &Path) -> bool {
+    is_sensitive_file_path_with_pasted_dirs(canonical, &allowed_pasted_cache_dirs())
 }
 
 fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec<u8>)> {
@@ -3535,7 +3878,11 @@ fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec
     let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
         HelperError::not_found(format!("image file '{trimmed}' could not be found: {e}"))
     })?;
-    if is_sensitive_file_path(&canonical) {
+    let pasted_dirs = allowed_pasted_cache_dirs();
+    let canon_pasted_dirs = canonicalize_pasted_dirs(&pasted_dirs);
+    if escapes_pasted_cache_dir(&expanded, &canonical, &pasted_dirs, &canon_pasted_dirs)
+        || is_sensitive_file_path_with_pasted_dirs(&canonical, &pasted_dirs)
+    {
         return Err(HelperError::new(
             "policy_blocked",
             "refusing to read image from a protected system or credential directory",
@@ -3648,14 +3995,19 @@ fn ax_window_minimized(window: &WindowInfo) -> Option<bool> {
         .map(bool::from)
 }
 
-fn is_security_or_password_owner(owner: &str) -> bool {
+/// OS auth/security dialogs and password managers that must never be auto-healed over when they
+/// occlude a target point. Excludes Sikemux itself so a normal layer-0 Sikemux window covering
+/// another app can be healed by raising or parking the non-Sikemux target (Sikemux remains
+/// hard-blocked as an action/capture/park target via `is_protected_target_owner` and `safety.rs`).
+fn is_security_or_password_occluder(owner: &str) -> bool {
     let lower = owner.to_lowercase();
     [
         "securityagent",
         "authorizationhost",
-        "coreservicesuiagent",
         "usernotificationcenter",
         "localauthentication",
+        "loginwindow",
+        "screensaver",
         "system settings",
         "system preferences",
         "keychain",
@@ -3670,10 +4022,27 @@ fn is_security_or_password_owner(owner: &str) -> bool {
         "protonpass",
         "enpass",
         "passwords",
-        "sikemux",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+fn is_security_occluder_window(
+    owner: &str,
+    layer: i64,
+    bounds: Rect,
+    owner_is_frontmost: bool,
+) -> bool {
+    if is_coreservices_ui_agent(owner) {
+        return is_blocking_os_auth_window(owner, layer, bounds, owner_is_frontmost);
+    }
+    is_security_or_password_occluder(owner)
+}
+
+fn is_protected_target_owner(owner: &str) -> bool {
+    is_security_or_password_occluder(owner)
+        || is_coreservices_ui_agent(owner)
+        || owner.to_lowercase().contains("sikemux")
 }
 
 fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bool {
@@ -3696,6 +4065,7 @@ fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bo
             | "Notification Center"
             | "Notification Centre"
             | "SystemUIServer"
+            | "Sikemux Notch"
     )
 }
 
@@ -4470,7 +4840,7 @@ fn check_capture_target_allowed(window: &WindowInfo) -> HelperResult<()> {
             "Refusing to capture Sikemux's own helper process.",
         ));
     }
-    if is_security_or_password_owner(&window.app)
+    if is_protected_target_owner(&window.app)
         || is_blocked_launch_identity(&window.app, window.bundle_id.as_deref())
     {
         return Err(HelperError::new(
@@ -4848,6 +5218,61 @@ fn find_ax_window(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
     best
 }
 
+fn unhide_pid_without_activate(pid: u32) -> bool {
+    let mut unhid = false;
+    autoreleasepool(|_| {
+        if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
+            // SAFETY: looking up running app by PID and unhiding without foreground activation.
+            unsafe {
+                let app: Option<Retained<AnyObject>> =
+                    msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
+                if let Some(app) = app {
+                    let hidden: bool = msg_send![&*app, isHidden];
+                    if hidden {
+                        let res: bool = msg_send![&*app, unhide];
+                        unhid = res;
+                    }
+                }
+            }
+        }
+    });
+    unhid
+}
+
+/// Attempts to bring an off-Space or hidden window onto the current Space without hijacking
+/// frontmost focus, e.g. via the app's AX menu (`Window > Bring All to Front` or window title).
+fn bring_window_to_current_space_non_disruptive(window: &WindowInfo) -> bool {
+    let mut triggered = unhide_pid_without_activate(window.pid);
+    if try_ax_menu_item(window.pid, &["Window", "Bring All to Front"])
+        || (!window.title.is_empty()
+            && try_ax_menu_item(window.pid, &["Window", window.title.as_str()]))
+    {
+        triggered = true;
+    }
+    triggered
+}
+
+fn find_ax_window_with_recovery(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
+    if let Some(win) = find_ax_window(app_el, target) {
+        return Some(win);
+    }
+    let app_hidden = app_info_for_pid(target.pid).is_some_and(|a| a.hidden);
+    if (target.on_current_space || target.minimized) && !app_hidden {
+        return None;
+    }
+    if !bring_window_to_current_space_non_disruptive(target) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        if let Some(win) = find_ax_window(app_el, target) {
+            return Some(win);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    find_ax_window(app_el, target)
+}
+
 fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<CFType> {
     // SAFETY: AXUIElementCreateApplication returns a retained handle.
     let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
@@ -4866,7 +5291,8 @@ fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<
             .ok_or_else(|| HelperError::not_found("application has no AXMenuBar"))?;
         (menu, path.get(1..).unwrap_or(&[]))
     } else {
-        let win = find_ax_window(&app_el, window).ok_or_else(|| window_ax_missing_error(window))?;
+        let win = find_ax_window_with_recovery(&app_el, window)
+            .ok_or_else(|| window_ax_missing_error(window))?;
         (win, path)
     };
 
@@ -4977,6 +5403,72 @@ fn set_window_frame(window: &WindowInfo, frame: Rect) -> HelperResult<()> {
     }
 }
 
+fn set_window_frame_for_virtual_display(
+    window: &WindowInfo,
+    frame: Rect,
+    resize: bool,
+) -> HelperResult<FrameApplyOutcome> {
+    let el = resolve_element_by_path(window, &[])?;
+    let pt = CGPoint {
+        x: frame.x,
+        y: frame.y,
+    };
+    // SAFETY: creating AXValue for CGPoint.
+    let ax_pt = unsafe { AXValueCreate(AX_POINT, (&pt as *const CGPoint).cast()) };
+    if ax_pt.is_null() {
+        return Err(HelperError::new("ax_failed", "could not build AX position"));
+    }
+    // SAFETY: wrapping retained AXValue.
+    let ax_pt = unsafe { CFType::wrap_under_create_rule(ax_pt) };
+    // SAFETY: setting AXPosition on window element.
+    let pos_err = unsafe {
+        AXUIElementSetAttributeValue(
+            el.as_CFTypeRef(),
+            CFString::from_static_string("AXPosition").as_concrete_TypeRef(),
+            ax_pt.as_CFTypeRef(),
+        )
+    };
+    if pos_err != 0 {
+        return Err(HelperError::new(
+            "ax_failed",
+            format!("setting window position failed (pos={pos_err})"),
+        ));
+    }
+    if !resize {
+        return Ok(FrameApplyOutcome::PositionOnly { note: None });
+    }
+    let sz = CGSize {
+        width: frame.w,
+        height: frame.h,
+    };
+    // SAFETY: creating AXValue for CGSize.
+    let ax_sz = unsafe { AXValueCreate(AX_SIZE, (&sz as *const CGSize).cast()) };
+    if ax_sz.is_null() {
+        return Ok(FrameApplyOutcome::PositionOnly {
+            note: Some("AXPosition succeeded but could not build AXSize".into()),
+        });
+    }
+    // SAFETY: wrapping retained AXValue.
+    let ax_sz = unsafe { CFType::wrap_under_create_rule(ax_sz) };
+    // SAFETY: setting AXSize on window element (best-effort for Mac Catalyst constraints).
+    let size_err = unsafe {
+        AXUIElementSetAttributeValue(
+            el.as_CFTypeRef(),
+            CFString::from_static_string("AXSize").as_concrete_TypeRef(),
+            ax_sz.as_CFTypeRef(),
+        )
+    };
+    if size_err == 0 {
+        Ok(FrameApplyOutcome::Applied)
+    } else {
+        Ok(FrameApplyOutcome::PositionOnly {
+            note: Some(format!(
+                "AXPosition succeeded (pos=0) but AXSize returned {size_err}; keeping current window size"
+            )),
+        })
+    }
+}
+
 fn invoke_menu_path(pid: u32, path: &[String]) -> HelperResult<()> {
     // SAFETY: AXUIElementCreateApplication returns a retained handle.
     let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
@@ -4985,6 +5477,8 @@ fn invoke_menu_path(pid: u32, path: &[String]) -> HelperResult<()> {
     }
     // SAFETY: wrapping retained handle.
     let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout so hung apps never stall.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
     let mut current = ax_copy_attr(&app_el, "AXMenuBar")
         .ok_or_else(|| HelperError::not_found("application has no AXMenuBar"))?;
 
@@ -5041,6 +5535,76 @@ fn invoke_menu_path(pid: u32, path: &[String]) -> HelperResult<()> {
     Ok(())
 }
 
+/// Silently invokes an enabled AX menu bar item without activating the application.
+fn try_ax_menu_item(pid: u32, path: &[&str]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    // SAFETY: AXUIElementCreateApplication returns a retained handle.
+    let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+    if app_raw.is_null() {
+        return false;
+    }
+    // SAFETY: wrapping retained handle.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let Some(mut current) = ax_copy_attr(&app_el, "AXMenuBar") else {
+        return false;
+    };
+
+    for (depth, label) in path.iter().enumerate() {
+        let needle = label.trim().to_lowercase();
+        let Some(children) =
+            ax_copy_attr(&current, "AXChildren").and_then(|v| v.downcast::<CFArray>())
+        else {
+            return false;
+        };
+        let mut matched: Option<CFType> = None;
+        for raw in children.iter() {
+            if (*raw).is_null() {
+                continue;
+            }
+            // SAFETY: non-null non-owned CFTypeRef inside AXChildren.
+            let child = unsafe { CFType::wrap_under_get_rule(*raw) };
+            let title = ax_copy_attr(&child, "AXTitle")
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string().to_lowercase())
+                .unwrap_or_default();
+            if title == needle {
+                matched = Some(child);
+                break;
+            }
+        }
+        let Some(item) = matched else {
+            return false;
+        };
+        if depth + 1 == path.len() {
+            let enabled = ax_copy_attr(&item, "AXEnabled")
+                .and_then(|v| v.downcast::<CFBoolean>())
+                .map(bool::from);
+            if enabled == Some(false) {
+                return false;
+            }
+            return perform_ax_action(&item, "AXPress");
+        }
+        let sub_children = ax_copy_attr(&item, "AXChildren")
+            .and_then(|v| v.downcast::<CFArray>())
+            .and_then(|arr| {
+                arr.get(0).and_then(|r| {
+                    if (*r).is_null() {
+                        None
+                    } else {
+                        // SAFETY: r is a non-null non-owned CFTypeRef inside AXChildren.
+                        Some(unsafe { CFType::wrap_under_get_rule(*r) })
+                    }
+                })
+            });
+        current = sub_children.unwrap_or(item);
+    }
+    false
+}
+
 fn activate_pid(pid: u32) -> HelperResult<()> {
     let mut ok = false;
     autoreleasepool(|_| {
@@ -5072,6 +5636,9 @@ fn activate_pid(pid: u32) -> HelperResult<()> {
 }
 
 fn activate_pid_and_raise(window: &WindowInfo) -> HelperResult<()> {
+    if !window.on_current_space && !window.minimized {
+        let _ = bring_window_to_current_space_non_disruptive(window);
+    }
     activate_pid(window.pid)?;
     // SAFETY: raising the specific target window via AXMain + AXRaise if accessible.
     let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
@@ -5080,7 +5647,7 @@ fn activate_pid_and_raise(window: &WindowInfo) -> HelperResult<()> {
         let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
         // SAFETY: setting per-call AX timeout.
         unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
-        if let Some(win_el) = find_ax_window(&app_el, window) {
+        if let Some(win_el) = find_ax_window_with_recovery(&app_el, window) {
             let yes = CFBoolean::true_value();
             // SAFETY: setting AXMain and performing AXRaise on specific window handle.
             unsafe {
@@ -5737,12 +6304,21 @@ mod tests {
             Some("com.tinyspeck.slackmacgap")
         ));
 
-        assert!(is_security_or_password_owner("AuthorizationHost"));
-        assert!(is_security_or_password_owner("System Settings"));
-        assert!(is_security_or_password_owner("RoboForm"));
-        assert!(is_security_or_password_owner("NordPass"));
-        assert!(is_security_or_password_owner("Sikemux"));
-        assert!(!is_security_or_password_owner("Slack"));
+        assert!(is_security_or_password_occluder("AuthorizationHost"));
+        assert!(is_security_or_password_occluder("System Settings"));
+        assert!(is_security_or_password_occluder("RoboForm"));
+        assert!(is_security_or_password_occluder("NordPass"));
+        // Sikemux is protected as a target, NOT misclassified as an OS security occluder on layer 0.
+        assert!(!is_security_or_password_occluder("Sikemux"));
+        assert!(is_protected_target_owner("Sikemux"));
+        assert!(is_protected_target_owner("CoreServicesUIAgent"));
+        assert!(!is_security_or_password_occluder("Slack"));
+        assert!(!is_protected_target_owner("Slack"));
+
+        // Click-through overlays include Sikemux Notch on high overlay layer (27), never layer 0.
+        assert!(is_clickthrough_system_overlay("Sikemux Notch", "", 27));
+        assert!(!is_clickthrough_system_overlay("Sikemux Notch", "", 0));
+        assert!(!is_clickthrough_system_overlay("Sikemux", "", 0));
 
         assert!(is_sensitive_file_path(Path::new("/private/var/db/dslocal")));
         assert!(is_sensitive_file_path(Path::new(
@@ -5752,11 +6328,200 @@ mod tests {
             "/Users/alice/Library/Application Support/com.nodelike.sikemux/vault.db"
         )));
         assert!(is_sensitive_file_path(Path::new(
+            "/Users/alice/Library/Application Support/com.nodelike.sikemux.dev/vault.db"
+        )));
+        assert!(is_sensitive_file_path(Path::new(
             "/Users/alice/Library/Messages/chat.db"
         )));
         assert!(!is_sensitive_file_path(Path::new(
             "/Users/alice/Desktop/screenshot.png"
         )));
+    }
+
+    #[test]
+    fn coreservices_ui_agent_filtering_and_sikemux_layer0_healing() {
+        let tiny = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 24.0,
+            h: 24.0,
+        };
+        let modal = Rect {
+            x: 400.0,
+            y: 250.0,
+            w: 420.0,
+            h: 180.0,
+        };
+
+        // Background / tiny / layer-0 non-frontmost CoreServicesUIAgent helper windows never block.
+        assert!(!is_blocking_os_auth_window(
+            "CoreServicesUIAgent",
+            0,
+            modal,
+            false
+        ));
+        assert!(!is_blocking_os_auth_window(
+            "CoreServicesUIAgent",
+            25,
+            tiny,
+            false
+        ));
+        assert!(!is_blocking_os_auth_window(
+            "CoreServicesUIAgent",
+            0,
+            tiny,
+            true
+        ));
+        // Real visible modal / alert / frontmost CoreServicesUIAgent dialogs DO block.
+        assert!(is_blocking_os_auth_window(
+            "CoreServicesUIAgent",
+            25,
+            modal,
+            false
+        ));
+        assert!(is_blocking_os_auth_window(
+            "CoreServicesUIAgent",
+            0,
+            modal,
+            true
+        ));
+        // Strict OS auth surfaces (SecurityAgent / AuthorizationHost / LocalAuthentication) stay airtight.
+        assert!(is_blocking_os_auth_window(
+            "SecurityAgent",
+            1000,
+            tiny,
+            false
+        ));
+        assert!(is_blocking_os_auth_window(
+            "AuthorizationHost",
+            0,
+            tiny,
+            true
+        ));
+        assert!(is_blocking_os_auth_window(
+            "LocalAuthentication",
+            25,
+            tiny,
+            false
+        ));
+
+        // Security occluder classification mirrors CoreServicesUIAgent window checks and keeps Sikemux layer-0 healable.
+        assert!(!is_security_occluder_window(
+            "CoreServicesUIAgent",
+            0,
+            modal,
+            false
+        ));
+        assert!(is_security_occluder_window(
+            "CoreServicesUIAgent",
+            25,
+            modal,
+            false
+        ));
+        assert!(!is_security_occluder_window("Sikemux", 0, modal, false));
+        assert!(is_security_occluder_window("1Password", 0, modal, false));
+        assert!(is_security_occluder_window(
+            "SecurityAgent",
+            1000,
+            tiny,
+            false
+        ));
+
+        // Parked windows and keyboard actions under Auto prefer background delivery without foreground activation.
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Auto, false, true, false, true),
+            Delivery::Background
+        );
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Auto, false, false, true, true),
+            Delivery::Background
+        );
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Auto, true, true, true, true),
+            Delivery::Foreground
+        );
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Foreground, false, true, true, false),
+            Delivery::Foreground
+        );
+    }
+
+    #[test]
+    fn helper_pasted_cache_allows_only_regular_files_inside_pasted_dir() -> Result<(), String> {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "sikemux-helper-pasted-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let _cleanup = CleanupDir(root.clone());
+
+        let pasted_dir = root.join("Library/Caches/com.nodelike.sikemux/pasted");
+        let other_cache_dir = root.join("Library/Caches/com.nodelike.sikemux/other");
+        let app_support_dir = root.join("Library/Application Support/com.nodelike.sikemux");
+        std::fs::create_dir_all(&pasted_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&other_cache_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&app_support_dir).map_err(|e| e.to_string())?;
+
+        let img = pasted_dir.join("shot.png");
+        let other = other_cache_dir.join("secret.png");
+        let vault = app_support_dir.join("vault.db");
+        std::fs::write(&img, b"png").map_err(|e| e.to_string())?;
+        std::fs::write(&other, b"x").map_err(|e| e.to_string())?;
+        std::fs::write(&vault, b"v").map_err(|e| e.to_string())?;
+
+        let pasted_dirs = vec![pasted_dir.clone()];
+        let canon_pasted_dirs = canonicalize_pasted_dirs(&pasted_dirs);
+
+        #[allow(clippy::disallowed_methods)]
+        let img_canon = std::fs::canonicalize(&img).map_err(|e| e.to_string())?;
+        assert!(!is_sensitive_file_path_with_pasted_dirs(
+            &img_canon,
+            &pasted_dirs
+        ));
+        assert!(!escapes_pasted_cache_dir(
+            &img,
+            &img_canon,
+            &pasted_dirs,
+            &canon_pasted_dirs
+        ));
+
+        #[allow(clippy::disallowed_methods)]
+        let other_canon = std::fs::canonicalize(&other).map_err(|e| e.to_string())?;
+        assert!(is_sensitive_file_path_with_pasted_dirs(
+            &other_canon,
+            &pasted_dirs
+        ));
+
+        #[allow(clippy::disallowed_methods)]
+        let vault_canon = std::fs::canonicalize(&vault).map_err(|e| e.to_string())?;
+        assert!(is_sensitive_file_path_with_pasted_dirs(
+            &vault_canon,
+            &pasted_dirs
+        ));
+
+        // Symlink inside pasted/ escaping outside must be rejected.
+        let escape_target = root.join("outside.png");
+        std::fs::write(&escape_target, b"out").map_err(|e| e.to_string())?;
+        let escape_link = pasted_dir.join("escape.png");
+        std::os::unix::fs::symlink(&escape_target, &escape_link).map_err(|e| e.to_string())?;
+        #[allow(clippy::disallowed_methods)]
+        let escape_canon = std::fs::canonicalize(&escape_link).map_err(|e| e.to_string())?;
+        assert!(escapes_pasted_cache_dir(
+            &escape_link,
+            &escape_canon,
+            &pasted_dirs,
+            &canon_pasted_dirs
+        ));
+        Ok(())
     }
 
     #[test]
@@ -5840,6 +6605,38 @@ mod tests {
             Some(PreflightCheck::NotOccluded)
         );
         assert!(is_healable_preflight(&normal_report));
+
+        // (a2) Occluded by Sikemux on layer 0 -> non-security occluder -> heals by raising/parking Notes (never clicking Sikemux).
+        let sikemux_layer0_report = evaluate_pointer_preflight(
+            &StaticProbe {
+                live: live.clone(),
+                occ: OcclusionResult::Occluded {
+                    window_id: 116099,
+                    owner: "Sikemux".into(),
+                    layer: 0,
+                    security_surface: false,
+                },
+                hit: HitTestResult::WrongOwner {
+                    pid: 116099,
+                    app: Some("Sikemux".into()),
+                    role: Some("window".into()),
+                },
+            },
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Auto,
+                points: vec![(200.0, 200.0)],
+                expected_window_bounds: Some(bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert_eq!(
+            sikemux_layer0_report.failed_check,
+            Some(PreflightCheck::NotOccluded)
+        );
+        assert!(is_healable_preflight(&sikemux_layer0_report));
 
         // (b) Occluded by 1Password or SecurityAgent -> fails NotOccluded with securitySurface: true, never heals.
         for owner in ["1Password", "SecurityAgent"] {
@@ -6013,6 +6810,13 @@ mod tests {
             elevated: false,
         };
         assert!(check_capture_target_allowed(&blocked).is_err());
+
+        let sikemux_target = WindowInfo {
+            app: "Sikemux".into(),
+            bundle_id: Some("com.nodelike.sikemux".into()),
+            ..blocked.clone()
+        };
+        assert!(check_capture_target_allowed(&sikemux_target).is_err());
 
         let allowed = WindowInfo {
             app: "Notes".into(),

@@ -168,6 +168,11 @@ pub struct OcrOutput {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OcrRequest {
@@ -179,7 +184,7 @@ pub struct OcrRequest {
     pub crop: Option<Rect>,
     #[serde(default)]
     pub min_confidence: Option<f32>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub accurate: bool,
     #[serde(default)]
     pub excluded_window_ids: Vec<u64>,
@@ -432,6 +437,8 @@ pub struct ClipboardWriteRequest {
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {
     pub app: String,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug)]

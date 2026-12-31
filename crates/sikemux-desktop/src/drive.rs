@@ -611,7 +611,11 @@ const DESKTOP_SDK_JS: &str = r##"
                 return (opts && opts.all === true) ? [] : null;
             },
             async ocr(opts) {
-                const res = await invoke("desktop.ocr", base(opts));
+                const o = opts || {};
+                const res = await invoke("desktop.ocr", base({
+                    accurate: o.accurate !== false,
+                    ...o,
+                }));
                 return attachOcrHelpers(res);
             },
             async readText(opts) {
@@ -931,6 +935,7 @@ const DESKTOP_SDK_JS: &str = r##"
             if (!query) throw new Error("desktop.open requires an app name or bundleId");
             const o = opts || {};
             const sid = o.sessionId;
+            const shouldActivate = o.activate !== false && !o.isolatedDesktop && !o.isolated_desktop;
             const timeoutMs = (typeof o.timeoutMs === "number" && Number.isFinite(o.timeoutMs))
                 ? Math.min(30000, Math.max(0, o.timeoutMs))
                 : 8000;
@@ -940,7 +945,7 @@ const DESKTOP_SDK_JS: &str = r##"
             };
             let list = await findExisting();
             if (list.length === 0) {
-                await invoke("desktop.launch", { app: query });
+                await invoke("desktop.launch", { app: query, ...(!shouldActivate ? { background: true } : {}) });
                 const started = Date.now();
                 while (list.length === 0 && Date.now() - started < timeoutMs) {
                     await sleep(200);
@@ -951,7 +956,7 @@ const DESKTOP_SDK_JS: &str = r##"
                 throw new Error(`Launched '${query}', but no window appeared within ${timeoutMs}ms.`);
             }
             const win = makeWindow(list[0], sid);
-            if (o.activate !== false) {
+            if (shouldActivate) {
                 await win.activate();
             }
             return win;
