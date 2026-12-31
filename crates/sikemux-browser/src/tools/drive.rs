@@ -258,7 +258,8 @@ const DRIVE_SDK_JS: &str = r##"
             msg.includes("vault approval was cancelled") ||
             msg.includes("Vault blind-fill is unavailable") ||
             msg.includes("Vault blind-upload is unavailable") ||
-            msg.includes("Blocked by Lethal-Trifecta") ||
+            msg.includes("Blocked by Vault") ||
+            msg.includes("Blocked by external A2A ChatTaint") ||
             msg.includes("Write-Promotion Gate")
         );
     const normalizeTarget = (arg, opts) => {
@@ -684,7 +685,6 @@ pub(crate) trait DriveBackend {
 #[derive(Clone, Debug, Default)]
 struct DriveTaint {
     read_private: bool,
-    read_untrusted: bool,
     allowed_origins: Vec<String>,
     saw_untrusted_in_drive: bool,
     new_clean_origins: Vec<String>,
@@ -707,10 +707,6 @@ impl DriveTaint {
         Some(Self {
             read_private: map
                 .get("readPrivate")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            read_untrusted: map
-                .get("readUntrusted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             allowed_origins: strings("allowedOrigins"),
@@ -760,6 +756,157 @@ fn drive_external_origin(raw: &str) -> Option<String> {
     }
     let origin = url.origin().ascii_serialization();
     (origin != "null").then_some(origin)
+}
+
+fn is_standalone_vault_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() <= "vault:vlt_".len() {
+        return false;
+    }
+    let Some(prefix) = trimmed.get(.."vault:vlt_".len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("vault:vlt_") {
+        return false;
+    }
+    let rest = trimmed.get("vault:vlt_".len()..).unwrap_or_default();
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn decode_percent_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex(hi), hex(lo)) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn string_contains_vault_ref(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("vault:vlt_") {
+        return true;
+    }
+    if lower.contains('%') {
+        let mut cur = raw.to_owned();
+        for _ in 0..4 {
+            let next = decode_percent_simple(&cur);
+            if next == cur {
+                break;
+            }
+            if next.to_ascii_lowercase().contains("vault:vlt_") {
+                return true;
+            }
+            cur = next;
+        }
+    }
+    false
+}
+
+fn value_contains_vault_ref(value: &Value) -> bool {
+    match value {
+        Value::String(s) => string_contains_vault_ref(s),
+        Value::Array(arr) => arr.iter().any(value_contains_vault_ref),
+        Value::Object(map) => map.values().any(value_contains_vault_ref),
+        _ => false,
+    }
+}
+
+/// Enforces that `vault:vlt_...` blind-fill references inside `browser.drive` are ONLY accepted
+/// as standalone values in `tab.fill` (`browser.type` with `replace: true`, `text` field) or
+/// `tab.upload` (`browser.upload`, `paths` array), blocking dynamic JS concatenation into
+/// `tab.goto`, `tab.eval`, `tab.wait`, or any other tool call.
+fn check_drive_vault_ref_boundary(method: &str, params: &Value) -> Result<(), String> {
+    if !value_contains_vault_ref(params) {
+        return Ok(());
+    }
+    match method {
+        "browser.type" => {
+            let is_fill = params.get("replace").and_then(Value::as_bool) == Some(true);
+            let Some(map) = params.as_object() else {
+                return Err(
+                    "Blocked by Vault secret exfiltration guard: invalid `browser.type` payload."
+                        .into(),
+                );
+            };
+            if !is_fill {
+                return Err(
+                    "Blocked by Vault secret exfiltration guard: `vault:vlt_...` blind-fill references are only allowed in `tab.fill` and `tab.upload`."
+                        .into(),
+                );
+            }
+            for (key, val) in map {
+                if key == "text" {
+                    let ok = val.as_str().is_some_and(is_standalone_vault_ref);
+                    if !ok {
+                        return Err(
+                            "Blocked by Vault secret exfiltration guard: `vault:vlt_...` references in `tab.fill` must be standalone without concatenation."
+                                .into(),
+                        );
+                    }
+                } else if value_contains_vault_ref(val) {
+                    return Err(
+                        "Blocked by Vault secret exfiltration guard: `vault:vlt_...` references are only allowed in the `text` argument of `tab.fill`."
+                            .into(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        "browser.upload" => {
+            let Some(map) = params.as_object() else {
+                return Err(
+                    "Blocked by Vault secret exfiltration guard: invalid `browser.upload` payload."
+                        .into(),
+                );
+            };
+            for (key, val) in map {
+                if key == "paths" {
+                    let ok = val.as_array().is_some_and(|arr| {
+                        arr.iter().all(|item| {
+                            !value_contains_vault_ref(item)
+                                || item.as_str().is_some_and(is_standalone_vault_ref)
+                        })
+                    });
+                    if !ok {
+                        return Err(
+                            "Blocked by Vault secret exfiltration guard: `vault:vlt_...` references in `tab.upload` must be standalone path entries."
+                                .into(),
+                        );
+                    }
+                } else if value_contains_vault_ref(val) {
+                    return Err(
+                        "Blocked by Vault secret exfiltration guard: `vault:vlt_...` references are only allowed in the `paths` argument of `tab.upload`."
+                            .into(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "Blocked by Vault secret exfiltration guard: `vault:vlt_...` blind-fill references are forbidden in `{method}` (only `tab.fill` and `tab.upload` are allowed)."
+        )),
+    }
 }
 
 fn is_drive_tab_list_only(value: &Value) -> bool {
@@ -834,10 +981,7 @@ fn sanitize_and_inject_drive_params(
     }
     if method == "browser.navigate" {
         let mut effective = nav_policy.cloned();
-        let is_tainted = taint.is_some_and(|lock| {
-            let state = lock.locked();
-            state.read_private && state.read_untrusted
-        });
+        let is_tainted = taint.is_some_and(|lock| lock.locked().read_private);
         if is_tainted {
             let allowed_hosts: Vec<String> = params
                 .get("url")
@@ -1442,6 +1586,10 @@ pub(crate) async fn run_drive(
                     "{} is not available inside browser_drive",
                     req.method
                 )));
+                continue;
+            }
+            if let Err(error) = check_drive_vault_ref_boundary(&req.method, &req.params) {
+                let _ = req.reply.send(Err(error));
                 continue;
             }
             if matches!(req.method.as_str(), "browser.navigate" | "browser.download") {

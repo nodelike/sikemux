@@ -1994,7 +1994,7 @@ pub(crate) async fn handle_agent_message(
     }
 
     let fingerprint = body_fingerprint(&msg.body);
-    let (next_turn, thread_max_turns, thread_max_hops, duplicate) = {
+    let (next_turn, prev_turns_seen, prev_last_hop, thread_max_turns, thread_max_hops, duplicate) = {
         let mut stored = core.peer().a2a.stored.locked();
         let thread = stored
             .threads
@@ -2037,7 +2037,14 @@ pub(crate) async fn handle_agent_message(
             .iter()
             .any(|seen| seen == &message_id)
         {
-            (thread.turns_seen, active_max_turns, active_max_hops, true)
+            (
+                thread.turns_seen,
+                thread.turns_seen,
+                thread.last_hop,
+                active_max_turns,
+                active_max_hops,
+                true,
+            )
         } else {
             if thread.state != ThreadState::Active {
                 return ack(
@@ -2097,12 +2104,21 @@ pub(crate) async fn handle_agent_message(
             }
             // Reserve the turn/duplicate/rate-limit slot atomically before releasing the lock
             // so concurrent bursts cannot race past the 30 msg/min breaker or duplicate filter.
+            let prev_turns_seen = thread.turns_seen;
+            let prev_last_hop = thread.last_hop;
             thread.turns_seen = next_turn;
             thread.last_hop = claimed_hop;
             thread.updated_at = now;
             record_seen(thread, &message_id, now, fingerprint);
             core.peer().a2a.file.save_soon(&*stored);
-            (next_turn, active_max_turns, active_max_hops, false)
+            (
+                next_turn,
+                prev_turns_seen,
+                prev_last_hop,
+                active_max_turns,
+                active_max_hops,
+                false,
+            )
         }
     };
 
@@ -2208,6 +2224,14 @@ pub(crate) async fn handle_agent_message(
         hourly_wake_limit,
         now,
     ) {
+        rollback_transient_a2a_delivery(
+            core,
+            &msg.thread_id,
+            &message_id,
+            next_turn,
+            prev_turns_seen,
+            prev_last_hop,
+        );
         return ack(
             id,
             message_id,
@@ -2221,6 +2245,14 @@ pub(crate) async fn handle_agent_message(
         .a2a
         .try_reserve_external_turn(&msg.thread_id, now)
     {
+        rollback_transient_a2a_delivery(
+            core,
+            &msg.thread_id,
+            &message_id,
+            next_turn,
+            prev_turns_seen,
+            prev_last_hop,
+        );
         return ack(
             id,
             message_id,
@@ -2247,6 +2279,14 @@ pub(crate) async fn handle_agent_message(
         Ok(target) => target,
         Err((status, reason)) => {
             core.peer().a2a.release_external_turn(&msg.thread_id);
+            rollback_transient_a2a_delivery(
+                core,
+                &msg.thread_id,
+                &message_id,
+                next_turn,
+                prev_turns_seen,
+                prev_last_hop,
+            );
             return ack(id, message_id, status, Some(reason), Some(30));
         }
     };
@@ -2278,6 +2318,14 @@ pub(crate) async fn handle_agent_message(
         }
         Err(reason) => {
             core.peer().a2a.release_external_turn(&msg.thread_id);
+            rollback_transient_a2a_delivery(
+                core,
+                &msg.thread_id,
+                &message_id,
+                next_turn,
+                prev_turns_seen,
+                prev_last_hop,
+            );
             ack(
                 id,
                 message_id,
@@ -2286,6 +2334,31 @@ pub(crate) async fn handle_agent_message(
                 Some(30),
             )
         }
+    }
+}
+
+/// Rolls back `seen_message_ids` and `turns_seen` on transient delivery failures (`RateLimited`,
+/// `HostBusy`, session-setup/delivery errors) so legitimate retries with the same `message_id`
+/// are delivered instead of dropped as duplicates. Keeps `recent_hashes` intact so retry floods
+/// still trip the 30 msg/min loop breaker.
+fn rollback_transient_a2a_delivery(
+    core: &Core,
+    thread_id: &str,
+    message_id: &str,
+    reserved_turn: u8,
+    prev_turns_seen: u8,
+    prev_last_hop: u8,
+) {
+    let mut stored = core.peer().a2a.stored.locked();
+    if let Some(thread) = stored.threads.get_mut(thread_id) {
+        thread.seen_message_ids.retain(|seen| seen != message_id);
+        if thread.turns_seen == reserved_turn {
+            thread.turns_seen = prev_turns_seen;
+            thread.last_hop = prev_last_hop;
+        } else {
+            thread.turns_seen = thread.turns_seen.saturating_sub(1);
+        }
+        core.peer().a2a.file.save_soon(&*stored);
     }
 }
 
@@ -6626,6 +6699,123 @@ mod tests {
                 ..
             } => {}
             other => panic!("future timestamps should have been pruned by retain, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a2a_transient_failure_rolls_back_seen_id_and_turns_while_keeping_loop_breaker() {
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let signing = SecretKey::from_bytes(&[11u8; 32]);
+        let project_uid = "proj:01ROLLBACK";
+        core.peer()
+            .a2a
+            .bind_project_uid(&org_id, project_uid, &folder);
+        // Set peer to `DirectChief` (NOT PullOnly) so delivery proceeds to `try_reserve_external_turn`.
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-retry",
+            Some(&org_id),
+            Some("RetryPeer"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            epoch_ms(),
+        );
+        let ticket = signed_v2_ticket(
+            &signing,
+            &org_id,
+            &org_id,
+            Some(project_uid),
+            "member-retry",
+            "host-a",
+            "host-b",
+            1,
+        );
+        let thread_id = "thread-transient-retry";
+        let msg_id = "msg-retry-same-id";
+        let now = epoch_ms();
+
+        // Saturate all concurrent external A2A turn slots so the first delivery attempt fails
+        // transiently with `HostBusy`.
+        for k in 0..MAX_CONCURRENT_EXTERNAL_TURNS {
+            assert!(core
+                .peer()
+                .a2a
+                .try_reserve_external_turn(&format!("busy-thread-{k}"), now));
+        }
+
+        let msg = make_message(
+            &ticket,
+            ProjectBinding::ProjectUid(project_uid.into()),
+            thread_id,
+            msg_id,
+            "please check this",
+            1,
+            1,
+            Some(64),
+            None,
+            Some("Chief"),
+        );
+        match handle_agent_message(&core, &ticket, "host-a", 200, msg.clone()).await {
+            PeerHear::AgentMessageAck {
+                status: AgentDeliveryStatus::HostBusy,
+                ..
+            } => {}
+            other => panic!("expected transient HostBusy, got {other:?}"),
+        }
+
+        // Verify `seen_message_ids` and `turns_seen` were rolled back, while `recent_hashes`
+        // retained the attempt timestamp so retry floods still trip the 30/min loop breaker.
+        {
+            let stored = core.peer().a2a.stored.locked();
+            let thread = stored.threads.get(thread_id).expect("thread created");
+            assert!(
+                !thread.seen_message_ids.iter().any(|id| id == msg_id),
+                "transient failure must remove message_id from seen_message_ids"
+            );
+            assert_eq!(
+                thread.turns_seen, 0,
+                "transient failure must roll back turns_seen"
+            );
+            assert_eq!(
+                thread.recent_hashes.len(),
+                1,
+                "recent_hashes must remain recorded so retry floods still trip the loop breaker"
+            );
+        }
+
+        // Release saturated slots and switch peer to pull-only so the retry completes cleanly
+        // without needing a live CLI binary, proving the same `message_id` is NOT dropped as duplicate.
+        for k in 0..MAX_CONCURRENT_EXTERNAL_TURNS {
+            core.peer()
+                .a2a
+                .release_external_turn(&format!("busy-thread-{k}"));
+        }
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-retry",
+            Some(&org_id),
+            Some("RetryPeer"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            epoch_ms(),
+        );
+        match handle_agent_message(&core, &ticket, "host-a", 201, msg).await {
+            PeerHear::AgentMessageAck {
+                status: AgentDeliveryStatus::QueuedPullOnly,
+                reason,
+                ..
+            } => {
+                assert!(
+                    !reason
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("duplicate"),
+                    "retry of transiently failed message_id must be delivered, not dropped as duplicate: {reason:?}"
+                );
+            }
+            other => panic!("expected retry to be queued/delivered, got {other:?}"),
         }
     }
 }

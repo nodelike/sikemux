@@ -1351,6 +1351,36 @@ pub(crate) async fn resolve_draft_for_approval(
             })
         }
         (
+            MailBackend::MicrosoftGraph { .. },
+            ResolvedAuth::MicrosoftGraphBearer { access_token },
+        ) => {
+            let msg = match outlook::get_message(core.mail().http(), &access_token, draft_id).await
+            {
+                Ok(msg) => msg,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, account, &access_token).await
+                    {
+                        outlook::get_message(core.mail().http(), &refreshed, draft_id).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(ResolvedMailDraft {
+                to: mime::split_address_list(&msg.to),
+                cc: mime::split_address_list(&msg.cc),
+                bcc: mime::split_address_list(&msg.bcc),
+                subject: msg.subject,
+                body: msg.body_text,
+                attachments: msg.attachments,
+                thread_id: (!msg.thread_id.trim().is_empty()).then_some(msg.thread_id),
+                in_reply_to: msg.headers.first("In-Reply-To").map(str::to_owned),
+                references: msg.headers.first("References").map(str::to_owned),
+            })
+        }
+        (
             MailBackend::ImapSmtp {
                 imap_host,
                 imap_port,
@@ -1387,8 +1417,8 @@ pub(crate) async fn resolve_draft_for_approval(
     }
 }
 
-/// Validates egress taint, Space boundaries, OutboundBudget, and ALWAYS holds `mail_send` behind
-/// non-bypassable person confirmation (even in YOLO mode).
+/// Validates egress taint and Space boundaries, and ALWAYS holds `mail_send` behind
+/// non-bypassable person confirmation (Exit Wall #1, even in YOLO mode).
 async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent_id = crate::server::caller::agent_of(request, "mail_send")?;
     let account = resolve_account(core, str_param(&request.params, "account"))?;
@@ -1500,20 +1530,20 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         let _ = build_rfc5322_message(&preview_msg)?;
     }
 
-    // Resolve draft details (subject, full recipients, body, attachments) for rich approval cards.
+    // Resolve draft details (subject, full recipients, body, attachments) for rich approval cards
+    // and Vault secret / blind-fill scanning. Fail closed if the draft cannot be resolved.
     let resolved_draft = match draft_id {
-        Some(id) => match resolve_draft_for_approval(core, &account, id).await {
-            Ok(draft) => {
-                check_resolved_draft_for_secrets(&draft, &vault_secrets)?;
-                Some(draft)
-            }
-            Err(error) => {
-                eprintln!(
-                    "sikemux core: mail_send could not resolve draft `{id}` for approval preview: {error}"
-                );
-                None
-            }
-        },
+        Some(id) => {
+            let draft = resolve_draft_for_approval(core, &account, id)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "mail_send failed to resolve draft `{id}` for safety inspection (failing closed): {error}"
+                    )
+                })?;
+            check_resolved_draft_for_secrets(&draft, &vault_secrets)?;
+            Some(draft)
+        }
         None => None,
     };
 
@@ -1643,6 +1673,20 @@ pub(crate) async fn execute_approved_send_with_edit(
         return Err(
             "refusing to send tainted mail attachment without a verified calling agent".to_owned(),
         );
+    }
+
+    // Re-resolve and re-scan remote drafts right before dispatching so a draft mutated between
+    // approval and send cannot smuggle Vault secrets or blind-fill references (TOCTOU guard).
+    if let Some(id) = draft_id.filter(|_| !edited) {
+        let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+        let resolved = resolve_draft_for_approval(core, &account, id)
+            .await
+            .map_err(|error| {
+                format!(
+                    "mail_send failed to re-resolve draft `{id}` before dispatch (failing closed): {error}"
+                )
+            })?;
+        check_resolved_draft_for_secrets(&resolved, &vault_secrets)?;
     }
 
     let auth = resolve_auth(core, &account).await?;

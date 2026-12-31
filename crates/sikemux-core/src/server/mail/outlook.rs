@@ -25,6 +25,8 @@ pub(crate) struct OutlookMessage {
     pub(crate) message_id: Option<String>,
     pub(crate) from: String,
     pub(crate) to: String,
+    pub(crate) cc: String,
+    pub(crate) bcc: String,
     pub(crate) subject: String,
     pub(crate) date: Option<String>,
     pub(crate) snippet: String,
@@ -55,6 +57,10 @@ struct RawGraphMessage {
     from: Option<RawRecipient>,
     #[serde(default)]
     to_recipients: Vec<RawRecipient>,
+    #[serde(default)]
+    cc_recipients: Vec<RawRecipient>,
+    #[serde(default)]
+    bcc_recipients: Vec<RawRecipient>,
     #[serde(default)]
     received_date_time: Option<String>,
     #[serde(default)]
@@ -238,7 +244,7 @@ pub(crate) async fn list_recent_inbox(
     limit: usize,
 ) -> Result<Vec<OutlookMessage>, String> {
     let top = limit.clamp(1, 25).to_string();
-    let select = "id,conversationId,internetMessageId,subject,from,toRecipients,receivedDateTime,bodyPreview,body,categories,isRead,isDraft,internetMessageHeaders";
+    let select = "id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,bodyPreview,body,categories,isRead,isDraft,internetMessageHeaders";
     let resp = client
         .get(format!("{GRAPH_MAIL_BASE}/mailFolders/inbox/messages"))
         .bearer_auth(token)
@@ -267,7 +273,7 @@ pub(crate) async fn get_message(
 ) -> Result<OutlookMessage, String> {
     let safe_id = validate_graph_id(id, "message id")?;
     let encoded_id = encode_graph_id_segment(&safe_id);
-    let select = "id,conversationId,internetMessageId,subject,from,toRecipients,receivedDateTime,bodyPreview,body,categories,isRead,isDraft,internetMessageHeaders";
+    let select = "id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,bccRecipients,receivedDateTime,bodyPreview,body,categories,isRead,isDraft,internetMessageHeaders";
     let resp = client
         .get(format!("{GRAPH_MAIL_BASE}/messages/{encoded_id}"))
         .bearer_auth(token)
@@ -665,14 +671,17 @@ fn convert_graph_message(raw: RawGraphMessage) -> OutlookMessage {
         .and_then(|r| r.email_address.as_ref())
         .map(format_email_address)
         .unwrap_or_default();
-    let to = raw
-        .to_recipients
-        .iter()
-        .filter_map(|r| r.email_address.as_ref())
-        .map(format_email_address)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let format_list = |list: &[RawRecipient]| -> String {
+        list.iter()
+            .filter_map(|r| r.email_address.as_ref())
+            .map(format_email_address)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let to = format_list(&raw.to_recipients);
+    let cc = format_list(&raw.cc_recipients);
+    let bcc = format_list(&raw.bcc_recipients);
     let subject = strip_invisible_unicode(raw.subject.as_deref().unwrap_or_default());
     let snippet = strip_invisible_unicode(raw.body_preview.as_deref().unwrap_or_default());
     let body_text = match raw.body {
@@ -729,6 +738,8 @@ fn convert_graph_message(raw: RawGraphMessage) -> OutlookMessage {
         message_id,
         from: strip_invisible_unicode(&from),
         to: strip_invisible_unicode(&to),
+        cc: strip_invisible_unicode(&cc),
+        bcc: strip_invisible_unicode(&bcc),
         subject,
         date: raw.received_date_time,
         snippet,

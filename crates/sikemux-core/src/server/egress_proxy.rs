@@ -1564,19 +1564,26 @@ pub(crate) fn check_browser_url_policy_with_vault(
             EgressMode::Standard => {}
         }
 
-        let decoded = crate::server::space::taint::percent_decode_iterative(parsed.as_str(), true)?;
-        if crate::server::space::taint::contains_literal_vault_secret(
+        let decoded_raw =
+            crate::server::space::taint::percent_decode_iterative(parsed.as_str(), false)?;
+        let decoded_plus =
+            crate::server::space::taint::percent_decode_iterative(parsed.as_str(), true)?;
+        let js_decoded = crate::server::space::taint::decode_js_escapes(&decoded_raw);
+        for candidate in [
             parsed.as_str(),
-            vault_secret_tokens,
-        ) || crate::server::space::taint::contains_literal_vault_secret(
-            &decoded,
-            vault_secret_tokens,
-        ) || crate::server::space::taint::contains_vault_blind_fill_ref(parsed.as_str())
-            || crate::server::space::taint::contains_vault_blind_fill_ref(&decoded)
-        {
-            return Err(format!(
-                "Blocked browser access to `{host}`: URL contains a saved Vault secret or blind-fill reference"
-            ));
+            decoded_raw.as_str(),
+            decoded_plus.as_str(),
+            js_decoded.as_str(),
+        ] {
+            if crate::server::space::taint::contains_literal_vault_secret(
+                candidate,
+                vault_secret_tokens,
+            ) || crate::server::space::taint::contains_vault_blind_fill_ref(candidate)
+            {
+                return Err(format!(
+                    "Blocked browser access to `{host}`: URL contains a saved Vault secret or blind-fill reference"
+                ));
+            }
         }
     }
 

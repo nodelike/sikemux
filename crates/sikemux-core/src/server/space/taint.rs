@@ -737,15 +737,22 @@ impl TaintRegistry {
                 "Blocked by external A2A ChatTaint sandbox: outbound navigation to `{url}` is hard-blocked during external peer turns."
             ));
         }
-        let decoded = percent_decode_iterative(url, true)?;
-        if contains_literal_vault_secret(url, vault_secret_tokens)
-            || contains_literal_vault_secret(&decoded, vault_secret_tokens)
-            || contains_vault_blind_fill_ref(url)
-            || contains_vault_blind_fill_ref(&decoded)
-        {
-            return Err(format!(
-                "Blocked by Vault secret exfiltration guard: URL `{url}` contains a saved Vault secret or blind-fill reference."
-            ));
+        let decoded_raw = percent_decode_iterative(url, false)?;
+        let decoded_plus = percent_decode_iterative(url, true)?;
+        let js_decoded = decode_js_escapes(&decoded_raw);
+        for candidate in [
+            url,
+            decoded_raw.as_str(),
+            decoded_plus.as_str(),
+            js_decoded.as_str(),
+        ] {
+            if contains_literal_vault_secret(candidate, vault_secret_tokens)
+                || contains_vault_blind_fill_ref(candidate)
+            {
+                return Err(format!(
+                    "Blocked by Vault secret exfiltration guard: URL `{url}` contains a saved Vault secret or blind-fill reference."
+                ));
+            }
         }
         Ok(())
     }
@@ -849,20 +856,20 @@ pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
         }
     }
 
-    let segments = lower.split(['|', ';', '&', '\n', '(', ')', '`']);
-    for segment in segments {
-        let tokens: Vec<&str> = segment
-            .split_whitespace()
-            .filter(|tok| !tok.contains('=') || tok.starts_with('-'))
-            .collect();
-        let Some(&raw_bin) = tokens.first() else {
+    for segment in crate::server::auto_classifier::split_shell_segments(cmd) {
+        let tokens = crate::server::auto_classifier::tokenize_shell_segment(&segment);
+        let Some((raw_bin, args)) =
+            crate::server::auto_classifier::command_binary_and_args(&tokens)
+        else {
             continue;
         };
-        let bin = raw_bin.rsplit('/').next().unwrap_or(raw_bin);
+        let bin = raw_bin.trim_start_matches('\\').to_ascii_lowercase();
         if matches!(
-            bin,
+            bin.as_str(),
             "curl"
                 | "wget"
+                | "http"
+                | "xh"
                 | "nc"
                 | "netcat"
                 | "ncat"
@@ -893,24 +900,46 @@ pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
             return true;
         }
         if bin == "git" {
-            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
-            if matches!(
-                sub.copied(),
-                Some("push" | "fetch" | "pull" | "clone" | "ls-remote" | "submodule")
-            ) {
-                return true;
+            if let Some(sub) = crate::server::auto_classifier::git_subcommand(args) {
+                if matches!(
+                    sub.to_ascii_lowercase().as_str(),
+                    "push" | "fetch" | "pull" | "clone" | "ls-remote" | "submodule"
+                ) {
+                    return true;
+                }
             }
         }
         if matches!(
-            bin,
+            bin.as_str(),
             "npm" | "pnpm" | "yarn" | "cargo" | "pip" | "pip3" | "brew"
         ) {
-            let sub = tokens.iter().skip(1).find(|tok| !tok.starts_with('-'));
-            if matches!(
-                sub.copied(),
-                Some("publish" | "install" | "add" | "update" | "upgrade" | "login")
-            ) {
-                return true;
+            let mut idx = 0usize;
+            while let Some(tok) = args.get(idx) {
+                if tok == "--" {
+                    break;
+                }
+                if tok.starts_with('-') {
+                    idx += 1;
+                    if matches!(
+                        tok.as_str(),
+                        "-C" | "--prefix"
+                            | "--dir"
+                            | "--manifest-path"
+                            | "--config"
+                            | "--target-dir"
+                            | "--cwd"
+                    ) {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if matches!(
+                    tok.to_ascii_lowercase().as_str(),
+                    "publish" | "install" | "add" | "update" | "upgrade" | "login"
+                ) {
+                    return true;
+                }
+                break;
             }
         }
     }
@@ -1395,9 +1424,97 @@ pub(crate) fn contains_vault_blind_fill_ref(text: &str) -> bool {
 }
 
 pub(crate) fn contains_literal_vault_secret(text: &str, vault_secret_tokens: &[String]) -> bool {
-    vault_secret_tokens
+    let eligible: Vec<String> = vault_secret_tokens
+        .iter()
+        .filter(|token| token.chars().count() >= 6)
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return false;
+    }
+    let expanded = sikemux_base::redact::expand_secret_list(&eligible);
+    if expanded
         .iter()
         .any(|token| token.chars().count() >= 6 && text.contains(token.as_str()))
+    {
+        return true;
+    }
+    if text.contains('\\') {
+        let js_decoded = decode_js_escapes(text);
+        if js_decoded != text
+            && expanded
+                .iter()
+                .any(|token| token.chars().count() >= 6 && js_decoded.contains(token.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes JavaScript unicode (`\uXXXX`, `\u{XXXXXX}`) and hex (`\xXX`) escape sequences
+/// so escaped Vault secrets or `vault:vlt_...` references cannot slip past string scans.
+pub(crate) fn decode_js_escapes(input: &str) -> String {
+    if !input.contains('\\') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while let Some(&ch) = chars.get(i) {
+        if ch == '\\' {
+            match chars.get(i + 1).copied() {
+                Some('u') => {
+                    if chars.get(i + 2).copied() == Some('{') {
+                        let mut end = i + 3;
+                        while let Some(&c) = chars.get(end) {
+                            if c == '}' || end - (i + 3) > 8 {
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if chars.get(end).copied() == Some('}') && end > i + 3 {
+                            if let Some(hex_slice) = chars.get(i + 3..end) {
+                                let hex: String = hex_slice.iter().collect();
+                                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                                    if let Some(decoded) = char::from_u32(code) {
+                                        out.push(decoded);
+                                        i = end + 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(slice) = chars.get(i + 2..i + 6) {
+                        let hex: String = slice.iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                                i += 6;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Some('x') => {
+                    if let Some(slice) = chars.get(i + 2..i + 4) {
+                        let hex: String = slice.iter().collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                                i += 4;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
 }
 
 fn percent_decode_once(input: &str, plus_as_space: bool) -> String {

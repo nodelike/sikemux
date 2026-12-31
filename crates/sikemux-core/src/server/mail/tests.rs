@@ -2452,3 +2452,93 @@ fn resolved_draft_secret_scan_blocks_vault_secrets_and_blind_fill_refs() {
     };
     assert!(super::check_resolved_draft_for_secrets(&secret_in_bcc, &vault_secrets).is_err());
 }
+
+#[tokio::test]
+async fn mail_send_and_approved_dispatch_fail_closed_when_draft_cannot_be_resolved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [
+            MailAccount {
+                id: "gmail_1".to_owned(),
+                alias: "gmail".to_owned(),
+                space_scope: MailSpaceScope::Home,
+                backend: MailBackend::Gmail {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                self_addresses: vec!["me@example.test".to_owned()],
+            },
+            MailAccount {
+                id: "outlook_1".to_owned(),
+                alias: "outlook".to_owned(),
+                space_scope: MailSpaceScope::Home,
+                backend: MailBackend::MicrosoftGraph {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                self_addresses: vec!["me@company.test".to_owned()],
+            }
+        ]
+    }))
+    .expect("accounts json");
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).expect("write accounts");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    let agent = "agent-mail-draft-failclosed";
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).expect("mkdir");
+    let proj = {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+        crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))
+            .await
+            .expect("add_project")
+    };
+    let draft_agent = json!({
+        "id": agent,
+        "provider": "claude",
+        "project": proj.id,
+        "cwd": proj.path,
+        "title": agent,
+        "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(draft_agent.as_object().cloned().expect("draft obj"))
+        .expect("put_agent_draft");
+
+    // 1. `tool_send` with unresolved `draftId` must fail closed (never open an approval card
+    //    with `resolved_draft = None`) for BOTH Gmail and Microsoft Graph.
+    for (account_id, draft_id) in [
+        ("gmail_1", "r-unresolvable"),
+        ("outlook_1", "AAMkUnresolvable"),
+    ] {
+        let req = HarnessRequest {
+            id: format!("send-{account_id}"),
+            project: proj.path.to_string_lossy().into_owned(),
+            agent_id: Some(agent.to_owned()),
+            method: "mail.send".to_owned(),
+            params: json!({
+                "account": account_id,
+                "draftId": draft_id,
+            }),
+        };
+        let err = super::tool_send(&core, &req).await.unwrap_err();
+        assert!(
+            err.contains("failing closed") || err.contains("resolve draft"),
+            "tool_send must fail closed on unresolved {account_id} draftId, got: {err}"
+        );
+
+        // 2. `execute_approved_send_with_edit(edited = false)` must also fail closed when
+        //    re-resolving the remote draft before dispatch fails.
+        let dispatch_err = super::execute_approved_send_with_edit(
+            &core,
+            Some(agent),
+            &json!({ "account": account_id, "draftId": draft_id }),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            dispatch_err.contains("failing closed") || dispatch_err.contains("re-resolve draft"),
+            "approved dispatch must fail closed on unresolved {account_id} draftId, got: {dispatch_err}"
+        );
+    }
+}

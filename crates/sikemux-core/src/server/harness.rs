@@ -1791,8 +1791,11 @@ fn check_egress_taint_in_project(
                 let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
                     .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
-                let (vault_domains, vault_secret_tokens) =
+                let (vault_domains, mut vault_secret_tokens) =
                     resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+                if vault_secret_tokens.is_empty() {
+                    vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
+                }
                 super::egress_proxy::check_browser_url_policy_with_vault(
                     url,
                     &org_policy,
@@ -1808,33 +1811,18 @@ fn check_egress_taint_in_project(
                     &vault_secret_tokens,
                 )?;
             }
+            if let Some(script) = params.pointer("/waitFor/script").and_then(Value::as_str) {
+                check_browser_script_policy(core, agent_id, project_hint, script, false)?;
+            }
         }
-        "browser.evaluate" | "browser.drive" => {
+        "browser.evaluate" | "browser.wait" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
-                let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
-                    .unwrap_or_default();
-                let taint = core.space().taint().state(agent_id);
-                let (vault_domains, mut vault_secret_tokens) =
-                    resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
-                if vault_secret_tokens.is_empty() {
-                    vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
-                }
-                check_browser_script_vault_secrets(script, &vault_secret_tokens)?;
-                super::egress_proxy::scan_browser_script_urls_with_vault(
-                    script,
-                    &org_policy,
-                    &taint,
-                    &vault_domains,
-                    &vault_secret_tokens,
-                )?;
-                for url in super::egress_proxy::extract_script_urls(script) {
-                    core.space().taint().check_navigate_with_vault(
-                        agent_id,
-                        &url,
-                        &vault_domains,
-                        &vault_secret_tokens,
-                    )?;
-                }
+                check_browser_script_policy(core, agent_id, project_hint, script, false)?;
+            }
+        }
+        "browser.drive" => {
+            if let Some(script) = params.get("script").and_then(Value::as_str) {
+                check_browser_script_policy(core, agent_id, project_hint, script, true)?;
             }
         }
         "plugins.call" => {
@@ -1899,23 +1887,270 @@ fn check_egress_taint_in_project(
     Ok(())
 }
 
+fn check_browser_script_policy(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+    script: &str,
+    allow_drive_blind_fill: bool,
+) -> Result<(), String> {
+    let org_policy =
+        super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    let (vault_domains, mut vault_secret_tokens) =
+        resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+    if vault_secret_tokens.is_empty() {
+        vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
+    }
+    check_browser_script_vault_secrets(script, &vault_secret_tokens, allow_drive_blind_fill)?;
+    super::egress_proxy::scan_browser_script_urls_with_vault(
+        script,
+        &org_policy,
+        &taint,
+        &vault_domains,
+        &vault_secret_tokens,
+    )?;
+    for url in super::egress_proxy::extract_script_urls(script) {
+        core.space().taint().check_navigate_with_vault(
+            agent_id,
+            &url,
+            &vault_domains,
+            &vault_secret_tokens,
+        )?;
+    }
+    Ok(())
+}
+
 fn check_browser_script_vault_secrets(
     script: &str,
     vault_secret_tokens: &[String],
+    allow_drive_blind_fill: bool,
 ) -> Result<(), String> {
     let decoded_raw = super::space::taint::percent_decode_iterative(script, false)?;
     let decoded_plus = super::space::taint::percent_decode_iterative(script, true)?;
-    for candidate in [script, decoded_raw.as_str(), decoded_plus.as_str()] {
-        if super::space::taint::contains_literal_vault_secret(candidate, vault_secret_tokens)
-            || super::space::taint::contains_vault_blind_fill_ref(candidate)
+    let js_decoded = super::space::taint::decode_js_escapes(&decoded_raw);
+    for candidate in [
+        script,
+        decoded_raw.as_str(),
+        decoded_plus.as_str(),
+        js_decoded.as_str(),
+    ] {
+        if super::space::taint::contains_literal_vault_secret(candidate, vault_secret_tokens) {
+            return Err(
+                "Blocked by Vault secret exfiltration guard: browser script contains a saved Vault secret."
+                    .into(),
+            );
+        }
+        if !allow_drive_blind_fill && super::space::taint::contains_vault_blind_fill_ref(candidate)
         {
             return Err(
-                "Blocked by Vault secret exfiltration guard: browser script contains a saved Vault secret or blind-fill reference."
+                "Blocked by Vault secret exfiltration guard: browser script contains a Vault blind-fill reference."
                     .into(),
             );
         }
     }
+    if allow_drive_blind_fill
+        && drive_script_has_disallowed_vault_ref(
+            script,
+            decoded_raw.as_str(),
+            decoded_plus.as_str(),
+            js_decoded.as_str(),
+        )
+    {
+        return Err(
+            "Blocked by Vault secret exfiltration guard: `vault:vlt_...` references in `browser.drive` are only allowed as direct arguments to `tab.fill` or `tab.upload`."
+                .into(),
+        );
+    }
     Ok(())
+}
+
+fn count_vault_ref_tokens(text: &str) -> usize {
+    text.split(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | ','
+                    | ';'
+                    | '?'
+                    | '&'
+                    | '='
+                    | '#'
+                    | '/'
+            )
+    })
+    .filter(|raw| {
+        let candidate = raw.trim_matches(['.', ':', '!', '?']);
+        super::agent_vault::crypto::parse_vault_ref(candidate).is_some()
+    })
+    .count()
+}
+
+/// Returns true if a `browser.drive` script contains any `vault:vlt_...` reference outside a
+/// direct standalone quoted string literal argument to `.fill(...)` or `.upload(...)`.
+fn drive_script_has_disallowed_vault_ref(
+    script: &str,
+    decoded_raw: &str,
+    decoded_plus: &str,
+    js_decoded: &str,
+) -> bool {
+    let raw_count = count_vault_ref_tokens(script);
+    if count_vault_ref_tokens(decoded_raw) > raw_count
+        || count_vault_ref_tokens(decoded_plus) > raw_count
+        || count_vault_ref_tokens(js_decoded) > raw_count
+    {
+        // Encoded/escaped `vault:vlt_...` (e.g. `%76ault:...` or `\u0076ault:...`) is never valid.
+        return true;
+    }
+    if raw_count == 0 {
+        return false;
+    }
+
+    let chars: Vec<char> = script.chars().collect();
+    // Stack of open parentheses; true if the `(` immediately follows `.fill` or `.upload`.
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut prev_non_ws: Option<char> = None;
+    let mut i = 0usize;
+
+    while let Some(&ch) = chars.get(i) {
+        if ch == '/' && chars.get(i + 1) == Some(&'/') {
+            i += 2;
+            while let Some(&c) = chars.get(i) {
+                i += 1;
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() {
+                if chars.get(i) == Some(&'*') && chars.get(i + 1) == Some(&'/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '`' {
+            let start = i + 1;
+            i += 1;
+            while let Some(&c) = chars.get(i) {
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == '`' {
+                    break;
+                }
+                i += 1;
+            }
+            let content: String = chars.get(start..i).unwrap_or_default().iter().collect();
+            if super::space::taint::contains_vault_blind_fill_ref(&content) {
+                return true;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            prev_non_ws = Some('`');
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let open_prev = prev_non_ws;
+            let start = i + 1;
+            i += 1;
+            let mut literal = String::new();
+            while let Some(&c) = chars.get(i) {
+                if c == '\\' {
+                    if let Some(&esc) = chars.get(i + 1) {
+                        literal.push(esc);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if c == quote {
+                    break;
+                }
+                literal.push(c);
+                i += 1;
+            }
+            let close_idx = i;
+            if i < chars.len() {
+                i += 1;
+            }
+            let next_non_ws = chars
+                .get(close_idx + 1..)
+                .and_then(|rest| rest.iter().copied().find(|c| !c.is_whitespace()));
+            if super::space::taint::contains_vault_blind_fill_ref(&literal) {
+                let is_standalone_ref = literal.trim() == literal
+                    && super::agent_vault::crypto::parse_vault_ref(&literal).is_some();
+                let in_allowed_call = paren_stack.last().copied().unwrap_or(false);
+                let prev_ok = matches!(open_prev, Some('(' | ',' | '[' | ':'));
+                let next_ok = matches!(next_non_ws, Some(',' | ')' | ']' | '}'));
+                if !(is_standalone_ref && in_allowed_call && prev_ok && next_ok) {
+                    return true;
+                }
+            }
+            let _ = start;
+            prev_non_ws = Some(quote);
+            continue;
+        }
+        if ch == '(' {
+            // Check whether the identifier immediately preceding `(` is `.fill` or `.upload`.
+            let mut end = i;
+            while end > 0 && chars.get(end - 1).is_some_and(|c| c.is_whitespace()) {
+                end -= 1;
+            }
+            let mut ident_start = end;
+            while ident_start > 0
+                && chars
+                    .get(ident_start - 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            {
+                ident_start -= 1;
+            }
+            let ident: String = chars
+                .get(ident_start..end)
+                .unwrap_or_default()
+                .iter()
+                .collect();
+            let mut dot_pos = ident_start;
+            while dot_pos > 0 && chars.get(dot_pos - 1).is_some_and(|c| c.is_whitespace()) {
+                dot_pos -= 1;
+            }
+            let preceded_by_dot = dot_pos > 0 && chars.get(dot_pos - 1) == Some(&'.');
+            let is_blind_fill_call = preceded_by_dot && matches!(ident.as_str(), "fill" | "upload");
+            paren_stack.push(is_blind_fill_call);
+            prev_non_ws = Some('(');
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            paren_stack.pop();
+            prev_non_ws = Some(')');
+            i += 1;
+            continue;
+        }
+        if !ch.is_whitespace() {
+            prev_non_ws = Some(ch);
+        }
+        i += 1;
+    }
+
+    false
 }
 
 fn check_org_viewer_harness_policy(core: &Core, request: &HarnessRequest) -> Result<(), String> {
