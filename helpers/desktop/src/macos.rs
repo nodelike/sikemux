@@ -1671,7 +1671,6 @@ impl Backend {
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    false,
                     is_electron_like(&window),
                 );
                 if effective == Delivery::Foreground {
@@ -1787,7 +1786,6 @@ impl Backend {
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    false,
                     is_electron_like(&window),
                 );
                 if effective == Delivery::Foreground {
@@ -1867,7 +1865,6 @@ impl Backend {
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    false,
                     is_electron_like(&window),
                 );
                 if effective == Delivery::Foreground {
@@ -1953,7 +1950,6 @@ impl Backend {
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    false,
                     is_electron_like(&window),
                 );
                 if effective == Delivery::Foreground {
@@ -2047,80 +2043,20 @@ impl Backend {
                     }
                     let _ = set_ax_focused(&el);
                 }
-                let probe = MacPreflightProbe { backend: self };
-                let mut effective = resolve_auto_delivery(
+                let (effective, route) = self.deliver_paste_from_clipboard(
+                    window,
                     requested_delivery,
-                    frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    true,
-                    false,
-                );
-                set_effective_delivery(effective);
-                if effective == Delivery::Foreground {
-                    window = self.activate_and_wait(&window)?;
-                } else {
-                    post_slps_focus_without_raise(window.pid as i32, window.window_id);
-                }
-                let mut report = evaluate_focus_preflight(
-                    &probe,
-                    &FocusPreflightInput {
-                        window: &window,
-                        action_kind: "paste_text",
-                        delivery: effective,
-                    },
-                );
-                if !report.ok
-                    && requested_delivery == Delivery::Auto
-                    && is_healable_preflight(&report)
-                {
-                    effective = Delivery::Foreground;
-                    set_effective_delivery(effective);
-                    window = self.activate_and_wait(&window)?;
-                    report = evaluate_focus_preflight(
-                        &probe,
-                        &FocusPreflightInput {
-                            window: &window,
-                            action_kind: "paste_text",
-                            delivery: effective,
-                        },
-                    );
-                }
-                if !report.ok {
-                    return Err(HelperError::preflight(&report));
-                }
-                self.abort.check(agent_id, started_tok)?;
-                let snapshot = snapshot_pasteboard();
-                let change_count = write_pasteboard_text(text, true)?;
-                let mut route = "transient_paste";
-                if req.replace {
-                    if effective != Delivery::Background
-                        || !try_ax_menu_item(window.pid, &["Edit", "Select All"])
-                    {
-                        send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                if effective == Delivery::Background
-                    && try_ax_menu_item(window.pid, &["Edit", "Paste"])
-                {
-                    route = "ax_menu_paste";
-                } else if let Err(err) =
-                    send_key_combo(&window, effective, "v", &["meta".into()], &held)
-                {
-                    if requested_delivery == Delivery::Auto
-                        && effective == Delivery::Background
-                        && is_fallback_eligible_error(&err)
-                    {
-                        effective = Delivery::Foreground;
-                        set_effective_delivery(effective);
-                        window = self.activate_and_wait(&window)?;
-                        send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
-                    } else {
-                        self.schedule_clipboard_restore(snapshot, change_count);
-                        return Err(err);
-                    }
-                }
-                self.schedule_clipboard_restore(snapshot, change_count);
+                    "paste_text",
+                    req.replace,
+                    &held,
+                    agent_id,
+                    started_tok,
+                    &set_effective_delivery,
+                    || write_pasteboard_text(text, true),
+                    "ax_menu_paste",
+                    "transient_paste",
+                )?;
                 Ok(json!({
                     "ok": true,
                     "delivery": effective,
@@ -2146,72 +2082,20 @@ impl Backend {
                     }
                     let _ = set_ax_focused(&el);
                 }
-                let probe = MacPreflightProbe { backend: self };
-                let mut effective = resolve_auto_delivery(
+                let (effective, route) = self.deliver_paste_from_clipboard(
+                    window,
                     requested_delivery,
-                    frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    true,
+                    "paste_image",
                     false,
-                );
-                set_effective_delivery(effective);
-                if effective == Delivery::Foreground {
-                    window = self.activate_and_wait(&window)?;
-                } else {
-                    post_slps_focus_without_raise(window.pid as i32, window.window_id);
-                }
-                let mut report = evaluate_focus_preflight(
-                    &probe,
-                    &FocusPreflightInput {
-                        window: &window,
-                        action_kind: "paste_image",
-                        delivery: effective,
-                    },
-                );
-                if !report.ok
-                    && requested_delivery == Delivery::Auto
-                    && is_healable_preflight(&report)
-                {
-                    effective = Delivery::Foreground;
-                    set_effective_delivery(effective);
-                    window = self.activate_and_wait(&window)?;
-                    report = evaluate_focus_preflight(
-                        &probe,
-                        &FocusPreflightInput {
-                            window: &window,
-                            action_kind: "paste_image",
-                            delivery: effective,
-                        },
-                    );
-                }
-                if !report.ok {
-                    return Err(HelperError::preflight(&report));
-                }
-                self.abort.check(agent_id, started_tok)?;
-                let snapshot = snapshot_pasteboard();
-                let change_count = write_pasteboard_image(&canonical_path, &png_bytes)?;
-                let mut route = "transient_paste_image";
-                if effective == Delivery::Background
-                    && try_ax_menu_item(window.pid, &["Edit", "Paste"])
-                {
-                    route = "ax_menu_paste_image";
-                } else if let Err(err) =
-                    send_key_combo(&window, effective, "v", &["meta".into()], &held)
-                {
-                    if requested_delivery == Delivery::Auto
-                        && effective == Delivery::Background
-                        && is_fallback_eligible_error(&err)
-                    {
-                        effective = Delivery::Foreground;
-                        set_effective_delivery(effective);
-                        window = self.activate_and_wait(&window)?;
-                        send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
-                    } else {
-                        self.schedule_clipboard_restore(snapshot, change_count);
-                        return Err(err);
-                    }
-                }
-                self.schedule_clipboard_restore(snapshot, change_count);
+                    &held,
+                    agent_id,
+                    started_tok,
+                    &set_effective_delivery,
+                    || write_pasteboard_image(&canonical_path, &png_bytes),
+                    "ax_menu_paste_image",
+                    "transient_paste_image",
+                )?;
                 Ok(json!({
                     "ok": true,
                     "delivery": effective,
@@ -2257,14 +2141,34 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
 
-                let use_paste = should_use_transient_paste(text, req.vault_fill);
+                if should_use_transient_paste(text, req.vault_fill) {
+                    let (effective, route) = self.deliver_paste_from_clipboard(
+                        window,
+                        requested_delivery,
+                        window_parked,
+                        &req.kind,
+                        req.replace,
+                        &held,
+                        agent_id,
+                        started_tok,
+                        &set_effective_delivery,
+                        || write_pasteboard_text(text, true),
+                        "ax_menu_paste",
+                        "transient_paste",
+                    )?;
+                    return Ok(json!({
+                        "ok": true,
+                        "delivery": effective,
+                        "route": route,
+                    }));
+                }
+
                 let probe = MacPreflightProbe { backend: self };
                 let mut effective = resolve_auto_delivery(
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    true,
-                    false,
+                    is_electron_like(&window),
                 );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
@@ -2299,63 +2203,11 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
-                let mut dispatch_delivery = match effective {
-                    Delivery::Auto => Delivery::Background,
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Foreground,
                     other => other,
                 };
                 set_effective_delivery(dispatch_delivery);
-
-                if use_paste {
-                    let snapshot = snapshot_pasteboard();
-                    let change_count = write_pasteboard_text(text, true)?;
-                    let mut route = "transient_paste";
-                    if req.replace {
-                        if dispatch_delivery != Delivery::Background
-                            || !try_ax_menu_item(window.pid, &["Edit", "Select All"])
-                        {
-                            send_key_combo(
-                                &window,
-                                dispatch_delivery,
-                                "a",
-                                &["meta".into()],
-                                &held,
-                            )?;
-                        }
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    if dispatch_delivery == Delivery::Background
-                        && try_ax_menu_item(window.pid, &["Edit", "Paste"])
-                    {
-                        route = "ax_menu_paste";
-                    } else if let Err(err) =
-                        send_key_combo(&window, dispatch_delivery, "v", &["meta".into()], &held)
-                    {
-                        if requested_delivery == Delivery::Auto
-                            && dispatch_delivery == Delivery::Background
-                            && is_fallback_eligible_error(&err)
-                        {
-                            dispatch_delivery = Delivery::Foreground;
-                            set_effective_delivery(dispatch_delivery);
-                            window = self.activate_and_wait(&window)?;
-                            send_key_combo(
-                                &window,
-                                dispatch_delivery,
-                                "v",
-                                &["meta".into()],
-                                &held,
-                            )?;
-                        } else {
-                            self.schedule_clipboard_restore(snapshot, change_count);
-                            return Err(err);
-                        }
-                    }
-                    self.schedule_clipboard_restore(snapshot, change_count);
-                    return Ok(json!({
-                        "ok": true,
-                        "delivery": dispatch_delivery,
-                        "route": route,
-                    }));
-                }
 
                 if req.replace {
                     send_key_combo(&window, dispatch_delivery, "a", &["meta".into()], &held)?;
@@ -2364,7 +2216,7 @@ impl Backend {
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
-                if let Err(err) = send_unicode_text(
+                send_unicode_text(
                     &window,
                     dispatch_delivery,
                     text,
@@ -2372,27 +2224,7 @@ impl Backend {
                     &self.abort,
                     agent_id,
                     started_tok,
-                ) {
-                    if requested_delivery == Delivery::Auto
-                        && dispatch_delivery == Delivery::Background
-                        && is_fallback_eligible_error(&err)
-                    {
-                        dispatch_delivery = Delivery::Foreground;
-                        set_effective_delivery(dispatch_delivery);
-                        window = self.activate_and_wait(&window)?;
-                        send_unicode_text(
-                            &window,
-                            dispatch_delivery,
-                            text,
-                            req.vault_fill,
-                            &self.abort,
-                            agent_id,
-                            started_tok,
-                        )?;
-                    } else {
-                        return Err(err);
-                    }
-                }
+                )?;
                 Ok(json!({
                     "ok": true,
                     "delivery": dispatch_delivery,
@@ -2413,8 +2245,7 @@ impl Backend {
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
-                    true,
-                    false,
+                    is_electron_like(&window),
                 );
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
@@ -2449,27 +2280,13 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
-                let mut dispatch_delivery = match effective {
-                    Delivery::Auto => Delivery::Background,
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Foreground,
                     other => other,
                 };
                 set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
-                if let Err(err) =
-                    send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)
-                {
-                    if requested_delivery == Delivery::Auto
-                        && dispatch_delivery == Delivery::Background
-                        && is_fallback_eligible_error(&err)
-                    {
-                        dispatch_delivery = Delivery::Foreground;
-                        set_effective_delivery(dispatch_delivery);
-                        window = self.activate_and_wait(&window)?;
-                        send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)?;
-                    } else {
-                        return Err(err);
-                    }
-                }
+                send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)?;
                 Ok(json!({
                     "ok": true,
                     "delivery": dispatch_delivery,
@@ -2566,6 +2383,130 @@ impl Backend {
             },
             set_window_frame_for_virtual_display,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_paste_from_clipboard(
+        &self,
+        mut window: WindowInfo,
+        requested_delivery: Delivery,
+        window_parked: bool,
+        action_kind: &str,
+        replace: bool,
+        held: &HeldInputs,
+        agent_id: Option<&str>,
+        started_tok: AbortToken,
+        set_effective_delivery: &impl Fn(Delivery),
+        write_clipboard: impl FnOnce() -> HelperResult<isize>,
+        menu_route: &'static str,
+        key_route: &'static str,
+    ) -> HelperResult<(Delivery, &'static str)> {
+        let probe = MacPreflightProbe { backend: self };
+        let mut effective = resolve_auto_delivery(
+            requested_delivery,
+            frontmost_application_pid() == Some(window.pid),
+            window_parked,
+            is_electron_like(&window),
+        );
+        set_effective_delivery(effective);
+
+        let preflight_delivery = match effective {
+            Delivery::Auto => Delivery::Background,
+            other => other,
+        };
+        if effective == Delivery::Foreground {
+            window = self.activate_and_wait(&window)?;
+        } else {
+            post_slps_focus_without_raise(window.pid as i32, window.window_id);
+        }
+        let mut report = evaluate_focus_preflight(
+            &probe,
+            &FocusPreflightInput {
+                window: &window,
+                action_kind,
+                delivery: preflight_delivery,
+            },
+        );
+        if !report.ok && requested_delivery == Delivery::Auto && is_healable_preflight(&report) {
+            effective = Delivery::Foreground;
+            set_effective_delivery(effective);
+            window = self.activate_and_wait(&window)?;
+            report = evaluate_focus_preflight(
+                &probe,
+                &FocusPreflightInput {
+                    window: &window,
+                    action_kind,
+                    delivery: effective,
+                },
+            );
+        }
+        if !report.ok {
+            return Err(HelperError::preflight(&report));
+        }
+
+        self.abort.check(agent_id, started_tok)?;
+        let snapshot = snapshot_pasteboard();
+        let change_count = write_clipboard()?;
+        let _restore_guard = ClipboardRestoreGuard::new(self, snapshot, change_count);
+
+        match effective {
+            Delivery::Background => {
+                if replace {
+                    if !try_ax_menu_item(window.pid, &["Edit", "Select All"]) {
+                        send_key_combo(&window, Delivery::Background, "a", &["meta".into()], held)?;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                if try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
+                    return Ok((Delivery::Background, menu_route));
+                }
+                send_key_combo(&window, Delivery::Background, "v", &["meta".into()], held)?;
+                Ok((Delivery::Background, key_route))
+            }
+            Delivery::Auto => {
+                // Unparked native app under Auto: try silent AX Edit > Paste first; if unavailable,
+                // elevate to foreground before sending Cmd+V so keystrokes are never silently dropped.
+                let mut select_ok = true;
+                if replace {
+                    select_ok = try_ax_menu_item(window.pid, &["Edit", "Select All"]);
+                    if select_ok {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                if select_ok && try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
+                    set_effective_delivery(Delivery::Background);
+                    return Ok((Delivery::Background, menu_route));
+                }
+                effective = Delivery::Foreground;
+                set_effective_delivery(effective);
+                window = self.activate_and_wait(&window)?;
+                let fg_report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind,
+                        delivery: Delivery::Foreground,
+                    },
+                );
+                if !fg_report.ok {
+                    return Err(HelperError::preflight(&fg_report));
+                }
+                if replace {
+                    send_key_combo(&window, Delivery::Foreground, "a", &["meta".into()], held)?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                send_key_combo(&window, Delivery::Foreground, "v", &["meta".into()], held)?;
+                Ok((Delivery::Foreground, key_route))
+            }
+            Delivery::Foreground => {
+                if replace {
+                    send_key_combo(&window, Delivery::Foreground, "a", &["meta".into()], held)?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                send_key_combo(&window, Delivery::Foreground, "v", &["meta".into()], held)?;
+                Ok((Delivery::Foreground, key_route))
+            }
+        }
     }
 
     fn resolve_window(&self, window_id: Option<u64>, pid: Option<u32>) -> HelperResult<WindowInfo> {
@@ -2882,39 +2823,52 @@ impl PreflightProbe for MacPreflightProbe<'_> {
     }
 }
 
+struct ClipboardRestoreGuard<'a> {
+    backend: &'a Backend,
+    snapshot: Option<ClipboardSnapshot>,
+    change_count: isize,
+}
+
+impl<'a> ClipboardRestoreGuard<'a> {
+    fn new(backend: &'a Backend, snapshot: ClipboardSnapshot, change_count: isize) -> Self {
+        Self {
+            backend,
+            snapshot: Some(snapshot),
+            change_count,
+        }
+    }
+}
+
+impl Drop for ClipboardRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            self.backend
+                .schedule_clipboard_restore(snapshot, self.change_count);
+        }
+    }
+}
+
 fn resolve_auto_delivery(
     requested: Delivery,
     is_frontmost: bool,
     window_parked: bool,
-    prefer_background_in_auto: bool,
     needs_foreground_unparked: bool,
 ) -> Delivery {
     match requested {
         Delivery::Foreground => Delivery::Foreground,
         Delivery::Background => Delivery::Background,
         Delivery::Auto => {
-            if is_frontmost {
-                Delivery::Foreground
-            } else if window_parked || prefer_background_in_auto {
+            // Check parked before frontmost so a parked window that is still frontmost never warps
+            // the physical HID cursor onto the off-screen virtual display.
+            if window_parked {
                 Delivery::Background
-            } else if needs_foreground_unparked {
+            } else if is_frontmost || needs_foreground_unparked {
                 Delivery::Foreground
             } else {
                 Delivery::Auto
             }
         }
     }
-}
-
-fn is_fallback_eligible_error(err: &HelperError) -> bool {
-    !matches!(
-        err.code,
-        "human_takeover"
-            | "session_locked"
-            | "secure_input"
-            | "blocked_surface"
-            | "invalid_request"
-    )
 }
 
 fn is_healable_preflight(report: &PreflightReport) -> bool {
@@ -2946,7 +2900,9 @@ fn is_healable_preflight(report: &PreflightReport) -> bool {
                 && c.details.as_ref().is_some_and(|d| {
                     d.get("hitPid").and_then(Value::as_u64).is_some()
                         && d.get("hitApp").and_then(Value::as_str).is_some_and(|app| {
-                            !app.is_empty() && !is_security_or_password_occluder(app)
+                            !app.is_empty()
+                                && !is_security_or_password_occluder(app)
+                                && !is_coreservices_ui_agent(app)
                         })
                 })
         }),
@@ -3288,6 +3244,7 @@ fn is_blocked_launch_identity(name: &str, bundle_id: Option<&str>) -> bool {
         "coreservicesuiagent",
         "sikemux",
         "sikemux dev",
+        "sikemux notch",
     ];
     let lower = name.trim().to_lowercase();
     let mut norm = lower.as_str();
@@ -3733,20 +3690,87 @@ fn allowed_pasted_cache_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Canonicalizes candidate macOS `pasted/` cache directories while rejecting any symlink at
+/// `pasted`, `com.nodelike.sikemux[.dev]`, or `Caches`.
 fn canonicalize_pasted_dirs(pasted_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    pasted_dirs
-        .iter()
-        .filter_map(|dir| {
-            #[allow(clippy::disallowed_methods)]
-            std::fs::canonicalize(dir).ok()
-        })
-        .collect()
+    const TAIL_DEPTH: usize = 3; // Caches / com.nodelike.sikemux[.dev] / pasted
+    let mut out = Vec::new();
+    for dir in pasted_dirs {
+        let mut tail_ok = true;
+        for depth in 0..TAIL_DEPTH {
+            let Some(anc) = dir.ancestors().nth(depth) else {
+                tail_ok = false;
+                break;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(anc) else {
+                tail_ok = false;
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                tail_ok = false;
+                break;
+            }
+        }
+        if !tail_ok {
+            continue;
+        }
+        let Some(base) = dir.ancestors().nth(TAIL_DEPTH) else {
+            continue;
+        };
+        let Ok(tail) = dir.strip_prefix(base) else {
+            continue;
+        };
+        #[allow(clippy::disallowed_methods)]
+        let (Ok(canon_base), Ok(canon_dir)) =
+            (std::fs::canonicalize(base), std::fs::canonicalize(dir))
+        else {
+            continue;
+        };
+        if canon_dir == canon_base.join(tail) && canon_dir.is_dir() && !out.contains(&canon_dir) {
+            out.push(canon_dir);
+        }
+    }
+    out
+}
+
+fn is_sensitive_segment_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "keychains"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".kube"
+            | ".docker"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "com.nodelike.sikemux"
+            | "com.nodelike.sikemux.dev"
+            | ".sikemux"
+    )
 }
 
 fn is_allowed_pasted_cache_file(canonical: &Path, canon_pasted_dirs: &[PathBuf]) -> bool {
-    canon_pasted_dirs
-        .iter()
-        .any(|dir| canonical != dir.as_path() && canonical.starts_with(dir))
+    for dir in canon_pasted_dirs {
+        let Ok(rel) = canonical.strip_prefix(dir) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel_has_sensitive = rel.components().any(|component| {
+            if let std::path::Component::Normal(os_seg) = component {
+                is_sensitive_segment_name(&os_seg.to_string_lossy().to_lowercase())
+            } else {
+                false
+            }
+        });
+        if !rel_has_sensitive {
+            return true;
+        }
+    }
+    false
 }
 
 fn escapes_pasted_cache_dir(
@@ -3822,19 +3846,7 @@ fn is_sensitive_file_path_with_pasted_dirs(canonical: &Path, pasted_dirs: &[Path
                 }
                 continue;
             }
-            if matches!(
-                seg.as_str(),
-                "keychains"
-                    | ".ssh"
-                    | ".gnupg"
-                    | ".aws"
-                    | ".kube"
-                    | ".docker"
-                    | ".netrc"
-                    | ".npmrc"
-                    | ".pypirc"
-                    | ".sikemux"
-            ) {
+            if is_sensitive_segment_name(&seg) {
                 return true;
             }
         }
@@ -3848,6 +3860,9 @@ fn is_sensitive_file_path(canonical: &Path) -> bool {
 }
 
 fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec<u8>)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(HelperError::invalid(
@@ -3888,7 +3903,14 @@ fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec
             "refusing to read image from a protected system or credential directory",
         ));
     }
-    let meta = std::fs::metadata(&canonical).map_err(|e| {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&canonical)
+        .map_err(|e| {
+            HelperError::invalid(format!("could not open '{}': {e}", canonical.display()))
+        })?;
+    let meta = file.metadata().map_err(|e| {
         HelperError::invalid(format!("could not inspect '{}': {e}", canonical.display()))
     })?;
     if !meta.is_file() {
@@ -3906,9 +3928,21 @@ fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec
             MAX_PASTE_IMAGE_BYTES / (1024 * 1024)
         )));
     }
-    let bytes = std::fs::read(&canonical).map_err(|e| {
-        HelperError::invalid(format!("could not read '{}': {e}", canonical.display()))
-    })?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_PASTE_IMAGE_BYTES) as usize);
+    file.take(MAX_PASTE_IMAGE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            HelperError::invalid(format!("could not read '{}': {e}", canonical.display()))
+        })?;
+    if bytes.is_empty() {
+        return Err(HelperError::invalid("image file is empty"));
+    }
+    if (bytes.len() as u64) > MAX_PASTE_IMAGE_BYTES {
+        return Err(HelperError::invalid(format!(
+            "image file exceeds maximum size ({} MiB)",
+            MAX_PASTE_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok((canonical, bytes));
     }
@@ -5239,13 +5273,156 @@ fn unhide_pid_without_activate(pid: u32) -> bool {
     unhid
 }
 
+struct WindowMenuEntry {
+    title: String,
+    is_separator: bool,
+    has_shortcut: bool,
+    has_submenu: bool,
+    enabled: bool,
+}
+
+/// Selects a window-list entry strictly *after* the last separator in macOS's `Window` menu
+/// (never matching command items like `Close`, `Minimize`, or `Zoom` above the separator, nor
+/// shortcut-bound or submenu items).
+fn select_window_menu_item_index(entries: &[WindowMenuEntry], title: &str) -> Option<usize> {
+    let needle = title.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let last_sep = entries.iter().rposition(|e| e.is_separator)?;
+    entries
+        .iter()
+        .enumerate()
+        .skip(last_sep + 1)
+        .find(|(_, e)| {
+            !e.is_separator
+                && e.enabled
+                && !e.has_shortcut
+                && !e.has_submenu
+                && e.title.trim().to_lowercase() == needle
+        })
+        .map(|(idx, _)| idx)
+}
+
+fn try_ax_window_menu_list_item(pid: u32, title: &str) -> bool {
+    if title.trim().is_empty() {
+        return false;
+    }
+    // SAFETY: AXUIElementCreateApplication returns a retained handle.
+    let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+    if app_raw.is_null() {
+        return false;
+    }
+    // SAFETY: wrapping retained handle.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let Some(menu_bar) = ax_copy_attr(&app_el, "AXMenuBar") else {
+        return false;
+    };
+    let Some(bar_items) =
+        ax_copy_attr(&menu_bar, "AXChildren").and_then(|v| v.downcast::<CFArray>())
+    else {
+        return false;
+    };
+    let mut window_bar_item: Option<CFType> = None;
+    for raw in bar_items.iter() {
+        if (*raw).is_null() {
+            continue;
+        }
+        // SAFETY: non-null non-owned CFTypeRef inside AXChildren.
+        let child = unsafe { CFType::wrap_under_get_rule(*raw) };
+        let item_title = ax_copy_attr(&child, "AXTitle")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string().trim().to_lowercase())
+            .unwrap_or_default();
+        if item_title == "window" {
+            window_bar_item = Some(child);
+            break;
+        }
+    }
+    let Some(window_bar_item) = window_bar_item else {
+        return false;
+    };
+    let Some(window_menu) = ax_copy_attr(&window_bar_item, "AXChildren")
+        .and_then(|v| v.downcast::<CFArray>())
+        .and_then(|arr| {
+            arr.get(0).and_then(|r| {
+                if (*r).is_null() {
+                    None
+                } else {
+                    // SAFETY: r is a non-null non-owned CFTypeRef inside AXChildren.
+                    Some(unsafe { CFType::wrap_under_get_rule(*r) })
+                }
+            })
+        })
+    else {
+        return false;
+    };
+    let Some(menu_items) =
+        ax_copy_attr(&window_menu, "AXChildren").and_then(|v| v.downcast::<CFArray>())
+    else {
+        return false;
+    };
+
+    let mut elements: Vec<CFType> = Vec::new();
+    let mut entries: Vec<WindowMenuEntry> = Vec::new();
+    for raw in menu_items.iter() {
+        if (*raw).is_null() {
+            continue;
+        }
+        // SAFETY: non-null non-owned CFTypeRef inside AXChildren.
+        let item = unsafe { CFType::wrap_under_get_rule(*raw) };
+        let title_str = ax_copy_attr(&item, "AXTitle")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let subrole = ax_copy_attr(&item, "AXSubrole")
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let is_separator = subrole == "AXMenuItemSeparator" || title_str.trim().is_empty();
+        let has_shortcut = ax_copy_attr(&item, "AXMenuItemCmdChar")
+            .and_then(|v| v.downcast::<CFString>())
+            .is_some_and(|s| !s.to_string().is_empty());
+        let has_submenu = ax_copy_attr(&item, "AXChildren")
+            .and_then(|v| v.downcast::<CFArray>())
+            .is_some_and(|arr| !arr.is_empty());
+        let enabled = ax_copy_attr(&item, "AXEnabled")
+            .and_then(|v| v.downcast::<CFBoolean>())
+            .map(bool::from)
+            .unwrap_or(true);
+        elements.push(item);
+        entries.push(WindowMenuEntry {
+            title: title_str,
+            is_separator,
+            has_shortcut,
+            has_submenu,
+            enabled,
+        });
+    }
+    let Some(idx) = select_window_menu_item_index(&entries, title) else {
+        return false;
+    };
+    elements
+        .get(idx)
+        .is_some_and(|el| perform_ax_action(el, "AXPress"))
+}
+
 /// Attempts to bring an off-Space or hidden window onto the current Space without hijacking
-/// frontmost focus, e.g. via the app's AX menu (`Window > Bring All to Front` or window title).
+/// frontmost focus, e.g. via the app's AX menu (`Window > Bring All to Front` or window-list entry
+/// strictly after the last `Window` menu separator).
 fn bring_window_to_current_space_non_disruptive(window: &WindowInfo) -> bool {
+    if window.pid == std::process::id()
+        || is_protected_target_owner(&window.app)
+        || is_blocked_launch_identity(&window.app, window.bundle_id.as_deref())
+        || active_os_auth_surface().is_some()
+    {
+        return false;
+    }
     let mut triggered = unhide_pid_without_activate(window.pid);
     if try_ax_menu_item(window.pid, &["Window", "Bring All to Front"])
-        || (!window.title.is_empty()
-            && try_ax_menu_item(window.pid, &["Window", window.title.as_str()]))
+        || (!window.title.is_empty() && try_ax_window_menu_list_item(window.pid, &window.title))
     {
         triggered = true;
     }
@@ -6427,23 +6604,89 @@ mod tests {
             false
         ));
 
-        // Parked windows and keyboard actions under Auto prefer background delivery without foreground activation.
+        // Parked windows always prefer Background under Auto (even if frontmost, to avoid warping
+        // physical cursor onto the virtual display); unparked Electron/Catalyst windows elevate to
+        // Foreground so keystrokes/clicks are never silently dropped.
         assert_eq!(
-            resolve_auto_delivery(Delivery::Auto, false, true, false, true),
+            resolve_auto_delivery(Delivery::Auto, false, true, true),
             Delivery::Background
         );
         assert_eq!(
-            resolve_auto_delivery(Delivery::Auto, false, false, true, true),
+            resolve_auto_delivery(Delivery::Auto, true, true, true),
             Delivery::Background
         );
         assert_eq!(
-            resolve_auto_delivery(Delivery::Auto, true, true, true, true),
+            resolve_auto_delivery(Delivery::Auto, false, false, true),
             Delivery::Foreground
         );
         assert_eq!(
-            resolve_auto_delivery(Delivery::Foreground, false, true, true, false),
+            resolve_auto_delivery(Delivery::Auto, false, false, false),
+            Delivery::Auto
+        );
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Auto, true, false, false),
             Delivery::Foreground
         );
+        assert_eq!(
+            resolve_auto_delivery(Delivery::Foreground, false, true, false),
+            Delivery::Foreground
+        );
+
+        // Sikemux Notch without bundle_id is blocked by launch identity check.
+        assert!(is_blocked_launch_identity("Sikemux Notch", None));
+
+        // Window menu item selector never matches command items above the last separator or
+        // shortcut-bound items, even if window title is "Close" / "Minimize" / "Zoom".
+        let menu = vec![
+            WindowMenuEntry {
+                title: "Close".into(),
+                is_separator: false,
+                has_shortcut: true,
+                has_submenu: false,
+                enabled: true,
+            },
+            WindowMenuEntry {
+                title: "Minimize".into(),
+                is_separator: false,
+                has_shortcut: true,
+                has_submenu: false,
+                enabled: true,
+            },
+            WindowMenuEntry {
+                title: "Zoom".into(),
+                is_separator: false,
+                has_shortcut: false,
+                has_submenu: false,
+                enabled: true,
+            },
+            WindowMenuEntry {
+                title: String::new(),
+                is_separator: true,
+                has_shortcut: false,
+                has_submenu: false,
+                enabled: false,
+            },
+            WindowMenuEntry {
+                title: "WhatsApp".into(),
+                is_separator: false,
+                has_shortcut: false,
+                has_submenu: false,
+                enabled: true,
+            },
+            WindowMenuEntry {
+                title: "Close".into(),
+                is_separator: false,
+                has_shortcut: false,
+                has_submenu: false,
+                enabled: true,
+            },
+        ];
+        assert_eq!(select_window_menu_item_index(&menu, "Minimize"), None);
+        assert_eq!(select_window_menu_item_index(&menu, "Zoom"), None);
+        assert_eq!(select_window_menu_item_index(&menu, "WhatsApp"), Some(4));
+        assert_eq!(select_window_menu_item_index(&menu, "Close"), Some(5));
+        // Menu with no separator never guesses.
+        assert_eq!(select_window_menu_item_index(&menu[..3], "Zoom"), None);
     }
 
     #[test]
@@ -6520,6 +6763,42 @@ mod tests {
             &escape_canon,
             &pasted_dirs,
             &canon_pasted_dirs
+        ));
+
+        // Nested sensitive segment inside pasted/ must remain rejected.
+        let nested_ssh = pasted_dir.join(".ssh");
+        std::fs::create_dir_all(&nested_ssh).map_err(|e| e.to_string())?;
+        let nested_key = nested_ssh.join("id_rsa");
+        std::fs::write(&nested_key, b"k").map_err(|e| e.to_string())?;
+        #[allow(clippy::disallowed_methods)]
+        let nested_canon = std::fs::canonicalize(&nested_key).map_err(|e| e.to_string())?;
+        assert!(is_sensitive_file_path_with_pasted_dirs(
+            &nested_canon,
+            &pasted_dirs
+        ));
+
+        // Symlinked `pasted/` directory pointing at Application Support/com.nodelike.sikemux
+        // must be rejected by canonicalize_pasted_dirs.
+        let sym_root = std::env::temp_dir().join(format!(
+            "sikemux-helper-pasted-sym-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&sym_root).map_err(|e| e.to_string())?;
+        let _sym_cleanup = CleanupDir(sym_root.clone());
+        let sym_cache_app = sym_root.join("Library/Caches/com.nodelike.sikemux");
+        let sym_app_support = sym_root.join("Library/Application Support/com.nodelike.sikemux");
+        std::fs::create_dir_all(&sym_cache_app).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&sym_app_support).map_err(|e| e.to_string())?;
+        let sym_vault = sym_app_support.join("vault.db");
+        std::fs::write(&sym_vault, b"secret").map_err(|e| e.to_string())?;
+        let sym_pasted = sym_cache_app.join("pasted");
+        std::os::unix::fs::symlink(&sym_app_support, &sym_pasted).map_err(|e| e.to_string())?;
+        assert!(canonicalize_pasted_dirs(std::slice::from_ref(&sym_pasted)).is_empty());
+        #[allow(clippy::disallowed_methods)]
+        let sym_vault_canon = std::fs::canonicalize(&sym_vault).map_err(|e| e.to_string())?;
+        assert!(is_sensitive_file_path_with_pasted_dirs(
+            &sym_vault_canon,
+            std::slice::from_ref(&sym_pasted)
         ));
         Ok(())
     }
@@ -6699,6 +6978,7 @@ mod tests {
         for blocked_hit in [
             Some("1Password".to_owned()),
             Some("SecurityAgent".to_owned()),
+            Some("CoreServicesUIAgent".to_owned()),
             None,
         ] {
             let hit_blocked = evaluate_pointer_preflight(

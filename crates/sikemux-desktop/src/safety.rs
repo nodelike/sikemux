@@ -77,6 +77,7 @@ const BLOCKED_APP_NAMES: &[&str] = &[
     "credentialuibroker",
     "sikemux",
     "sikemux dev",
+    "sikemux notch",
 ];
 
 const TERMINAL_APP_NAMES: &[&str] = &[
@@ -241,6 +242,8 @@ const SENSITIVE_PATH_SUBPATHS: &[&str] = &[
     "library/messages",
 ];
 
+const SIKEMUX_APP_DATA_SUBPATHS: &[&str] = &["appdata/local/sikemux", "appdata/local/sikemux.dev"];
+
 const PROTECTED_SAVE_FILENAMES: &[&str] = &[
     ".zshrc",
     ".bashrc",
@@ -337,13 +340,51 @@ fn allowed_pasted_cache_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Canonicalizes candidate `pasted/` cache directories while rejecting any symlink at `pasted/`,
+/// its app directory (`com.nodelike.sikemux[.dev]` / `sikemux[.dev]/cache`), or its cache root.
 fn canonicalize_pasted_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    const TAIL_DEPTH: usize = 4; // Local / sikemux[.dev] / cache / pasted
+    #[cfg(not(windows))]
+    const TAIL_DEPTH: usize = 3; // Caches (or .cache) / com.nodelike.sikemux[.dev] / pasted
+
     let mut out = Vec::new();
     for dir in dirs {
-        if let Ok(canon) = sikemux_process::files::real_path(dir) {
-            if canon.is_dir() && !out.contains(&canon) {
-                out.push(canon);
+        // Every directory in the cache tail (pasted, app dir, cache root) must be a real directory,
+        // never a symlink, so symlinked pasted/ or Caches/com.nodelike.sikemux cannot redirect to
+        // Application Support or vault storage.
+        let mut tail_ok = true;
+        for depth in 0..TAIL_DEPTH {
+            let Some(anc) = dir.ancestors().nth(depth) else {
+                tail_ok = false;
+                break;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(anc) else {
+                tail_ok = false;
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                tail_ok = false;
+                break;
             }
+        }
+        if !tail_ok {
+            continue;
+        }
+        let Some(base) = dir.ancestors().nth(TAIL_DEPTH) else {
+            continue;
+        };
+        let Ok(tail) = dir.strip_prefix(base) else {
+            continue;
+        };
+        let (Ok(canon_base), Ok(canon_dir)) = (
+            sikemux_process::files::real_path(base),
+            sikemux_process::files::real_path(dir),
+        ) else {
+            continue;
+        };
+        if canon_dir == canon_base.join(tail) && canon_dir.is_dir() && !out.contains(&canon_dir) {
+            out.push(canon_dir);
         }
     }
     out
@@ -430,8 +471,20 @@ fn is_sensitive_canonical_path_with_pasted_dirs(
     }
     // Strictly read-only (`!allow_missing_leaf`) access to user-pasted chat attachments
     // canonicalized inside Sikemux's pasted cache directory is allowed; writes/saveAs are never.
-    let pasted_read_exempt =
-        !allow_missing_leaf && is_allowed_pasted_cache_file(canonical, canon_pasted_dirs);
+    let in_pasted_cache = is_allowed_pasted_cache_file(canonical, canon_pasted_dirs);
+    if allow_missing_leaf && in_pasted_cache {
+        return true;
+    }
+    let pasted_read_exempt = !allow_missing_leaf && in_pasted_cache;
+    for sub in SIKEMUX_APP_DATA_SUBPATHS {
+        if !pasted_read_exempt
+            && (normalized.ends_with(&format!("/{sub}"))
+                || normalized.contains(&format!("/{sub}/"))
+                || normalized == *sub)
+        {
+            return true;
+        }
+    }
     for component in canonical.components() {
         if let Component::Normal(os_seg) = component {
             let seg = os_seg.to_string_lossy().to_lowercase();

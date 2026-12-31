@@ -1855,11 +1855,23 @@ fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let home = tmp.path();
     let pasted_dirs = allowed_pasted_cache_dirs_for_test_home(home);
+    assert!(
+        pasted_dirs.len() >= 2,
+        "expected prod and dev pasted cache dirs"
+    );
 
-    let pasted_dir = home.join("Library/Caches/com.nodelike.sikemux/pasted");
-    let dev_pasted_dir = home.join("Library/Caches/com.nodelike.sikemux.dev/pasted");
-    let other_cache_dir = home.join("Library/Caches/com.nodelike.sikemux/other");
+    let pasted_dir = pasted_dirs[0].clone();
+    let dev_pasted_dir = pasted_dirs[1].clone();
+    let other_cache_dir = pasted_dir
+        .parent()
+        .ok_or_else(|| "pasted dir missing parent".to_owned())?
+        .join("other");
+    #[cfg(target_os = "macos")]
     let app_support_dir = home.join("Library/Application Support/com.nodelike.sikemux");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let app_support_dir = home.join(".config/sikemux");
+    #[cfg(windows)]
+    let app_support_dir = home.join("AppData/Local/sikemux");
     std::fs::create_dir_all(&pasted_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dev_pasted_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&other_cache_dir).map_err(|e| e.to_string())?;
@@ -1915,7 +1927,7 @@ fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
         "expected overwrite save_as in pasted/ to be blocked"
     );
 
-    // All other com.nodelike.sikemux paths MUST remain hard-blocked.
+    // All other Sikemux state/cache paths MUST remain hard-blocked.
     assert!(
         validate_desktop_file_path_with_pasted_dirs(
             &app_support_file.to_string_lossy(),
@@ -1923,7 +1935,7 @@ fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
             &pasted_dirs
         )
         .is_err(),
-        "expected Application Support/com.nodelike.sikemux to remain blocked"
+        "expected Sikemux state dir to remain blocked"
     );
     assert!(
         validate_desktop_file_path_with_pasted_dirs(
@@ -1932,7 +1944,7 @@ fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
             &pasted_dirs
         )
         .is_err(),
-        "expected Caches/com.nodelike.sikemux/other to remain blocked"
+        "expected sibling cache dir to remain blocked"
     );
 
     // Symlink escaping pasted/ (to sensitive or non-sensitive target, file or nested dir) MUST be blocked.
@@ -1979,7 +1991,70 @@ fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
             .is_err(),
             "expected dir symlink escaping pasted/ to be blocked"
         );
+
+        // Regression: symlinked `pasted/` directory pointing at Sikemux state/Application Support
+        // MUST NOT become an allowlisted pasted cache dir.
+        let sym_home_tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let sym_home = sym_home_tmp.path();
+        let sym_pasted_dirs = allowed_pasted_cache_dirs_for_test_home(sym_home);
+        let sym_pasted_dir = sym_pasted_dirs[0].clone();
+        let sym_pasted_parent = sym_pasted_dir
+            .parent()
+            .ok_or_else(|| "sym pasted dir missing parent".to_owned())?;
+        std::fs::create_dir_all(sym_pasted_parent).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let sym_state_dir = sym_home.join("Library/Application Support/com.nodelike.sikemux");
+        #[cfg(not(target_os = "macos"))]
+        let sym_state_dir = sym_home.join(".config/sikemux");
+        std::fs::create_dir_all(&sym_state_dir).map_err(|e| e.to_string())?;
+        let sym_vault = sym_state_dir.join("vault.db");
+        std::fs::write(&sym_vault, b"vault-secret").map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&sym_state_dir, &sym_pasted_dir).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &sym_pasted_dir.join("vault.db").to_string_lossy(),
+                false,
+                &sym_pasted_dirs
+            )
+            .is_err(),
+            "expected symlinked pasted/ pointing at Sikemux state dir to be blocked"
+        );
+
+        // Regression: symlinked app cache dir (`Caches/com.nodelike.sikemux`) pointing at state dir
+        // MUST also be rejected.
+        let sym_app_home_tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let sym_app_home = sym_app_home_tmp.path();
+        let sym_app_pasted_dirs = allowed_pasted_cache_dirs_for_test_home(sym_app_home);
+        let sym_app_pasted_dir = sym_app_pasted_dirs[0].clone();
+        let sym_app_dir = sym_app_pasted_dir
+            .parent()
+            .ok_or_else(|| "sym app pasted dir missing parent".to_owned())?;
+        let sym_caches_dir = sym_app_dir
+            .parent()
+            .ok_or_else(|| "sym app dir missing caches parent".to_owned())?;
+        std::fs::create_dir_all(sym_caches_dir).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let sym_app_state_dir =
+            sym_app_home.join("Library/Application Support/com.nodelike.sikemux");
+        #[cfg(not(target_os = "macos"))]
+        let sym_app_state_dir = sym_app_home.join(".config/sikemux");
+        std::fs::create_dir_all(sym_app_state_dir.join("pasted")).map_err(|e| e.to_string())?;
+        let sym_app_secret = sym_app_state_dir.join("pasted/vault.db");
+        std::fs::write(&sym_app_secret, b"vault-secret").map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&sym_app_state_dir, sym_app_dir).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &sym_app_pasted_dir.join("vault.db").to_string_lossy(),
+                false,
+                &sym_app_pasted_dirs
+            )
+            .is_err(),
+            "expected symlinked Caches/com.nodelike.sikemux pointing at state dir to be blocked"
+        );
     }
+
+    // Sikemux Notch without bundle_id is also blocked by check_launch_target_allowed.
+    assert!(crate::safety::check_launch_target_allowed("Sikemux Notch").is_err());
 
     Ok(())
 }
