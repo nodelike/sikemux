@@ -1503,18 +1503,39 @@ fn phase3_e2ee_mail_cursors_and_bounded_dedupe_handoff_across_hosts() {
         ));
     }
 
-    // Host A captures Tier-1 E2EE Brain snapshot; verify cursors + bounded dedupe are captured
-    // and expired keys were pruned.
-    let scope_id = "org:acme";
+    // Host A captures Tier-1 E2EE Brain snapshot for its personal scope (mail cursors stay
+    // strictly inside `Scope::Personal` and never leak into shared `org:` snapshots); verify
+    // cursors + bounded dedupe are captured and expired keys were pruned.
+    let scope_id = "personal:alice";
     let epoch = 3i64;
     let scope_key = [0x5Au8; 32];
     let redactor = Redactor::default();
-    let snap = capture_brain(host_a.path(), scope_id, Scope::SharedOrg, &redactor)
-        .expect("capture brain on host A");
+    let snap = capture_brain(host_a.path(), scope_id, Scope::Personal, &redactor)
+        .expect("capture personal brain on host A");
     let trigger_state = snap
         .trigger_state
         .clone()
         .expect("trigger_state populated on host A");
+
+    // Shared org capture must carry scoped dedupe entries WITHOUT leaking host-local mail cursors.
+    let org_snap = capture_brain(host_a.path(), "org:acme", Scope::SharedOrg, &redactor)
+        .expect("capture shared org brain on host A");
+    let org_trigger_state = org_snap
+        .trigger_state
+        .as_ref()
+        .expect("shared org trigger_state populated with org dedupe entries");
+    assert!(
+        org_trigger_state.mail.is_none(),
+        "host-local mail cursors must never leak into Scope::SharedOrg snapshots"
+    );
+    assert_eq!(org_trigger_state.dedupe_entries.len(), 2);
+    assert!(
+        org_trigger_state
+            .dedupe_entries
+            .iter()
+            .all(|e| e.scope_or_project == "org:acme" && e.dedupe_key != "msg-expired"),
+        "shared org capture must preserve only live org-scoped dedupe entries"
+    );
 
     let mail_snap = trigger_state.mail.as_ref().expect("mail cursor snapshot");
     assert_eq!(
