@@ -18,6 +18,7 @@ export interface Env {
     requestId: string;
     log: Logger;
     trustedProxyHops: number;
+    appOrigin?: string;
     replayStore?: SignatureReplayStore;
     extension?: ServerExtension;
   };
@@ -90,6 +91,7 @@ export function requestContext(
   trustedProxyHops = 1,
   replayStore?: SignatureReplayStore,
   extension?: ServerExtension,
+  appOrigin?: string,
 ): MiddlewareHandler<Env> {
   return async (c, next) => {
     const requestId = crypto.randomUUID();
@@ -97,6 +99,7 @@ export function requestContext(
     c.set("requestId", requestId);
     c.set("log", log.child({ requestId }));
     c.set("trustedProxyHops", trustedProxyHops);
+    if (appOrigin) c.set("appOrigin", appOrigin);
     if (replayStore) c.set("replayStore", replayStore);
     if (extension) c.set("extension", extension);
     c.header("x-request-id", requestId);

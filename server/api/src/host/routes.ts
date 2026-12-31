@@ -104,6 +104,7 @@ export function hostSignInRoutes({
           db,
           finish,
           extension,
+          appOrigin,
         );
         c.get("log").info(
           { key: device.key, added },

@@ -22,11 +22,12 @@ import { sweepAskInbox } from "./ask-inbox/sweeper.ts";
 import { sweepCloudState } from "./cloud-state/objects.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
+import { notifyAccount } from "./events/log.ts";
 import type { ServerExtension } from "./extension.ts";
 import { RateLimiter } from "./limits.ts";
 import { HookHosts } from "./hooks/hosts.ts";
 import { attachHooks } from "./hooks/server.ts";
-import { Presence } from "./live/hub.ts";
+import { type Hub, Presence } from "./live/hub.ts";
 import { attachLive } from "./live/server.ts";
 import { createOauthBroker } from "./oauth-broker/providers.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
@@ -66,6 +67,12 @@ export async function startServer(
   const database = openDatabase(config.databaseUrl, log);
   const standing = new StandingCache();
   attachStandingCache(database.db, standing);
+  const liveHub: { current?: Hub } = {};
+  const notifyAccountChange = async (userId: string) => {
+    standing.changed(userId);
+    liveHub.current?.notifyAccount(userId);
+    await notifyAccount(database.db, userId);
+  };
   await extension?.onStart?.(database, log);
 
   const limiter = new RateLimiter();
@@ -84,6 +91,7 @@ export async function startServer(
       db: database.db,
       log,
       standingCache: standing,
+      notifyAccount: notifyAccountChange,
     });
   } else {
     clerk = config.clerkSecretKey
@@ -119,6 +127,7 @@ export async function startServer(
           db: database.db,
           log,
           standingCache: standing,
+          notifyAccount: notifyAccountChange,
         })
       : createClerkAuthProvider({
           serverName: config.serverName,
@@ -357,6 +366,7 @@ export async function startServer(
     watchers: [shares, relayAccess, ...(hooks ? [hooks] : []), standing],
     extension,
   });
+  liveHub.current = live.hub;
   let sweeping = false;
   const sweep = setInterval(() => {
     if (sweeping) return;

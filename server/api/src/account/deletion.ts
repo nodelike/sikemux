@@ -167,6 +167,38 @@ export async function markDeleted(
 }
 
 /**
+ * Freezes an account immediately and broadcasts a `notifyAccount` wake so open `/v1/live`
+ * connections close and standing caches invalidate without waiting for a sweep.
+ */
+export async function freezeAccount(
+  db: Kysely<Tables>,
+  userId: string,
+  { actor, detail }: { actor: Actor; detail?: Record<string, unknown> },
+): Promise<Date> {
+  return db.transaction().execute(async (trx) => {
+    await trx
+      .insertInto("users")
+      .values({ id: userId })
+      .onConflict((oc) => oc.column("id").doNothing())
+      .execute();
+    const row = await trx
+      .updateTable("users")
+      .set({ frozen_at: sql<Date>`coalesce(frozen_at, now())` })
+      .where("id", "=", userId)
+      .returning("frozen_at")
+      .executeTakeFirstOrThrow();
+    await notifyAccount(trx, userId);
+    await audit(trx, {
+      userId,
+      actor,
+      action: "account.frozen",
+      ...(detail ? { detail } : {}),
+    });
+    return row.frozen_at ?? new Date();
+  });
+}
+
+/**
  * Takes back a deletion while the sign-in is still in Clerk. Devices removed by the deletion stay
  * removed: each signs in again. Returns false when Clerk has already deleted the sign-in.
  */

@@ -378,6 +378,7 @@ export abstract class ChallengedSocket<
     token: string,
     userId: string,
     accepts: (identity: Identity) => boolean,
+    onReauthenticated?: (identity: Identity) => void,
   ) {
     this.serially(async () => {
       const { verifier, db } = this.base;
@@ -388,6 +389,18 @@ export abstract class ChallengedSocket<
         if (identity.userId !== userId)
           throw new HelloRefused("the token is for another account");
         await checkStanding(db, identity);
+        if (
+          identity.sessionId &&
+          this.base.extension?.isSessionStanding &&
+          !(await this.base.extension.isSessionStanding(db, {
+            userId: identity.userId,
+            sessionId: identity.sessionId,
+            role: "web",
+          }))
+        ) {
+          throw new HelloRefused("the session was revoked");
+        }
+        onReauthenticated?.(identity);
         this.watchExpiry(identity.expiresAt);
       } catch (error) {
         if (!(error instanceof HelloRefused || error instanceof ApiFailure))

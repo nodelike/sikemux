@@ -3,6 +3,7 @@ import type {
   Channel,
   DeviceRole,
   ErrorCode,
+  LiveRole,
   PageAccessLevel,
   Platform,
   TeamAccess,
@@ -27,6 +28,14 @@ export interface AuthProviderContext {
   db: Kysely<Tables>;
   log: Logger;
   standingCache: StandingCache;
+  /** Wakes local and cross-pod /v1/live sockets and invalidates standing caches for `userId`. */
+  notifyAccount?: (userId: string) => Promise<void>;
+}
+
+export interface SessionStandingInput {
+  userId: string;
+  sessionId: string;
+  role: LiveRole;
 }
 
 export interface DeviceRegistrationEvent {
@@ -388,6 +397,15 @@ export interface ServerExtension {
     db: Kysely<Tables>,
     params: { userId: string; key: string; role: DeviceRole },
   ) => Promise<DeviceStandingResult>;
+  /**
+   * Optional standing check for an authenticated session (e.g. OIDC web/mobile session revocation)
+   * invoked on /v1/live handshakes, token renewals, and wakes. Returning `false` rejects or closes
+   * the connection immediately.
+   */
+  isSessionStanding?: (
+    db: Kysely<Tables>,
+    input: SessionStandingInput,
+  ) => Promise<boolean>;
   /** Optional org autonomy / YOLO policy extension hook. */
   orgAutonomyPolicy?: OrgAutonomyPolicyExtension;
 

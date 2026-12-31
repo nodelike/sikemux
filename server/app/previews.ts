@@ -11,8 +11,29 @@ interface Preview {
   card: "summary" | "summary_large_image";
 }
 
+const DEFAULT_APP_ORIGIN = "https://app.sikemux.com";
+
+export function normalizeAppOrigin(raw?: string): string {
+  const trimmed = raw?.trim().replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_APP_ORIGIN;
+  const parsed = URL.parse(trimmed);
+  if (
+    !parsed ||
+    (parsed.protocol !== "https:" && parsed.protocol !== "http:")
+  ) {
+    return DEFAULT_APP_ORIGIN;
+  }
+  return parsed.origin;
+}
+
+function withOrigin(url: string, origin: string): string {
+  return url.startsWith(DEFAULT_APP_ORIGIN)
+    ? `${origin}${url.slice(DEFAULT_APP_ORIGIN.length)}`
+    : url;
+}
+
 const ICON: Preview["picture"] = {
-  src: "https://app.sikemux.com/apple-touch-icon.png",
+  src: `${DEFAULT_APP_ORIGIN}/apple-touch-icon.png`,
   width: 256,
   height: 256,
   alt: "Sikemux",
@@ -26,7 +47,7 @@ const PREVIEWS: Record<string, Preview> = {
       "Sign in to your Sikemux account to see the hosts and clients on it. Own your software factory: agents build and ship, you make the calls.",
     short:
       "One account for every device you use with Sikemux. Sign in on each, and they find each other.",
-    url: "https://app.sikemux.com/",
+    url: `${DEFAULT_APP_ORIGIN}/`,
     picture: {
       src: "https://sikemux.com/og.jpg",
       width: 1200,
@@ -47,7 +68,7 @@ const PREVIEWS: Record<string, Preview> = {
     title: "__TITLE__",
     description: "__ABOUT__",
     picture: {
-      src: "https://app.sikemux.com/p/__ID__/preview.png",
+      src: `${DEFAULT_APP_ORIGIN}/p/__ID__/preview.png`,
       width: 1200,
       height: 630,
       alt: "__TITLE__",
@@ -114,13 +135,35 @@ function tags({
   ].join("\n    ");
 }
 
+export function buildPreviews(
+  appOrigin = DEFAULT_APP_ORIGIN,
+): Record<string, Preview> {
+  const origin = normalizeAppOrigin(appOrigin);
+  return Object.fromEntries(
+    Object.entries(PREVIEWS).map(([fileName, preview]) => [
+      fileName,
+      {
+        ...preview,
+        ...(preview.url ? { url: withOrigin(preview.url, origin) } : {}),
+        picture: {
+          ...preview.picture,
+          src: withOrigin(preview.picture.src, origin),
+        },
+      },
+    ]),
+  );
+}
+
 /** Builds the app's one page once for each kind of link, alike but for what the link previews as. Caddy picks which to serve. */
-export function previews(): Plugin {
+export function previews(options?: { appOrigin?: string }): Plugin {
+  const configured = buildPreviews(
+    options?.appOrigin ?? process.env.VITE_APP_ORIGIN ?? process.env.APP_ORIGIN,
+  );
   return {
     name: "sikemux-previews",
     enforce: "post",
     transformIndexHtml(html, { server, originalUrl = "/" }) {
-      const preview = server && PREVIEWS[pageAt(originalUrl)];
+      const preview = server && configured[pageAt(originalUrl)];
       return preview ? html.replace(SLOT, tags(preview)) : html;
     },
     generateBundle(_, bundle) {
@@ -128,7 +171,7 @@ export function previews(): Plugin {
       const html = built?.type === "asset" ? String(built.source) : "";
       if (!built || !html.includes(SLOT))
         this.error("index.html has nowhere to put its preview");
-      for (const [fileName, preview] of Object.entries(PREVIEWS)) {
+      for (const [fileName, preview] of Object.entries(configured)) {
         const source = html.replace(SLOT, tags(preview));
         if (fileName === "index.html") Object.assign(built, { source });
         else this.emitFile({ type: "asset", fileName, source });

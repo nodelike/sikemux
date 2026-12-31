@@ -107,12 +107,27 @@ export const LIVE_SOCKET: SocketKind = {
 };
 
 type Who =
-  | { role: "web"; userId: string; expiresAt: Date }
   | {
-      role: "host" | "client";
+      role: "web";
+      userId: string;
+      sessionId?: string | undefined;
+      expiresAt: Date;
+    }
+  | {
+      role: "host";
       userId: string;
       key: string;
       cursor: number;
+      /** Why the device is no longer on the account, when it is not. */
+      gone?: RevokeReason;
+    }
+  | {
+      role: "client";
+      userId: string;
+      key: string;
+      cursor: number;
+      sessionId?: string | undefined;
+      expiresAt?: Date | undefined;
       /** Why the device is no longer on the account, when it is not. */
       gone?: RevokeReason;
     };
@@ -201,7 +216,10 @@ export class LiveSocket extends ChallengedSocket<
       case "auth":
         if (who.role !== "web")
           return this.refuse("only the web app sends auth");
-        this.reauthenticate(message.token, who.userId, isWeb);
+        this.reauthenticate(message.token, who.userId, isWeb, (identity) => {
+          who.sessionId = identity.sessionId;
+          who.expiresAt = identity.expiresAt;
+        });
         return;
       case "leave":
         if (who.role === "web")
@@ -296,6 +314,9 @@ export class LiveSocket extends ChallengedSocket<
       const now = Date.now();
       this.lastSeenTouch = now;
       this.context.lastSeen.touch(who.key, new Date(now));
+      if (who.role === "client" && who.expiresAt) {
+        this.watchExpiry(who.expiresAt);
+      }
       this.send({ type: "ready", latest, heartbeatMs: options.heartbeatMs });
       const user = await db
         .selectFrom("users")
@@ -320,9 +341,21 @@ export class LiveSocket extends ChallengedSocket<
       if (!isWeb(identity))
         throw new HelloRefused("the token was not issued to the web app");
       await checkStanding(db, identity);
+      if (
+        identity.sessionId &&
+        this.context.extension?.isSessionStanding &&
+        !(await this.context.extension.isSessionStanding(db, {
+          userId: identity.userId,
+          sessionId: identity.sessionId,
+          role: "web",
+        }))
+      ) {
+        throw new HelloRefused("the session was revoked");
+      }
       return {
         role: "web",
         userId: identity.userId,
+        sessionId: identity.sessionId,
         expiresAt: identity.expiresAt,
       };
     }
@@ -353,7 +386,22 @@ export class LiveSocket extends ChallengedSocket<
         throw new HelloRefused("the key is registered with another role");
       if (owner !== undefined && device.user_id !== owner)
         throw new HelloRefused("the key belongs to another account");
-      if (identity) await checkStanding(db, identity);
+      if (identity) {
+        await checkStanding(db, identity);
+        if (
+          identity.sessionId &&
+          this.context.extension?.isSessionStanding &&
+          !(await this.context.extension.isSessionStanding(db, {
+            userId: device.user_id,
+            sessionId: identity.sessionId,
+            role: "client",
+          }))
+        ) {
+          throw new HelloRefused("the session was revoked");
+        }
+      } else {
+        await checkStanding(db, { userId: device.user_id, via: "host" });
+      }
       if (this.context.extension?.isDeviceStanding) {
         const standing = await this.context.extension.isDeviceStanding(db, {
           userId: device.user_id,
@@ -369,8 +417,18 @@ export class LiveSocket extends ChallengedSocket<
           throw new HelloRefused(standing.message ?? "device not permitted");
         }
       }
+      if (hello.role === "client") {
+        return {
+          role: "client",
+          userId: device.user_id,
+          key: hello.key,
+          cursor: Number(device.acked_event_id),
+          sessionId: identity?.sessionId,
+          expiresAt: identity?.expiresAt,
+        };
+      }
       return {
-        role: hello.role,
+        role: "host",
         userId: device.user_id,
         key: hello.key,
         cursor: Number(device.acked_event_id),
@@ -403,18 +461,34 @@ export class LiveSocket extends ChallengedSocket<
   ): Promise<
     | { kind: "revoked"; reason: RevokeReason }
     | { kind: "pending_approval"; message: string }
+    | { kind: "unauthenticated"; reason: string }
     | null
   > {
     const { db } = this.context;
+    const user = await db
+      .selectFrom("users")
+      .select(["deleted_at", "frozen_at"])
+      .where("id", "=", who.userId)
+      .executeTakeFirst();
+    if (user?.deleted_at) {
+      return { kind: "revoked", reason: "account_deleted" };
+    }
+    if (user?.frozen_at) {
+      return { kind: "unauthenticated", reason: "account frozen" };
+    }
     if (who.role === "web") {
-      const user = await db
-        .selectFrom("users")
-        .select("deleted_at")
-        .where("id", "=", who.userId)
-        .executeTakeFirst();
-      return user?.deleted_at
-        ? { kind: "revoked", reason: "account_deleted" }
-        : null;
+      if (
+        who.sessionId &&
+        this.context.extension?.isSessionStanding &&
+        !(await this.context.extension.isSessionStanding(db, {
+          userId: who.userId,
+          sessionId: who.sessionId,
+          role: "web",
+        }))
+      ) {
+        return { kind: "unauthenticated", reason: "session revoked" };
+      }
+      return null;
     }
     const device = await db
       .selectFrom("devices")
@@ -422,6 +496,18 @@ export class LiveSocket extends ChallengedSocket<
       .where("key", "=", who.key)
       .executeTakeFirst();
     if (device?.user_id === who.userId) {
+      if (
+        who.role === "client" &&
+        who.sessionId &&
+        this.context.extension?.isSessionStanding &&
+        !(await this.context.extension.isSessionStanding(db, {
+          userId: who.userId,
+          sessionId: who.sessionId,
+          role: "client",
+        }))
+      ) {
+        return { kind: "unauthenticated", reason: "session revoked" };
+      }
       if (this.context.extension?.isDeviceStanding) {
         const standing = await this.context.extension.isDeviceStanding(db, {
           userId: who.userId,
@@ -476,6 +562,21 @@ export class LiveSocket extends ChallengedSocket<
         this.close(
           LiveCloseCode.pendingApproval,
           trimCloseReason(outcome.message),
+        );
+        return;
+      }
+      if (outcome.kind === "unauthenticated") {
+        this.log.info(
+          {
+            role: who.role,
+            key: keyOf(who)?.slice(0, 8),
+            reason: outcome.reason,
+          },
+          "closed a live connection whose standing ended",
+        );
+        this.close(
+          LiveCloseCode.unauthenticated,
+          trimCloseReason(outcome.reason),
         );
         return;
       }

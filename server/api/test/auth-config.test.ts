@@ -164,6 +164,18 @@ describe("GET /v1/auth/config", () => {
           },
           push: { mode: "none", relayAllowed: false },
           features: ["orgs", "orgVault", "directOidc", "privateRelay"],
+          policyPublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+          policyKeyId: "org-policy-k2",
+          policyPublicKeys: [
+            {
+              keyId: "org-policy-k2",
+              publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            },
+            {
+              keyId: "org-policy-k1",
+              publicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+            },
+          ],
         }),
       verifier,
       macSignIn: { accessToken: () => Promise.resolve(null) },
@@ -184,6 +196,20 @@ describe("GET /v1/auth/config", () => {
     expect(parsed.serverName).toBe("Acme Corp");
     expect(parsed.joinPublicKey).toBe(joinSigner.publicKey);
     expect(parsed.joinKeyId).toBe(joinSigner.keyId);
+    expect(parsed.policyPublicKey).toBe(
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    );
+    expect(parsed.policyKeyId).toBe("org-policy-k2");
+    expect(parsed.policyPublicKeys).toEqual([
+      {
+        keyId: "org-policy-k2",
+        publicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      },
+      {
+        keyId: "org-policy-k1",
+        publicKey: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+      },
+    ]);
     expect(parsed.network).toEqual(network);
     expect(parsed.push).toEqual({ mode: "none", relayAllowed: false });
   });

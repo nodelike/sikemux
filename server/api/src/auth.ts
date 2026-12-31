@@ -137,11 +137,19 @@ interface VerifierOptions {
 }
 
 const OAUTH_TYPES = new Set(["at+jwt", "application/at+jwt"]);
+const DEFAULT_APP_HOST = "app.sikemux.com";
+
+/** Extracts the web app host from `appOrigin`, falling back to `app.sikemux.com` when unset. */
+export function appHostOf(appOrigin?: string | null): string {
+  if (!appOrigin) return DEFAULT_APP_HOST;
+  const parsed = URL.parse(appOrigin.trim());
+  return parsed?.host || DEFAULT_APP_HOST;
+}
 
 /** Refuses a sign-in to an account that was deleted but can still be restored. */
-export function accountDeleted(): ApiFailure {
+export function accountDeleted(appOrigin?: string): ApiFailure {
   return unauthorized(
-    "This account was deleted. Sign in to the phone app or app.sikemux.com to restore it.",
+    `This account was deleted. Sign in to the phone app or ${appHostOf(appOrigin)} to restore it.`,
   );
 }
 
@@ -153,7 +161,10 @@ export function accountDeleted(): ApiFailure {
 export async function holdStanding(
   trx: Transaction<Tables>,
   userId: string,
-  { exclusive = false } = {},
+  {
+    exclusive = false,
+    appOrigin,
+  }: { exclusive?: boolean; appOrigin?: string | undefined } = {},
 ): Promise<void> {
   await trx
     .insertInto("users")
@@ -162,12 +173,13 @@ export async function holdStanding(
     .execute();
   const query = trx
     .selectFrom("users")
-    .select("deleted_at")
+    .select(["deleted_at", "frozen_at"])
     .where("id", "=", userId);
   const user = await (
     exclusive ? query.forUpdate() : query.forShare()
   ).executeTakeFirstOrThrow();
-  if (user.deleted_at) throw accountDeleted();
+  if (user.deleted_at) throw accountDeleted(appOrigin);
+  if (user.frozen_at) throw accountFrozen();
 }
 
 /**
@@ -269,7 +281,10 @@ export async function checkStanding(
     /** The Mac sign-in a host's code was approved under, when a Mac's host approved it. */
     macSignedInAt?: Date | undefined;
   },
-  { allowDeleted = false } = {},
+  {
+    allowDeleted = false,
+    appOrigin,
+  }: { allowDeleted?: boolean; appOrigin?: string | undefined } = {},
 ): Promise<void> {
   const macSignedInAt =
     identity.macSignedInAt ??
@@ -318,7 +333,7 @@ export async function checkStanding(
         select 1 from ended_sessions
         where user_id = ${identity.userId} and cause = 'work_address' and ended_at is null
       ) as ending`.execute(db);
-  if (rows[0]?.deleted && !allowDeleted) throw accountDeleted();
+  if (rows[0]?.deleted && !allowDeleted) throw accountDeleted(appOrigin);
   if (rows[0]?.frozen) throw accountFrozen();
   if (rows[0]?.removed)
     throw unauthorized("This sign-in was removed from the account.");
@@ -533,7 +548,19 @@ async function signedIdentity(
     .where("devices.key", "=", key)
     .where("devices.role", "=", signer.role)
     .executeTakeFirst();
-  if (!device) throw unauthorized(`This ${signer.via} is not on an account.`);
+  if (!device) {
+    const frozen = await db
+      .selectFrom("devices")
+      .innerJoin("users", "users.id", "devices.user_id")
+      .select("users.frozen_at")
+      .where("devices.key", "=", key)
+      .where("devices.role", "=", signer.role)
+      .where("users.deleted_at", "is", null)
+      .where("users.frozen_at", "is not", null)
+      .executeTakeFirst();
+    if (frozen) throw accountFrozen();
+    throw unauthorized(`This ${signer.via} is not on an account.`);
+  }
   const extension = (c as Context<Env>).get("extension");
   if (extension?.isDeviceStanding) {
     const standing = await extension.isDeviceStanding(db, {
@@ -573,10 +600,16 @@ async function signedIdentity(
 }
 
 /** Refuses a sign-in that is none of the ways in `accept`. */
-function admit(identity: Identity, accept: readonly SignIn[]) {
+function admit(
+  identity: Identity,
+  accept: readonly SignIn[],
+  appOrigin?: string,
+) {
   if (identity.via === "mac") throw unauthorized("Update Sikemux to sign in.");
   if (!accept.includes(identity.via))
-    throw forbidden("Only the phone app and app.sikemux.com may do this.");
+    throw forbidden(
+      `Only the phone app and ${appHostOf(appOrigin)} may do this.`,
+    );
 }
 
 /**
@@ -618,7 +651,10 @@ export function requireIdentity(
       ));
     } else if (bearer?.[1]) {
       identity = await verifier.verify(bearer[1]);
-      await checkStanding(db, identity, { allowDeleted });
+      await checkStanding(db, identity, {
+        allowDeleted,
+        appOrigin: c.get("appOrigin"),
+      });
     } else {
       throw unauthorized(
         accept.includes("device")
@@ -628,7 +664,7 @@ export function requireIdentity(
             : "Sign in first: send Authorization: Bearer <token>.",
       );
     }
-    admit(identity, accept);
+    admit(identity, accept, c.get("appOrigin"));
     c.set("identity", identity);
     c.set("checkBody", checkBody);
     c.set(
@@ -644,7 +680,7 @@ export function requireIdentity(
 export function allow(...accept: SignIn[]): MiddlewareHandler<AuthEnv> {
   return async (c, next) => {
     const identity = c.get("identity");
-    admit(identity, accept);
+    admit(identity, accept, c.get("appOrigin"));
     await next();
   };
 }
@@ -692,7 +728,10 @@ export async function optionalIdentity<E extends Env = Env>(
     ));
   } else if (bearer?.[1]) {
     identity = await verifier.verify(bearer[1]);
-    await checkStanding(db, identity, { allowDeleted: false });
+    await checkStanding(db, identity, {
+      allowDeleted: false,
+      appOrigin: c.get("appOrigin"),
+    });
   } else {
     throw unauthorized(
       "Authorization must be Bearer <token>, SikemuxHost, or SikemuxDevice.",

@@ -151,6 +151,12 @@ export class Hub {
     }, this.options.coalesceMs);
   }
 
+  /** Immediately wakes every open connection for `userId` without waiting for coalescing. */
+  notifyAccount(userId: string) {
+    this.pending.delete(userId);
+    for (const member of this.byUser.get(userId) ?? []) member.wake();
+  }
+
   wakeAll() {
     for (const sockets of this.byUser.values())
       for (const member of sockets) member.wake();
@@ -201,6 +207,8 @@ export interface PresenceSource {
   online(deviceKey: string): boolean;
   onlineHostKeys?(): readonly string[];
   hasHost?(userId: string): boolean;
+  wake?(userId: string): void;
+  notifyAccount?(userId: string): void;
 }
 
 /** Which devices are connected now, as the live server's hub knows once it is attached. */
@@ -228,6 +236,15 @@ export class Presence {
 
   hasHost(userId: string): boolean {
     return this.hub?.hasHost?.(userId) ?? false;
+  }
+
+  wake(userId: string) {
+    this.hub?.wake?.(userId);
+  }
+
+  notifyAccount(userId: string) {
+    if (this.hub?.notifyAccount) this.hub.notifyAccount(userId);
+    else this.hub?.wake?.(userId);
   }
 
   /**

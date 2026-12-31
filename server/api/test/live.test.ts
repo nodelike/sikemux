@@ -10,8 +10,10 @@ import {
   vi,
 } from "vitest";
 
+import { freezeAccount } from "../src/account/deletion.ts";
 import type { Database } from "../src/db.ts";
 import { registrationMessage } from "../src/devices/signature.ts";
+import { notifyAccount } from "../src/events/log.ts";
 import { LIVE_OPTIONS } from "../src/live/options.ts";
 import { LiveSocket } from "../src/live/socket.ts";
 import {
@@ -748,5 +750,126 @@ describe("device pending approval", () => {
     await removeAs("user_a", iphone.key);
     expect(await peer.closed).toBe(LiveCloseCode.pendingApproval);
     expect(peer.messages.some((m) => m.type === "revoked")).toBe(false);
+  });
+});
+
+describe("frozen accounts and immediate session revocation", () => {
+  it("refuses new host, client, and web live connections when the account is frozen", async () => {
+    await start();
+    const mac = await host("user_a");
+    const iphone = await phone("user_a", "sess_phone");
+
+    await freezeAccount(database.db, "user_a", { actor: "system" });
+
+    const hostConn = await hostPeer(api.url, mac);
+    expect(await hostConn.closed).toBe(LiveCloseCode.unauthenticated);
+
+    const clientConn = await clientPeer(api.url, iphone, "user_a", {
+      sessionId: "sess_phone",
+    });
+    expect(await clientConn.closed).toBe(LiveCloseCode.unauthenticated);
+
+    const webConn = await webPeer(api.url, "user_a");
+    expect(await webConn.closed).toBe(LiveCloseCode.unauthenticated);
+  });
+
+  it("closes open host, client, and web live sockets promptly when the account is frozen", async () => {
+    await start();
+    const mac = await host("user_a");
+    const iphone = await phone("user_a", "sess_phone");
+    const hostConn = kept(await hostPeer(api.url, mac));
+    const clientConn = kept(
+      await clientPeer(api.url, iphone, "user_a", { sessionId: "sess_phone" }),
+    );
+    const webConn = kept(await webPeer(api.url, "user_a"));
+    for (const peer of [hostConn, clientConn, webConn]) {
+      await peer.until("ready");
+    }
+
+    await freezeAccount(database.db, "user_a", { actor: "system" });
+
+    expect(await hostConn.closed).toBe(LiveCloseCode.unauthenticated);
+    expect(await clientConn.closed).toBe(LiveCloseCode.unauthenticated);
+    expect(await webConn.closed).toBe(LiveCloseCode.unauthenticated);
+    expect(hostConn.messages.some((m) => m.type === "revoked")).toBe(false);
+    expect(clientConn.messages.some((m) => m.type === "revoked")).toBe(false);
+    expect(webConn.messages.some((m) => m.type === "revoked")).toBe(false);
+  });
+
+  it("closes open client and web sockets promptly when isSessionStanding turns false and hub wakes", async () => {
+    const revokedSessions = new Set<string>();
+    await start(
+      {},
+      {
+        isSessionStanding: async (_db, { sessionId }) =>
+          !revokedSessions.has(sessionId),
+      },
+    );
+    const iphone = await phone("user_a", "sess_phone_1");
+    const clientConn = kept(
+      await clientPeer(api.url, iphone, "user_a", {
+        sessionId: "sess_phone_1",
+      }),
+    );
+    const webRevoked = kept(
+      await webPeer(
+        api.url,
+        "user_a",
+        await sessionToken("user_a", {
+          claims: { azp: APP_ORIGIN, sid: "sess_web_1" },
+        }),
+      ),
+    );
+    const webKept = kept(
+      await webPeer(
+        api.url,
+        "user_a",
+        await sessionToken("user_a", {
+          claims: { azp: APP_ORIGIN, sid: "sess_web_2" },
+        }),
+      ),
+    );
+    for (const peer of [clientConn, webRevoked, webKept]) {
+      await peer.until("ready");
+    }
+
+    revokedSessions.add("sess_phone_1");
+    revokedSessions.add("sess_web_1");
+    api.live.hub.wake("user_a");
+
+    expect(await clientConn.closed).toBe(LiveCloseCode.unauthenticated);
+    expect(await webRevoked.closed).toBe(LiveCloseCode.unauthenticated);
+    expect(await webKept.quiet(150)).toEqual([]);
+    expect(webKept.closeCode).toBeUndefined();
+
+    // New handshake for a revoked session is also refused immediately.
+    const retryClient = await clientPeer(api.url, iphone, "user_a", {
+      sessionId: "sess_phone_1",
+    });
+    expect(await retryClient.closed).toBe(LiveCloseCode.unauthenticated);
+
+    // Revoking the remaining session via Postgres notifyAccount closes it too.
+    revokedSessions.add("sess_web_2");
+    await notifyAccount(database.db, "user_a");
+    expect(await webKept.closed).toBe(LiveCloseCode.unauthenticated);
+  });
+
+  it("closes a client live socket when its session token expires", async () => {
+    await start({ authGraceMs: 100 });
+    const iphone = await phone("user_a", "sess_expiring");
+    const peer = kept(new Peer(api.url));
+    const nonce = await peer.challenge();
+    peer.send({
+      type: "hello",
+      role: "client",
+      key: iphone.key,
+      signature: signLive(iphone, nonce),
+      token: await sessionToken("user_a", {
+        expiresIn: "1s",
+        claims: { sid: "sess_expiring" },
+      }),
+    });
+    await peer.until("ready");
+    expect(await peer.closed).toBe(LiveCloseCode.unauthenticated);
   });
 });

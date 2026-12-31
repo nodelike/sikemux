@@ -179,6 +179,7 @@ export function createApp(services: Services) {
       services.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS,
       replayStore,
       services.extension,
+      appOrigin,
     ),
   );
   app.route("/internal", relayAccessRoutes(relayAccess, relayAccessToken));
