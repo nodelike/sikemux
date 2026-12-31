@@ -305,7 +305,7 @@ pub async fn remove_device(core: &Core, params: DeviceParams) -> CoreResult<()> 
     };
     let mut hosts: DeviceList =
         as_host_on(core, &server, Method::GET, "/v1/devices?role=host", None).await?;
-    (core.remote_above().forget_hosts_off_account)(core, &hosts)?;
+    (core.remote_above().forget_hosts_off_account)(core, &server, &hosts)?;
     let clients: DeviceList =
         as_host_on(core, &server, Method::GET, "/v1/devices?role=client", None).await?;
     hosts.devices.extend(clients.devices);

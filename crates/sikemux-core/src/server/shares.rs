@@ -65,9 +65,11 @@ pub(crate) fn key(identity: &str) -> String {
     hex
 }
 
-/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<raw_org>:<id>")`),
-/// taking a compile-time `RawOrgId` + owning `ServerId` so callers cannot pass a server-prefixed
-/// `CanonicalOrgId` or mis-normalize Cloud vs EE casing.
+/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<normalized_raw_org>:<id>")`),
+/// matching `server/protocol/src/org-share-keys.ts::orgProjectShareKey` and
+/// `server/protocol/vectors/org-share-keys.json` 1:1. Takes a compile-time `RawOrgId` + owning
+/// `ServerId` so callers cannot pass a server-prefixed `CanonicalOrgId` or mis-normalize Cloud vs
+/// EE casing; cross-server isolation on disk/memory layers prefixes the canonical `ServerId`.
 pub(crate) fn org_project_key(
     org_id: &RawOrgId,
     server_id: &ServerId,
@@ -205,11 +207,17 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
     }
 }
 
-/// Canonical hashed space key for an org space (`sha256("org-space:<raw_org>")`),
-/// taking a compile-time `RawOrgId` + owning `ServerId`.
+/// Canonical hashed space key for an org space:
+/// Cloud keeps `sha256("org-space:<raw_org>")` for compatibility with existing local data;
+/// non-Cloud servers include `server_id` (`sha256("org-space:<server_id>:<raw_org>")`) so two
+/// EE servers with identical raw org IDs never collide.
 pub(crate) fn org_space_key(org: &RawOrgId, server_id: &ServerId) -> String {
     let normalized = org.normalized_for_server_key(server_id);
-    key(&format!("org-space:{normalized}"))
+    if server_id.is_cloud() {
+        key(&format!("org-space:{normalized}"))
+    } else {
+        key(&format!("org-space:{}:{normalized}", server_id.as_str()))
+    }
 }
 
 /// Derives `org_space_key` from a typed [`CanonicalOrgId`].

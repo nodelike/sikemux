@@ -884,53 +884,77 @@ where
         }
     }
 
-    let (server, raw_org) = match (
-        target
-            .server_id
-            .as_ref()
-            .and_then(|id| core.servers().get(id)),
-        core.servers().for_org_str(&target.org),
-    ) {
-        (Some(server), Some((_, raw))) => (server, raw),
-        (Some(server), None) => {
-            let raw = sikemux_accounts::RawOrgId::parse(&target.org)
-                .or_else(|| {
-                    sikemux_accounts::CanonicalOrgId::parse(&target.org)
-                        .map(|canonical| canonical.raw_org_id())
-                })
-                .ok_or_else(|| {
-                    A2ASendError::Permanent(format!(
-                        "invalid organization id '{}' for A2A send",
-                        target.org
-                    ))
-                })?;
-            (server, raw)
-        }
-        (None, Some((server, raw))) => (server, raw),
-        (None, None) => {
-            if enqueue_on_offline {
-                core.peer().outbox.enqueue(OutboxEntry::new(
-                    message.message_id.clone(),
-                    target.org.clone(),
-                    target.member.clone(),
-                    hosts,
-                    epoch_ms(),
-                    QueuedKind::AgentMessage {
-                        message: Box::new(message),
-                    },
-                ));
-                return Ok(A2ASendResult {
-                    delivery: A2ADeliveryMethod::Outbox,
-                    note: Some(
-                        "Accounts server is currently unreachable; queued in local outbox for automatic retry."
-                            .into(),
-                    ),
-                });
+    let (server, raw_org) = if let Some(target_server_id) = target.server_id.as_ref() {
+        let raw_org = if let Some(raw) = sikemux_accounts::RawOrgId::parse(&target.org) {
+            raw
+        } else if let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(&target.org) {
+            if canonical.server_id() != *target_server_id {
+                return Err(A2ASendError::Permanent(format!(
+                    "organization '{}' belongs to server '{}', not target server '{}'",
+                    target.org,
+                    canonical.server_id(),
+                    target_server_id
+                )));
             }
-            return Err(A2ASendError::Retryable(
-                "no connected server owns the local organization for this A2A send".into(),
-            ));
+            canonical.raw_org_id()
+        } else {
+            return Err(A2ASendError::Permanent(format!(
+                "invalid organization id '{}' for A2A send",
+                target.org
+            )));
+        };
+        match core.servers().get(target_server_id) {
+            Some(server) => (server, raw_org),
+            None => {
+                if enqueue_on_offline {
+                    core.peer().outbox.enqueue(OutboxEntry::new(
+                        message.message_id.clone(),
+                        target.org.clone(),
+                        target.member.clone(),
+                        hosts,
+                        epoch_ms(),
+                        QueuedKind::AgentMessage {
+                            message: Box::new(message),
+                        },
+                    ));
+                    return Ok(A2ASendResult {
+                        delivery: A2ADeliveryMethod::Outbox,
+                        note: Some(
+                            "Accounts server is currently unreachable; queued in local outbox for automatic retry."
+                                .into(),
+                        ),
+                    });
+                }
+                return Err(A2ASendError::Retryable(
+                    "no connected server owns the local organization for this A2A send".into(),
+                ));
+            }
         }
+    } else if let Some((server, raw)) = core.servers().for_org_str(&target.org) {
+        (server, raw)
+    } else {
+        if enqueue_on_offline {
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                message.message_id.clone(),
+                target.org.clone(),
+                target.member.clone(),
+                hosts,
+                epoch_ms(),
+                QueuedKind::AgentMessage {
+                    message: Box::new(message),
+                },
+            ));
+            return Ok(A2ASendResult {
+                delivery: A2ADeliveryMethod::Outbox,
+                note: Some(
+                    "Accounts server is currently unreachable; queued in local outbox for automatic retry."
+                        .into(),
+                ),
+            });
+        }
+        return Err(A2ASendError::Retryable(
+            "no connected server owns the local organization for this A2A send".into(),
+        ));
     };
 
     if hosts.is_empty() {

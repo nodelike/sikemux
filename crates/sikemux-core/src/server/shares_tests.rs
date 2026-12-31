@@ -11,28 +11,63 @@ use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::workspace::{org_project_identity, ProjectInfo, SpaceInfo};
 
 #[test]
-fn org_space_key_strips_canonical_server_prefix() {
+fn org_space_and_project_keys_isolate_non_cloud_servers_and_preserve_cloud_compatibility() {
     let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
     let upper_uuid = "550E8400-E29B-41D4-A716-446655440000";
-    let expected = key(&format!("org-space:{raw_uuid}"));
-    assert_eq!(org_space_key_str(raw_uuid), expected);
-    assert_eq!(org_space_key_str(upper_uuid), expected);
+    let expected_cloud_space = key(&format!("org-space:{raw_uuid}"));
+    assert_eq!(org_space_key_str(raw_uuid), expected_cloud_space);
+    assert_eq!(org_space_key_str(upper_uuid), expected_cloud_space);
+    assert_eq!(
+        org_space_key_str(&format!("cloud/{raw_uuid}")),
+        expected_cloud_space
+    );
+
+    let raw = RawOrgId::parse(upper_uuid).unwrap();
+    let ee_a = ServerId::parse_id("srv_2a722a2712da58dc").unwrap();
+    let ee_b = ServerId::parse_id("srv_9b811c0034fe11ab").unwrap();
+
+    // Non-Cloud EE servers include server_id in the SHA-256 preimage and normalize UUID case.
+    let expected_ee_a_space = key(&format!("org-space:{}:{raw_uuid}", ee_a.as_str()));
+    let expected_ee_b_space = key(&format!("org-space:{}:{raw_uuid}", ee_b.as_str()));
     assert_eq!(
         org_space_key_str(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
-        expected
+        expected_ee_a_space
     );
     assert_eq!(
         org_space_key_str(&format!("srv_2a722a2712da58dc/{upper_uuid}")),
-        expected
+        expected_ee_a_space
     );
-    assert_eq!(org_space_key_str(&format!("cloud/{raw_uuid}")), expected);
-    let raw = RawOrgId::parse(upper_uuid).unwrap();
-    let ee = ServerId::parse_id("srv_2a722a2712da58dc").unwrap();
-    assert_eq!(org_space_key(&raw, &ee), expected);
+    assert_eq!(org_space_key(&raw, &ee_a), expected_ee_a_space);
     assert_eq!(
-        org_space_key_for_canonical(&CanonicalOrgId::from_parts(&ee, &raw)),
-        expected
+        org_space_key_for_canonical(&CanonicalOrgId::from_parts(&ee_a, &raw)),
+        expected_ee_a_space
     );
+    assert_eq!(org_space_key(&raw, &ee_b), expected_ee_b_space);
+
+    // Two EE servers with identical raw org IDs MUST produce distinct org_space_key hashes,
+    // and neither collides with Cloud.
+    assert_ne!(expected_ee_a_space, expected_ee_b_space);
+    assert_ne!(expected_ee_a_space, expected_cloud_space);
+    assert_ne!(expected_ee_b_space, expected_cloud_space);
+
+    // org_project_key stays pinned to the cross-repo server/protocol golden vector
+    // (`sha256("orgproj:<normalized_raw_org>:<id>")`) so MIT TS, EE TS, and Rust derive
+    // identical per-server vault entry IDs while local stores prefix canonical `ServerId`.
+    let cloud_proj = org_project_key_str(raw_uuid, "op-shared");
+    let ee_a_proj = org_project_key(&raw, &ee_a, "op-shared");
+    assert_eq!(cloud_proj, key(&format!("orgproj:{raw_uuid}:op-shared")));
+    assert_eq!(ee_a_proj, cloud_proj);
+
+    // Non-UUID EE org IDs normalize case while Cloud Clerk org IDs stay case-sensitive.
+    assert_eq!(
+        org_project_key_str(&format!("{}/ORG_Mixed", ee_a.as_str()), "op-shared"),
+        org_project_key_str(&format!("{}/org_mixed", ee_a.as_str()), "op-shared")
+    );
+    assert_ne!(
+        org_project_key_str("ORG_Mixed", "op-shared"),
+        org_project_key_str("org_mixed", "op-shared")
+    );
+
     // Cloud Clerk org IDs preserve case for compatibility with existing Cloud peers.
     assert_ne!(
         org_space_key_str("org_2AbCdEf"),

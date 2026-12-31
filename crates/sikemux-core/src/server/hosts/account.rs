@@ -45,19 +45,13 @@ pub(crate) fn forget_hosts_off_account_on(
         let name = (names.iter())
             .find(|(id, _)| id == host)
             .map_or(host.as_str(), |(_, name)| name);
-        super::rehome::host_removed(core, host, name);
+        super::rehome::host_removed(core, server, host, name);
         super::unlinked(core, host, "it was removed from your account");
     }
     if !gone.is_empty() {
         super::super::remote::announce_on(core, server);
     }
     Ok(())
-}
-
-/// Forgets the linked hosts that `hosts`, the account's, no longer holds.
-pub(crate) fn forget_hosts_off_account(core: &Core, hosts: &DeviceList) -> CoreResult<()> {
-    let server = core.servers().personal_default();
-    forget_hosts_off_account_on(core, &server, hosts)
 }
 
 /// Links this host with every other host on each signed-in account it is not linked
@@ -303,4 +297,94 @@ async fn ticket_on(
         .await
         .map_err(|error| CoreError::from(error.to_string()))?;
     Ok(Ticket::Issued(ticket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::protocol::{Device, DeviceList, DeviceRole, Platform};
+    use crate::server::registry::ServerEntry;
+    use crate::server::ServerCore;
+    use sikemux_calls::remote::AdmittedBy;
+    use sikemux_remote::server::remote::StoredLink;
+
+    fn sample_link(id: &str, name: &str) -> StoredLink {
+        StoredLink {
+            id: id.into(),
+            name: name.into(),
+            platform: "linux".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: None,
+            addresses: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_hosts_off_account_on_ee_does_not_wipe_cloud_linked_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let cloud = core.servers().primary();
+        let ee_entry =
+            ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+
+        cloud
+            .remote
+            .change(|stored| {
+                stored.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        ee.remote
+            .change(|stored| {
+                stored.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+
+        cloud
+            .remote
+            .add_link(sample_link("cloud-host-1", "Cloud Mac"), AdmittedBy::SignIn)
+            .unwrap();
+        cloud
+            .remote
+            .add_link(
+                sample_link("cloud-host-2", "Cloud Linux"),
+                AdmittedBy::SignIn,
+            )
+            .unwrap();
+        ee.remote
+            .add_link(sample_link("ee-host-keep", "EE Keep"), AdmittedBy::SignIn)
+            .unwrap();
+        ee.remote
+            .add_link(sample_link("ee-host-gone", "EE Gone"), AdmittedBy::SignIn)
+            .unwrap();
+
+        // Reconcile EE host list through RemoteAbove (same path as account::devices::remove_device).
+        let ee_listed = DeviceList {
+            devices: vec![Device {
+                key: "ee-host-keep".into(),
+                name: "EE Keep".into(),
+                role: DeviceRole::Host,
+                platform: Platform::Linux,
+                channel: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                last_seen_at: None,
+            }],
+        };
+        (core.remote_above().forget_hosts_off_account)(&core, &ee, &ee_listed).unwrap();
+
+        // EE reconciled accurately...
+        let ee_links: Vec<String> = ee.remote.links().into_iter().map(|l| l.id).collect();
+        assert_eq!(ee_links, vec!["ee-host-keep".to_owned()]);
+
+        // ...while Cloud linked hosts are completely untouched!
+        let mut cloud_links: Vec<String> = cloud.remote.links().into_iter().map(|l| l.id).collect();
+        cloud_links.sort();
+        assert_eq!(
+            cloud_links,
+            vec!["cloud-host-1".to_owned(), "cloud-host-2".to_owned()]
+        );
+    }
 }

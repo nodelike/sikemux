@@ -69,6 +69,7 @@ pub(crate) enum OrgPolicyState {
         record: Option<OrgAutonomyPolicyRecord>,
         reachable: bool,
         expired_past_grace: bool,
+        clock_anomaly: bool,
         reason: String,
     },
     Tampered {
@@ -106,7 +107,7 @@ impl DeviceStanding {
         if let Some(reason) = server.account.pending_approval_reason() {
             return Self::PendingApproval { reason };
         }
-        let (reach, detail) = server.reach();
+        let (reach, detail) = server.effective_reach();
         match reach {
             ServerReach::PendingApproval => Self::PendingApproval {
                 reason: detail.unwrap_or_else(|| {
@@ -123,12 +124,11 @@ impl DeviceStanding {
                     .unwrap_or_else(|| "this host was removed from the organization server".into()),
             },
             ServerReach::SignedOut => {
-                // Default unconfigured Cloud starts in `SignedOut`; only explicit EE server
-                // sign-outs (or pinned signing keys handled by policy verification) fail closed.
-                if server.is_cloud()
-                    || server.remote.owner().is_some()
-                    || server.account.shown().is_some()
-                {
+                // `effective_reach()` reports `SignedOut` when `remote.owner()` is `None`, even in
+                // tests that injected an active account via `account.stand_in(...)` without a
+                // backing `remote` owner. Otherwise both Cloud and EE org-bound workspaces fail
+                // closed on `SignedOut` (`OrgPolicyBinding::Solo` never calls `from_server`).
+                if server.account.shown().is_some() {
                     Self::Approved
                 } else {
                     Self::SignedOut {
@@ -438,11 +438,12 @@ impl EffectiveExecutionPolicy {
         let taint_external = workspace.taint.external_chat.is_some();
         let is_tainted = workspace.taint.read_private || workspace.taint.read_untrusted;
 
-        // 1. Start from either env override or the org/solo binding.
+        // 1. Evaluate org/solo binding first so `host.env_override` can never bypass
+        // `workspace_clamp_reason`, `device_standing`, or fail-closed org states.
         let (
             org_bound,
             org_id,
-            org_name,
+            mut org_name,
             mut status,
             mut fail_closed_reason,
             workspace_clamp_reason,
@@ -450,175 +451,110 @@ impl EffectiveExecutionPolicy {
             require_device_approval,
             device_standing,
             mut org_policy,
-        ) = if let Some(override_policy) = host.env_override {
-            let fc = override_policy.fail_closed_reason();
-            let status = if fc.is_some() {
-                ExecutionPolicyStatus::FailClosed
-            } else {
-                ExecutionPolicyStatus::Enforced
-            };
-            (
+        ) = match binding {
+            OrgPolicyBinding::Solo => (
                 false,
                 None,
-                override_policy.org_name.clone(),
-                status,
-                fc,
+                None,
+                ExecutionPolicyStatus::Solo,
+                None,
                 None,
                 None,
                 false,
                 DeviceStanding::Approved,
-                Some(override_policy),
-            )
-        } else {
-            match binding {
-                OrgPolicyBinding::Solo => (
-                    false,
-                    None,
-                    None,
-                    ExecutionPolicyStatus::Solo,
-                    None,
+                None,
+            ),
+            OrgPolicyBinding::RemotePropagated {
+                org_id,
+                remote_policy,
+            } => {
+                let remote_policy = *remote_policy;
+                let fc = remote_policy.fail_closed_reason();
+                let status = if fc.is_some() {
+                    ExecutionPolicyStatus::FailClosed
+                } else {
+                    ExecutionPolicyStatus::Enforced
+                };
+                (
+                    true,
+                    org_id,
+                    remote_policy.org_name.clone(),
+                    status,
+                    fc,
                     None,
                     None,
                     false,
                     DeviceStanding::Approved,
-                    None,
-                ),
-                OrgPolicyBinding::RemotePropagated {
-                    org_id,
-                    remote_policy,
-                } => {
-                    let remote_policy = *remote_policy;
-                    let fc = remote_policy.fail_closed_reason();
-                    let status = if fc.is_some() {
-                        ExecutionPolicyStatus::FailClosed
-                    } else {
-                        ExecutionPolicyStatus::Enforced
-                    };
-                    (
-                        true,
-                        org_id,
-                        remote_policy.org_name.clone(),
-                        status,
-                        fc,
-                        None,
-                        None,
-                        false,
-                        DeviceStanding::Approved,
-                        Some(remote_policy),
-                    )
-                }
-                OrgPolicyBinding::OrgBound {
-                    org_id,
-                    org_name,
-                    state,
-                    device_standing,
-                    workspace_clamp_reason,
-                    remote_policy,
-                } => {
-                    let mut effective_org_name = org_name;
-                    let mut require_device_approval = false;
-                    let mut offline_grace_remaining_secs = None;
+                    Some(remote_policy),
+                )
+            }
+            OrgPolicyBinding::OrgBound {
+                org_id,
+                org_name,
+                state,
+                device_standing,
+                workspace_clamp_reason,
+                remote_policy,
+            } => {
+                let mut effective_org_name = org_name;
+                let mut require_device_approval = false;
+                let mut offline_grace_remaining_secs = None;
 
-                    let (mut status, mut fc_reason, mut projected): (
-                        ExecutionPolicyStatus,
-                        Option<String>,
-                        Option<OrgAutonomyPolicy>,
-                    ) = match *state {
-                        OrgPolicyState::Valid { record } => {
-                            require_device_approval =
-                                record.require_device_approval.unwrap_or(false);
+                let (mut status, mut fc_reason, mut projected): (
+                    ExecutionPolicyStatus,
+                    Option<String>,
+                    Option<OrgAutonomyPolicy>,
+                ) = match *state {
+                    OrgPolicyState::Valid { record } => {
+                        require_device_approval = record.require_device_approval.unwrap_or(false);
+                        if effective_org_name.is_none() {
+                            effective_org_name = Some(record.org_name.clone());
+                        }
+                        let policy = parse_record_to_org_policy(&record, true, None);
+                        (ExecutionPolicyStatus::Enforced, None, Some(policy))
+                    }
+                    OrgPolicyState::OfflineGrace {
+                        record,
+                        grace_remaining_secs,
+                    } => {
+                        require_device_approval = record.require_device_approval.unwrap_or(false);
+                        if effective_org_name.is_none() {
+                            effective_org_name = Some(record.org_name.clone());
+                        }
+                        offline_grace_remaining_secs = Some(grace_remaining_secs.max(0));
+                        // Valid signed policy inside its offline grace window stays active,
+                        // while clamping outbound telemetry to LocalOnly.
+                        let mut policy = parse_record_to_org_policy(&record, true, None);
+                        policy.insight_sharing_level = Some(
+                            policy
+                                .insight_sharing_level
+                                .unwrap_or(InsightSharingLevel::LocalOnly)
+                                .min(InsightSharingLevel::LocalOnly),
+                        );
+                        (ExecutionPolicyStatus::OfflineGrace, None, Some(policy))
+                    }
+                    OrgPolicyState::Stale {
+                        record,
+                        reachable,
+                        expired_past_grace,
+                        clock_anomaly,
+                        reason,
+                    } => {
+                        if let Some(ref rec) = record {
+                            require_device_approval = rec.require_device_approval.unwrap_or(false);
                             if effective_org_name.is_none() {
-                                effective_org_name = Some(record.org_name.clone());
-                            }
-                            let policy = parse_record_to_org_policy(&record, true, None);
-                            (ExecutionPolicyStatus::Enforced, None, Some(policy))
-                        }
-                        OrgPolicyState::OfflineGrace {
-                            record,
-                            grace_remaining_secs,
-                        } => {
-                            require_device_approval =
-                                record.require_device_approval.unwrap_or(false);
-                            if effective_org_name.is_none() {
-                                effective_org_name = Some(record.org_name.clone());
-                            }
-                            offline_grace_remaining_secs = Some(grace_remaining_secs.max(0));
-                            // Valid signed policy inside its offline grace window stays active,
-                            // while clamping outbound telemetry to LocalOnly.
-                            let mut policy = parse_record_to_org_policy(&record, true, None);
-                            policy.insight_sharing_level = Some(
-                                policy
-                                    .insight_sharing_level
-                                    .unwrap_or(InsightSharingLevel::LocalOnly)
-                                    .min(InsightSharingLevel::LocalOnly),
-                            );
-                            (ExecutionPolicyStatus::OfflineGrace, None, Some(policy))
-                        }
-                        OrgPolicyState::Stale {
-                            record,
-                            reachable,
-                            expired_past_grace,
-                            reason,
-                        } => {
-                            if let Some(ref rec) = record {
-                                require_device_approval =
-                                    rec.require_device_approval.unwrap_or(false);
-                                if effective_org_name.is_none() {
-                                    effective_org_name = Some(rec.org_name.clone());
-                                }
-                            }
-                            let must_fail_closed = expired_past_grace
-                                || record.as_ref().is_none_or(|r| r.enforce_fail_closed);
-                            if must_fail_closed {
-                                let base = record.as_ref().map(|rec| {
-                                    parse_record_to_org_policy(
-                                        rec,
-                                        reachable,
-                                        Some(PolicyIntegrityFailure::Stale {
-                                            reason: reason.clone(),
-                                        }),
-                                    )
-                                });
-                                let projected = fail_closed_org_policy(
-                                    base,
-                                    effective_org_name.clone(),
-                                    reachable,
-                                    PolicyIntegrityFailure::Stale {
-                                        reason: reason.clone(),
-                                    },
-                                );
-                                let fc = projected.fail_closed_reason();
-                                (ExecutionPolicyStatus::FailClosed, fc, Some(projected))
-                            } else {
-                                let projected = record.as_ref().map(|rec| {
-                                    parse_record_to_org_policy(
-                                        rec,
-                                        reachable,
-                                        Some(PolicyIntegrityFailure::Stale {
-                                            reason: reason.clone(),
-                                        }),
-                                    )
-                                });
-                                (ExecutionPolicyStatus::Enforced, None, projected)
+                                effective_org_name = Some(rec.org_name.clone());
                             }
                         }
-                        OrgPolicyState::Tampered {
-                            record,
-                            reachable,
-                            reason,
-                        } => {
-                            if let Some(ref rec) = record {
-                                require_device_approval =
-                                    rec.require_device_approval.unwrap_or(false);
-                                if effective_org_name.is_none() {
-                                    effective_org_name = Some(rec.org_name.clone());
-                                }
-                            }
+                        let must_fail_closed = expired_past_grace
+                            || clock_anomaly
+                            || record.as_ref().is_none_or(|r| r.enforce_fail_closed);
+                        if must_fail_closed {
                             let base = record.as_ref().map(|rec| {
                                 parse_record_to_org_policy(
                                     rec,
                                     reachable,
-                                    Some(PolicyIntegrityFailure::Tampered {
+                                    Some(PolicyIntegrityFailure::Stale {
                                         reason: reason.clone(),
                                     }),
                                 )
@@ -627,112 +563,176 @@ impl EffectiveExecutionPolicy {
                                 base,
                                 effective_org_name.clone(),
                                 reachable,
-                                PolicyIntegrityFailure::Tampered {
+                                PolicyIntegrityFailure::Stale {
                                     reason: reason.clone(),
                                 },
                             );
                             let fc = projected.fail_closed_reason();
                             (ExecutionPolicyStatus::FailClosed, fc, Some(projected))
+                        } else {
+                            let projected = record.as_ref().map(|rec| {
+                                parse_record_to_org_policy(
+                                    rec,
+                                    reachable,
+                                    Some(PolicyIntegrityFailure::Stale {
+                                        reason: reason.clone(),
+                                    }),
+                                )
+                            });
+                            (ExecutionPolicyStatus::Enforced, None, projected)
                         }
-                        OrgPolicyState::ServerDisconnected { reason } => {
-                            let projected = fail_closed_org_policy(
-                                None,
-                                effective_org_name.clone(),
-                                false,
-                                PolicyIntegrityFailure::Tampered {
-                                    reason: reason.clone(),
-                                },
-                            );
-                            let subject = subject_label(effective_org_name.as_deref());
-                            let fc = Some(format!(
-                                "{subject} server is disconnected ({reason}). Autonomous execution is clamped fail-closed."
-                            ));
-                            (ExecutionPolicyStatus::FailClosed, fc, Some(projected))
-                        }
-                        OrgPolicyState::NoPolicy => (ExecutionPolicyStatus::Enforced, None, None),
-                    };
-
-                    // Combine any wire-propagated remote policy via strictest().
-                    if let Some(remote) = remote_policy {
-                        let remote = *remote;
-                        projected = Some(match projected {
-                            Some(local) => local.strictest(&remote),
-                            None => remote,
-                        });
-                        if let Some(ref p) = projected {
-                            if let Some(fc) = p.fail_closed_reason() {
-                                if fc_reason.is_none() {
-                                    fc_reason = Some(fc);
-                                }
-                                status = ExecutionPolicyStatus::FailClosed;
+                    }
+                    OrgPolicyState::Tampered {
+                        record,
+                        reachable,
+                        reason,
+                    } => {
+                        if let Some(ref rec) = record {
+                            require_device_approval = rec.require_device_approval.unwrap_or(false);
+                            if effective_org_name.is_none() {
+                                effective_org_name = Some(rec.org_name.clone());
                             }
                         }
+                        let base = record.as_ref().map(|rec| {
+                            parse_record_to_org_policy(
+                                rec,
+                                reachable,
+                                Some(PolicyIntegrityFailure::Tampered {
+                                    reason: reason.clone(),
+                                }),
+                            )
+                        });
+                        let projected = fail_closed_org_policy(
+                            base,
+                            effective_org_name.clone(),
+                            reachable,
+                            PolicyIntegrityFailure::Tampered {
+                                reason: reason.clone(),
+                            },
+                        );
+                        let fc = projected.fail_closed_reason();
+                        (ExecutionPolicyStatus::FailClosed, fc, Some(projected))
                     }
-
-                    // Enforce device standing fail-closed on org-bound workspaces.
-                    let standing_failure = match &device_standing {
-                        DeviceStanding::Approved => None,
-                        DeviceStanding::PendingApproval { reason } => {
-                            let subject = subject_label(effective_org_name.as_deref());
-                            Some(if require_device_approval {
-                                format!(
-                                    "{subject} requires admin device approval before autonomous execution ({reason})."
-                                )
-                            } else {
-                                format!(
-                                    "{subject} host is pending approval ({reason}). Autonomous execution is clamped fail-closed."
-                                )
-                            })
-                        }
-                        DeviceStanding::AuthExpired { reason } => {
-                            let subject = subject_label(effective_org_name.as_deref());
-                            Some(format!(
-                                "{subject} authentication expired ({reason}). Autonomous execution is clamped fail-closed."
-                            ))
-                        }
-                        DeviceStanding::Removed { reason } => {
-                            let subject = subject_label(effective_org_name.as_deref());
-                            Some(format!(
-                                "{subject} host was removed ({reason}). Autonomous execution is clamped fail-closed."
-                            ))
-                        }
-                        DeviceStanding::SignedOut { reason } => {
-                            let subject = subject_label(effective_org_name.as_deref());
-                            Some(format!(
-                                "{subject} host is signed out ({reason}). Autonomous execution is clamped fail-closed."
-                            ))
-                        }
-                    };
-                    if let Some(standing_reason) = standing_failure {
-                        status = ExecutionPolicyStatus::FailClosed;
-                        if fc_reason.is_none() {
-                            fc_reason = Some(standing_reason.clone());
-                        }
-                        projected = Some(fail_closed_org_policy(
-                            projected,
+                    OrgPolicyState::ServerDisconnected { reason } => {
+                        let projected = fail_closed_org_policy(
+                            None,
                             effective_org_name.clone(),
                             false,
-                            PolicyIntegrityFailure::Stale {
-                                reason: standing_reason,
+                            PolicyIntegrityFailure::Tampered {
+                                reason: reason.clone(),
                             },
+                        );
+                        let subject = subject_label(effective_org_name.as_deref());
+                        let fc = Some(format!(
+                            "{subject} server is disconnected ({reason}). Autonomous execution is clamped fail-closed."
                         ));
+                        (ExecutionPolicyStatus::FailClosed, fc, Some(projected))
                     }
+                    OrgPolicyState::NoPolicy => (ExecutionPolicyStatus::Enforced, None, None),
+                };
 
-                    (
-                        true,
-                        Some(org_id),
-                        effective_org_name,
-                        status,
-                        fc_reason,
-                        workspace_clamp_reason,
-                        offline_grace_remaining_secs,
-                        require_device_approval,
-                        device_standing,
-                        projected,
-                    )
+                // Combine any wire-propagated remote policy via strictest().
+                if let Some(remote) = remote_policy {
+                    let remote = *remote;
+                    projected = Some(match projected {
+                        Some(local) => local.strictest(&remote),
+                        None => remote,
+                    });
+                    if let Some(ref p) = projected {
+                        if let Some(fc) = p.fail_closed_reason() {
+                            if fc_reason.is_none() {
+                                fc_reason = Some(fc);
+                            }
+                            status = ExecutionPolicyStatus::FailClosed;
+                        }
+                    }
                 }
+
+                // Enforce device standing fail-closed on org-bound workspaces.
+                let standing_failure = match &device_standing {
+                    DeviceStanding::Approved => None,
+                    DeviceStanding::PendingApproval { reason } => {
+                        let subject = subject_label(effective_org_name.as_deref());
+                        Some(if require_device_approval {
+                            format!(
+                                "{subject} requires admin device approval before autonomous execution ({reason})."
+                            )
+                        } else {
+                            format!(
+                                "{subject} host is pending approval ({reason}). Autonomous execution is clamped fail-closed."
+                            )
+                        })
+                    }
+                    DeviceStanding::AuthExpired { reason } => {
+                        let subject = subject_label(effective_org_name.as_deref());
+                        Some(format!(
+                            "{subject} authentication expired ({reason}). Autonomous execution is clamped fail-closed."
+                        ))
+                    }
+                    DeviceStanding::Removed { reason } => {
+                        let subject = subject_label(effective_org_name.as_deref());
+                        Some(format!(
+                            "{subject} host was removed ({reason}). Autonomous execution is clamped fail-closed."
+                        ))
+                    }
+                    DeviceStanding::SignedOut { reason } => {
+                        let subject = subject_label(effective_org_name.as_deref());
+                        Some(format!(
+                            "{subject} host is signed out ({reason}). Autonomous execution is clamped fail-closed."
+                        ))
+                    }
+                };
+                if let Some(standing_reason) = standing_failure {
+                    status = ExecutionPolicyStatus::FailClosed;
+                    if fc_reason.is_none() {
+                        fc_reason = Some(standing_reason.clone());
+                    }
+                    projected = Some(fail_closed_org_policy(
+                        projected,
+                        effective_org_name.clone(),
+                        false,
+                        PolicyIntegrityFailure::Stale {
+                            reason: standing_reason,
+                        },
+                    ));
+                }
+
+                (
+                    true,
+                    Some(org_id),
+                    effective_org_name,
+                    status,
+                    fc_reason,
+                    workspace_clamp_reason,
+                    offline_grace_remaining_secs,
+                    require_device_approval,
+                    device_standing,
+                    projected,
+                )
             }
         };
+
+        // Apply host `SIKEMUX_ORG_*` environment override monotonically via `strictest()`:
+        // it can tighten Solo/NoPolicy/Enforced workspaces but can NEVER clear
+        // `workspace_clamp_reason`, `device_standing`, or fail-closed org states.
+        if let Some(override_policy) = host.env_override {
+            if org_name.is_none() {
+                org_name = override_policy.org_name.clone();
+            }
+            let override_fc = override_policy.fail_closed_reason();
+            org_policy = Some(match org_policy {
+                Some(existing) => existing.strictest(&override_policy),
+                None => override_policy,
+            });
+            if let Some(fc) = override_fc {
+                if fail_closed_reason.is_none() {
+                    fail_closed_reason = Some(fc);
+                }
+                status = ExecutionPolicyStatus::FailClosed;
+            } else if status == ExecutionPolicyStatus::Solo {
+                status = ExecutionPolicyStatus::Enforced;
+            }
+        }
 
         // 2. Deterministic most-restrictive-wins merge across org + host + workspace + taint.
         let base_policy = org_policy.clone().unwrap_or_default();
@@ -965,15 +965,39 @@ impl EffectiveExecutionPolicy {
         self.status == ExecutionPolicyStatus::FailClosed || self.fail_closed_reason.is_some()
     }
 
+    fn primary_clamp_reason(&self) -> Option<&str> {
+        // When a workspace already carries an explicit Revoked / Archived / Viewer clamp and the
+        // only fail-closed signal is `SignedOut` (for instance after an org moved off Cloud to an
+        // EE server), surface the specific workspace guidance while keeping fail-closed clamping.
+        if let Some(ref ws) = self.workspace_clamp_reason {
+            if matches!(self.device_standing, DeviceStanding::SignedOut { .. })
+                && self
+                    .org_policy
+                    .as_ref()
+                    .and_then(|p| p.integrity_failure.as_ref())
+                    .is_none_or(|failure| match failure {
+                        PolicyIntegrityFailure::Stale { reason } => reason.contains("signed out"),
+                        PolicyIntegrityFailure::Tampered { .. } => false,
+                    })
+            {
+                return Some(ws.as_str());
+            }
+        }
+        self.fail_closed_reason
+            .as_deref()
+            .or(self.workspace_clamp_reason.as_deref())
+    }
+
     pub(crate) fn evaluate_launch_mode(
         &self,
         mode: PermissionMode,
         supports_auto: bool,
     ) -> (PermissionMode, Option<String>) {
-        if let Some(ref fc) = self.fail_closed_reason {
-            if mode > PermissionMode::WorkspaceWrite {
-                return (PermissionMode::WorkspaceWrite, Some(fc.clone()));
-            }
+        if self.fail_closed_reason.is_some() && mode > PermissionMode::WorkspaceWrite {
+            return (
+                PermissionMode::WorkspaceWrite,
+                self.primary_clamp_reason().map(str::to_owned),
+            );
         }
         let (mut clamped, mut reason) =
             policy::evaluate_launch_mode(self.org_policy.as_ref(), mode, supports_auto);
@@ -991,10 +1015,13 @@ impl EffectiveExecutionPolicy {
         mode: PermissionMode,
         supports_auto: bool,
     ) -> YoloDecision {
-        if mode > PermissionMode::WorkspaceWrite {
-            if let Some(ref fc) = self.fail_closed_reason {
-                return YoloDecision::Denied { reason: fc.clone() };
-            }
+        if mode > PermissionMode::WorkspaceWrite && self.fail_closed_reason.is_some() {
+            return YoloDecision::Denied {
+                reason: self
+                    .primary_clamp_reason()
+                    .unwrap_or("Organization policy clamped execution fail-closed.")
+                    .to_owned(),
+            };
         }
         let decision = policy::evaluate_mode_switch(self.org_policy.as_ref(), mode, supports_auto);
         if !decision.is_allowed() {
@@ -1011,8 +1038,13 @@ impl EffectiveExecutionPolicy {
     }
 
     pub(crate) fn evaluate_bypass(&self, scope: ActionScope) -> YoloDecision {
-        if let Some(ref fc) = self.fail_closed_reason {
-            return YoloDecision::Denied { reason: fc.clone() };
+        if self.fail_closed_reason.is_some() {
+            return YoloDecision::Denied {
+                reason: self
+                    .primary_clamp_reason()
+                    .unwrap_or("Organization policy clamped execution fail-closed.")
+                    .to_owned(),
+            };
         }
         let decision = policy::evaluate(self.org_policy.as_ref(), scope);
         if !decision.is_allowed() {
@@ -1096,10 +1128,7 @@ impl EffectiveExecutionPolicy {
             return Some(PermissionPolicyLock {
                 max_mode: PermissionMode::WorkspaceWrite,
                 locked_modes: vec![PermissionMode::Auto, PermissionMode::Bypass],
-                reason: self
-                    .fail_closed_reason
-                    .clone()
-                    .or_else(|| self.workspace_clamp_reason.clone()),
+                reason: self.primary_clamp_reason().map(str::to_owned),
                 org_name: self.org_name.clone(),
                 unchecked,
             });
@@ -1243,18 +1272,27 @@ fn classify_verified_org_policy(
             reason,
         },
         PolicyVerification::Stale { reason } => {
-            let expired_past_grace = record.as_ref().is_some_and(|rec| {
-                let expired = rec
-                    .expires_at
-                    .is_some_and(|exp| now_secs > exp.saturating_add(CLOCK_SKEW_SECS));
-                let past_grace =
-                    !reachable && offline_grace_remaining(rec, now_secs).is_some_and(|rem| rem < 0);
-                expired || past_grace
-            });
+            let (expired_past_grace, clock_anomaly) =
+                record.as_ref().map_or((false, false), |rec| {
+                    let expired = rec
+                        .expires_at
+                        .is_some_and(|exp| now_secs > exp.saturating_add(CLOCK_SKEW_SECS));
+                    let past_grace = !reachable
+                        && offline_grace_remaining(rec, now_secs).is_some_and(|rem| rem < 0);
+                    let clock_anomaly = rec
+                        .issued_at
+                        .is_some_and(|issued| issued > now_secs.saturating_add(CLOCK_SKEW_SECS))
+                        || matches!(
+                            (rec.issued_at, rec.expires_at),
+                            (Some(issued), Some(expires)) if expires <= issued
+                        );
+                    (expired || past_grace, clock_anomaly)
+                });
             OrgPolicyState::Stale {
                 record,
                 reachable,
                 expired_past_grace,
+                clock_anomaly,
                 reason,
             }
         }
@@ -1269,7 +1307,7 @@ fn classify_verified_org_policy(
                 && record.policy_signature.is_some();
             if signed {
                 if let Some(remaining) = offline_grace_remaining(&record, now_secs) {
-                    if remaining > 0 {
+                    if remaining >= 0 {
                         return OrgPolicyState::OfflineGrace {
                             record,
                             grace_remaining_secs: remaining,
@@ -1279,6 +1317,7 @@ fn classify_verified_org_policy(
                         record: Some(record),
                         reachable: false,
                         expired_past_grace: true,
+                        clock_anomaly: false,
                         reason: "offline policy grace window has elapsed".into(),
                     };
                 }
@@ -1288,6 +1327,7 @@ fn classify_verified_org_policy(
                     record: Some(record),
                     reachable: false,
                     expired_past_grace: false,
+                    clock_anomaly: false,
                     reason: "could not be reached".into(),
                 }
             } else {
@@ -1672,10 +1712,14 @@ pub(crate) fn resolve_for_project_row(
             host,
             workspace: WorkspaceExecutionContext::default(),
         });
-        policy.org_name = org_name;
+        if policy.org_name.is_none() {
+            policy.org_name = org_name;
+        }
         policy.workspace_clamp_reason = clamp_reason.clone();
         policy.ssh_allowed = false;
-        policy.ssh_denied_reason = clamp_reason;
+        if policy.ssh_denied_reason.is_none() {
+            policy.ssh_denied_reason = clamp_reason;
+        }
         return policy;
     } else {
         OrgPolicyBinding::Solo
@@ -1692,6 +1736,7 @@ pub(crate) fn resolve_for_project_row(
 mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use base64::engine::general_purpose::STANDARD;
@@ -1849,6 +1894,7 @@ mod tests {
                     record: Some(record),
                     reachable: false,
                     expired_past_grace: true,
+                    clock_anomaly: false,
                     reason: "offline past the 3600s policy grace window".into(),
                 }),
                 device_standing: DeviceStanding::Approved,
@@ -2244,11 +2290,774 @@ mod tests {
         );
     }
 
+    #[test]
+    fn env_override_never_bypasses_workspace_clamp_device_standing_or_fail_closed() {
+        let org_id = CanonicalOrgId::parse("srv_1111222233334444/org-acme").unwrap();
+        let permissive_env = OrgAutonomyPolicy {
+            yolo_mode: YoloMode::Allowed,
+            enforce_fail_closed: false,
+            policy_reachable: true,
+            ..OrgAutonomyPolicy::default()
+        };
+
+        // 1. Workspace clamp (e.g. Viewer/Revoked/Archived) MUST survive permissive env_override.
+        let ws_clamped = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+            binding: OrgPolicyBinding::OrgBound {
+                org_id: org_id.clone(),
+                org_name: Some("Acme".into()),
+                state: Box::new(OrgPolicyState::NoPolicy),
+                device_standing: DeviceStanding::Approved,
+                workspace_clamp_reason: Some("Viewer access is read-only".into()),
+                remote_policy: None,
+            },
+            host: HostExecutionPrefs {
+                env_override: Some(permissive_env.clone()),
+                ..HostExecutionPrefs::default()
+            },
+            workspace: WorkspaceExecutionContext::default(),
+        });
+        assert!(ws_clamped.org_bound);
+        assert_eq!(
+            ws_clamped.workspace_clamp_reason.as_deref(),
+            Some("Viewer access is read-only")
+        );
+        let (mode, reason) = ws_clamped.evaluate_launch_mode(PermissionMode::Bypass, true);
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        assert!(reason.as_deref().is_some_and(|r| r.contains("Viewer")));
+        assert!(!ws_clamped.ssh_allowed);
+
+        // 2. Fail-closed org states and non-Approved device standing MUST survive permissive env_override.
+        for (state, standing) in [
+            (
+                OrgPolicyState::Tampered {
+                    record: None,
+                    reachable: true,
+                    reason: "bad signature".into(),
+                },
+                DeviceStanding::Approved,
+            ),
+            (
+                OrgPolicyState::ServerDisconnected {
+                    reason: "server removed".into(),
+                },
+                DeviceStanding::Removed {
+                    reason: "removed".into(),
+                },
+            ),
+            (
+                OrgPolicyState::Valid {
+                    record: sample_record("org-acme", "Acme"),
+                },
+                DeviceStanding::PendingApproval {
+                    reason: "awaiting approval".into(),
+                },
+            ),
+            (
+                OrgPolicyState::Valid {
+                    record: sample_record("org-acme", "Acme"),
+                },
+                DeviceStanding::SignedOut {
+                    reason: "signed out".into(),
+                },
+            ),
+        ] {
+            let pol = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+                binding: OrgPolicyBinding::OrgBound {
+                    org_id: org_id.clone(),
+                    org_name: Some("Acme".into()),
+                    state: Box::new(state),
+                    device_standing: standing,
+                    workspace_clamp_reason: None,
+                    remote_policy: None,
+                },
+                host: HostExecutionPrefs {
+                    env_override: Some(permissive_env.clone()),
+                    ..HostExecutionPrefs::default()
+                },
+                workspace: WorkspaceExecutionContext::default(),
+            });
+            assert_eq!(pol.status, ExecutionPolicyStatus::FailClosed);
+            assert!(pol.is_fail_closed());
+            assert_eq!(pol.yolo_mode, YoloMode::Disabled);
+            assert_eq!(pol.max_autonomous_shell_risk, ShellRiskCap::ReadOnly);
+            assert!(!pol.ssh_allowed);
+            let (clamped, _) = pol.evaluate_launch_mode(PermissionMode::Bypass, true);
+            assert_eq!(clamped, PermissionMode::WorkspaceWrite);
+        }
+
+        // 3. Stricter env_override still tightens a Solo workspace.
+        let strict_env = OrgAutonomyPolicy {
+            yolo_mode: YoloMode::Disabled,
+            enforce_fail_closed: false,
+            policy_reachable: true,
+            ..OrgAutonomyPolicy::default()
+        };
+        let solo_tightened = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+            binding: OrgPolicyBinding::Solo,
+            host: HostExecutionPrefs {
+                env_override: Some(strict_env),
+                ..HostExecutionPrefs::default()
+            },
+            workspace: WorkspaceExecutionContext::default(),
+        });
+        assert_eq!(solo_tightened.status, ExecutionPolicyStatus::Enforced);
+        assert_eq!(solo_tightened.yolo_mode, YoloMode::Disabled);
+    }
+
+    #[tokio::test]
+    async fn ee_sign_out_keeps_live_chat_clamped_fail_closed_without_unclamp_race() {
+        use sikemux_wire::protocol::ChatLaunch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("ee-proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let ee = core
+            .servers()
+            .add_or_update(
+                ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap(),
+                false,
+            )
+            .unwrap();
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[7u8; 32]),
+            Some("user-ee"),
+            Vec::new(),
+        );
+        ee.set_reach(ServerReach::Connected, None);
+
+        let raw_org = RawOrgId::parse("org-ee").unwrap();
+        let canonical_org = ee.canonical_org(&raw_org);
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: raw_org.as_str().into(),
+                name: "Acme EE".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        let mut rec = sample_record(raw_org.as_str(), "Acme EE");
+        rec.yolo_mode = Some("disabled".into());
+        let mut map = HashMap::new();
+        map.insert(raw_org.as_str().to_owned(), rec);
+        ee.account.set_autonomy_policies(map);
+
+        let proj = workspace::add_project(&core, workspace::AddProjectParams::at(proj_dir))
+            .await
+            .unwrap();
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-ee".into(),
+                    name: "Acme EE".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some(canonical_org.as_str().into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+        workspace::update_project(
+            &core,
+            sikemux_calls::workspace::UpdateProjectParams::space(
+                proj.id.clone(),
+                Some("space-ee".into()),
+            ),
+        )
+        .unwrap();
+
+        let agent_id = "ag-ee-signout".to_owned();
+        core.workspaces()
+            .put_agent(workspace::new_agent(
+                agent_id.clone(),
+                "claude".into(),
+                proj.id.clone(),
+                proj.path.clone(),
+                PermissionMode::WorkspaceWrite,
+            ))
+            .unwrap();
+        let launch = ChatLaunch {
+            agent_id: agent_id.clone(),
+            provider: "claude".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: proj.path.clone(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::WorkspaceWrite,
+            resume_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, Default::default(), None)
+            .unwrap();
+        crate::server::yolo_policy::reconcile_live_chats(&core);
+        let chat = core.chats().get(&agent_id).expect("live chat");
+        assert!(
+            chat.feed.snapshot_view().head.permission_policy.is_some(),
+            "live EE chat must start clamped under org policy"
+        );
+
+        // Sign out of EE: `autonomy_policies_changed` runs AFTER owner/shown clear, so the live
+        // chat remains clamped fail-closed (never transiently or permanently unlocked!).
+        account::sign_out_on(&core, &ee, &crate::server::access::Peer::App)
+            .await
+            .unwrap();
+
+        assert_eq!(ee.effective_reach().0, ServerReach::SignedOut);
+        let lock = chat
+            .feed
+            .snapshot_view()
+            .head
+            .permission_policy
+            .expect("EE sign-out must keep live chat clamped fail-closed");
+        assert_eq!(lock.max_mode, PermissionMode::WorkspaceWrite);
+        assert!(lock.unchecked);
+        let effective = resolve_for_project_or_cwd(&core, Some(&proj.id), &proj.path, None);
+        assert_eq!(effective.status, ExecutionPolicyStatus::FailClosed);
+        assert_eq!(effective.yolo_mode, YoloMode::Disabled);
+        assert!(!effective.ssh_allowed);
+    }
+
+    #[tokio::test]
+    async fn cloud_explicit_org_project_fails_closed_on_signed_out_while_solo_stays_allowed() {
+        use sikemux_view::org_catalog::OrgProjectLink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let org_dir = dir.path().join("cloud-org-proj");
+        let solo_dir = dir.path().join("solo-proj");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        std::fs::create_dir_all(&solo_dir).unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let org_proj = workspace::add_project(&core, workspace::AddProjectParams::at(org_dir))
+            .await
+            .unwrap();
+        let solo_proj = workspace::add_project(&core, workspace::AddProjectParams::at(solo_dir))
+            .await
+            .unwrap();
+
+        let link: OrgProjectLink = serde_json::from_str(
+            r#"{"orgId":"org_cloud_1","orgProjectId":"op_1","slug":"cloud-proj","role":"lead","canWrite":true,"orgSyncState":"active"}"#,
+        )
+        .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == org_proj.id) {
+                    p.org_project = Some(link.clone());
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Cloud is SignedOut: explicit Cloud org_project MUST fail closed.
+        let cloud_org_pol =
+            resolve_for_project_or_cwd(&core, Some(&org_proj.id), &org_proj.path, None);
+        assert_eq!(cloud_org_pol.status, ExecutionPolicyStatus::FailClosed);
+        assert_eq!(cloud_org_pol.yolo_mode, YoloMode::Disabled);
+        assert!(!cloud_org_pol.ssh_allowed);
+        let (clamped, reason) = cloud_org_pol.evaluate_launch_mode(PermissionMode::Bypass, true);
+        assert_eq!(clamped, PermissionMode::WorkspaceWrite);
+        assert!(reason.as_deref().is_some_and(|r| r.contains("signed out")));
+
+        // Solo workspace remains completely unaffected on SignedOut Cloud.
+        let solo_pol =
+            resolve_for_project_or_cwd(&core, Some(&solo_proj.id), &solo_proj.path, None);
+        assert_eq!(solo_pol.status, ExecutionPolicyStatus::Solo);
+        assert_eq!(solo_pol.yolo_mode, YoloMode::Allowed);
+        assert!(solo_pol.ssh_allowed);
+        assert_eq!(
+            solo_pol.evaluate_launch_mode(PermissionMode::Bypass, true),
+            (PermissionMode::Bypass, None)
+        );
+    }
+
+    #[test]
+    fn clock_anomaly_stale_fails_closed_even_without_enforce_fail_closed_and_grace_boundary_is_exact(
+    ) {
+        let org_id = CanonicalOrgId::parse("srv_1111222233334444/org-acme").unwrap();
+        let (kp, _) = test_keypair(9);
+        let now = 2_000_000_000i64;
+
+        // 1. Future issuedAt with enforce_fail_closed == false MUST fail closed.
+        let mut future_rec = sample_record("org-acme", "Acme");
+        future_rec.enforce_fail_closed = false;
+        future_rec.yolo_mode = Some("allowed".into());
+        future_rec.issued_at = Some(now + CLOCK_SKEW_SECS + 60);
+        future_rec.expires_at = Some(now + 86_400);
+        sign_record(&mut future_rec, &kp);
+        let future_state = classify_verified_org_policy(
+            Some(future_rec),
+            true,
+            PolicyVerification::Stale {
+                reason: "policy issuedAt is in the future".into(),
+            },
+            now,
+        );
+        let future_pol = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+            binding: OrgPolicyBinding::OrgBound {
+                org_id: org_id.clone(),
+                org_name: Some("Acme".into()),
+                state: Box::new(future_state),
+                device_standing: DeviceStanding::Approved,
+                workspace_clamp_reason: None,
+                remote_policy: None,
+            },
+            host: HostExecutionPrefs::default(),
+            workspace: WorkspaceExecutionContext::default(),
+        });
+        assert_eq!(future_pol.status, ExecutionPolicyStatus::FailClosed);
+        assert_eq!(future_pol.yolo_mode, YoloMode::Disabled);
+
+        // 2. expiresAt <= issuedAt with enforce_fail_closed == false MUST fail closed.
+        let mut inverted_rec = sample_record("org-acme", "Acme");
+        inverted_rec.enforce_fail_closed = false;
+        inverted_rec.yolo_mode = Some("allowed".into());
+        inverted_rec.issued_at = Some(now - 10);
+        inverted_rec.expires_at = Some(now - 10);
+        sign_record(&mut inverted_rec, &kp);
+        let inverted_state = classify_verified_org_policy(
+            Some(inverted_rec),
+            true,
+            PolicyVerification::Stale {
+                reason: "policy expiresAt is not after issuedAt".into(),
+            },
+            now,
+        );
+        let inverted_pol = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+            binding: OrgPolicyBinding::OrgBound {
+                org_id,
+                org_name: Some("Acme".into()),
+                state: Box::new(inverted_state),
+                device_standing: DeviceStanding::Approved,
+                workspace_clamp_reason: None,
+                remote_policy: None,
+            },
+            host: HostExecutionPrefs::default(),
+            workspace: WorkspaceExecutionContext::default(),
+        });
+        assert_eq!(inverted_pol.status, ExecutionPolicyStatus::FailClosed);
+        assert_eq!(inverted_pol.yolo_mode, YoloMode::Disabled);
+
+        // 3. Exact offline grace boundary: remaining == 0 stays OfflineGrace, remaining == -1 is Stale.
+        let mut grace_rec = sample_record("org-acme", "Acme");
+        grace_rec.synced_at = Some(now - 3600);
+        grace_rec.issued_at = Some(now - 3600);
+        grace_rec.expires_at = Some(now + 7200);
+        grace_rec.offline_grace_secs = Some(3600);
+        sign_record(&mut grace_rec, &kp);
+
+        let at_zero = classify_verified_org_policy(
+            Some(grace_rec.clone()),
+            false,
+            PolicyVerification::Valid,
+            now,
+        );
+        assert!(
+            matches!(
+                at_zero,
+                OrgPolicyState::OfflineGrace {
+                    grace_remaining_secs: 0,
+                    ..
+                }
+            ),
+            "remaining == 0 must stay inside OfflineGrace, got: {at_zero:?}"
+        );
+
+        let past_one = classify_verified_org_policy(
+            Some(grace_rec),
+            false,
+            PolicyVerification::Valid,
+            now + 1,
+        );
+        assert!(
+            matches!(
+                past_one,
+                OrgPolicyState::Stale {
+                    expired_past_grace: true,
+                    ..
+                }
+            ),
+            "remaining == -1 must fail closed as Stale, got: {past_one:?}"
+        );
+    }
+
+    /// Strips comments and `#[cfg(test)]` / `#[cfg(any(test, feature = "testing"))]` items or
+    /// blocks using brace/semicolon/comma-aware scanning while preserving line breaks, so
+    /// production code appearing AFTER early `#[cfg(test)]` fields or imports is always scanned.
+    fn strip_comments_and_cfg_test(source: &str) -> String {
+        let bytes = source.as_bytes();
+        let len = bytes.len();
+        let mut out = vec![b' '; len];
+        let mut i = 0usize;
+
+        fn skip_string_or_char(bytes: &[u8], start: usize) -> Option<usize> {
+            let len = bytes.len();
+            if start >= len {
+                return None;
+            }
+            // Raw strings: r"...", r#"..."#, br#"..."#
+            let raw_start = if bytes[start] == b'b' && start + 1 < len && bytes[start + 1] == b'r' {
+                Some(start + 2)
+            } else if bytes[start] == b'r' {
+                Some(start + 1)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0usize;
+                            while matched < hashes && k < len && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                return Some(k);
+                            }
+                        }
+                        j += 1;
+                    }
+                    return Some(len);
+                }
+            }
+            // Byte/normal string literals
+            let str_start = if bytes[start] == b'b' && start + 1 < len && bytes[start + 1] == b'"' {
+                Some(start + 2)
+            } else if bytes[start] == b'"' {
+                Some(start + 1)
+            } else {
+                None
+            };
+            if let Some(mut j) = str_start {
+                while j < len {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(len);
+                        continue;
+                    }
+                    if bytes[j] == b'"' {
+                        return Some(j + 1);
+                    }
+                    j += 1;
+                }
+                return Some(len);
+            }
+            // Char literal `'x'`, `'\n'`, `b'x'` (avoid stripping lifetimes like `'a`)
+            let char_start = if bytes[start] == b'b' && start + 1 < len && bytes[start + 1] == b'\''
+            {
+                Some(start + 2)
+            } else if bytes[start] == b'\'' {
+                Some(start + 1)
+            } else {
+                None
+            };
+            if let Some(j) = char_start {
+                if j < len && bytes[j] == b'\\' {
+                    let mut k = j + 2;
+                    while k < len && k <= j + 10 {
+                        if bytes[k] == b'\'' {
+                            return Some(k + 1);
+                        }
+                        k += 1;
+                    }
+                } else if j + 1 < len && bytes[j + 1] == b'\'' {
+                    return Some(j + 2);
+                }
+            }
+            None
+        }
+
+        fn skip_comment(bytes: &[u8], start: usize) -> Option<usize> {
+            let len = bytes.len();
+            if start + 1 >= len || bytes[start] != b'/' {
+                return None;
+            }
+            if bytes[start + 1] == b'/' {
+                let mut j = start + 2;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                return Some(j);
+            }
+            if bytes[start + 1] == b'*' {
+                let mut j = start + 2;
+                let mut depth = 1usize;
+                while j + 1 < len && depth > 0 {
+                    if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some(j.min(len));
+            }
+            None
+        }
+
+        fn skip_attribute(bytes: &[u8], start: usize) -> Option<usize> {
+            let len = bytes.len();
+            if start + 1 >= len || bytes[start] != b'#' || bytes[start + 1] != b'[' {
+                return None;
+            }
+            let mut j = start + 2;
+            let mut depth = 1usize;
+            while j < len && depth > 0 {
+                if let Some(next) = skip_comment(bytes, j) {
+                    j = next;
+                    continue;
+                }
+                if let Some(next) = skip_string_or_char(bytes, j) {
+                    j = next;
+                    continue;
+                }
+                if bytes[j] == b'[' {
+                    depth += 1;
+                } else if bytes[j] == b']' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            Some(j)
+        }
+
+        fn is_test_cfg_attr(attr_slice: &[u8]) -> bool {
+            let compact: String = attr_slice
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .map(|b| b as char)
+                .collect();
+            compact == "#[cfg(test)]" || compact == "#[cfg(any(test,feature=\"testing\"))]"
+        }
+
+        let preserve_newlines = |out: &mut [u8], from: usize, to: usize| {
+            for idx in from..to.min(bytes.len()) {
+                out[idx] = if bytes[idx] == b'\n' { b'\n' } else { b' ' };
+            }
+        };
+
+        while i < len {
+            if let Some(next) = skip_comment(bytes, i) {
+                preserve_newlines(&mut out, i, next);
+                i = next;
+                continue;
+            }
+            if let Some(next) = skip_string_or_char(bytes, i) {
+                out[i..next].copy_from_slice(&bytes[i..next]);
+                i = next;
+                continue;
+            }
+            if let Some(attr_end) = skip_attribute(bytes, i) {
+                if is_test_cfg_attr(&bytes[i..attr_end]) {
+                    let mut j = attr_end;
+                    // Skip whitespace, comments, and sibling outer attributes attached to the same item.
+                    loop {
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if let Some(next) = skip_comment(bytes, j) {
+                            j = next;
+                            continue;
+                        }
+                        if let Some(next) = skip_attribute(bytes, j) {
+                            j = next;
+                            continue;
+                        }
+                        break;
+                    }
+                    // Skip the attached item/field/statement/block.
+                    let mut paren_depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    let mut brace_depth = 0usize;
+                    let mut saw_brace = false;
+                    while j < len {
+                        if let Some(next) = skip_comment(bytes, j) {
+                            j = next;
+                            continue;
+                        }
+                        if let Some(next) = skip_string_or_char(bytes, j) {
+                            j = next;
+                            continue;
+                        }
+                        match bytes[j] {
+                            b'(' => {
+                                paren_depth += 1;
+                                j += 1;
+                            }
+                            b')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'[' => {
+                                bracket_depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                bracket_depth = bracket_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                                brace_depth += 1;
+                                saw_brace = true;
+                                j += 1;
+                            }
+                            b'}' if paren_depth == 0 && bracket_depth == 0 => {
+                                if brace_depth > 0 {
+                                    brace_depth -= 1;
+                                    j += 1;
+                                    if brace_depth == 0 {
+                                        break;
+                                    }
+                                } else {
+                                    // End of enclosing struct/block right after a field without trailing comma.
+                                    break;
+                                }
+                            }
+                            b';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                                j += 1;
+                                break;
+                            }
+                            b',' if paren_depth == 0
+                                && bracket_depth == 0
+                                && brace_depth == 0
+                                && !saw_brace =>
+                            {
+                                j += 1;
+                                break;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    preserve_newlines(&mut out, i, j);
+                    i = j;
+                    continue;
+                }
+            }
+            out[i] = bytes[i];
+            i += 1;
+        }
+
+        String::from_utf8(out).expect("valid utf8 after stripping ascii comments/cfg_test")
+    }
+
+    /// Compacts ASCII whitespace while recording the 1-based source line of every kept byte so
+    /// multi-line rustfmt chains like `core\n    .servers()\n    .primary()` are matched accurately.
+    fn compact_with_line_map(source: &str) -> (String, Vec<usize>) {
+        let mut compact = String::with_capacity(source.len());
+        let mut lines = Vec::with_capacity(source.len());
+        let mut line = 1usize;
+        for ch in source.chars() {
+            if ch == '\n' {
+                line += 1;
+                continue;
+            }
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            let start = compact.len();
+            compact.push(ch);
+            for _ in start..compact.len() {
+                lines.push(line);
+            }
+        }
+        (compact, lines)
+    }
+
+    fn find_pattern_lines(
+        compact: &str,
+        line_map: &[usize],
+        pattern: &str,
+        require_word_boundary_before: bool,
+    ) -> Vec<usize> {
+        let bytes = compact.as_bytes();
+        let mut hits = Vec::new();
+        for (idx, _) in compact.match_indices(pattern) {
+            let ok_before = !require_word_boundary_before
+                || idx == 0
+                || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            if ok_before {
+                hits.push(line_map.get(idx).copied().unwrap_or(1));
+            }
+        }
+        hits
+    }
+
     /// Static compile/lint guardrail preventing regressions back to unscoped `core.remote()`,
-    /// `core.account()`, `core.shares()`, unscoped host-send helpers, or silent `primary()`
-    /// fallbacks in org/A2A/shares/memory/vault/catalog/policy modules.
+    /// `core.account()`, `core.shares()`, unscoped host-send helpers, silent `.servers().primary()`
+    /// fallbacks, or `.personal_default()` in org/EE/A2A/shares/memory/vault/catalog/policy/hosts-account modules.
     #[test]
     fn multiserver_guardrail_forbids_unscoped_remote_and_primary_leaks() {
+        // Self-test: stripper must preserve production code after early #[cfg(test)] fields/imports
+        // and catch rustfmt multi-line `.servers()\n    .primary()` chains.
+        let sample = r#"
+#[cfg(test)]
+use something::OnlyInTests;
+
+struct Holder {
+    #[cfg(test)]
+    pinned: Vec<String>,
+    live: bool,
+}
+
+fn prod_after_early_cfg_test(core: &Core) {
+    let _ = core
+        .servers()
+        .primary();
+    let _ = core.servers().personal_default();
+}
+
+#[cfg(test)]
+mod tests {
+    fn allowed_in_tests(core: &Core) {
+        let _ = core.servers().primary();
+    }
+}
+"#;
+        let stripped = strip_comments_and_cfg_test(sample);
+        let (sample_compact, sample_lines) = compact_with_line_map(&stripped);
+        assert_eq!(
+            find_pattern_lines(&sample_compact, &sample_lines, ".servers().primary()", false),
+            vec![13],
+            "stripper must scan production code after early #[cfg(test)] imports/fields and ignore #[cfg(test)] mod tests"
+        );
+        assert_eq!(
+            find_pattern_lines(&sample_compact, &sample_lines, ".personal_default()", false),
+            vec![15]
+        );
+
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -2277,6 +3086,26 @@ mod tests {
             "crates/sikemux-core/src/server/teammate_asks.rs",
             "crates/sikemux-core/src/server/yolo_policy.rs",
             "crates/sikemux-core/src/server/exec_policy.rs",
+            "crates/sikemux-remote/src/server/vault/org.rs",
+            "crates/sikemux-remote/src/server/account/a2a.rs",
+            "crates/sikemux-remote/src/server/account/shares.rs",
+        ];
+
+        // Purely org-scoped modules plus `hosts/account.rs` must NEVER call `.personal_default()`.
+        let no_personal_default_rel_paths = [
+            "crates/sikemux-core/src/server/org_catalog/",
+            "crates/sikemux-core/src/server/org_ops/",
+            "crates/sikemux-core/src/server/memory/org.rs",
+            "crates/sikemux-core/src/server/memory/org_cloud_state.rs",
+            "crates/sikemux-core/src/server/memory/mirror.rs",
+            "crates/sikemux-core/src/server/peer_a2a.rs",
+            "crates/sikemux-core/src/server/peer_work.rs",
+            "crates/sikemux-core/src/server/peer_send.rs",
+            "crates/sikemux-core/src/server/peer/read.rs",
+            "crates/sikemux-core/src/server/teammate_asks.rs",
+            "crates/sikemux-core/src/server/yolo_policy.rs",
+            "crates/sikemux-core/src/server/exec_policy.rs",
+            "crates/sikemux-core/src/server/hosts/account.rs",
             "crates/sikemux-remote/src/server/vault/org.rs",
             "crates/sikemux-remote/src/server/account/a2a.rs",
             "crates/sikemux-remote/src/server/account/shares.rs",
@@ -2312,49 +3141,52 @@ mod tests {
                 let Ok(content) = std::fs::read_to_string(&p) else {
                     continue;
                 };
-                // Only inspect production code before `#[cfg(test)]`.
-                let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
+                let prod = strip_comments_and_cfg_test(&content);
+                let (compact, line_map) = compact_with_line_map(&prod);
                 let check_no_primary = no_primary_rel_paths
                     .iter()
                     .any(|prefix| rel == *prefix || rel.starts_with(prefix));
+                let check_no_personal_default = no_personal_default_rel_paths
+                    .iter()
+                    .any(|prefix| rel == *prefix || rel.starts_with(prefix));
 
-                for (idx, line) in prod.lines().enumerate() {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") || trimmed.starts_with("///") {
-                        continue;
+                for banned in [
+                    "core.remote()",
+                    "core.account()",
+                    "core.shares()",
+                    "self.remote()",
+                    "account::as_host(",
+                    "account::host_request(",
+                    "account::host_send(",
+                    "account::host_send_any(",
+                    "account::sign_host_request(",
+                ] {
+                    for line_no in find_pattern_lines(&compact, &line_map, banned, true) {
+                        violations.push(format!(
+                            "{rel}:{line_no}: forbidden unscoped `{banned}` call"
+                        ));
                     }
-                    for banned in [
-                        "core.remote()",
-                        "core.account()",
-                        "core.shares()",
-                        "self.remote()",
-                        "account::as_host(",
-                        "account::host_request(",
-                        "account::host_send(",
-                        "account::host_send_any(",
-                        "account::sign_host_request(",
+                }
+                if check_no_primary {
+                    for (banned, word_before) in [
+                        (".servers().primary()", false),
+                        ("primary_for_cloud_only(", true),
                     ] {
-                        if trimmed.contains(banned) {
+                        for line_no in find_pattern_lines(&compact, &line_map, banned, word_before)
+                        {
                             violations.push(format!(
-                                "{rel}:{}: forbidden unscoped `{banned}` call",
-                                idx + 1
+                                "{rel}:{line_no}: forbidden primary fallback `{banned}` in org/EE/A2A module"
                             ));
                         }
                     }
-                    if check_no_primary {
-                        for banned in [
-                            ".servers().primary()",
-                            "primary_for_cloud_only(",
-                            ".unwrap_or_else(|| core.servers().primary()",
-                            ".unwrap_or_else(|_| core.servers().primary()",
-                        ] {
-                            if trimmed.contains(banned) {
-                                violations.push(format!(
-                                    "{rel}:{}: forbidden primary fallback `{banned}` in org/EE/A2A module",
-                                    idx + 1
-                                ));
-                            }
-                        }
+                }
+                if check_no_personal_default {
+                    for line_no in
+                        find_pattern_lines(&compact, &line_map, ".personal_default()", false)
+                    {
+                        violations.push(format!(
+                            "{rel}:{line_no}: forbidden `.personal_default()` in org-scoped or host-reconcile module"
+                        ));
                     }
                 }
             }

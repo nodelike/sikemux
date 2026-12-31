@@ -77,8 +77,9 @@ pub struct RemoteAbove {
     pub serve_peer: fn(Arc<Core>, crate::accounts::ServerId, Connection) -> Serving,
     /// What this host draws behind its panes, for a browser on the account.
     pub host_look: fn(&Core) -> LookReply,
-    /// The account no longer has these hosts, so their links go.
-    pub forget_hosts_off_account: fn(&Core, &DeviceList) -> CoreResult<()>,
+    /// The account no longer has these hosts on `server`, so their links go on that server only.
+    pub forget_hosts_off_account:
+        fn(&Core, &crate::server::registry::ServerContext, &DeviceList) -> CoreResult<()>,
     /// The hosts this one lists, linked or found over SSH.
     pub host_rows: fn(&Core) -> Vec<HostRow>,
     /// The hosts linked with this one, as its devices are shown them.

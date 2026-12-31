@@ -86,9 +86,9 @@ pub(crate) fn server_id_for_scope(core: &Core, org_id: Option<&str>) -> String {
             // Keep disconnected org scopes isolated in their own server hash bucket.
             return canonical.server_id().as_str().to_owned();
         }
+        return org.trim().to_owned();
     }
-    core.servers()
-        .personal_default()
+    crate::server::shares::default_personal_server(core)
         .server_id
         .as_str()
         .to_owned()

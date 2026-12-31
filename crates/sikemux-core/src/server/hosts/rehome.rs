@@ -27,8 +27,17 @@ use sikemux_process::clock::epoch_ms;
 
 /// Moves the chiefs that lived on `removed`, called `removed_name`, to their new homes. Runs
 /// before this host forgets what `removed` told it.
-pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
-    let me = core.servers().any_core_id().unwrap_or_default();
+pub(super) fn host_removed(
+    core: &Core,
+    server: &super::super::registry::ServerContext,
+    removed: &str,
+    removed_name: &str,
+) {
+    let me = server
+        .remote
+        .core_id()
+        .or_else(|| core.servers().any_core_id())
+        .unwrap_or_default();
     let gone = "was removed from the account";
     for (identity, lead, count) in core.hosts().copies.chiefs_on(removed) {
         let here = (core.workspaces().projects().into_iter())
@@ -44,7 +53,7 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
         let Some(home) = copied.or_else(|| holders.iter().min()).cloned() else {
             continue;
         };
-        if home == me {
+        if core.servers().is_own_host_id(&home) || home == me {
             let (Some(project), Some(core)) =
                 (here.filter(|project| project.chief.is_none()), core.arc())
             else {
@@ -188,13 +197,19 @@ pub(crate) async fn take_over_here(
         live_standing,
     )
     .await?;
+    let own_home = core
+        .servers()
+        .for_link(&home.host)
+        .and_then(|server| server.remote.core_id())
+        .or_else(|| core.servers().any_core_id())
+        .unwrap_or_default();
     move_workers(
         core,
         &home.host,
         &home.host_name,
         gone,
         &home.agent_id,
-        &core.servers().any_core_id().unwrap_or_default(),
+        &own_home,
         &identity,
     );
     Ok(chief::OpenedChief { agent_id })
@@ -330,8 +345,9 @@ fn send_on(
         workers,
         posts: waiting,
     } = waiting;
-    let me = core.servers().any_core_id().unwrap_or_default();
-    if home == me {
+    let is_self = core.servers().is_own_host_id(home)
+        || (home.is_empty() && core.servers().any_core_id().is_none());
+    if is_self {
         core.hosts().team.remove(lead);
         deliver_here(core, waiting);
         for worker in workers {

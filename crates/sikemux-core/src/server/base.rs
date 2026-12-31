@@ -533,7 +533,7 @@ pub(super) fn remote_above() -> RemoteAbove {
             Box::pin(super::peer::serve(core, server_id, connection))
         },
         host_look: backdrop::host_look,
-        forget_hosts_off_account: hosts::account::forget_hosts_off_account,
+        forget_hosts_off_account: hosts::account::forget_hosts_off_account_on,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
         account_changed: |core| {

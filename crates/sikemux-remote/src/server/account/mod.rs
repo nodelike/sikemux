@@ -1000,15 +1000,16 @@ pub async fn sign_out_on(
     peer: &Peer,
 ) -> CoreResult<()> {
     cancel_sign_in_on(server);
+    remote::set_owner_on(core, server, None, peer).await?;
     *server.account.last_fold_id.locked() = None;
     server.account.clear_pending_approval();
     server.account.set_orgs_policy_reachable(true);
     server.account.clear_autonomy_policies();
     server.account.max_policy_versions.locked().clear();
-    (core.remote_above().autonomy_policies_changed)(core);
-    remote::set_owner_on(core, server, None, peer).await?;
     forget_on(core, server).await?;
+    server.account.stood_in.store(false, Ordering::Release);
     show_on(core, server).await;
+    (core.remote_above().autonomy_policies_changed)(core);
     Ok(())
 }
 

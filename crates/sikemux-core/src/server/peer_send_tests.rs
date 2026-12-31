@@ -1803,11 +1803,32 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
 #[tokio::test(flavor = "multi_thread")]
 async fn p1_4_pull_only_and_org_policy_clamp_disable_auto_triage_chief() {
     use crate::server::account::OrgAutonomyPolicyRecord;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
     use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
     use sikemux_view::teammates::WorkIntakeMode;
 
     let dir = tempfile::tempdir().unwrap();
     let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    core.servers().primary().account.stand_in(AccountInfo {
+        name: Some("Alice".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: "org-1".into(),
+            name: "Nodelike".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
 
     // PullOnly teammate cannot enable AutoTriageChief via set_work_intake_mode.
     core.harness().mailbox.asks.teammates.set_a2a_trust(
@@ -2879,20 +2900,30 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
     let ee_entry = ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
     let ee = core.servers().add_or_update(ee_entry, false).unwrap();
     let ee_org = ee.canonical_org_id("550E8400-E29B-41D4-A716-446655440000");
+    let ee_org_lower = ee.canonical_org_id("550e8400-e29b-41d4-a716-446655440000");
+    assert_eq!(
+        crate::server::shares::org_project_key_str(&ee_org, "proj-123"),
+        crate::server::shares::org_project_key_str(&ee_org_lower, "proj-123"),
+        "EE org_project_key must normalize UUID org case within the same server"
+    );
     assert_eq!(
         crate::server::shares::org_project_key_str(&ee_org, "proj-123"),
         crate::server::shares::org_project_key_str(
             "550e8400-e29b-41d4-a716-446655440000",
             "proj-123"
         ),
-        "org_project_key must strip srv_<id>/ and normalize UUID org case"
+        "org_project_key must match server/protocol golden vector (normalized raw org)"
+    );
+    assert_ne!(
+        crate::server::shares::org_space_key_str(&ee_org),
+        crate::server::shares::org_space_key_str("550e8400-e29b-41d4-a716-446655440000"),
+        "EE org_space_key must include server_id so it never collides with Cloud or another EE server"
     );
     assert!(
         !crate::server::shares::orgs_equal(&core, "550e8400-e29b-41d4-a716-446655440000", &ee_org),
         "bare Cloud org must NEVER collide with srv_<id>/<same-org>"
     );
     assert!(crate::server::shares::orgs_equal(&core, &ee_org, &ee_org));
-    let ee_org_lower = ee.canonical_org_id("550e8400-e29b-41d4-a716-446655440000");
     assert!(
         crate::server::shares::orgs_equal(&core, &ee_org, &ee_org_lower),
         "EE orgs_equal must compare org_id case-insensitively"
@@ -3070,5 +3101,67 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
             }
         ),
         "revoked peer must still be blocked on work_status: {ack_revoked:?}"
+    );
+}
+
+#[tokio::test]
+async fn send_agent_message_rejects_mismatched_target_server_and_canonical_org_prefix() {
+    use sikemux_accounts::peer::{PeerAgentMessage, PeerAgentMessageKind, ProjectBinding};
+    use sikemux_remote::server::registry::ServerEntry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let srv_a = core
+        .servers()
+        .add_or_update(
+            ServerEntry::from_origin("https://alpha.example", None, None, false).unwrap(),
+            false,
+        )
+        .unwrap();
+    let srv_b = core
+        .servers()
+        .add_or_update(
+            ServerEntry::from_origin("https://beta.example", None, None, false).unwrap(),
+            false,
+        )
+        .unwrap();
+
+    let foreign_org = srv_b.canonical_org_id("org-shared");
+    let target = A2ATarget {
+        org: foreign_org.clone(),
+        local_project_id: None,
+        member: "mem-bob".into(),
+        hosts: vec!["host-bob".into()],
+        server_id: Some(srv_a.server_id.clone()),
+    };
+    let msg = PeerAgentMessage {
+        message_id: "msg-mismatch".into(),
+        thread_id: "thread-mismatch".into(),
+        kind: PeerAgentMessageKind::Chat,
+        reply_to: None,
+        from_org: foreign_org,
+        from_org_slug: None,
+        from_member: "mem-alice".into(),
+        from_member_name: "Alice".into(),
+        from_agent: "Chief".into(),
+        from_agent_cli: None,
+        to_agent: Some("Chief".into()),
+        project: ProjectBinding::ProjectUid("proj-1".into()),
+        project_name: Some("Shared".into()),
+        body: "cross-server mismatch check".into(),
+        work: None,
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+
+    let err = send_a2a_message_classified(&core, &target, msg, None, None, false)
+        .await
+        .expect_err("mismatched target.server_id and canonical org server prefix must fail closed");
+    assert!(
+        matches!(err, A2ASendError::Permanent(ref reason) if reason.contains("not target server")),
+        "expected permanent cross-server mismatch error, got: {err:?}"
     );
 }

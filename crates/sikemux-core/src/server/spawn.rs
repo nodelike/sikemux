@@ -2053,6 +2053,7 @@ mod tests {
         use sikemux_view::org_catalog::OrgProjectLink;
         use sikemux_wire::protocol::PermissionMode;
 
+        use crate::server::remote_state::RemoteParts;
         use crate::server::workspace::{
             add_project, new_agent, AddProjectParams, AddProjectParamsExt,
         };
@@ -2061,6 +2062,29 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        core.servers()
+            .primary()
+            .account
+            .stand_in(sikemux_view::device::AccountInfo {
+                name: Some("Member".into()),
+                email: None,
+                picture_hash: None,
+                staff: false,
+                flags: Vec::new(),
+                features: None,
+                last_fold_id: None,
+                pending_approval: false,
+                pending_approval_reason: None,
+                orgs: vec![sikemux_view::device::AccountOrg {
+                    id: "org_1".into(),
+                    name: "Org One".into(),
+                    role: sikemux_view::device::OrgRole::Member,
+                    active: true,
+                    preview: false,
+                    hidden: false,
+                    logo: None,
+                }],
+            });
 
         let add_with_json = |name: &str, link_json: &str| {
             let folder = dir.path().join(name);
