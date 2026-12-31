@@ -816,6 +816,27 @@ const SAFE_READ_ONLY_BRACKET_PROPS: &[&str] = &[
     "waitforsettle",
     "screenshot",
     "tojson",
+    "state",
+    "clipboard",
+    "id",
+    "windowid",
+    "pid",
+    "bundleid",
+    "title",
+    "bounds",
+    "elements",
+    "nodes",
+    "outline",
+    "text",
+    "name",
+    "role",
+    "value",
+    "scale",
+    "frontmost",
+    "oncurrentspace",
+    "minimized",
+    "elevated",
+    "stateid",
     "length",
     "map",
     "slice",
@@ -845,7 +866,9 @@ fn desktop_script_has_mutation(script: &str) -> bool {
     if fail_closed {
         return true;
     }
-    if has_unsafe_computed_bracket_call(trimmed) {
+    // Any backslash left outside strings/templates/regex/comments is a JS Unicode identifier
+    // escape (e.g. `win.\u0063lick(...)`); fail closed immediately.
+    if stripped.contains('\\') {
         return true;
     }
     let lower = stripped.to_ascii_lowercase();
@@ -874,6 +897,7 @@ fn can_start_regex_literal(last_non_ws: u8, last_word: &str) -> bool {
         b' ' | b'('
             | b'['
             | b'{'
+            | b'}'
             | b','
             | b';'
             | b':'
@@ -906,12 +930,147 @@ fn can_start_regex_literal(last_non_ws: u8, last_word: &str) -> bool {
             | "new"
             | "yield"
             | "await"
+            | "else"
+            | "do"
     )
 }
 
+fn is_bracket_prefix_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "throw"
+            | "case"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "of"
+            | "new"
+            | "yield"
+            | "await"
+            | "const"
+            | "let"
+            | "var"
+            | "else"
+            | "do"
+            | "export"
+            | "default"
+    )
+}
+
+fn line_has_closing_regex_slash(bytes: &[u8], start_after_open: usize) -> bool {
+    let mut i = start_after_open;
+    let mut in_class = false;
+    while let Some(&ch) = bytes.get(i) {
+        if ch == b'\n' || ch == b'\r' {
+            return false;
+        }
+        if ch == b'\\' {
+            i += 2;
+            continue;
+        }
+        if ch == b'[' {
+            in_class = true;
+        } else if ch == b']' {
+            in_class = false;
+        } else if ch == b'/' && !in_class {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Finds the matching `]` for a `[` at `open_idx`, respecting strings, comments, and nesting.
+fn find_matching_bracket(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = open_idx + 1;
+    let mut quote: Option<u8> = None;
+    while let Some(&ch) = bytes.get(j) {
+        if let Some(q) = quote {
+            if ch == b'\\' {
+                j += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == b'/' && bytes.get(j + 1) == Some(&b'/') {
+            j += 2;
+            while bytes.get(j).is_some_and(|&c| c != b'\n') {
+                j += 1;
+            }
+            continue;
+        } else if ch == b'/' && bytes.get(j + 1) == Some(&b'*') {
+            j += 2;
+            let mut closed = false;
+            while bytes.get(j).is_some() {
+                if bytes.get(j) == Some(&b'*') && bytes.get(j + 1) == Some(&b'/') {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        } else if ch == b'\'' || ch == b'"' || ch == b'`' {
+            quote = Some(ch);
+        } else if ch == b'[' {
+            depth += 1;
+        } else if ch == b']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn next_non_ws_after_comments(bytes: &[u8], mut idx: usize) -> Option<u8> {
+    while let Some(&ch) = bytes.get(idx) {
+        if ch.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if ch == b'/' && bytes.get(idx + 1) == Some(&b'/') {
+            idx += 2;
+            while bytes.get(idx).is_some_and(|&c| c != b'\n') {
+                idx += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+            idx += 2;
+            while bytes.get(idx).is_some() {
+                if bytes.get(idx) == Some(&b'*') && bytes.get(idx + 1) == Some(&b'/') {
+                    idx += 2;
+                    break;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        return Some(ch);
+    }
+    None
+}
+
 /// Strips JS comments, regex literals, and string/template literals into spaces while
-/// preserving `${...}` template expressions. Returns `fail_closed = true` if any string,
-/// template, regex, or block comment is unclosed.
+/// preserving `${...}` template expressions and inspecting all member/computed bracket accesses
+/// and string-keyed destructuring bindings in the same pass.
+///
+/// Returns `fail_closed = true` if:
+/// - any string, template, regex, block comment, or bracket is unclosed;
+/// - any member bracket access (`obj[expr]`, `obj?.[expr]`, `(obj)[expr]`) or computed property
+///   key (`{ [expr]: ... }`) uses anything other than a pure decimal integer or an explicit
+///   unescaped allowlisted read-only string literal (including inside `${...}` templates);
+/// - any string-keyed object property matches a mutating method name (e.g. `{ 'click': fn }`).
 fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
@@ -920,6 +1079,10 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
     let mut current_word = String::new();
     let mut last_word = String::new();
     let mut template_expr_depths: Vec<usize> = Vec::new();
+    let mut paren_is_control_header: Vec<bool> = Vec::new();
+    let mut after_control_paren = false;
+    let mut saw_newline = false;
+    let mut brace_depth = 0usize;
 
     while let Some(&b) = bytes.get(i) {
         // Line comment //
@@ -941,6 +1104,9 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
                     closed = true;
                     break;
                 }
+                if bytes.get(i) == Some(&b'\n') {
+                    saw_newline = true;
+                }
                 i += 1;
             }
             if !closed {
@@ -949,8 +1115,18 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
             out.push(' ');
             continue;
         }
-        // Regex literal /pattern/flags when `/` starts an expression.
-        if b == b'/' && can_start_regex_literal(last_non_ws, &last_word) {
+        // Regex literal /pattern/flags when `/` can start an expression (including after
+        // `if (...)`/`while (...)`/`for (...)`/`with (...)`, after `}`, or after ASI newline).
+        let prev_word = if !current_word.is_empty() {
+            current_word.as_str()
+        } else {
+            last_word.as_str()
+        };
+        let starts_regex = b == b'/'
+            && (can_start_regex_literal(last_non_ws, prev_word)
+                || after_control_paren
+                || (saw_newline && line_has_closing_regex_slash(bytes, i + 1)));
+        if starts_regex {
             i += 1;
             let mut in_class = false;
             let mut closed = false;
@@ -981,6 +1157,8 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
             }
             out.push(' ');
             last_non_ws = b')';
+            after_control_paren = false;
+            saw_newline = false;
             current_word.clear();
             last_word.clear();
             continue;
@@ -988,13 +1166,16 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
         // Quoted string literal
         if b == b'\'' || b == b'"' {
             let quote = b;
+            let lit_start = i + 1;
             i += 1;
             let mut closed = false;
+            let mut has_escape = false;
             while let Some(&ch) = bytes.get(i) {
                 if ch == b'\n' || ch == b'\r' {
                     break;
                 }
                 if ch == b'\\' {
+                    has_escape = true;
                     i += 1;
                     if i < bytes.len() {
                         i += 1;
@@ -1005,8 +1186,22 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
                     continue;
                 }
                 if ch == quote {
+                    let lit_end = i;
                     i += 1;
                     closed = true;
+                    // Catch string-keyed destructuring like `const { 'click': fn } = win;`
+                    // (and escaped string keys like `{ '\x63lick': fn }`).
+                    if brace_depth > 0 && next_non_ws_after_comments(bytes, i) == Some(b':') {
+                        if has_escape {
+                            return (out, true);
+                        }
+                        if let Some(raw_key) = src.get(lit_start..lit_end) {
+                            let key_lower = raw_key.to_ascii_lowercase();
+                            if DESKTOP_MUTATION_METHODS.iter().any(|m| *m == key_lower) {
+                                return (out, true);
+                            }
+                        }
+                    }
                     break;
                 }
                 i += 1;
@@ -1016,6 +1211,8 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
             }
             out.push(' ');
             last_non_ws = b')';
+            after_control_paren = false;
+            saw_newline = false;
             current_word.clear();
             last_word.clear();
             continue;
@@ -1059,9 +1256,36 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
             }
             out.push(' ');
             last_non_ws = if hit_expr { b'{' } else { b')' };
+            after_control_paren = false;
+            saw_newline = false;
             current_word.clear();
             last_word.clear();
             continue;
+        }
+        // Bracket inspection (unified across top-level code and template `${...}` expressions):
+        // Fail closed on ANY member/index access (`win['click']`, `win[k]`, `(win)['click']`,
+        // `win?.['click']`) or computed property key (`{ ['click']: fn }`) unless the interior is
+        // a pure decimal integer or an explicit unescaped allowlisted read-only string literal.
+        if b == b'[' {
+            let Some(close_idx) = find_matching_bracket(bytes, i) else {
+                return (out, true);
+            };
+            let is_member_index = matches!(last_non_ws, b')' | b']' | b'.' | b'}')
+                || (is_js_ident_byte(last_non_ws) && !is_bracket_prefix_keyword(prev_word));
+            let is_computed_prop = next_non_ws_after_comments(bytes, close_idx + 1) == Some(b':');
+            if is_member_index || is_computed_prop {
+                let Some(inner) = src.get(i + 1..close_idx) else {
+                    return (out, true);
+                };
+                if !is_safe_bracket_content(inner) {
+                    return (out, true);
+                }
+            }
+        }
+        if b == b'{' {
+            brace_depth += 1;
+        } else if b == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
         }
         if let Some(depth) = template_expr_depths.last_mut() {
             if b == b'{' {
@@ -1069,6 +1293,15 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
             } else if b == b'}' && *depth > 0 {
                 *depth -= 1;
             }
+        }
+        if b == b'(' {
+            let is_ctrl = matches!(prev_word, "if" | "while" | "for" | "with");
+            paren_is_control_header.push(is_ctrl);
+            after_control_paren = false;
+        } else if b == b')' {
+            after_control_paren = paren_is_control_header.pop().unwrap_or(false);
+        } else if !b.is_ascii_whitespace() {
+            after_control_paren = false;
         }
         if b.is_ascii() {
             out.push(b as char);
@@ -1078,13 +1311,18 @@ fn strip_js_comments_strings_and_regex(src: &str) -> (String, bool) {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
             current_word.push(b.to_ascii_lowercase() as char);
             last_word.clear();
+            last_non_ws = b;
+            saw_newline = false;
         } else {
             if !current_word.is_empty() {
                 last_word.clone_from(&current_word);
                 current_word.clear();
             }
-            if !b.is_ascii_whitespace() {
+            if b == b'\n' || b == b'\r' {
+                saw_newline = true;
+            } else if !b.is_ascii_whitespace() {
                 last_non_ws = b;
+                saw_newline = false;
             }
         }
         i += 1;
@@ -1118,149 +1356,6 @@ fn is_safe_bracket_content(inner: &str) -> bool {
     SAFE_READ_ONLY_BRACKET_PROPS.iter().any(|p| *p == lower)
 }
 
-/// Fails closed on any computed bracket call `[expr](` (or `[expr]?.(` / `[expr].call` / `.apply`
-/// / `.bind`) unless the bracket content is a pure decimal index or a plain unescaped string
-/// literal in the read-only allowlist.
-fn has_unsafe_computed_bracket_call(src: &str) -> bool {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut last_non_ws = b' ';
-    let mut current_word = String::new();
-    let mut last_word = String::new();
-    while let Some(&b) = bytes.get(i) {
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while bytes.get(i).is_some()
-                && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/'))
-            {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if b == b'/' && can_start_regex_literal(last_non_ws, &last_word) {
-            i += 1;
-            let mut in_class = false;
-            while let Some(&ch) = bytes.get(i) {
-                if ch == b'\n' || ch == b'\r' {
-                    break;
-                }
-                if ch == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if ch == b'[' {
-                    in_class = true;
-                } else if ch == b']' {
-                    in_class = false;
-                } else if ch == b'/' && !in_class {
-                    i += 1;
-                    while bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-                        i += 1;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            last_non_ws = b')';
-            current_word.clear();
-            last_word.clear();
-            continue;
-        }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let quote = b;
-            i += 1;
-            while let Some(&ch) = bytes.get(i) {
-                if ch == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if ch == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            last_non_ws = b')';
-            current_word.clear();
-            last_word.clear();
-            continue;
-        }
-        if b == b'[' {
-            let start = i + 1;
-            let mut depth = 1usize;
-            let mut j = start;
-            let mut quote: Option<u8> = None;
-            while let Some(&ch) = bytes.get(j) {
-                if let Some(q) = quote {
-                    if ch == b'\\' {
-                        j += 2;
-                        continue;
-                    }
-                    if ch == q {
-                        quote = None;
-                    }
-                } else if ch == b'\'' || ch == b'"' || ch == b'`' {
-                    quote = Some(ch);
-                } else if ch == b'[' {
-                    depth += 1;
-                } else if ch == b']' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            if depth != 0 {
-                return true;
-            }
-            // Look ahead past whitespace for `(`, `?.(`, `.call`, `.apply`, `.bind`.
-            let mut k = j + 1;
-            while bytes.get(k).is_some_and(u8::is_ascii_whitespace) {
-                k += 1;
-            }
-            let invokes = bytes.get(k) == Some(&b'(')
-                || (bytes.get(k) == Some(&b'?')
-                    && bytes.get(k + 1) == Some(&b'.')
-                    && bytes.get(k + 2) == Some(&b'('))
-                || src.get(k..).is_some_and(|tail| {
-                    let t = tail.trim_start();
-                    t.starts_with(".call") || t.starts_with(".apply") || t.starts_with(".bind")
-                });
-            if invokes {
-                let Some(inner) = src.get(start..j) else {
-                    return true;
-                };
-                if !is_safe_bracket_content(inner) {
-                    return true;
-                }
-            }
-        }
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-            current_word.push(b.to_ascii_lowercase() as char);
-            last_word.clear();
-        } else {
-            if !current_word.is_empty() {
-                last_word.clone_from(&current_word);
-                current_word.clear();
-            }
-            if !b.is_ascii_whitespace() {
-                last_non_ws = b;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Matches `.method` followed by any non-identifier character (catches `win.click(...)`,
 /// `win?.click(...)`, `win.click.call(...)`, `const f = win.click`).
 fn contains_member_access(haystack: &str, method: &str) -> bool {
@@ -1282,8 +1377,94 @@ fn contains_member_access(haystack: &str, method: &str) -> bool {
     false
 }
 
-/// Catches object destructuring of mutating methods like `const { click } = win;`
-/// while allowing normal object literals like `{ role: 'button' }`.
+fn is_inside_fn_param_list(bytes: &[u8], brace_pos: usize) -> bool {
+    // Walk backward to find the enclosing `(` (if any), skipping balanced nested delimiters.
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pos = brace_pos;
+    let mut enclosing_open = None;
+    while pos > 0 {
+        pos -= 1;
+        let Some(&ch) = bytes.get(pos) else { break };
+        match ch {
+            b')' => paren_depth += 1,
+            b'(' => {
+                if paren_depth == 0 {
+                    enclosing_open = Some(pos);
+                    break;
+                }
+                paren_depth -= 1;
+            }
+            b']' => bracket_depth += 1,
+            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'}' => brace_depth += 1,
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    return false;
+                }
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    let Some(open_idx) = enclosing_open else {
+        return false;
+    };
+    // Find matching `)` for `open_idx`.
+    let mut depth = 1usize;
+    let mut idx = open_idx + 1;
+    while let Some(&ch) = bytes.get(idx) {
+        if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        idx += 1;
+    }
+    if depth != 0 {
+        return false;
+    }
+    let mut after = idx + 1;
+    while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+        after += 1;
+    }
+    // Parameter list is followed by `=>` (arrow function) or `{` (function declaration/expr).
+    (bytes.get(after) == Some(&b'=') && bytes.get(after + 1) == Some(&b'>'))
+        || bytes.get(after) == Some(&b'{')
+}
+
+fn contains_shorthand_mutator(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    for method in DESKTOP_MUTATION_METHODS {
+        let mlen = method.len();
+        for (pos, _) in body.match_indices(method) {
+            let left_ok = pos == 0 || bytes.get(pos - 1).is_none_or(|&b| !is_js_ident_byte(b));
+            let right_ok = bytes.get(pos + mlen).is_none_or(|&b| !is_js_ident_byte(b));
+            if !left_ok || !right_ok {
+                continue;
+            }
+            let mut after = pos + mlen;
+            while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+                after += 1;
+            }
+            // In `{ open: true }`, `open` is followed by `:`; in destructuring `{ click }` or
+            // `{ click = fallback }`, it is NOT followed by `:`.
+            if bytes.get(after) != Some(&b':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Catches object destructuring of mutating methods across assignments (`const { click } = win`),
+/// loops (`for (const { click } of [win])`), arrow/function params (`(({ click }) => ...)`),
+/// and shorthand bindings (`{ click }`), while allowing normal object literals like
+/// `{ role: 'button' }` or `{ open: true }`.
 fn contains_destructured_mutator(lower: &str) -> bool {
     let bytes = lower.as_bytes();
     let mut i = 0usize;
@@ -1308,14 +1489,29 @@ fn contains_destructured_mutator(lower: &str) -> bool {
                 while bytes.get(k).is_some_and(u8::is_ascii_whitespace) {
                     k += 1;
                 }
-                if bytes.get(k) == Some(&b'=') && bytes.get(k + 1) != Some(&b'=') {
-                    if let Some(body) = lower.get(start..j) {
-                        if DESKTOP_MUTATION_METHODS
+                let followed_by_assign =
+                    bytes.get(k) == Some(&b'=') && bytes.get(k + 1) != Some(&b'=');
+                let followed_by_of_or_in = lower.get(k..).is_some_and(|tail| {
+                    let starts_kw = |kw: &str| {
+                        tail.starts_with(kw)
+                            && tail
+                                .as_bytes()
+                                .get(kw.len())
+                                .is_none_or(|&ch| !is_js_ident_byte(ch))
+                    };
+                    starts_kw("of") || starts_kw("in")
+                });
+                let in_fn_params = is_inside_fn_param_list(bytes, i);
+                if let Some(body) = lower.get(start..j) {
+                    if (followed_by_assign || followed_by_of_or_in || in_fn_params)
+                        && DESKTOP_MUTATION_METHODS
                             .iter()
                             .any(|m| contains_identifier(body, m))
-                        {
-                            return true;
-                        }
+                    {
+                        return true;
+                    }
+                    if contains_shorthand_mutator(body) {
+                        return true;
                     }
                 }
             }
@@ -1507,6 +1703,70 @@ mod tests {
             "desktop.drive",
             &json!({"script": "await win['\\x63lick']('Send');"})
         ));
+        // Additional P1-C WAL bypass regression tests (all 5 bypass classes).
+        // 1. Aliased / non-immediately-invoked bracket indexing.
+        for script in [
+            "const fn = win['click']; await fn('Send');",
+            "(win['click'])('Send');",
+            "await win['click']/*c*/('Send');",
+            "const k = 'click'; const fn = win[k]; await fn('Send');",
+            "Reflect.apply(win['click'], win, ['Send']);",
+            "await win?.['click']('Send');",
+        ] {
+            assert!(
+                is_side_effecting_tool(None, "desktop.drive", &json!({"script": script})),
+                "expected mutation for bracket bypass: {script}"
+            );
+        }
+        // 2. Template literal ${...} containing computed bracket access.
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "const s = `${await win['cli' + 'ck']('Send')}`; return s;"})
+        ));
+        // 3. JS Unicode escapes in identifiers.
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "await win.\\u0063lick('Send');"})
+        ));
+        // 4. Destructuring without trailing `=` and computed/string keys.
+        for script in [
+            "(({ click }) => click('Send'))(win);",
+            "for (const { click } of [win]) await click('Send');",
+            "const { ['click']: fn } = win; await fn('Send');",
+            "const { 'click': fn } = win; await fn('Send');",
+            "(function({ click: fn }) { return fn('Send'); })(win);",
+        ] {
+            assert!(
+                is_side_effecting_tool(None, "desktop.drive", &json!({"script": script})),
+                "expected mutation for destructuring bypass: {script}"
+            );
+        }
+        // 5. Regex literal after `)` in if/while/for or ASI newline.
+        for script in [
+            "if (true) /'/; await win.click(\"Send\"); //'",
+            "while (false) /'/; await win.click(\"Send\"); //'",
+            "for (;false;) /'/; await win.click(\"Send\"); //'",
+            "const x = 1\n/'/; await win.click(\"Send\"); //'",
+        ] {
+            assert!(
+                is_side_effecting_tool(None, "desktop.drive", &json!({"script": script})),
+                "expected mutation for regex-after-control bypass: {script}"
+            );
+        }
+        // Confirm normal read-only scripts remain non-side-effecting.
+        for ro in [
+            "const wins = await desktop.windows(); return wins[0].title;",
+            "const w = await desktop.focusedWindow(); const snap = await w.snapshot(); const btn = snap.find({ role: 'button', text: 'Save' }); return { id: w['windowId'], text: await w.readText(), ratio: 100 / 2 / 5, found: Boolean(btn) };",
+            "const w = await desktop.focusedWindow(); return { clip: await desktop.clipboard.read(), shot: await w.screenshot(), bounds: w['bounds'] };",
+            "const a = 20, b = 4, c = 2; return a / b / c;",
+        ] {
+            assert!(
+                !is_side_effecting_tool(None, "desktop.drive", &json!({"script": ro})),
+                "expected read-only for script: {ro}"
+            );
+        }
         assert!(!is_side_effecting_tool(
             None,
             "browser.drive",

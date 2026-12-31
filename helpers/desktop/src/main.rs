@@ -474,4 +474,9 @@ fn watch_parent(backend: Arc<Backend>, leases: Arc<LeasePool>) {
 }
 
 #[cfg(not(unix))]
-fn watch_parent(_backend: Arc<Backend>, _leases: Arc<LeasePool>) {}
+fn watch_parent(_backend: Arc<Backend>, leases: Arc<LeasePool>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        leases.reap_idle();
+    });
+}

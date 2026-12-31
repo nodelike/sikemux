@@ -421,70 +421,9 @@ pub fn evaluate_pointer_preflight(
     }
     checks.push(PreflightCheckResult::pass(PreflightCheck::InsideRoot));
 
-    // 6. HIT_TEST (skipped on background delivery where events target the window directly)
-    if input.delivery == Delivery::Background {
-        checks.push(PreflightCheckResult::skipped(
-            PreflightCheck::HitTest,
-            "skipped for background delivery",
-        ));
-    } else {
-        let mut hit_skipped = false;
-        for &(x, y) in &input.points {
-            match probe.hit_test(input.window.window_id, input.window.pid, x, y) {
-                HitTestResult::Matched { .. } => {}
-                HitTestResult::Unavailable => {
-                    hit_skipped = true;
-                }
-                HitTestResult::WrongOwner { pid, app, role } => {
-                    let owner_desc = app
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("another process");
-                    checks.push(PreflightCheckResult::fail(
-                        PreflightCheck::HitTest,
-                        format!(
-                            "Accessibility hit-test at ({x:.0},{y:.0}) resolved to '{owner_desc}' (pid {pid}) instead of '{}' (pid {}).",
-                            input.window.app, input.window.pid
-                        ),
-                        "Bring the target window to the front or re-read desktop state before clicking.",
-                        Some(json!({
-                            "point": { "x": x, "y": y },
-                            "expectedPid": input.window.pid,
-                            "hitPid": pid,
-                            "hitApp": app,
-                            "hitRole": role,
-                        })),
-                    ));
-                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
-                }
-                HitTestResult::NoElement => {
-                    checks.push(PreflightCheckResult::fail(
-                        PreflightCheck::HitTest,
-                        format!(
-                            "Accessibility hit-test at ({x:.0},{y:.0}) found no live element in '{}' (pid {}).",
-                            input.window.app, input.window.pid
-                        ),
-                        "Re-read desktop state to verify the target coordinate still maps to a UI element.",
-                        Some(json!({
-                            "point": { "x": x, "y": y },
-                            "windowId": input.window.window_id,
-                        })),
-                    ));
-                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
-                }
-            }
-        }
-        if hit_skipped {
-            checks.push(PreflightCheckResult::skipped(
-                PreflightCheck::HitTest,
-                "native AX hit-test unavailable on this platform",
-            ));
-        } else {
-            checks.push(PreflightCheckResult::pass(PreflightCheck::HitTest));
-        }
-    }
-
-    // 7. NOT_OCCLUDED (security surfaces are always blocked even in background delivery)
+    // 6. NOT_OCCLUDED (evaluated BEFORE HIT_TEST so security/password occluders always fail
+    // with `securitySurface: true`, and normal occluders under Auto can auto-heal to foreground;
+    // security surfaces are always blocked even in background delivery).
     let mut occ_skipped = false;
     for &(x, y) in &input.points {
         match probe.occlusion_at(input.window.window_id, x, y) {
@@ -554,6 +493,69 @@ pub fn evaluate_pointer_preflight(
         ));
     } else {
         checks.push(PreflightCheckResult::pass(PreflightCheck::NotOccluded));
+    }
+
+    // 7. HIT_TEST (skipped on background delivery where events target the window directly)
+    if input.delivery == Delivery::Background {
+        checks.push(PreflightCheckResult::skipped(
+            PreflightCheck::HitTest,
+            "skipped for background delivery",
+        ));
+    } else {
+        let mut hit_skipped = false;
+        for &(x, y) in &input.points {
+            match probe.hit_test(input.window.window_id, input.window.pid, x, y) {
+                HitTestResult::Matched { .. } => {}
+                HitTestResult::Unavailable => {
+                    hit_skipped = true;
+                }
+                HitTestResult::WrongOwner { pid, app, role } => {
+                    let owner_desc = app
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("another process");
+                    checks.push(PreflightCheckResult::fail(
+                        PreflightCheck::HitTest,
+                        format!(
+                            "Accessibility hit-test at ({x:.0},{y:.0}) resolved to '{owner_desc}' (pid {pid}) instead of '{}' (pid {}).",
+                            input.window.app, input.window.pid
+                        ),
+                        "Bring the target window to the front or re-read desktop state before clicking.",
+                        Some(json!({
+                            "point": { "x": x, "y": y },
+                            "expectedPid": input.window.pid,
+                            "hitPid": pid,
+                            "hitApp": app,
+                            "hitRole": role,
+                        })),
+                    ));
+                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
+                }
+                HitTestResult::NoElement => {
+                    checks.push(PreflightCheckResult::fail(
+                        PreflightCheck::HitTest,
+                        format!(
+                            "Accessibility hit-test at ({x:.0},{y:.0}) found no live element in '{}' (pid {}).",
+                            input.window.app, input.window.pid
+                        ),
+                        "Re-read desktop state to verify the target coordinate still maps to a UI element.",
+                        Some(json!({
+                            "point": { "x": x, "y": y },
+                            "windowId": input.window.window_id,
+                        })),
+                    ));
+                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
+                }
+            }
+        }
+        if hit_skipped {
+            checks.push(PreflightCheckResult::skipped(
+                PreflightCheck::HitTest,
+                "native AX hit-test unavailable on this platform",
+            ));
+        } else {
+            checks.push(PreflightCheckResult::pass(PreflightCheck::HitTest));
+        }
     }
 
     PreflightReport::from_checks(PreflightMode::Pointer, checks)
@@ -835,6 +837,101 @@ mod tests {
         );
         assert!(!blocked.ok);
         assert_eq!(blocked.failed_check, Some(PreflightCheck::NotOccluded));
+
+        // Under Delivery::Auto, NOT_OCCLUDED must run BEFORE HIT_TEST so both normal occluders
+        // (healable) and security occluders (fail-closed) report NotOccluded first.
+        let auto_normal = evaluate_pointer_preflight(
+            &MockProbe {
+                live: Some(LiveWindowState {
+                    exists: true,
+                    visible: true,
+                    minimized: false,
+                    on_current_space: true,
+                    app_hidden: false,
+                    bounds: win.bounds,
+                }),
+                hit: HitTestResult::WrongOwner {
+                    pid: 999,
+                    app: Some("Finder".into()),
+                    role: Some("window".into()),
+                },
+                occ: OcclusionResult::Occluded {
+                    window_id: 123,
+                    owner: "Finder".into(),
+                    layer: 0,
+                    security_surface: false,
+                },
+                focus: FocusOwnerResult::Owner {
+                    pid: 999,
+                    app: Some("Finder".into()),
+                    window_id: Some(123),
+                },
+            },
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Auto,
+                points: vec![(150.0, 150.0)],
+                expected_window_bounds: Some(win.bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert!(!auto_normal.ok);
+        assert_eq!(auto_normal.failed_check, Some(PreflightCheck::NotOccluded));
+
+        let auto_security = evaluate_pointer_preflight(
+            &MockProbe {
+                live: Some(LiveWindowState {
+                    exists: true,
+                    visible: true,
+                    minimized: false,
+                    on_current_space: true,
+                    app_hidden: false,
+                    bounds: win.bounds,
+                }),
+                hit: HitTestResult::WrongOwner {
+                    pid: 777,
+                    app: Some("1Password".into()),
+                    role: Some("window".into()),
+                },
+                occ: OcclusionResult::Occluded {
+                    window_id: 777,
+                    owner: "1Password".into(),
+                    layer: 0,
+                    security_surface: true,
+                },
+                focus: FocusOwnerResult::Owner {
+                    pid: 777,
+                    app: Some("1Password".into()),
+                    window_id: Some(777),
+                },
+            },
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Auto,
+                points: vec![(150.0, 150.0)],
+                expected_window_bounds: Some(win.bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert!(!auto_security.ok);
+        assert_eq!(
+            auto_security.failed_check,
+            Some(PreflightCheck::NotOccluded)
+        );
+        assert_eq!(
+            auto_security
+                .checks
+                .iter()
+                .find(|c| c.check == PreflightCheck::NotOccluded)
+                .and_then(|c| c.details.as_ref())
+                .and_then(|d| d.get("securitySurface"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

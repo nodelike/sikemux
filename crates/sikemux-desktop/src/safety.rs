@@ -43,6 +43,7 @@ const BLOCKED_BUNDLE_FRAGMENTS: &[&str] = &[
     "com.apple.securityagent",
     "com.apple.authorizationhost",
     "com.apple.localauthentication",
+    "com.apple.coreservicesuiagent",
     "com.apple.loginwindow",
     "com.apple.screensaver",
     "com.apple.passwords",

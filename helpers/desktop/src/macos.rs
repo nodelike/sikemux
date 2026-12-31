@@ -2509,24 +2509,37 @@ fn is_healable_preflight(report: &PreflightReport) -> bool {
     let security_blocked = report.checks.iter().any(|c| {
         c.check == PreflightCheck::NotOccluded
             && c.status == PreflightStatus::Fail
-            && c.details
-                .as_ref()
-                .and_then(|d| d.get("securitySurface"))
-                .and_then(Value::as_bool)
-                == Some(true)
+            && c.details.as_ref().is_some_and(|d| {
+                d.get("securitySurface").and_then(Value::as_bool) == Some(true)
+                    || d.get("occludedBy")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_security_or_password_owner)
+            })
     });
     if security_blocked {
         return false;
     }
-    matches!(
-        report.failed_check,
+    match report.failed_check {
         Some(
             PreflightCheck::Visible
-                | PreflightCheck::NotOccluded
-                | PreflightCheck::BoundsTolerance
-                | PreflightCheck::FocusOwner
-        )
-    )
+            | PreflightCheck::NotOccluded
+            | PreflightCheck::BoundsTolerance
+            | PreflightCheck::FocusOwner,
+        ) => true,
+        // NOT_OCCLUDED already ran before HIT_TEST and verified no security surface occludes the
+        // target point. Still fail closed unless HitTest reported a known, non-security owner.
+        Some(PreflightCheck::HitTest) => report.checks.iter().any(|c| {
+            c.check == PreflightCheck::HitTest
+                && c.status == PreflightStatus::Fail
+                && c.details.as_ref().is_some_and(|d| {
+                    d.get("hitPid").and_then(Value::as_u64).is_some()
+                        && d.get("hitApp").and_then(Value::as_str).is_some_and(|app| {
+                            !app.is_empty() && !is_security_or_password_owner(app)
+                        })
+                })
+        }),
+        _ => false,
+    }
 }
 
 fn frontmost_application_pid() -> Option<u32> {
@@ -2919,12 +2932,21 @@ fn resolve_macos_app_identity(
                 return;
             };
             let bid: Option<Retained<NSString>> = msg_send![&*bundle, bundleIdentifier];
-            let k_display = NSString::from_str("CFBundleDisplayName");
-            let k_name = NSString::from_str("CFBundleName");
-            let display: Option<Retained<NSString>> =
-                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_display];
-            let name: Option<Retained<NSString>> =
-                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_name];
+            let ns_string_cls = AnyClass::get(c"NSString");
+            let info_string = |key: &str| -> Option<String> {
+                let cls = ns_string_cls?;
+                let ns_key = NSString::from_str(key);
+                let obj: Option<Retained<AnyObject>> =
+                    msg_send![&*bundle, objectForInfoDictionaryKey: &*ns_key];
+                let obj = obj?;
+                let is_str: bool = msg_send![&*obj, isKindOfClass: cls];
+                if !is_str {
+                    return None;
+                }
+                obj.downcast::<NSString>().ok().map(|s| s.to_string())
+            };
+            let display = info_string("CFBundleDisplayName");
+            let name = info_string("CFBundleName");
             let path: Option<Retained<NSString>> = msg_send![&*bundle, bundlePath];
             let stem = path.as_ref().and_then(|p| {
                 Path::new(&p.to_string())
@@ -2932,11 +2954,7 @@ fn resolve_macos_app_identity(
                     .and_then(|s| s.to_str())
                     .map(str::to_owned)
             });
-            result = Some((
-                bid.map(|s| s.to_string()),
-                display.or(name).map(|s| s.to_string()),
-                stem,
-            ));
+            result = Some((bid.map(|s| s.to_string()), display.or(name), stem));
         }
     });
     result
@@ -3668,20 +3686,106 @@ fn missing_accessibility_error() -> HelperError {
     ))
 }
 
+fn is_cached_catalyst_bundle(bundle_id: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&hit) = guard.get(bundle_id) {
+            return hit;
+        }
+    }
+    let mut detected = false;
+    autoreleasepool(|_| {
+        let (Some(ws_cls), Some(bundle_cls)) =
+            (AnyClass::get(c"NSWorkspace"), AnyClass::get(c"NSBundle"))
+        else {
+            return;
+        };
+        // SAFETY: read-only NSWorkspace/NSBundle lookup for UIKit/Catalyst Info.plist markers.
+        unsafe {
+            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+            let ns_bid = NSString::from_str(bundle_id);
+            let url: Option<Retained<AnyObject>> =
+                msg_send![&*ws, URLForApplicationWithBundleIdentifier: &*ns_bid];
+            let Some(url) = url else {
+                return;
+            };
+            let bundle: Option<Retained<AnyObject>> = msg_send![bundle_cls, bundleWithURL: &*url];
+            let Some(bundle) = bundle else {
+                return;
+            };
+            let k_scene = NSString::from_str("UIApplicationSceneManifest");
+            let k_family = NSString::from_str("UIDeviceFamily");
+            let scene: Option<Retained<AnyObject>> =
+                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_scene];
+            let family: Option<Retained<AnyObject>> =
+                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_family];
+            if scene.is_some() || family.is_some() {
+                detected = true;
+                return;
+            }
+            let path: Option<Retained<NSString>> = msg_send![&*bundle, bundlePath];
+            if let Some(path) = path {
+                if Path::new(&path.to_string()).join("WrappedBundle").exists() {
+                    detected = true;
+                }
+            }
+        }
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(bundle_id.to_owned(), detected);
+    }
+    detected
+}
+
 fn is_electron_like(window: &WindowInfo) -> bool {
-    let bid = window
-        .bundle_id
-        .as_deref()
-        .unwrap_or_default()
-        .to_lowercase();
+    let bid_raw = window.bundle_id.as_deref().unwrap_or_default();
+    let bid = bid_raw.to_lowercase();
     let app = window.app.to_lowercase();
-    [
-        "electron", "chromium", "chrome", "arc", "brave", "edge", "vscode", "cursor", "slack",
-        "discord", "figma", "notion", "linear", "obsidian", "spotify", "teams", "postman",
-        "whatsapp", "catalyst",
+    if [
+        "electron",
+        "chromium",
+        "chrome",
+        "arc",
+        "brave",
+        "edge",
+        "vscode",
+        "cursor",
+        "slack",
+        "discord",
+        "figma",
+        "notion",
+        "linear",
+        "obsidian",
+        "spotify",
+        "teams",
+        "postman",
+        "whatsapp",
+        "catalyst",
+        "maccatalyst",
+        "com.apple.mobilesms",
+        "com.apple.home",
+        "com.apple.weather",
+        "com.apple.maps",
+        "com.apple.stocks",
+        "com.apple.voicememos",
+        "com.apple.news",
+        "com.apple.podcasts",
+        "com.apple.clock",
+        "com.apple.freeform",
+        "com.apple.journal",
+        "com.apple.books",
+        "com.apple.tips",
     ]
     .iter()
     .any(|needle| bid.contains(needle) || app.contains(needle))
+    {
+        return true;
+    }
+    !bid_raw.is_empty() && is_cached_catalyst_bundle(bid_raw)
 }
 
 fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
@@ -5394,5 +5498,196 @@ mod tests {
         assert!(!is_sensitive_file_path(Path::new(
             "/Users/alice/Desktop/screenshot.png"
         )));
+    }
+
+    #[test]
+    fn auto_heal_heals_normal_occlusion_and_never_heals_security_surfaces() {
+        struct StaticProbe {
+            live: LiveWindowState,
+            occ: OcclusionResult,
+            hit: HitTestResult,
+        }
+        impl PreflightProbe for StaticProbe {
+            fn live_window(&self, _window_id: u64, _pid: u32) -> Option<LiveWindowState> {
+                Some(self.live.clone())
+            }
+            fn hit_test(&self, _window_id: u64, _pid: u32, _x: f64, _y: f64) -> HitTestResult {
+                self.hit.clone()
+            }
+            fn occlusion_at(&self, _window_id: u64, _x: f64, _y: f64) -> OcclusionResult {
+                self.occ.clone()
+            }
+            fn focus_owner(&self) -> FocusOwnerResult {
+                FocusOwnerResult::Unavailable
+            }
+        }
+
+        let bounds = Rect {
+            x: 100.0,
+            y: 100.0,
+            w: 600.0,
+            h: 400.0,
+        };
+        let win = WindowInfo {
+            window_id: 42,
+            pid: 500,
+            app: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            title: "Notes".into(),
+            bounds,
+            scale: 2.0,
+            frontmost: false,
+            on_current_space: true,
+            minimized: false,
+            elevated: false,
+        };
+        let live = LiveWindowState {
+            exists: true,
+            visible: true,
+            minimized: false,
+            on_current_space: true,
+            app_hidden: false,
+            bounds,
+        };
+
+        // (a) Occluded by a normal window under Delivery::Auto -> NotOccluded (non-security) -> heals.
+        let normal_report = evaluate_pointer_preflight(
+            &StaticProbe {
+                live: live.clone(),
+                occ: OcclusionResult::Occluded {
+                    window_id: 99,
+                    owner: "Finder".into(),
+                    layer: 0,
+                    security_surface: false,
+                },
+                hit: HitTestResult::WrongOwner {
+                    pid: 99,
+                    app: Some("Finder".into()),
+                    role: Some("window".into()),
+                },
+            },
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Auto,
+                points: vec![(200.0, 200.0)],
+                expected_window_bounds: Some(bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert_eq!(
+            normal_report.failed_check,
+            Some(PreflightCheck::NotOccluded)
+        );
+        assert!(is_healable_preflight(&normal_report));
+
+        // (b) Occluded by 1Password or SecurityAgent -> fails NotOccluded with securitySurface: true, never heals.
+        for owner in ["1Password", "SecurityAgent"] {
+            let sec_report = evaluate_pointer_preflight(
+                &StaticProbe {
+                    live: live.clone(),
+                    occ: OcclusionResult::Occluded {
+                        window_id: 777,
+                        owner: owner.into(),
+                        layer: 1000,
+                        security_surface: true,
+                    },
+                    hit: HitTestResult::WrongOwner {
+                        pid: 777,
+                        app: Some(owner.into()),
+                        role: Some("window".into()),
+                    },
+                },
+                &PointerPreflightInput {
+                    window: &win,
+                    delivery: Delivery::Auto,
+                    points: vec![(200.0, 200.0)],
+                    expected_window_bounds: Some(bounds),
+                    expected_element_bounds: None,
+                    live_element_bounds: None,
+                    bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+                },
+            );
+            assert_eq!(sec_report.failed_check, Some(PreflightCheck::NotOccluded));
+            assert!(
+                !is_healable_preflight(&sec_report),
+                "must never heal security occluder {owner}"
+            );
+        }
+
+        // (c) HitTest WrongOwner when occlusion is clear: heals for Finder, never heals for 1Password/unknown.
+        let hit_finder = evaluate_pointer_preflight(
+            &StaticProbe {
+                live: live.clone(),
+                occ: OcclusionResult::Clear,
+                hit: HitTestResult::WrongOwner {
+                    pid: 99,
+                    app: Some("Finder".into()),
+                    role: Some("window".into()),
+                },
+            },
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Auto,
+                points: vec![(200.0, 200.0)],
+                expected_window_bounds: Some(bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert_eq!(hit_finder.failed_check, Some(PreflightCheck::HitTest));
+        assert!(is_healable_preflight(&hit_finder));
+
+        for blocked_hit in [
+            Some("1Password".to_owned()),
+            Some("SecurityAgent".to_owned()),
+            None,
+        ] {
+            let hit_blocked = evaluate_pointer_preflight(
+                &StaticProbe {
+                    live: live.clone(),
+                    occ: OcclusionResult::Clear,
+                    hit: HitTestResult::WrongOwner {
+                        pid: 777,
+                        app: blocked_hit.clone(),
+                        role: Some("window".into()),
+                    },
+                },
+                &PointerPreflightInput {
+                    window: &win,
+                    delivery: Delivery::Auto,
+                    points: vec![(200.0, 200.0)],
+                    expected_window_bounds: Some(bounds),
+                    expected_element_bounds: None,
+                    live_element_bounds: None,
+                    bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+                },
+            );
+            assert_eq!(hit_blocked.failed_check, Some(PreflightCheck::HitTest));
+            assert!(
+                !is_healable_preflight(&hit_blocked),
+                "must never heal HitTest WrongOwner for {blocked_hit:?}"
+            );
+        }
+
+        // (d) Known Mac Catalyst bundle IDs are detected without heavy I/O.
+        for bid in [
+            "com.apple.MobileSMS",
+            "com.apple.Home",
+            "com.apple.weather",
+            "com.apple.Maps",
+        ] {
+            let cat_win = WindowInfo {
+                bundle_id: Some(bid.into()),
+                app: "AppleApp".into(),
+                ..win.clone()
+            };
+            assert!(
+                is_electron_like(&cat_win),
+                "expected Catalyst match for {bid}"
+            );
+        }
     }
 }
