@@ -601,6 +601,7 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "sim.state"
         | "sim.screenshot"
         | "sim.logs"
+        | "desktop.ocr"
         | "agent.list"
         | "agent.sessions"
         | "agent.read"
@@ -779,6 +780,8 @@ const DESKTOP_MUTATION_METHODS: &[&str] = &[
     "invokemenu",
     "setframe",
     "activate",
+    "park",
+    "restore",
     "open",
     "write",
     "isolated",
@@ -815,6 +818,9 @@ const SAFE_READ_ONLY_BRACKET_PROPS: &[&str] = &[
     "waitfor",
     "waitforsettle",
     "screenshot",
+    "ocr",
+    "observations",
+    "normbounds",
     "tojson",
     "state",
     "clipboard",
@@ -1760,6 +1766,7 @@ mod tests {
             "const wins = await desktop.windows(); return wins[0].title;",
             "const w = await desktop.focusedWindow(); const snap = await w.snapshot(); const btn = snap.find({ role: 'button', text: 'Save' }); return { id: w['windowId'], text: await w.readText(), ratio: 100 / 2 / 5, found: Boolean(btn) };",
             "const w = await desktop.focusedWindow(); return { clip: await desktop.clipboard.read(), shot: await w.screenshot(), bounds: w['bounds'] };",
+            "const w = await desktop.focusedWindow(); const res = await w.ocr(); return { text: res.text, obs: res['observations'], hit: res.find('Submit') };",
             "const a = 20, b = 4, c = 2; return a / b / c;",
         ] {
             assert!(
@@ -1767,6 +1774,17 @@ mod tests {
                 "expected read-only for script: {ro}"
             );
         }
+        for mutating in [
+            "const w = await desktop.focusedWindow(); await w.clickText('Send');",
+            "const w = await desktop.focusedWindow(); await w.park();",
+            "const w = await desktop.focusedWindow(); await w.restore();",
+        ] {
+            assert!(
+                is_side_effecting_tool(None, "desktop.drive", &json!({"script": mutating})),
+                "expected mutating for script: {mutating}"
+            );
+        }
+        assert!(!is_side_effecting_tool(None, "desktop.ocr", &json!({})));
         assert!(!is_side_effecting_tool(
             None,
             "browser.drive",

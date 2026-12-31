@@ -48,6 +48,8 @@ fn unpack_anchor_point(packed: u64) -> (f64, f64) {
     (f64::from(xi), f64::from(yi))
 }
 
+type EscapeHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Monotonic abort counters. Physical Escape bumps `escape_gen` globally; per-agent
 /// `cancel` RPC bumps only that agent's counter so concurrent agents never cancel each other.
 /// Also tracks physical human keyboard/mouse input for focus-restore yield detection.
@@ -57,6 +59,8 @@ pub struct AbortSignal {
     by_agent: Arc<Mutex<HashMap<String, u64>>>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     human: Arc<HumanActivity>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    on_escape: Arc<Mutex<Option<EscapeHook>>>,
 }
 
 impl AbortSignal {
@@ -130,8 +134,20 @@ impl AbortSignal {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_on_escape(&self, hook: EscapeHook) {
+        if let Ok(mut slot) = self.on_escape.lock() {
+            *slot = Some(hook);
+        }
+    }
+
     pub fn trigger_escape(&self) {
         self.escape_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(slot) = self.on_escape.lock() {
+            if let Some(ref hook) = *slot {
+                hook();
+            }
+        }
     }
 
     pub fn trigger_agent(&self, agent_id: &str) {
@@ -278,7 +294,7 @@ pub fn process_screenshot(
     };
 
     let mut effective_scale = safe_scale;
-    let limit = max_dimension.unwrap_or(1600).clamp(256, 4096);
+    let limit = max_dimension.unwrap_or(1536).clamp(256, 4096);
     let (cw, ch) = img.dimensions();
     let longest = cw.max(ch);
     if longest > limit {
@@ -337,6 +353,7 @@ fn draw_som(
     let badge_fg = Rgba([255, 255, 255, 255]);
 
     let mut marks = Vec::new();
+    let mut placed_badges: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut next_mark: u32 = 1;
 
     for node in nodes {
@@ -383,7 +400,11 @@ fn draw_som(
         }
 
         draw_rect_outline(img, rx0, ry0, rx1, ry1, border);
-        draw_badge(img, rx0, ry0, next_mark, badge_bg, badge_fg);
+        let label = format!("e{next_mark}");
+        let (bx, by, bw, bh) =
+            find_non_overlapping_badge(rx0, ry0, rx1, ry1, &label, img_w, img_h, &placed_badges);
+        placed_badges.push((bx, by, bw, bh));
+        draw_badge(img, bx, by, &label, badge_bg, badge_fg, border);
 
         marks.push(SomMark {
             mark: next_mark,
@@ -396,6 +417,48 @@ fn draw_som(
     }
 
     marks
+}
+
+fn rects_overlap(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    a.0 < b.0.saturating_add(b.2)
+        && b.0 < a.0.saturating_add(a.2)
+        && a.1 < b.1.saturating_add(b.3)
+        && b.1 < a.1.saturating_add(a.3)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_non_overlapping_badge(
+    rx0: u32,
+    ry0: u32,
+    rx1: u32,
+    ry1: u32,
+    label: &str,
+    img_w: u32,
+    img_h: u32,
+    placed: &[(u32, u32, u32, u32)],
+) -> (u32, u32, u32, u32) {
+    // 2x-scaled 3x5 glyphs (6x10 px per char, 2 px gap, 4 px padding -> 18 px crisp badge).
+    let bw = (label.len() as u32) * 8 + 8;
+    let bh = 18u32;
+    let max_x = img_w.saturating_sub(bw);
+    let max_y = img_h.saturating_sub(bh);
+    let candidates = [
+        (rx0.min(max_x), ry0.min(max_y)),
+        (rx0.min(max_x), ry0.saturating_sub(bh).min(max_y)),
+        (rx1.saturating_sub(bw).min(max_x), ry0.min(max_y)),
+        (rx0.min(max_x), ry1.saturating_sub(bh).min(max_y)),
+        (
+            rx1.saturating_sub(bw).min(max_x),
+            ry1.saturating_sub(bh).min(max_y),
+        ),
+    ];
+    for (cx, cy) in candidates {
+        let rect = (cx, cy, bw, bh);
+        if !placed.iter().any(|&p| rects_overlap(rect, p)) {
+            return rect;
+        }
+    }
+    (rx0.min(max_x), ry0.min(max_y), bw, bh)
 }
 
 fn draw_rect_outline(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, color: Rgba<u8>) {
@@ -418,32 +481,51 @@ fn draw_rect_outline(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, co
     }
 }
 
-fn draw_badge(img: &mut RgbaImage, x: u32, y: u32, num: u32, bg: Rgba<u8>, fg: Rgba<u8>) {
-    let label = num.to_string();
-    let bw = (label.len() as u32) * 5 + 4;
-    let bh = 9u32;
+fn draw_badge(
+    img: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    label: &str,
+    bg: Rgba<u8>,
+    fg: Rgba<u8>,
+    border: Rgba<u8>,
+) {
+    let bw = (label.len() as u32) * 8 + 8;
+    let bh = 18u32;
     let (w, h) = img.dimensions();
     for dy in 0..bh {
         for dx in 0..bw {
             let px = x + dx;
             let py = y + dy;
             if px < w && py < h {
-                img.put_pixel(px, py, bg);
+                let is_edge = dx == 0 || dy == 0 || dx + 1 == bw || dy + 1 == bh;
+                img.put_pixel(px, py, if is_edge { border } else { bg });
             }
         }
     }
     for (idx, ch) in label.chars().enumerate() {
-        let digit = ch.to_digit(10).unwrap_or(0) as usize;
-        let glyph = DIGITS.get(digit).copied().unwrap_or([0; 5]);
-        let gx = x + 2 + (idx as u32) * 5;
-        let gy = y + 2;
+        let glyph = match ch {
+            '0'..='9' => DIGITS
+                .get((ch as u8 - b'0') as usize)
+                .copied()
+                .unwrap_or([0; 5]),
+            'e' | 'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+            'v' | 'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+            _ => [0; 5],
+        };
+        let gx = x + 4 + (idx as u32) * 8;
+        let gy = y + 4;
         for (row_idx, row) in glyph.iter().enumerate() {
             for col in 0..3u32 {
                 if (row >> (2 - col)) & 1 == 1 {
-                    let px = gx + col;
-                    let py = gy + row_idx as u32;
-                    if px < w && py < h {
-                        img.put_pixel(px, py, fg);
+                    for sy in 0..2u32 {
+                        for sx in 0..2u32 {
+                            let px = gx + col * 2 + sx;
+                            let py = gy + (row_idx as u32) * 2 + sy;
+                            if px < w && py < h {
+                                img.put_pixel(px, py, fg);
+                            }
+                        }
                     }
                 }
             }

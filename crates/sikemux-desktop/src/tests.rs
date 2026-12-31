@@ -1585,3 +1585,228 @@ async fn attach_file_and_save_as_validate_path_before_sending_keystrokes() {
     let save_calls = save_backend.calls.lock().unwrap().clone();
     assert_eq!(save_calls, vec!["desktop.windows", "desktop.validate_path"]);
 }
+
+#[tokio::test]
+async fn ocr_sdk_and_click_text_fallback_work_on_canvas_windows() {
+    struct OcrCanvasBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl DriveBackend for OcrCanvasBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 501,
+                            "pid": 77,
+                            "app": "Figma",
+                            "bundleId": "com.figma.Desktop",
+                            "title": "Canvas",
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                            "scale": 2.0,
+                            "frontmost": false,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.state" => Ok(json!({
+                        "diff": false,
+                        "generation": "s1",
+                        "stateId": "s1",
+                        "window": {
+                            "windowId": 501,
+                            "pid": 77,
+                            "app": "Figma",
+                            "bundleId": "com.figma.Desktop",
+                            "title": "Canvas",
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                            "scale": 2.0,
+                            "frontmost": false,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        },
+                        "nodeCount": 1,
+                        "truncated": false,
+                        "elapsedMs": 1,
+                        "tree": "e1 window \"Canvas\"",
+                        "nodes": [{
+                            "ref": "e1",
+                            "token": "s1:1",
+                            "id": 1,
+                            "depth": 0,
+                            "role": "window",
+                            "name": "Canvas",
+                            "enabled": true,
+                            "focused": false,
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 }
+                        }]
+                    })),
+                    "desktop.ocr" => Ok(json!({
+                        "windowId": 501,
+                        "width": 1200,
+                        "height": 800,
+                        "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                        "observations": [
+                            {
+                                "text": "Publish Design",
+                                "confidence": 0.96,
+                                "bounds": { "x": 400.0, "y": 200.0, "w": 120.0, "h": 30.0 },
+                                "normBounds": { "x": 0.25, "y": 0.1875, "w": 0.1, "h": 0.0375 }
+                            }
+                        ],
+                        "text": "Publish Design",
+                        "elapsedMs": 12
+                    })),
+                    "desktop.act" => Ok(json!({
+                        "ok": true,
+                        "delivery": "background",
+                        "x": params["x"],
+                        "y": params["y"]
+                    })),
+                    other => Err(format!("unexpected method {other}")),
+                }
+            })
+        }
+    }
+
+    let backend = OcrCanvasBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let res = run_drive(
+        &backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            const found = await win.find("Publish Design");
+            const clicked = await win.clickText("Publish Design");
+            const ocr = await win.ocr();
+            return { found, clicked, firstRef: ocr.observations[0].ref, ocrHit: ocr.find("Publish") };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(true), "unexpected failure: {res}");
+    assert_eq!(res["value"]["found"]["source"], json!("ocr"));
+    assert_eq!(res["value"]["found"]["ref"], json!("v1"));
+    assert_eq!(res["value"]["clicked"]["x"].as_f64(), Some(460.0));
+    assert_eq!(res["value"]["clicked"]["y"].as_f64(), Some(215.0));
+    assert_eq!(res["value"]["firstRef"], json!("v1"));
+    assert_eq!(res["value"]["ocrHit"]["text"], json!("Publish Design"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn excluded_window_ids_and_enriched_acting_events_flow_to_helper_and_host(
+) -> Result<(), String> {
+    use crate::helper::Program;
+    use crate::tools::{run_primitive, ACTING_EVENT};
+
+    struct RecordingHost {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl Host for RecordingHost {
+        fn data_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload));
+        }
+    }
+
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"windows"'*)
+      printf '{"id":%s,"type":"result","windows":[{"windowId":42,"pid":555,"app":"Calculator","bundleId":"com.apple.calculator","title":"Main","bounds":{"x":10,"y":20,"w":400,"h":300},"scale":2.0,"frontmost":false,"onCurrentSpace":true,"minimized":false,"elevated":false}]}\n' "$id"
+      ;;
+    *'"type":"ocr"'*)
+      has_excluded=false
+      case "$line" in
+        *'"excludedWindowIds":[777,888]'*) has_excluded=true ;;
+      esac
+      printf '{"id":%s,"type":"result","windowId":42,"width":400,"height":300,"bounds":{"x":10,"y":20,"w":400,"h":300},"observations":[],"text":"","elapsedMs":1,"sawExcluded":%s}\n' "$id" "$has_excluded"
+      ;;
+    *'"type":"act"'*)
+      has_iso=false
+      case "$line" in
+        *'"isolatedDesktop":true'*) has_iso=true ;;
+      esac
+      printf '{"id":%s,"type":"result","ok":true,"delivery":"background","sawIsolated":%s}\n' "$id" "$has_iso"
+      ;;
+    *'"type":"set_excluded_windows"'*)
+      printf '{"id":%s,"type":"result","ok":true}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+    let host = Arc::new(RecordingHost {
+        events: Mutex::new(Vec::new()),
+    });
+    let manager = DesktopManager::with_helper_program(
+        host.clone(),
+        Program {
+            path: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+        },
+    );
+    manager.set_excluded_window_ids(vec![888, 777, 888, 0]);
+    assert_eq!(manager.excluded_window_ids(), vec![777, 888]);
+
+    let check = allow_all_check();
+    let ocr = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "ocr",
+        &json!({ "windowId": 42 }),
+    )
+    .await?;
+    assert_eq!(ocr["sawExcluded"], json!(true));
+
+    let act = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "act",
+        &json!({ "kind": "click", "windowId": 42, "x": 50, "y": 60, "isolatedDesktop": true }),
+    )
+    .await?;
+    assert_eq!(act["sawIsolated"], json!(true));
+
+    let events = host.events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|(ev, payload)| {
+            ev == ACTING_EVENT
+                && payload["agentId"] == json!("agent-hud")
+                && payload["acting"] == json!(true)
+                && payload["app"] == json!("Calculator")
+                && payload["windowId"] == json!(42)
+                && payload["kind"] == json!("click")
+        }),
+        "expected enriched desktop-acting event, got: {events:?}"
+    );
+
+    manager.drain();
+    Ok(())
+}

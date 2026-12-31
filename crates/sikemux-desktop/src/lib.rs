@@ -57,6 +57,8 @@ pub struct DesktopManager {
     idempotency: Mutex<HashMap<String, IdempotencyCache>>,
     blind_secrets: Mutex<HashMap<String, Vec<String>>>,
     cancels: Mutex<HashMap<String, CancelHandle>>,
+    /// Window IDs (e.g., Sikemux floating HUD pill) excluded from screen captures.
+    excluded_window_ids: Mutex<Vec<u64>>,
 }
 
 impl DesktopManager {
@@ -75,6 +77,7 @@ impl DesktopManager {
             idempotency: Mutex::default(),
             blind_secrets: Mutex::default(),
             cancels: Mutex::default(),
+            excluded_window_ids: Mutex::default(),
         }
     }
 
@@ -91,6 +94,23 @@ impl DesktopManager {
 
     pub fn emit(&self, event: &str, payload: Value) {
         self.host.emit(event, payload);
+    }
+
+    /// Registers host overlay/HUD window IDs to exclude from desktop screen captures
+    /// (`SCContentFilter(display:excludingWindows:)` on macOS).
+    pub fn set_excluded_window_ids(&self, mut window_ids: Vec<u64>) {
+        window_ids.retain(|&id| id != 0);
+        window_ids.sort_unstable();
+        window_ids.dedup();
+        {
+            let mut guard = self.excluded_window_ids.locked();
+            *guard = window_ids.clone();
+        }
+        self.helper.set_excluded_windows_if_running(&window_ids);
+    }
+
+    pub fn excluded_window_ids(&self) -> Vec<u64> {
+        self.excluded_window_ids.locked().clone()
     }
 
     pub fn drain(&self) {

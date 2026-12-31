@@ -2,24 +2,32 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use block2::RcBlock;
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
-use image::{DynamicImage, RgbaImage};
+use image::GenericImageView;
 use objc2::msg_send;
-use objc2::rc::{autoreleasepool, Allocated, Retained};
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSData, NSRect, NSString};
 use serde_json::{json, Value};
 
+use crate::macos_observer::{
+    fetch_element_attrs, AxObserverRegistry, AxPrefetchPool, PrefetchedAxAttrs, RetainedAxRef,
+    SnapshotCacheKey, AX_PREFETCH_MIN_SIBLINGS,
+};
+use crate::macos_virtual_display::{virtual_display_available, VirtualDisplayManager};
+use crate::macos_vision::{
+    dynamic_image_to_cgimage, recognize_text_from_cgimage, CachedEncodedScreenshot,
+    CaptureCoordinator, EncodedCacheKey, DEFAULT_CAPTURE_MAX_DIM,
+};
 use crate::preflight::{
     evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
     HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightCheck,
@@ -27,9 +35,9 @@ use crate::preflight::{
 };
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, ClipboardWriteRequest, Delivery,
-    HelperError, HelperResult, IsolatedRequest, LaunchRequest, Permissions, Rect, ScreenshotOutput,
-    ScreenshotRequest, StateRequest, TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
+    HelperError, HelperResult, IsolatedRequest, LaunchRequest, OcrOutput, OcrRequest, Permissions,
+    Rect, ScreenshotOutput, ScreenshotRequest, StateRequest, TreeSnapshot, WaitRequest, WindowInfo,
+    DEFAULT_DEADLINE_MS, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
 };
 use crate::state::{
     process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs, HumanActivitySnapshot,
@@ -51,7 +59,6 @@ const MAX_CACHED_WINDOWS: usize = 16;
 const MAX_PROBED_PROCS: usize = 256;
 const MAX_PASTE_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 const HUMAN_MOUSE_YIELD_PX: f64 = 40.0;
-const CAPTURE_WAIT: Duration = Duration::from_secs(10);
 const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 const MACOS_SCREEN_RECORDING_SETTINGS_URL: &str =
@@ -69,6 +76,8 @@ const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_EVENT_TARGET_WINDOW_ID: u32 = 51;
+const K_CG_EVENT_WINDOW_UNDER_MOUSE_POINTER: u32 = 91;
+const K_CG_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE: u32 = 92;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const SYNTHETIC_TAG: i64 = 0x5349_4B45; // "SIKE"
@@ -154,21 +163,6 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CGEventPostToPid(pid: i32, event: *mut c_void);
-    fn CGImageGetWidth(image: *const CGImage) -> usize;
-    fn CGImageGetHeight(image: *const CGImage) -> usize;
-    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-    fn CGColorSpaceRelease(space: *mut c_void);
-    fn CGBitmapContextCreate(
-        data: *mut c_void,
-        width: usize,
-        height: usize,
-        bits_per_component: usize,
-        bytes_per_row: usize,
-        space: *mut c_void,
-        bitmap_info: u32,
-    ) -> *mut c_void;
-    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *const CGImage);
-    fn CGContextRelease(ctx: *mut c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -206,18 +200,6 @@ extern "C" {
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
     fn AXValueCreate(kind: u32, value_ptr: *const c_void) -> CFTypeRef;
-    fn AXObserverCreate(
-        application: i32,
-        callback: unsafe extern "C" fn(*mut c_void, CFTypeRef, CFStringRef, *mut c_void),
-        out_observer: *mut *mut c_void,
-    ) -> i32;
-    fn AXObserverAddNotification(
-        observer: *mut c_void,
-        element: CFTypeRef,
-        notification: CFStringRef,
-        refcon: *mut c_void,
-    ) -> i32;
-    fn AXObserverGetRunLoopSource(observer: *mut c_void) -> *mut c_void;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -239,15 +221,6 @@ extern "C" {
     fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
     fn CFDataGetLength(data: *const c_void) -> isize;
-    fn CFRunLoopGetCurrent() -> *mut c_void;
-    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
-    fn CFRunLoopRunInMode(
-        mode: *const c_void,
-        seconds: f64,
-        return_after_source_handled: u8,
-    ) -> i32;
-    static kCFRunLoopDefaultMode: *const c_void;
 }
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -308,11 +281,13 @@ extern "C" {
 }
 
 type CGEventSetWindowLocationFn = unsafe extern "C" fn(*mut c_void, CGPoint);
+type SlEventPostToPidFn = unsafe extern "C" fn(i32, *mut c_void);
 type SlpsPostEventRecordToFn = unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32;
 type GetProcessForPidFn = unsafe extern "C" fn(i32, *mut ProcessSerialNumber) -> i32;
 
 struct SkyLight {
     set_window_location: Option<CGEventSetWindowLocationFn>,
+    post_to_pid: Option<SlEventPostToPidFn>,
     post_event_record_to: Option<SlpsPostEventRecordToFn>,
     get_process_for_pid: Option<GetProcessForPidFn>,
 }
@@ -338,6 +313,7 @@ fn skylight() -> &'static SkyLight {
         };
 
         let loc = lookup(sl, c"CGEventSetWindowLocation".as_ptr());
+        let post_pid = lookup(sl, c"SLEventPostToPid".as_ptr());
         let slps = lookup(sl, c"SLPSPostEventRecordTo".as_ptr());
         let psn = lookup(app_svc, c"GetProcessForPID".as_ptr());
 
@@ -345,6 +321,10 @@ fn skylight() -> &'static SkyLight {
             set_window_location: (!loc.is_null()).then(|| {
                 // SAFETY: symbol resolved from SkyLight matches CGEventSetWindowLocation signature.
                 unsafe { std::mem::transmute::<*mut c_void, CGEventSetWindowLocationFn>(loc) }
+            }),
+            post_to_pid: (!post_pid.is_null()).then(|| {
+                // SAFETY: symbol resolved from SkyLight matches SLEventPostToPid signature.
+                unsafe { std::mem::transmute::<*mut c_void, SlEventPostToPidFn>(post_pid) }
             }),
             post_event_record_to: (!slps.is_null()).then(|| {
                 // SAFETY: symbol resolved from SkyLight matches SLPSPostEventRecordTo signature.
@@ -470,6 +450,16 @@ pub struct Backend {
     lease_epoch: AtomicU64,
     clipboard_restore: Arc<Mutex<Option<PendingClipboardRestore>>>,
     clipboard_gen: AtomicU64,
+    prefetch_pool: AxPrefetchPool,
+    observer_registry: AxObserverRegistry,
+    virtual_displays: VirtualDisplayManager,
+    capture: CaptureCoordinator,
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl Backend {
@@ -493,14 +483,36 @@ impl Backend {
             lease_epoch: AtomicU64::new(0),
             clipboard_restore: Arc::new(Mutex::new(None)),
             clipboard_gen: AtomicU64::new(0),
+            prefetch_pool: AxPrefetchPool::new(),
+            observer_registry: AxObserverRegistry::default(),
+            virtual_displays: VirtualDisplayManager::default(),
+            capture: CaptureCoordinator::default(),
         }
     }
 
     pub fn shutdown(&self) {
         self.abort.trigger_escape();
+        self.virtual_displays
+            .shutdown(|wid| self.lookup_window_by_id(wid), set_window_frame);
+        self.observer_registry.shutdown();
+        self.prefetch_pool.shutdown();
         if let Ok(mut cache) = self.element_cache.lock() {
             cache.clear();
         }
+    }
+
+    pub fn restore_virtual_display_lease_windows(&self) {
+        self.virtual_displays
+            .restore_lease_windows(&|wid| self.lookup_window_by_id(wid), &set_window_frame);
+    }
+
+    pub fn on_all_leases_drained(&self) {
+        self.restore_virtual_display_lease_windows();
+        self.observer_registry.clear_all();
+    }
+
+    pub fn set_excluded_windows(&self, window_ids: Vec<u64>) {
+        self.capture.set_excluded_windows(window_ids);
     }
 
     pub fn on_lease_start(&self) {
@@ -614,10 +626,11 @@ impl Backend {
             }
         }
 
+        let vd_avail = virtual_display_available();
         Ok(Capabilities {
             os: "macos".into(),
             arch: std::env::consts::ARCH.into(),
-            backend: "ax+screencapturekit+cgevent".into(),
+            backend: "ax+vision+screencapturekit+cgevent".into(),
             display_server: Some("quartz".into()),
             permissions: Permissions {
                 accessibility,
@@ -629,13 +642,17 @@ impl Backend {
             secure_input,
             background_ax: accessibility,
             background_input: accessibility,
-            isolated_desktop: false,
+            isolated_desktop: vd_avail,
             kill_switch: if input_monitoring {
                 "cg_event_tap_listen_only".into()
             } else {
                 "cancel_rpc_only".into()
             },
-            isolated_backends: Vec::new(),
+            isolated_backends: if vd_avail {
+                vec!["cg_virtual_display".into()]
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -796,6 +813,29 @@ impl Backend {
         let max_nodes = req.max_nodes.unwrap_or(DEFAULT_MAX_NODES).clamp(16, 4000);
         let max_depth = req.max_depth.unwrap_or(DEFAULT_MAX_DEPTH).clamp(2, 64);
 
+        let cache_key = SnapshotCacheKey {
+            pid: window.pid,
+            window_id: window.window_id,
+            include_menus: req.include_menus,
+            max_nodes,
+            max_depth,
+        };
+        let obs_state = self
+            .observer_registry
+            .ensure_observing(window.pid, window.window_id);
+        if let Some(ref state) = obs_state {
+            if let Some(cached) = self.observer_registry.get_fresh_snapshot(
+                &cache_key,
+                state,
+                window.bounds,
+                &window.title,
+                window.on_current_space,
+            ) {
+                return Ok(cached);
+            }
+        }
+        let seq_before = obs_state.as_ref().map(|s| s.mutation_seq());
+
         // SAFETY: AXUIElementCreateApplication returns a retained AXUIElementRef.
         let app_el = unsafe { AXUIElementCreateApplication(window.pid as i32) };
         if app_el.is_null() {
@@ -873,19 +913,24 @@ impl Backend {
             cache.insert(window.window_id, helper_gen, walker.handles);
         }
 
-        Ok(TreeSnapshot {
+        let snapshot = TreeSnapshot {
             window,
             nodes: walker.nodes,
             truncated: walker.truncated,
             truncation_reason: walker.truncation_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
             helper_gen: Some(helper_gen),
-        })
+        };
+        if let (Some(ref state), Some(seq)) = (&obs_state, seq_before) {
+            self.observer_registry
+                .store_snapshot(cache_key, state, seq, &snapshot);
+        }
+        Ok(snapshot)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn walk_window_tree<'a>(
-        &self,
+        &'a self,
         app_el: &CFType,
         root_el: &CFType,
         window: &WindowInfo,
@@ -908,12 +953,13 @@ impl Backend {
             truncated: false,
             truncation_reason: None,
             batch_attrs,
+            prefetch_pool: &self.prefetch_pool,
         };
-        walker.walk(root_el, None, 0, 0, Vec::new());
+        walker.walk(root_el, None, 0, 0, Vec::new(), None);
 
         if include_menus && !walker.truncated {
             if let Some(menu_bar) = ax_copy_attr(app_el, "AXMenuBar") {
-                walker.walk(&menu_bar, None, 0, 0, vec![usize::MAX]);
+                walker.walk(&menu_bar, None, 0, 0, vec![usize::MAX], None);
             }
         }
         walker
@@ -1149,23 +1195,88 @@ impl Backend {
                 "Screen Recording permission is not granted. Enable Sikemux in System Settings -> Privacy & Security -> Screen Recording.",
             ));
         }
-        if !sck_loaded() {
-            return Err(HelperError::unsupported(
-                "ScreenCaptureKit requires macOS 14 or later.",
-            ));
-        }
+        let agent_id = req.agent_id.as_deref();
+        let token = self.abort.snapshot(agent_id, req.escape_gen);
+        self.abort.check(agent_id, token)?;
+
         let window = self.resolve_window(req.window_id, req.pid)?;
-        let (img, scale) = capture_window_sck(&window)?;
+        let cap_dim = req
+            .max_dimension
+            .unwrap_or(DEFAULT_CAPTURE_MAX_DIM)
+            .clamp(256, 4096);
+        let frame = self.capture.capture_window(
+            &window,
+            Some(cap_dim),
+            &req.excluded_window_ids,
+            &self.abort,
+            agent_id,
+            token,
+        )?;
+
+        let fmt_key = req
+            .format
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "jpeg".to_owned());
+        let crop_key = req.crop.map(|c| {
+            [
+                c.x.round() as i32,
+                c.y.round() as i32,
+                c.w.round() as i32,
+                c.h.round() as i32,
+            ]
+        });
+        let cache_key = EncodedCacheKey {
+            window_id: window.window_id,
+            raw_sha256: frame.raw_sha256.clone(),
+            format: fmt_key,
+            max_dimension: cap_dim,
+            crop_key,
+            som: req.som,
+        };
+        // Pre-encode BGRA/RGBA pixel hash dedup: skip redundant PNG/JPEG encode when raw pixels
+        // match the previous capture for this window and no SoM overlay is requested.
+        if !req.som {
+            if let Some(hit) = self.capture.get_encoded_cache(&cache_key) {
+                return Ok(ScreenshotOutput {
+                    window_id: window.window_id,
+                    width: hit.width,
+                    height: hit.height,
+                    scale: hit.effective_scale,
+                    bounds: window.bounds,
+                    mime_type: hit.mime_type,
+                    sha256: hit.sha256,
+                    data: hit.data_b64,
+                    crop: req.crop,
+                    som_marks: Vec::new(),
+                });
+            }
+        }
+
         let encoded = process_screenshot(
-            img,
+            (*frame.image).clone(),
             window.bounds,
-            scale,
+            frame.scale,
             req.crop,
-            req.max_dimension,
+            Some(cap_dim),
             req.format.as_deref(),
             req.som,
             &req.som_nodes,
         )?;
+        if !req.som {
+            self.capture.put_encoded_cache(
+                cache_key,
+                CachedEncodedScreenshot {
+                    width: encoded.width,
+                    height: encoded.height,
+                    effective_scale: encoded.effective_scale,
+                    mime_type: encoded.mime_type.clone(),
+                    sha256: encoded.sha256.clone(),
+                    data_b64: encoded.data_b64.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
         Ok(ScreenshotOutput {
             window_id: window.window_id,
             width: encoded.width,
@@ -1180,6 +1291,83 @@ impl Backend {
         })
     }
 
+    pub fn ocr(&self, req: &OcrRequest) -> HelperResult<OcrOutput> {
+        if is_session_locked() {
+            return Err(HelperError::session_locked());
+        }
+        // SAFETY: read-only TCC preflight check.
+        if !unsafe { CGPreflightScreenCaptureAccess() } {
+            return Err(HelperError::permission(
+                "Screen Recording permission is not granted. Enable Sikemux in System Settings -> Privacy & Security -> Screen Recording.",
+            ));
+        }
+        let started = Instant::now();
+        let agent_id = req.agent_id.as_deref();
+        let token = self.abort.snapshot(agent_id, req.escape_gen);
+        self.abort.check(agent_id, token)?;
+
+        let window = self.resolve_window(req.window_id, req.pid)?;
+        let frame = self.capture.capture_window(
+            &window,
+            Some(DEFAULT_CAPTURE_MAX_DIM),
+            &req.excluded_window_ids,
+            &self.abort,
+            agent_id,
+            token,
+        )?;
+
+        let img_for_ocr = if let Some(c) = req.crop {
+            if !c.is_valid() {
+                return Err(HelperError::invalid(
+                    "crop width and height must be positive",
+                ));
+            }
+            let (orig_w, orig_h) = frame.image.dimensions();
+            let safe_scale = if frame.scale.is_finite() && frame.scale > 0.0 {
+                frame.scale
+            } else {
+                1.0
+            };
+            let px = ((c.x * safe_scale).round().max(0.0) as u32).min(orig_w.saturating_sub(1));
+            let py = ((c.y * safe_scale).round().max(0.0) as u32).min(orig_h.saturating_sub(1));
+            let pw = ((c.w * safe_scale).round().max(1.0) as u32).min(orig_w.saturating_sub(px));
+            let ph = ((c.h * safe_scale).round().max(1.0) as u32).min(orig_h.saturating_sub(py));
+            if pw == 0 || ph == 0 {
+                return Err(HelperError::invalid(
+                    "crop rectangle lies outside the captured window",
+                ));
+            }
+            frame.image.crop_imm(px, py, pw, ph)
+        } else {
+            (*frame.image).clone()
+        };
+
+        let (ocr_w, ocr_h) = img_for_ocr.dimensions();
+        let cg = dynamic_image_to_cgimage(&img_for_ocr)?;
+        let min_conf = req.min_confidence.unwrap_or(0.3).clamp(0.0, 1.0);
+        let observations = recognize_text_from_cgimage(
+            cg.as_ptr(),
+            window.bounds,
+            req.crop,
+            min_conf,
+            req.accurate,
+        )?;
+        let text = observations
+            .iter()
+            .map(|o| o.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(OcrOutput {
+            window_id: window.window_id,
+            width: ocr_w,
+            height: ocr_h,
+            bounds: window.bounds,
+            observations,
+            text,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     pub fn act(&self, req: &ActRequest) -> HelperResult<Value> {
         if is_session_locked() {
             return Err(HelperError::session_locked());
@@ -1190,6 +1378,18 @@ impl Backend {
         }
 
         let mut window = self.resolve_window(req.window_id, req.pid)?;
+        // Invalidate any live cached AX snapshot for this window as soon as an action runs.
+        self.observer_registry.mark_window_dirty(window.window_id);
+        // Opt-in virtual display parking: keeps window actively composited off the main monitor
+        // when `isolatedDesktop: true` is requested, and restores bounds cleanly on lease end / Esc.
+        if req.isolated_desktop && req.kind != "activate" && virtual_display_available() {
+            let _ = self
+                .virtual_displays
+                .park_window(None, &window, &set_window_frame, true)?;
+            if let Some(fresh) = self.lookup_window_by_id(window.window_id) {
+                window = fresh;
+            }
+        }
         let agent_id = req.agent_id.as_deref();
         let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
@@ -2084,32 +2284,14 @@ impl Backend {
         self.abort.check(agent_id, started_tok)?;
 
         let window = self.resolve_window(req.window_id, req.pid)?;
-        let quiet = Duration::from_millis(req.quiet_ms.unwrap_or(350).clamp(50, 5000));
+        let quiet = Duration::from_millis(req.quiet_ms.unwrap_or(80).clamp(40, 5000));
         let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5000).clamp(100, 30_000));
         let started = Instant::now();
 
-        let last_event = Arc::new(AtomicU64::new(0));
-        let last_ptr = Arc::into_raw(Arc::clone(&last_event)) as *mut c_void;
-
-        unsafe extern "C" fn on_ax_event(
-            _observer: *mut c_void,
-            _element: CFTypeRef,
-            _notification: CFStringRef,
-            refcon: *mut c_void,
-        ) {
-            if !refcon.is_null() {
-                // SAFETY: refcon points to Arc<AtomicU64> kept alive until observer is removed.
-                let counter = unsafe { &*(refcon as *const AtomicU64) };
-                counter.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let mut observer: *mut c_void = std::ptr::null_mut();
-        // SAFETY: AXObserverCreate creates an observer for window.pid.
-        let status = unsafe { AXObserverCreate(window.pid as i32, on_ax_event, &mut observer) };
-        if status != 0 || observer.is_null() {
-            // SAFETY: reclaim Arc on early return.
-            let _ = unsafe { Arc::from_raw(last_ptr as *const AtomicU64) };
+        let Some(state) = self
+            .observer_registry
+            .ensure_observing(window.pid, window.window_id)
+        else {
             let target = quiet.min(timeout);
             while started.elapsed() < target {
                 self.abort.check(agent_id, started_tok)?;
@@ -2122,57 +2304,25 @@ impl Backend {
                 "waitedMs": started.elapsed().as_millis() as u64,
                 "route": "timer_fallback"
             }));
-        }
+        };
 
-        // SAFETY: AXUIElementCreateApplication returns a retained handle.
-        let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
-        if !app_raw.is_null() {
-            // SAFETY: wrapping retained app element.
-            let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
-            for notif in [
-                "AXValueChanged",
-                "AXTitleChanged",
-                "AXUIElementDestroyed",
-                "AXLayoutChanged",
-                "AXFocusedUIElementChanged",
-            ] {
-                let name = CFString::from_static_string(notif);
-                // SAFETY: adding standard AX notifications to valid observer.
-                unsafe {
-                    AXObserverAddNotification(
-                        observer,
-                        app_el.as_CFTypeRef(),
-                        name.as_concrete_TypeRef(),
-                        last_ptr,
-                    );
-                }
-            }
-        }
-
-        // SAFETY: attaching observer runloop source to current thread's CFRunLoop.
-        let source = unsafe { AXObserverGetRunLoopSource(observer) };
-        // SAFETY: CFRunLoopGetCurrent returns the current thread's run loop.
-        let rl = unsafe { CFRunLoopGetCurrent() };
-        if !source.is_null() {
-            // SAFETY: adding valid run loop source in default mode.
-            unsafe { CFRunLoopAddSource(rl, source, kCFRunLoopDefaultMode) };
-        }
-
+        let initial_seq = state.mutation_seq();
+        let mut seen = initial_seq;
         let mut last_change = Instant::now();
-        let mut seen = last_event.load(Ordering::SeqCst);
         let mut settled = false;
-        let mut aborted: Option<HelperError> = None;
 
         while started.elapsed() < timeout {
-            if let Err(err) = self.abort.check(agent_id, started_tok) {
-                aborted = Some(err);
+            self.abort.check(agent_id, started_tok)?;
+            let rem_quiet = quiet.saturating_sub(last_change.elapsed());
+            let rem_total = timeout.saturating_sub(started.elapsed());
+            if rem_quiet.is_zero() {
+                settled = true;
                 break;
             }
-            // SAFETY: pumping current thread's CFRunLoop for 40ms increments.
-            unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.04, 1) };
-            let now_count = last_event.load(Ordering::SeqCst);
-            if now_count != seen {
-                seen = now_count;
+            let slice = rem_quiet.min(rem_total).min(Duration::from_millis(40));
+            let now_seq = state.wait_for_change(seen, slice);
+            if now_seq != seen {
+                seen = now_seq;
                 last_change = Instant::now();
             } else if last_change.elapsed() >= quiet {
                 settled = true;
@@ -2180,32 +2330,27 @@ impl Backend {
             }
         }
 
-        if !source.is_null() {
-            // SAFETY: removing source before releasing observer and Arc.
-            unsafe { CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode) };
-        }
-        // SAFETY: releasing observer and reclaiming Arc refcon.
-        unsafe {
-            CFRelease(observer);
-            let _ = Arc::from_raw(last_ptr as *const AtomicU64);
-        }
-
-        if let Some(err) = aborted {
-            return Err(err);
-        }
-
         Ok(json!({
             "settled": settled,
-            "events": seen,
+            "events": seen.saturating_sub(initial_seq),
             "waitedMs": started.elapsed().as_millis() as u64,
             "route": "ax_observer"
         }))
     }
 
-    pub fn isolated(&self, _req: &IsolatedRequest) -> HelperResult<Value> {
-        Err(HelperError::unsupported(
-            "Isolated nested desktops (weston/Xvfb) are Linux-only; macOS uses background AX/ScreenCaptureKit on the current Space.",
-        ))
+    pub fn isolated(&self, req: &IsolatedRequest) -> HelperResult<Value> {
+        if is_session_locked() {
+            return Err(HelperError::session_locked());
+        }
+        let expected_pid = req.pid;
+        self.virtual_displays.handle_request(
+            req,
+            |wid| {
+                self.lookup_window_by_id(wid)
+                    .filter(|w| expected_pid.is_none_or(|p| w.pid == p))
+            },
+            set_window_frame,
+        )
     }
 
     fn resolve_window(&self, window_id: Option<u64>, pid: Option<u32>) -> HelperResult<WindowInfo> {
@@ -3741,6 +3886,95 @@ fn is_cached_catalyst_bundle(bundle_id: &str) -> bool {
     detected
 }
 
+fn is_cached_non_cocoa_toolkit_pid(pid: u32) -> bool {
+    const PROC_PIDREGIONPATHINFO: libc::c_int = 8;
+    const REGION_INFO_SIZE: usize = 1272;
+    const OFF_PRI_ADDRESS: usize = 80;
+    const OFF_PRI_SIZE: usize = 88;
+    const OFF_VIP_PATH: usize = 248;
+    const MAX_REGIONS_SCAN: usize = 256;
+
+    type ToolkitCache = HashMap<(u32, u64, u64), bool>;
+    static CACHE: OnceLock<Mutex<ToolkitCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let (sec, usec) = proc_start_time(pid).unwrap_or((0, 0));
+    let key = (pid, sec, usec);
+    if let Ok(guard) = cache.lock() {
+        if let Some(&hit) = guard.get(&key) {
+            return hit;
+        }
+    }
+
+    let mut detected = false;
+    let mut addr: u64 = 0;
+    let mut buf = [0u8; REGION_INFO_SIZE];
+    for _ in 0..MAX_REGIONS_SCAN {
+        buf.fill(0);
+        // SAFETY: PROC_PIDREGIONPATHINFO populates a 1272-byte proc_regionwithpathinfo struct.
+        let n = unsafe {
+            proc_pidinfo(
+                pid as libc::c_int,
+                PROC_PIDREGIONPATHINFO,
+                addr,
+                buf.as_mut_ptr().cast(),
+                REGION_INFO_SIZE as libc::c_int,
+            )
+        };
+        if n <= 0 || (n as usize) < OFF_VIP_PATH + 1 {
+            break;
+        }
+        let region_addr = buf
+            .get(OFF_PRI_ADDRESS..OFF_PRI_ADDRESS + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_ne_bytes)
+            .unwrap_or(0);
+        let region_size = buf
+            .get(OFF_PRI_SIZE..OFF_PRI_SIZE + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_ne_bytes)
+            .unwrap_or(0);
+        if let Some(path_bytes) = buf.get(OFF_VIP_PATH..) {
+            let nul = path_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_bytes.len());
+            if nul > 0 {
+                if let Some(raw_slice) = path_bytes.get(..nul) {
+                    if let Ok(path_str) = std::str::from_utf8(raw_slice) {
+                        let lower = path_str.to_ascii_lowercase();
+                        if lower.contains("electron framework")
+                            || lower.contains("chromium embedded framework")
+                            || lower.contains("uikitmachelper")
+                            || lower.contains("tk.framework")
+                            || lower.contains("libtk")
+                            || lower.contains("libvcl")
+                            || lower.contains("libgtk-3")
+                        {
+                            detected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(next) = region_addr.checked_add(region_size) else {
+            break;
+        };
+        if next <= addr {
+            break;
+        }
+        addr = next;
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, detected);
+    }
+    detected
+}
+
 fn is_electron_like(window: &WindowInfo) -> bool {
     let bid_raw = window.bundle_id.as_deref().unwrap_or_default();
     let bid = bid_raw.to_lowercase();
@@ -3785,7 +4019,8 @@ fn is_electron_like(window: &WindowInfo) -> bool {
     {
         return true;
     }
-    !bid_raw.is_empty() && is_cached_catalyst_bundle(bid_raw)
+    (!bid_raw.is_empty() && is_cached_catalyst_bundle(bid_raw))
+        || is_cached_non_cocoa_toolkit_pid(window.pid)
 }
 
 fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
@@ -3819,205 +4054,6 @@ fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
         }
     }
     best
-}
-
-fn sck_loaded() -> bool {
-    static LOADED: OnceLock<bool> = OnceLock::new();
-    *LOADED.get_or_init(|| {
-        let path = c"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit";
-        // SAFETY: loading Apple's ScreenCaptureKit system framework by full path.
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
-        !handle.is_null() && AnyClass::get(c"SCScreenshotManager").is_some()
-    })
-}
-
-fn capture_window_sck(window: &WindowInfo) -> HelperResult<(DynamicImage, f64)> {
-    let (tx, rx) = mpsc::channel::<Result<(DynamicImage, f64), String>>();
-    let target_wid = window.window_id as u32;
-
-    let handler = RcBlock::new(move |content: *mut AnyObject, error: *mut AnyObject| {
-        let tx = tx.clone();
-        autoreleasepool(|_| {
-            // SAFETY: ScreenCaptureKit invokes completion handler with SCShareableContent or NSError.
-            if let Err(err) = unsafe { capture_sck_window(content, error, target_wid, tx.clone()) }
-            {
-                let _ = tx.send(Err(err));
-            }
-        });
-    });
-
-    let Some(cls) = AnyClass::get(c"SCShareableContent") else {
-        return Err(HelperError::unsupported("ScreenCaptureKit is unavailable"));
-    };
-    // SAFETY: invoking SCShareableContent class method with valid RcBlock handler.
-    let _: () = unsafe {
-        msg_send![
-            cls,
-            getShareableContentExcludingDesktopWindows: true,
-            onScreenWindowsOnly: window.on_current_space,
-            completionHandler: &*handler
-        ]
-    };
-
-    rx.recv_timeout(CAPTURE_WAIT)
-        .map_err(|_| HelperError::new("capture_timeout", "ScreenCaptureKit capture timed out"))?
-        .map_err(|msg| HelperError::new("capture_failed", msg))
-}
-
-/// # Safety
-/// `content` must be a valid `SCShareableContent*` or null; `error` must be `NSError*` or null.
-unsafe fn capture_sck_window(
-    content: *mut AnyObject,
-    error: *mut AnyObject,
-    target_wid: u32,
-    tx: mpsc::Sender<Result<(DynamicImage, f64), String>>,
-) -> Result<(), String> {
-    // SAFETY: caller ensures content is SCShareableContent* or null.
-    let Some(content) = (unsafe { content.as_ref() }) else {
-        // SAFETY: caller ensures error is NSError* or null.
-        return Err(unsafe { describe_nserror(error) });
-    };
-    // SAFETY: reading SCShareableContent.windows NSArray.
-    let windows: Retained<AnyObject> = unsafe { msg_send![content, windows] };
-    // SAFETY: NSArray.count.
-    let count: usize = unsafe { msg_send![&*windows, count] };
-    let sc_window = (0..count)
-        .map(|i| -> Retained<AnyObject> {
-            // SAFETY: i < count.
-            unsafe { msg_send![&*windows, objectAtIndex: i] }
-        })
-        .find(|w| {
-            // SAFETY: element is an SCWindow.
-            let wid: u32 = unsafe { msg_send![&**w, windowID] };
-            wid == target_wid
-        })
-        .ok_or_else(|| format!("window {target_wid} is no longer available to ScreenCaptureKit"))?;
-
-    let (Some(filter_cls), Some(cfg_cls), Some(mgr_cls)) = (
-        AnyClass::get(c"SCContentFilter"),
-        AnyClass::get(c"SCStreamConfiguration"),
-        AnyClass::get(c"SCScreenshotManager"),
-    ) else {
-        return Err("ScreenCaptureKit classes missing".into());
-    };
-
-    // SAFETY: allocating and initializing SCContentFilter with a live SCWindow (nullable init).
-    let filter: Allocated<AnyObject> = unsafe { msg_send![filter_cls, alloc] };
-    // SAFETY: initWithDesktopIndependentWindow may return nil if the window just closed.
-    let Some(filter): Option<Retained<AnyObject>> =
-        (unsafe { msg_send![filter, initWithDesktopIndependentWindow: &*sc_window] })
-    else {
-        return Err(format!(
-            "SCContentFilter rejected window {target_wid} (may have closed or moved)"
-        ));
-    };
-    // SAFETY: SCWindow.frame returns NSRect.
-    let frame: NSRect = unsafe { msg_send![&*sc_window, frame] };
-    // SAFETY: SCContentFilter.pointPixelScale returns f32.
-    let native_scale: f32 = unsafe { msg_send![&*filter, pointPixelScale] };
-    let scale = f64::from(native_scale).max(1.0);
-    let width = (frame.size.width * scale).round().max(1.0) as usize;
-    let height = (frame.size.height * scale).round().max(1.0) as usize;
-
-    // SAFETY: creating and configuring SCStreamConfiguration.
-    let config: Retained<AnyObject> = unsafe { msg_send![cfg_cls, new] };
-    // SAFETY: setting integer/bool configuration properties.
-    unsafe {
-        let _: () = msg_send![&*config, setWidth: width];
-        let _: () = msg_send![&*config, setHeight: height];
-        let _: () = msg_send![&*config, setShowsCursor: false];
-    }
-
-    let taken = RcBlock::new(move |image: *mut CGImage, err: *mut AnyObject| {
-        autoreleasepool(|_| {
-            // SAFETY: image is a CGImage* or null from SCScreenshotManager.
-            let decoded = match unsafe { image.as_ref() } {
-                Some(cg) => cgimage_to_rgba(cg),
-                // SAFETY: err is an NSError* or null when image is null.
-                None => Err(unsafe { describe_nserror(err) }),
-            };
-            let _ = tx.send(decoded.map(|img| (img, scale)));
-        });
-    });
-
-    // SAFETY: capturing single window screenshot with valid filter, config, and block.
-    let _: () = unsafe {
-        msg_send![
-            mgr_cls,
-            captureImageWithFilter: &*filter,
-            configuration: &*config,
-            completionHandler: &*taken
-        ]
-    };
-    Ok(())
-}
-
-/// # Safety
-/// `error` must be a valid `NSError*` or null.
-unsafe fn describe_nserror(error: *mut AnyObject) -> String {
-    // SAFETY: caller guarantees valid NSError* or null.
-    match unsafe { error.as_ref() } {
-        Some(err) => {
-            // SAFETY: NSError.localizedDescription returns NSString.
-            let desc: Retained<NSString> = unsafe { msg_send![err, localizedDescription] };
-            desc.to_string()
-        }
-        None => "macOS ScreenCaptureKit returned an unknown error".into(),
-    }
-}
-
-fn cgimage_to_rgba(image: &CGImage) -> Result<DynamicImage, String> {
-    const K_CG_IMAGE_ALPHA_NONE_SKIP_LAST: u32 = 6;
-    let ptr: *const CGImage = image;
-    // SAFETY: reading width/height from a valid CGImage reference.
-    let width = unsafe { CGImageGetWidth(ptr) };
-    // SAFETY: reading height from a valid CGImage reference.
-    let height = unsafe { CGImageGetHeight(ptr) };
-    if width == 0 || height == 0 {
-        return Err("captured CGImage has zero dimensions".into());
-    }
-    let bytes_per_row = width
-        .checked_mul(4)
-        .ok_or_else(|| "CGImage row stride overflow".to_owned())?;
-    let total = bytes_per_row
-        .checked_mul(height)
-        .ok_or_else(|| "CGImage buffer size overflow".to_owned())?;
-    let mut rgba = vec![0u8; total];
-    // SAFETY: creating device RGB color space and bitmap context backed by `rgba`.
-    unsafe {
-        let space = CGColorSpaceCreateDeviceRGB();
-        if space.is_null() {
-            return Err("CGColorSpaceCreateDeviceRGB failed".into());
-        }
-        let ctx = CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            width,
-            height,
-            8,
-            bytes_per_row,
-            space,
-            K_CG_IMAGE_ALPHA_NONE_SKIP_LAST,
-        );
-        CGColorSpaceRelease(space);
-        if ctx.is_null() {
-            return Err("CGBitmapContextCreate failed".into());
-        }
-        let rect = CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: width as f64,
-                height: height as f64,
-            },
-        };
-        CGContextDrawImage(ctx, rect, ptr);
-        CGContextRelease(ctx);
-    }
-    for px in rgba.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-    let buf = RgbaImage::from_raw(width as u32, height as u32, rgba)
-        .ok_or_else(|| "CGImage RGBA buffer size mismatch".to_owned())?;
-    Ok(DynamicImage::ImageRgba8(buf))
 }
 
 const BATCH_ATTR_NAMES: &[&str] = &[
@@ -4057,6 +4093,7 @@ struct AxWalker<'a> {
     truncated: bool,
     truncation_reason: Option<String>,
     batch_attrs: &'a CFArray<CFString>,
+    prefetch_pool: &'a AxPrefetchPool,
 }
 
 fn is_collapsible_wrapper(
@@ -4088,6 +4125,46 @@ fn is_off_viewport(bounds: Rect, viewport: Rect) -> bool {
 }
 
 impl AxWalker<'_> {
+    fn walk_children(
+        &mut self,
+        children: &[RetainedAxRef],
+        parent: Option<u32>,
+        next_depth: usize,
+        next_raw_depth: usize,
+        base_path: &[usize],
+    ) {
+        if children.is_empty() || self.truncated {
+            return;
+        }
+        let remaining_budget = self.max_nodes.saturating_sub(self.nodes.len());
+        let prefetched = if children.len() >= AX_PREFETCH_MIN_SIBLINGS
+            && next_depth <= self.max_depth
+            && next_raw_depth <= MAX_RAW_AX_DEPTH
+            && remaining_budget > 1
+            && Instant::now() < self.deadline
+        {
+            let prefetch_cap = remaining_budget.saturating_mul(4).clamp(16, 256);
+            let slice = children
+                .get(..children.len().min(prefetch_cap))
+                .unwrap_or(children);
+            Some(self.prefetch_pool.prefetch_siblings(slice, self.deadline))
+        } else {
+            None
+        };
+
+        let mut prefetched_iter = prefetched.map(Vec::into_iter);
+        for (child_idx, child_retained) in children.iter().enumerate() {
+            if self.truncated {
+                break;
+            }
+            let pre = prefetched_iter.as_mut().and_then(Iterator::next).flatten();
+            let child = child_retained.as_cftype();
+            let mut child_path = base_path.to_vec();
+            child_path.push(child_idx);
+            self.walk(&child, parent, next_depth, next_raw_depth, child_path, pre);
+        }
+    }
+
     fn walk(
         &mut self,
         element: &CFType,
@@ -4095,6 +4172,7 @@ impl AxWalker<'_> {
         depth: usize,
         raw_depth: usize,
         path: Vec<usize>,
+        prefetched: Option<PrefetchedAxAttrs>,
     ) {
         if self.nodes.len() >= self.max_nodes {
             self.truncated = true;
@@ -4121,23 +4199,9 @@ impl AxWalker<'_> {
             return;
         }
 
-        // App-level AX timeout is not inherited by child elements on macOS; set it per element.
-        // SAFETY: setting messaging timeout on a live AXUIElementRef.
-        unsafe {
-            AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
-        }
-
-        let mut raw_values: CFArrayRef = std::ptr::null();
-        // SAFETY: batched IPC read for 11 standard AX attributes on valid AXUIElementRef.
-        let status = unsafe {
-            AXUIElementCopyMultipleAttributeValues(
-                element.as_CFTypeRef(),
-                self.batch_attrs.as_concrete_TypeRef(),
-                0,
-                &mut raw_values,
-            )
-        };
-        if status != 0 || raw_values.is_null() {
+        let Some(attrs) =
+            prefetched.or_else(|| fetch_element_attrs(element.as_CFTypeRef(), self.batch_attrs))
+        else {
             let id = self.next_id;
             self.next_id += 1;
             self.nodes.push(AxNode {
@@ -4157,66 +4221,20 @@ impl AxWalker<'_> {
                 unreadable: true,
             });
             return;
-        }
-
-        // SAFETY: raw_values is a retained CFArray returned by AXUIElementCopyMultipleAttributeValues.
-        let values: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(raw_values) };
-        let attr_str = |idx: usize| -> Option<String> {
-            values
-                .get(idx as isize)
-                .and_then(|v| v.downcast::<CFString>())
-                .map(|s| s.to_string())
-                .filter(|s| !s.trim().is_empty())
-        };
-        let attr_bool = |idx: usize, default: bool| -> bool {
-            values
-                .get(idx as isize)
-                .and_then(|v| v.downcast::<CFBoolean>())
-                .map(bool::from)
-                .unwrap_or(default)
         };
 
-        let raw_role = attr_str(0).unwrap_or_else(|| "AXUnknown".into());
-        let role = normalize_macos_role(&raw_role);
-        let subrole = attr_str(1);
-        let is_secure =
-            raw_role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField");
-        let title = attr_str(2);
-        let desc = attr_str(3);
-        let raw_val = if is_secure {
-            None
-        } else {
-            attr_str(4).or_else(|| {
-                values
-                    .get(4)
-                    .and_then(|v| v.downcast::<CFNumber>())
-                    .and_then(|n| n.to_f64())
-                    .map(|n| n.to_string())
-            })
-        };
-        let help = attr_str(5);
-        let enabled = attr_bool(6, true);
-        let focused = attr_bool(7, false);
-
-        let pos = values.get(8).and_then(|v| read_ax_point(v.as_CFTypeRef()));
-        let size = values.get(9).and_then(|v| read_ax_size(v.as_CFTypeRef()));
-        let children_arr = values.get(10).and_then(|v| v.downcast::<CFArray>());
-        let has_children = children_arr.as_ref().is_some_and(|c| !c.is_empty());
-
-        let bounds = match (pos, size) {
-            (Some(p), Some(s)) if s.width > 0.5 && s.height > 0.5 => Some(Rect {
-                x: p.x,
-                y: p.y,
-                w: s.width,
-                h: s.height,
-            }),
+        let role = normalize_macos_role(&attrs.raw_role);
+        let subrole = attrs.subrole;
+        let has_children = !attrs.children.is_empty();
+        let bounds = match (attrs.pos, attrs.size) {
+            (Some((x, y)), Some((w, h))) if w > 0.5 && h > 0.5 => Some(Rect { x, y, w, h }),
             _ => None,
         };
 
         // Prune zero-size or off-viewport leaf noise.
-        if depth > 0 && !has_children && !focused {
-            if let Some(s) = size {
-                if s.width <= 0.5 || s.height <= 0.5 {
+        if depth > 0 && !has_children && !attrs.focused {
+            if let Some((w, h)) = attrs.size {
+                if w <= 0.5 || h <= 0.5 {
                     return;
                 }
             }
@@ -4227,12 +4245,15 @@ impl AxWalker<'_> {
             }
         }
 
-        let name = title
-            .or_else(|| desc.clone())
-            .or(help)
+        let name = attrs
+            .title
+            .or_else(|| attrs.desc.clone())
+            .or(attrs.help)
             .map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
-        let value = raw_val.map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
-        let description = desc.map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
+        let value = attrs
+            .raw_val
+            .map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
+        let description = attrs.desc.map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
 
         // Collapse empty layout wrappers, promoting children up without increasing depth
         // while keeping their exact real AX child paths intact.
@@ -4242,24 +4263,10 @@ impl AxWalker<'_> {
                 name.as_deref(),
                 value.as_deref(),
                 description.as_deref(),
-                focused,
+                attrs.focused,
             )
         {
-            if let Some(children) = children_arr {
-                for (child_idx, child_ref) in children.iter().enumerate() {
-                    if self.truncated {
-                        break;
-                    }
-                    if (*child_ref).is_null() {
-                        continue;
-                    }
-                    // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
-                    let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
-                    let mut child_path = path.clone();
-                    child_path.push(child_idx);
-                    self.walk(&child, parent, depth, raw_depth + 1, child_path);
-                }
-            }
+            self.walk_children(&attrs.children, parent, depth, raw_depth + 1, &path);
             return;
         }
 
@@ -4288,29 +4295,15 @@ impl AxWalker<'_> {
             name,
             value,
             description,
-            enabled,
-            focused,
+            enabled: attrs.enabled,
+            focused: attrs.focused,
             bounds,
             actions: Vec::new(),
             path: path.clone(),
             unreadable: false,
         });
 
-        if let Some(children) = children_arr {
-            for (child_idx, child_ref) in children.iter().enumerate() {
-                if self.truncated {
-                    break;
-                }
-                if (*child_ref).is_null() {
-                    continue;
-                }
-                // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
-                let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
-                let mut child_path = path.clone();
-                child_path.push(child_idx);
-                self.walk(&child, Some(id), depth + 1, raw_depth + 1, child_path);
-            }
-        }
+        self.walk_children(&attrs.children, Some(id), depth + 1, raw_depth + 1, &path);
     }
 }
 
@@ -4887,15 +4880,19 @@ fn stamp_and_post(
     // SAFETY: setting synthetic user-data tag so our own kill-switch ignores our events.
     unsafe { CGEventSetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_TAG) };
     if delivery == Delivery::Background {
-        // SAFETY: stamping target window ID (field 51) for background delivery.
+        let wid_i64 = window.window_id as i64;
+        // SAFETY: stamping SkyLight target/under-mouse window ID fields (51, 91, 92).
         unsafe {
+            CGEventSetIntegerValueField(event, K_CG_EVENT_TARGET_WINDOW_ID, wid_i64);
+            CGEventSetIntegerValueField(event, K_CG_EVENT_WINDOW_UNDER_MOUSE_POINTER, wid_i64);
             CGEventSetIntegerValueField(
                 event,
-                K_CG_EVENT_TARGET_WINDOW_ID,
-                window.window_id as i64,
+                K_CG_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
+                wid_i64,
             );
         }
-        if let (Some(p), Some(set_loc)) = (pt, skylight().set_window_location) {
+        let sl = skylight();
+        if let (Some(p), Some(set_loc)) = (pt, sl.set_window_location) {
             let local = CGPoint {
                 x: (p.x - window.bounds.x).max(0.0),
                 y: (p.y - window.bounds.y).max(0.0),
@@ -4903,8 +4900,13 @@ fn stamp_and_post(
             // SAFETY: setting window-local coordinates via SkyLight CGEventSetWindowLocation.
             unsafe { set_loc(event, local) };
         }
-        // SAFETY: posting event directly to target PID without moving the global HID cursor.
-        unsafe { CGEventPostToPid(window.pid as i32, event) };
+        if let Some(post_to_pid) = sl.post_to_pid {
+            // SAFETY: Tier 2 zero-focus posting via SkyLight SLEventPostToPid.
+            unsafe { post_to_pid(window.pid as i32, event) };
+        } else {
+            // SAFETY: fallback direct PID posting without moving the global HID cursor.
+            unsafe { CGEventPostToPid(window.pid as i32, event) };
+        }
     } else {
         // SAFETY: explicitly approved foreground HID event dispatch.
         unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event) };

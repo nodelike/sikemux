@@ -301,8 +301,86 @@ const DESKTOP_SDK_JS: &str = r##"
         return out;
     };
 
+    const matchOcrObservations = (observations, predOrQuery) => {
+        if (!Array.isArray(observations) || observations.length === 0) return [];
+        if (typeof predOrQuery === "function") return observations.filter(predOrQuery);
+
+        let text = "";
+        let exact = false;
+        let near = null;
+        if (typeof predOrQuery === "string") {
+            text = predOrQuery.trim().toLowerCase();
+        } else if (predOrQuery && typeof predOrQuery === "object") {
+            const rawText = predOrQuery.text !== undefined ? predOrQuery.text : predOrQuery.name;
+            text = rawText !== undefined && rawText !== null ? String(rawText).trim().toLowerCase() : "";
+            exact = Boolean(predOrQuery.exact);
+            if (predOrQuery.near !== undefined) near = predOrQuery.near;
+        }
+        if (!text) return observations.slice();
+
+        let anchorPt = null;
+        if (near) {
+            if (typeof near === "string") {
+                const anchors = matchOcrObservations(observations, near);
+                if (anchors.length > 0) anchorPt = centerOf(anchors[0].bounds);
+            } else if (typeof near === "object") {
+                anchorPt = centerOf(near.bounds || near);
+            }
+        }
+
+        const scored = [];
+        for (const obs of observations) {
+            const val = String(obs.text || "").trim().toLowerCase();
+            if (!val) continue;
+            const hasExact = val === text;
+            const hasContains = hasExact || val.includes(text);
+            if (exact && !hasExact) continue;
+            if (!hasContains) continue;
+            const quality = hasExact ? 2 : 1;
+            const conf = typeof obs.confidence === "number" ? obs.confidence : 0;
+            let dist = 0;
+            if (anchorPt) {
+                const pt = centerOf(obs.bounds);
+                dist = pt ? Math.hypot(pt.x - anchorPt.x, pt.y - anchorPt.y) : 1e9;
+            }
+            scored.push({ obs, quality, conf, dist });
+        }
+        scored.sort((a, b) => {
+            if (anchorPt && Math.abs(a.dist - b.dist) > 1) return a.dist - b.dist;
+            if (b.quality !== a.quality) return b.quality - a.quality;
+            return b.conf - a.conf;
+        });
+        return scored.map((s) => s.obs);
+    };
+
+    const attachOcrHelpers = (res) => {
+        if (!res || typeof res !== "object") return res;
+        const rawObs = Array.isArray(res.observations) ? res.observations : [];
+        const observations = rawObs.map((o, idx) => ({
+            ...o,
+            ref: o.ref || `v${idx + 1}`,
+            source: "ocr",
+            name: o.text,
+        }));
+        const out = { ...res, observations };
+        defineHidden(out, "find", (query) => {
+            const matches = matchOcrObservations(observations, query);
+            return matches.length > 0 ? matches[0] : null;
+        });
+        defineHidden(out, "all", (query) => matchOcrObservations(observations, query));
+        defineHidden(out, "toJSON", () => {
+            const plain = {};
+            for (const k of Object.keys(out)) {
+                const v = out[k];
+                if (typeof v !== "function") plain[k] = v;
+            }
+            return plain;
+        });
+        return out;
+    };
+
     const WIN_VALID_METHODS =
-        "snapshot, tree, find, readText, invoke, click, clickText, doubleClick, rightClick, move, setValue, fill, type, pasteText, pasteImage, attachFile, saveAs, search, key, scroll, drag, selectText, menu, invokeMenu, setFrame, activate, screenshot, waitForSettle, waitFor";
+        "snapshot, tree, find, readText, ocr, invoke, click, clickText, doubleClick, rightClick, move, setValue, fill, type, pasteText, pasteImage, attachFile, saveAs, search, key, scroll, drag, selectText, menu, invokeMenu, setFrame, activate, park, restore, screenshot, waitForSettle, waitFor";
 
     const makeWindow = (meta, sessionId) => {
         const windowId = meta.windowId;
@@ -366,7 +444,14 @@ const DESKTOP_SDK_JS: &str = r##"
         const resolveTarget = async (target, opts, requireActionable) => {
             const cleanOpts = { ...(opts || {}) };
             const timeoutMs = clampTimeout(cleanOpts.timeoutMs, 3000);
+            const ocrFallback = cleanOpts.ocr !== false && cleanOpts.ocrFallback === true;
+            const ocrMinConfidence = cleanOpts.minConfidence;
+            const ocrAccurate = cleanOpts.accurate;
             delete cleanOpts.timeoutMs;
+            delete cleanOpts.ocr;
+            delete cleanOpts.ocrFallback;
+            delete cleanOpts.minConfidence;
+            delete cleanOpts.accurate;
 
             if (typeof target === "string") {
                 if (isRefString(target)) {
@@ -377,6 +462,12 @@ const DESKTOP_SDK_JS: &str = r##"
                     };
                 }
             } else if (target && typeof target === "object") {
+                if (target.source === "ocr" && target.bounds) {
+                    const pt = centerOf(target.bounds);
+                    if (pt) {
+                        return { x: pt.x, y: pt.y, ...cleanOpts };
+                    }
+                }
                 if (typeof target.token === "string") {
                     return {
                         token: target.token,
@@ -400,10 +491,34 @@ const DESKTOP_SDK_JS: &str = r##"
                 return { ...(target && typeof target === "object" ? target : {}), ...cleanOpts };
             }
 
+            const tryOcrMatch = async () => {
+                if (!ocrFallback) return null;
+                if (target && typeof target === "object" && target.role) return null;
+                try {
+                    const ocrRes = await methods.ocr({
+                        ...(ocrMinConfidence !== undefined ? { minConfidence: ocrMinConfidence } : {}),
+                        ...(ocrAccurate !== undefined ? { accurate: ocrAccurate } : {}),
+                    });
+                    const ocrMatches = matchOcrObservations(ocrRes.observations || [], target);
+                    const hit = ocrMatches[0];
+                    if (hit && hit.bounds) {
+                        const pt = centerOf(hit.bounds);
+                        if (pt) {
+                            return { x: pt.x, y: pt.y, ...cleanOpts };
+                        }
+                    }
+                } catch {
+                    // Graceful fallback: keep original AX error if OCR is unsupported or denied.
+                }
+                return null;
+            };
+
             const started = Date.now();
+            let triedEarlyOcr = false;
             while (true) {
                 const snap = await fetchSnapshot({ includeNodes: false });
-                const matches = matchNodes(snap.nodes || [], target);
+                const nodes = snap.nodes || [];
+                const matches = matchNodes(nodes, target);
                 const chosen = requireActionable
                     ? (matches.find((n) => n.enabled !== false) || null)
                     : (matches[0] || null);
@@ -414,10 +529,19 @@ const DESKTOP_SDK_JS: &str = r##"
                         ...cleanOpts,
                     };
                 }
+                if (ocrFallback && !triedEarlyOcr && nodes.length <= 8) {
+                    triedEarlyOcr = true;
+                    const ocrHit = await tryOcrMatch();
+                    if (ocrHit) return ocrHit;
+                }
                 const elapsed = Date.now() - started;
                 if (elapsed >= timeoutMs) {
+                    if (ocrFallback && !triedEarlyOcr) {
+                        const ocrHit = await tryOcrMatch();
+                        if (ocrHit) return ocrHit;
+                    }
                     throw new Error(
-                        `Could not find ${describeTarget(target)} in ${meta.app} after ${timeoutMs}ms.\nHint: call win.snapshot() to inspect available elements or pass a different role/label.`
+                        `Could not find ${describeTarget(target)} in ${meta.app} after ${timeoutMs}ms.\nHint: call win.snapshot() or win.ocr() to inspect available elements or pass a different role/label.`
                     );
                 }
                 await sleep(Math.min(150, Math.max(25, timeoutMs - elapsed)));
@@ -462,8 +586,33 @@ const DESKTOP_SDK_JS: &str = r##"
             async find(query, opts) {
                 const snap = await fetchSnapshot({ includeNodes: false });
                 const matches = matchNodes(snap.nodes || [], query, opts && opts.role);
-                if (opts && opts.all === true) return matches;
-                return matches.length > 0 ? matches[0] : null;
+                if (matches.length > 0) {
+                    return (opts && opts.all === true) ? matches : matches[0];
+                }
+                const canOcr =
+                    !(opts && opts.ocr === false) &&
+                    !(opts && opts.role) &&
+                    !(query && typeof query === "object" && query.role) &&
+                    typeof query !== "function";
+                if (canOcr) {
+                    try {
+                        const ocrRes = await methods.ocr({
+                            ...(opts && opts.minConfidence !== undefined ? { minConfidence: opts.minConfidence } : {}),
+                            ...(opts && opts.accurate !== undefined ? { accurate: opts.accurate } : {}),
+                        });
+                        const ocrMatches = matchOcrObservations(ocrRes.observations || [], query);
+                        if (ocrMatches.length > 0) {
+                            return (opts && opts.all === true) ? ocrMatches : ocrMatches[0];
+                        }
+                    } catch {
+                        // Ignore OCR errors in fallback path so AX-only platforms behave identically.
+                    }
+                }
+                return (opts && opts.all === true) ? [] : null;
+            },
+            async ocr(opts) {
+                const res = await invoke("desktop.ocr", base(opts));
+                return attachOcrHelpers(res);
             },
             async readText(opts) {
                 const snap = await fetchSnapshot({ includeNodes: false, ...(opts || {}) });
@@ -500,7 +649,7 @@ const DESKTOP_SDK_JS: &str = r##"
                     ...(opts && opts.near !== undefined ? { near: opts.near } : {}),
                     ...(opts && opts.exact ? { exact: true } : {}),
                 };
-                const rest = { ...(opts || {}) };
+                const rest = { ocrFallback: true, ...(opts || {}) };
                 delete rest.role;
                 delete rest.near;
                 delete rest.exact;
@@ -653,6 +802,24 @@ const DESKTOP_SDK_JS: &str = r##"
             },
             activate(opts) {
                 return act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
+            },
+            park(opts) {
+                return invoke("desktop.isolated", {
+                    operation: "park",
+                    windowId,
+                    pid,
+                    ...(sessionId ? { sessionId } : {}),
+                    ...(opts || {}),
+                });
+            },
+            restore(opts) {
+                return invoke("desktop.isolated", {
+                    operation: "restore",
+                    windowId,
+                    pid,
+                    ...(sessionId ? { sessionId } : {}),
+                    ...(opts || {}),
+                });
             },
             screenshot(opts) {
                 return invoke("desktop.screenshot", base(opts));
@@ -839,6 +1006,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "desktop.state",
     "desktop.act",
     "desktop.screenshot",
+    "desktop.ocr",
     "desktop.wait",
     "desktop.isolated",
     "desktop.clipboard_read",
@@ -1008,6 +1176,7 @@ fn step_summary(method: &str, params: &Value) -> String {
             }
         }
         "desktop.screenshot" => "screenshot".into(),
+        "desktop.ocr" => "ocr".into(),
         "desktop.wait" => "wait".into(),
         _ => method.strip_prefix("desktop.").unwrap_or(method).to_owned(),
     }

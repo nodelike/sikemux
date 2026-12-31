@@ -143,6 +143,63 @@ pub struct ScreenshotOutput {
     pub som_marks: Vec<SomMark>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrObservation {
+    pub id: u32,
+    pub text: String,
+    pub confidence: f32,
+    pub bounds: Rect,
+    pub norm_bounds: Rect,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrOutput {
+    pub window_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bounds: Rect,
+    pub observations: Vec<OcrObservation>,
+    pub text: String,
+    pub elapsed_ms: u64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrRequest {
+    #[serde(default)]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub crop: Option<Rect>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+    #[serde(default)]
+    pub accurate: bool,
+    #[serde(default)]
+    pub excluded_window_ids: Vec<u64>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetExcludedWindowsRequest {
+    #[serde(default)]
+    pub window_ids: Vec<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SomMark {
@@ -205,6 +262,9 @@ pub struct ScreenshotRequest {
     pub som: bool,
     #[serde(default)]
     pub som_nodes: Vec<AxNode>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub excluded_window_ids: Vec<u64>,
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub session_id: Option<String>,
@@ -306,6 +366,9 @@ pub struct ActRequest {
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub frame: Option<Rect>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub isolated_desktop: bool,
+    #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -333,7 +396,7 @@ pub struct WaitRequest {
     pub escape_gen: Option<u64>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IsolatedRequest {
@@ -341,11 +404,18 @@ pub struct IsolatedRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub backend: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub pid: Option<u32>,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

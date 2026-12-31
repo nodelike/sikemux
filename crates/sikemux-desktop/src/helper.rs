@@ -192,6 +192,21 @@ impl HelperClient {
         let _ = helper.writer.send(line);
     }
 
+    /// Sends a non-blocking `set_excluded_windows` frame to an already-running helper so
+    /// Sikemux HUD/overlay window IDs are excluded from ScreenCaptureKit captures.
+    pub fn set_excluded_windows_if_running(&self, window_ids: &[u64]) {
+        let slot = self.helper.locked();
+        let Some(helper) = slot.as_ref() else {
+            return;
+        };
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let line = format!(
+            "{}\n",
+            json!({ "id": id, "type": "set_excluded_windows", "windowIds": window_ids })
+        );
+        let _ = helper.writer.send(line);
+    }
+
     /// Sends a non-blocking lease release frame to an already-running helper.
     /// If the helper already observed missing TCC permissions, retires it instead so the
     /// next turn starts a fresh helper that re-queries macOS TCC without HIServices cache staleness.

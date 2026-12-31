@@ -216,6 +216,7 @@ pub(crate) async fn run_primitive(
         "state" => handle_state(manager, agent_id, escape_gen, params).await,
         "act" => handle_act(manager, agent_id, escape_gen, check, vault, params).await,
         "screenshot" => handle_screenshot(manager, agent_id, escape_gen, params).await,
+        "ocr" => handle_ocr(manager, agent_id, escape_gen, params).await,
         "wait" => handle_wait(manager, agent_id, escape_gen, params).await,
         "isolated" => handle_isolated(manager, params).await,
         other => Err(format!("unknown desktop primitive '{other}'")),
@@ -651,6 +652,15 @@ async fn handle_act(
         req.insert("afterSnapshot".into(), after_snapshot_helper_value(cfg));
     }
 
+    let isolated_desktop = params
+        .get("isolatedDesktop")
+        .or_else(|| params.get("isolated_desktop"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if isolated_desktop {
+        req.insert("isolatedDesktop".into(), json!(true));
+    }
+
     for copy_key in [
         "x",
         "y",
@@ -741,6 +751,17 @@ async fn handle_act(
             req.insert("text".into(), json!(raw_text));
         }
     }
+
+    manager.emit(
+        ACTING_EVENT,
+        json!({
+            "agentId": agent_id,
+            "acting": true,
+            "app": window.app,
+            "windowId": window.window_id,
+            "kind": kind,
+        }),
+    );
 
     let mut result = manager.call_helper(req).await?;
     if let Some(label) = masked_note {
@@ -895,6 +916,10 @@ async fn handle_screenshot(
     if let Some(max_dim) = params.get("maxDimension").and_then(Value::as_u64) {
         req.insert("maxDimension".into(), json!(max_dim));
     }
+    let excluded = merge_excluded_window_ids(manager, params);
+    if !excluded.is_empty() {
+        req.insert("excludedWindowIds".into(), json!(excluded));
+    }
     if som {
         req.insert("som".into(), json!(true));
         if let Some(nodes) = manager.latest_nodes(agent_id, window.window_id) {
@@ -916,6 +941,71 @@ async fn handle_screenshot(
         }
     }
     Ok(shot)
+}
+
+fn merge_excluded_window_ids(manager: &DesktopManager, params: &Value) -> Vec<u64> {
+    let mut ids = manager.excluded_window_ids();
+    if let Some(extra) = params.get("excludedWindowIds").and_then(Value::as_array) {
+        for v in extra {
+            if let Some(id) = v.as_u64() {
+                if id != 0 && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+async fn handle_ocr(
+    manager: &DesktopManager,
+    agent_id: &str,
+    escape_gen: Option<u64>,
+    params: &Value,
+) -> Result<Value, String> {
+    let window = resolve_target_window(manager, params).await?;
+    let crop: Option<Rect> = match params.get("crop") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid crop rectangle: {e}"))?,
+        ),
+    };
+
+    let mut req = Map::new();
+    req.insert("type".into(), json!("ocr"));
+    req.insert("windowId".into(), json!(window.window_id));
+    req.insert("pid".into(), json!(window.pid));
+    attach_abort_meta(&mut req, agent_id, escape_gen);
+    if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+        req.insert("sessionId".into(), json!(sid));
+    }
+    if let Some(c) = crop {
+        req.insert("crop".into(), json!(c));
+    }
+    if let Some(conf) = params
+        .get("minConfidence")
+        .or_else(|| params.get("min_confidence"))
+        .and_then(Value::as_f64)
+    {
+        req.insert("minConfidence".into(), json!(conf));
+    }
+    if let Some(accurate) = params.get("accurate").and_then(Value::as_bool) {
+        req.insert("accurate".into(), json!(accurate));
+    }
+    let excluded = merge_excluded_window_ids(manager, params);
+    if !excluded.is_empty() {
+        req.insert("excludedWindowIds".into(), json!(excluded));
+    }
+
+    let mut res = manager.call_helper(req).await?;
+    let secrets = manager.blind_secrets(agent_id);
+    if !secrets.is_empty() {
+        redact_value(&mut res, &secrets);
+    }
+    Ok(res)
 }
 
 async fn handle_wait(
@@ -1034,6 +1124,18 @@ async fn handle_isolated(manager: &DesktopManager, params: &Value) -> Result<Val
     let mut req = Map::new();
     req.insert("type".into(), json!("isolated"));
     req.insert("operation".into(), json!(op));
+    // Enforce structural hard walls before parking any target window on a virtual display.
+    if op == "park" {
+        let window = resolve_target_window(manager, params).await?;
+        req.insert("windowId".into(), json!(window.window_id));
+        req.insert("pid".into(), json!(window.pid));
+    } else {
+        for key in ["windowId", "pid"] {
+            if let Some(val) = params.get(key) {
+                req.insert(key.into(), val.clone());
+            }
+        }
+    }
     for key in ["sessionId", "backend", "width", "height"] {
         if let Some(val) = params.get(key) {
             req.insert(key.into(), val.clone());

@@ -3,6 +3,12 @@ mod killswitch;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_observer;
+#[cfg(target_os = "macos")]
+mod macos_virtual_display;
+#[cfg(target_os = "macos")]
+mod macos_vision;
 mod preflight;
 mod protocol;
 mod state;
@@ -20,7 +26,7 @@ use serde_json::{json, Value};
 use killswitch::KillSwitchGuard;
 use protocol::{
     ActRequest, ClipboardWriteRequest, HelperError, HelperResult, IsolatedRequest, LaunchRequest,
-    ScreenshotRequest, StateRequest, WaitRequest,
+    OcrRequest, ScreenshotRequest, SetExcludedWindowsRequest, StateRequest, WaitRequest,
 };
 use state::AbortSignal;
 
@@ -150,6 +156,23 @@ fn main() {
 
     let abort = AbortSignal::default();
     let backend = Arc::new(Backend::new(abort.clone()));
+    #[cfg(target_os = "macos")]
+    {
+        let escape_backend = Arc::downgrade(&backend);
+        abort.set_on_escape(Arc::new(move || {
+            if let Some(b) = escape_backend.upgrade() {
+                std::thread::spawn(move || b.restore_virtual_display_lease_windows());
+            }
+        }));
+        let panic_backend = Arc::downgrade(&backend);
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(b) = panic_backend.upgrade() {
+                b.shutdown();
+            }
+            prev_hook(info);
+        }));
+    }
     let leases = Arc::new(LeasePool::new(abort.clone()));
     let act_lock = Arc::new(Mutex::new(()));
     let window_locks: Arc<WindowLocks> = Arc::new(Mutex::new(std::collections::HashMap::new()));
@@ -206,9 +229,15 @@ fn main() {
             }
             if drained {
                 #[cfg(target_os = "macos")]
-                if let Some((epoch, saved)) = backend.take_lease_restore() {
+                {
+                    let restore = backend.take_lease_restore();
                     let b = Arc::clone(&backend);
-                    std::thread::spawn(move || b.finish_lease_restore(epoch, saved));
+                    std::thread::spawn(move || {
+                        b.on_all_leases_drained();
+                        if let Some((epoch, saved)) = restore {
+                            b.finish_lease_restore(epoch, saved);
+                        }
+                    });
                 }
             }
             let reply = json!({ "id": id, "type": "result", "released": true });
@@ -358,6 +387,35 @@ fn dispatch(
             let token = abort.snapshot(req.agent_id.as_deref(), req.escape_gen);
             abort.check(req.agent_id.as_deref(), token)?;
             to_value(backend.screenshot(&req)?)
+        }
+        "ocr" => {
+            let req: OcrRequest = parse_params(params)?;
+            let token = abort.snapshot(req.agent_id.as_deref(), req.escape_gen);
+            abort.check(req.agent_id.as_deref(), token)?;
+            #[cfg(target_os = "macos")]
+            {
+                to_value(backend.ocr(&req)?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = req;
+                Err(HelperError::unsupported(
+                    "built-in Vision OCR is currently supported on macOS",
+                ))
+            }
+        }
+        "set_excluded_windows" => {
+            let req: SetExcludedWindowsRequest = parse_params(params)?;
+            #[cfg(target_os = "macos")]
+            {
+                backend.set_excluded_windows(req.window_ids);
+                Ok(json!({ "ok": true }))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = req;
+                Ok(json!({ "ok": true }))
+            }
         }
         "act" => {
             let req: ActRequest = parse_params(params)?;
