@@ -246,7 +246,9 @@ class DeepLinkParserTest {
         )
         assertNull(DeepLinkParser.parse("sikemux://host-sign-in?code=bad%0Acode"))
         assertNull(DeepLinkParser.parse("sikemux://host-sign-in?code=NOT-A-VALID-CODE"))
+        assertNull(DeepLinkParser.parse("sikemux://host-sign-in/extra?code=ABCD-EFGH"))
         assertNull(DeepLinkParser.parse("sikemux://share/shr_1#bad%0Akey"))
+        assertNull(DeepLinkParser.parse("sikemux://share/shr_1/extra#key"))
 
         val invalidServerJoin =
             assertInstanceOf(

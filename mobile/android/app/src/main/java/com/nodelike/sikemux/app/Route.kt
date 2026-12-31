@@ -249,7 +249,7 @@ internal object DeepLinkParser {
                 )
             "server" -> ServerInviteUri.parse(raw)?.let(DeepLinkTarget::OpenServerInvite)
             "join" -> OrgJoinUri.parse(raw)?.let(DeepLinkTarget::JoinOrg)
-            "host-sign-in" -> parseCustomHostSignIn(params)
+            "host-sign-in" -> parseCustomHostSignIn(segments, params)
             "delete-account" -> DeepLinkTarget.OpenRoute(Route.DeleteAccount)
             "sign-in", "signin" -> DeepLinkTarget.OpenRoute(Route.SignIn(firstParam(params, "email")))
             "servers" -> DeepLinkTarget.OpenRoute(Route.Servers)
@@ -259,7 +259,11 @@ internal object DeepLinkParser {
         }
     }
 
-    private fun parseCustomHostSignIn(params: List<Pair<String, String>>): DeepLinkTarget? {
+    private fun parseCustomHostSignIn(
+        segments: List<String>,
+        params: List<Pair<String, String>>,
+    ): DeepLinkTarget? {
+        if (segments.isNotEmpty()) return null
         val serverOrigin = resolveServerOrigin(params, implicitOrigin = null) ?: return null
         val parsedCode = parseHostSignInCode(firstParam(params, "code")) ?: return null
         return DeepLinkTarget.OpenRoute(
@@ -282,7 +286,7 @@ internal object DeepLinkParser {
         params: List<Pair<String, String>>,
         fragment: String?,
     ): DeepLinkTarget? {
-        val id = segments.firstOrNull()?.takeIf { SHARE_ID_REGEX.matches(it) } ?: return null
+        val id = segments.singleOrNull()?.takeIf { SHARE_ID_REGEX.matches(it) } ?: return null
         if (fragment != null && hasControlChars(fragment)) return null
         val queryKey = firstParam(params, "key")
         if (queryKey != null && hasControlChars(queryKey)) return null

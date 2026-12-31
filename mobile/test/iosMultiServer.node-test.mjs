@@ -24,6 +24,7 @@ function runIosMultiServerCheck() {
         "-o",
         binary,
         join(ios, "Sikemux", "Core", "ServerId.swift"),
+        join(ios, "Sikemux", "Core", "DeepLinkValidation.swift"),
         join(ios, "Sikemux", "Core", "AuthConfig.swift"),
         join(ios, "Sikemux", "Core", "AuthConfigDiscovery.swift"),
         join(ios, "Sikemux", "Account", "AccountTokenError.swift"),
