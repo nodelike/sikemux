@@ -2081,3 +2081,463 @@ async fn local_folder_for_key_and_resolve_bound_folder_isolate_colliding_multise
         "RepoHash fallback must skip Server A's colliding project and evaluate Server B; got: {err}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_inline_unknown_key_refresh_recovers_prod1_on_attempt_1_with_no_cache() {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use sikemux_accounts::peer::{ticket_v2_message, PeerTicketV2, CAP_A2A};
+    use sikemux_remote::server::registry::{ServerEntry, ServerRegistry};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[0x51u8; 32]).expect("signer");
+    let pub_hex: String = signer
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let expected_pub: [u8; 32] = signer.public_key().as_ref().try_into().unwrap();
+
+    // Part 1: Receiver with missing join_public_key receives a valid `prod-1` ticket, refreshes
+    // inline with `Cache-Control: no-cache`, updates ServerContext + registry.json, and accepts
+    // on Attempt #1.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let origin_resp = origin.clone();
+    let pub_hex_resp = pub_hex.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let headers: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let headers_clone = Arc::clone(&headers);
+
+    let mock_server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        headers_clone
+            .lock()
+            .unwrap()
+            .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+        hits_clone.fetch_add(1, Ordering::SeqCst);
+        let body = serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": origin_resp,
+            "appOrigin": origin_resp,
+            "joinPublicKey": pub_hex_resp,
+            "joinKeyId": "prod-1",
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Entra ID",
+                "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+            }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    let receiver_secret = iroh::SecretKey::from_bytes(&[0x61u8; 32]);
+    let to_host = receiver_secret.public().to_string();
+    let from_host = iroh::SecretKey::from_bytes(&[0x62u8; 32])
+        .public()
+        .to_string();
+    ee.remote
+        .stand_in(receiver_secret, Some("usr_kishore"), Vec::new());
+    assert!(
+        ee.join_signing_key().is_none(),
+        "receiver starts without join_public_key"
+    );
+
+    let now = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+    let mut ticket = PeerTicketV2 {
+        v: 2,
+        key_id: "prod-1".into(),
+        from_org: "org-swishx".into(),
+        to_org: "org-swishx".into(),
+        project_scope: Some("space:org-swishx".into()),
+        member: "usr_ankit".into(),
+        member_name: "Ankit".into(),
+        from: from_host.clone(),
+        to: to_host.clone(),
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 0,
+        issued_at: now - 5,
+        expires_at: now + 300,
+        signature: String::new(),
+    };
+    let sig = signer.sign(ticket_v2_message(&ticket).as_bytes());
+    ticket.signature = hex::encode(sig.as_ref());
+
+    super::serve::check_peer_v2_with_refresh(&core, &ee, &ticket, &from_host, 0)
+        .await
+        .expect("receiver must refresh inline and accept prod-1 ticket on Attempt #1");
+    mock_server.await.unwrap();
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    {
+        let captured = headers.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(
+            captured[0].contains("cache-control: no-cache"),
+            "forced UnknownKey refresh must send Cache-Control: no-cache, got: {}",
+            captured[0]
+        );
+        assert!(
+            !captured[0].contains("if-none-match:"),
+            "forced UnknownKey refresh must omit If-None-Match, got: {}",
+            captured[0]
+        );
+    }
+    assert_eq!(
+        ee.join_signing_key(),
+        Some(("prod-1".to_owned(), expected_pub))
+    );
+    assert_eq!(ee.remote.join_keys().get("prod-1"), Some(&expected_pub));
+
+    // Persisted registry.json also holds the refreshed prod-1 key across restart.
+    let reloaded = ServerRegistry::new(Some(dir.path()), None);
+    let reloaded_ee = reloaded.get(&ee.server_id).unwrap();
+    assert_eq!(
+        reloaded_ee.join_signing_key(),
+        Some(("prod-1".to_owned(), expected_pub))
+    );
+
+    // Part 2: Concurrent burst of 5 incoming UnknownKey requests coalesces into ONE single-flight
+    // `/v1/auth/config` fetch and all 5 verify inline on Attempt #1.
+    let burst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let burst_addr = burst_listener.local_addr().unwrap();
+    let burst_origin = format!("http://127.0.0.1:{}", burst_addr.port());
+    let burst_origin_resp = burst_origin.clone();
+    let burst_hits = Arc::new(AtomicUsize::new(0));
+    let burst_hits_clone = Arc::clone(&burst_hits);
+    let (gate_tx, mut gate_rx) = watch::channel(false);
+    let (entered_tx, mut entered_rx) = watch::channel(false);
+
+    let burst_server = tokio::spawn(async move {
+        let (mut stream, _) = burst_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        burst_hits_clone.fetch_add(1, Ordering::SeqCst);
+        let _ = entered_tx.send(true);
+        let _ = gate_rx.wait_for(|open| *open).await;
+        let body = serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": burst_origin_resp,
+            "appOrigin": burst_origin_resp,
+            "joinPublicKey": pub_hex,
+            "joinKeyId": "prod-1",
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Entra ID",
+                "authorizeUrl": format!("{burst_origin_resp}/v1/auth/oidc/start")
+            }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    });
+
+    let ee_burst_entry = ServerEntry::from_origin(&burst_origin, None, None, false).unwrap();
+    let ee_burst = core.servers().add_or_update(ee_burst_entry, false).unwrap();
+    let burst_secret = iroh::SecretKey::from_bytes(&[0x63u8; 32]);
+    let burst_to = burst_secret.public().to_string();
+    ee_burst
+        .remote
+        .stand_in(burst_secret, Some("usr_kishore"), Vec::new());
+
+    let mut burst_ticket = ticket.clone();
+    burst_ticket.to = burst_to;
+    let sig = signer.sign(ticket_v2_message(&burst_ticket).as_bytes());
+    burst_ticket.signature = hex::encode(sig.as_ref());
+
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let core_c = Arc::clone(&core);
+        let ee_c = Arc::clone(&ee_burst);
+        let t_c = burst_ticket.clone();
+        let from_c = from_host.clone();
+        handles.push(tokio::spawn(async move {
+            super::serve::check_peer_v2_with_refresh(&core_c, &ee_c, &t_c, &from_c, 0).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("single-flight fetch should reach mock server")
+        .unwrap();
+    // Let sibling tasks join the in-flight watch channel before releasing the HTTP response.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let _ = gate_tx.send(true);
+
+    for handle in handles {
+        handle
+            .await
+            .unwrap()
+            .expect("every coalesced request must verify inline on Attempt #1");
+    }
+    burst_server.await.unwrap();
+    assert_eq!(
+        burst_hits.load(Ordering::SeqCst),
+        1,
+        "burst of 5 concurrent UnknownKey requests must coalesce into 1 HTTP request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_unknown_key_uses_short_negative_cooldown_and_recovers_after_rollout() {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use sikemux_accounts::peer::{ticket_v2_message, PeerTicketV2, CAP_A2A};
+    use sikemux_corekit::join::Refusal;
+    use sikemux_remote::server::account::{
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN, UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        UNKNOWN_KEY_REFRESH_TIMEOUT,
+    };
+    use sikemux_remote::server::registry::ServerEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Verify production constants match Decision #1699.
+    assert_eq!(
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        Duration::from_secs(60)
+    );
+    assert_eq!(UNKNOWN_KEY_REFRESH_TIMEOUT, Duration::from_secs(3));
+
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[0x71u8; 32]).expect("signer");
+    let pub_hex: String = signer
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let origin_resp = origin.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let mock_server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let hit = hits_clone.fetch_add(1, Ordering::SeqCst);
+            let resp = match hit {
+                // Hit 0: mid-rollout /v1/auth/config missing joinPublicKey/joinKeyId.
+                0 => {
+                    let body = serde_json::json!({
+                        "provider": "oidc",
+                        "apiOrigin": origin_resp,
+                        "appOrigin": origin_resp,
+                        "oidc": {
+                            "providerKind": "microsoft",
+                            "label": "Entra ID",
+                            "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                // Hit 1: transient 500 error.
+                1 => {
+                    let body = r#"{"error":{"code":"internal","message":"restarting"}}"#;
+                    format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                // Hit 2: rollout finished, server advertises prod-1.
+                _ => {
+                    let body = serde_json::json!({
+                        "provider": "oidc",
+                        "apiOrigin": origin_resp,
+                        "appOrigin": origin_resp,
+                        "joinPublicKey": pub_hex,
+                        "joinKeyId": "prod-1",
+                        "oidc": {
+                            "providerKind": "microsoft",
+                            "label": "Entra ID",
+                            "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    let receiver_secret = iroh::SecretKey::from_bytes(&[0x72u8; 32]);
+    let to_host = receiver_secret.public().to_string();
+    let from_host = iroh::SecretKey::from_bytes(&[0x73u8; 32])
+        .public()
+        .to_string();
+    ee.remote
+        .stand_in(receiver_secret, Some("usr_kishore"), Vec::new());
+
+    let now = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+    let mut ticket = PeerTicketV2 {
+        v: 2,
+        key_id: "prod-1".into(),
+        from_org: "org-swishx".into(),
+        to_org: "org-swishx".into(),
+        project_scope: Some("space:org-swishx".into()),
+        member: "usr_ankit".into(),
+        member_name: "Ankit".into(),
+        from: from_host.clone(),
+        to: to_host,
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 0,
+        issued_at: now - 5,
+        expires_at: now + 300,
+        signature: String::new(),
+    };
+    let sig = signer.sign(ticket_v2_message(&ticket).as_bytes());
+    ticket.signature = hex::encode(sig.as_ref());
+
+    let neg = Duration::from_millis(80);
+    let pos = Duration::from_secs(60);
+    let timeout = Duration::from_secs(2);
+
+    // Attempt #1: empty-key /v1/auth/config -> fails with UnknownKey and sets short negative cooldown.
+    assert_eq!(
+        super::serve::check_peer_v2_with_refresh_opts(
+            &core, &ee, &ticket, &from_host, 0, timeout, pos, neg
+        )
+        .await,
+        Err(Refusal::UnknownKey)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Immediate retry within negative cooldown must NOT hit /v1/auth/config (anti-amplification).
+    assert_eq!(
+        super::serve::check_peer_v2_with_refresh_opts(
+            &core, &ee, &ticket, &from_host, 0, timeout, pos, neg
+        )
+        .await,
+        Err(Refusal::UnknownKey)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // After negative cooldown elapses: Attempt #2 hits transient 500 -> UnknownKey + short negative cooldown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        super::serve::check_peer_v2_with_refresh_opts(
+            &core, &ee, &ticket, &from_host, 0, timeout, pos, neg
+        )
+        .await,
+        Err(Refusal::UnknownKey)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // After negative cooldown elapses again: server now advertises prod-1 -> recovers cleanly
+    // instead of remaining poisoned for 60s!
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    super::serve::check_peer_v2_with_refresh_opts(
+        &core, &ee, &ticket, &from_host, 0, timeout, pos, neg,
+    )
+    .await
+    .expect("must recover after short negative cooldown once server advertises prod-1");
+    mock_server.await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // Now that a valid key was populated, a bogus key_id is blocked by the 60s positive cooldown
+    // even after waiting past the short negative cooldown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut bogus_ticket = ticket.clone();
+    bogus_ticket.key_id = "bogus-attacker-key".into();
+    assert_eq!(
+        super::serve::check_peer_v2_with_refresh_opts(
+            &core,
+            &ee,
+            &bogus_ticket,
+            &from_host,
+            0,
+            timeout,
+            pos,
+            neg,
+        )
+        .await,
+        Err(Refusal::UnknownKey)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "positive 60s cooldown must prevent refresh stampede from unknown bogus key_ids"
+    );
+
+    // Bounded timeout check: a stalled /v1/auth/config must not block the receiver past `timeout`.
+    let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_origin = format!("http://127.0.0.1:{}", slow_addr.port());
+    let slow_server = tokio::spawn(async move {
+        let (_stream, _) = slow_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let slow_entry = ServerEntry::from_origin(&slow_origin, None, None, false).unwrap();
+    let slow_ee = core.servers().add_or_update(slow_entry, false).unwrap();
+    let slow_secret = iroh::SecretKey::from_bytes(&[0x74u8; 32]);
+    let slow_to = slow_secret.public().to_string();
+    slow_ee
+        .remote
+        .stand_in(slow_secret, Some("usr_kishore"), Vec::new());
+    let mut slow_ticket = ticket;
+    slow_ticket.to = slow_to;
+
+    let started = std::time::Instant::now();
+    let res = super::serve::check_peer_v2_with_refresh_opts(
+        &core,
+        &slow_ee,
+        &slow_ticket,
+        &from_host,
+        0,
+        Duration::from_millis(80),
+        pos,
+        neg,
+    )
+    .await;
+    assert_eq!(res, Err(Refusal::UnknownKey));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "inline refresh must honor bounded timeout, elapsed={:?}",
+        started.elapsed()
+    );
+    slow_server.abort();
+}

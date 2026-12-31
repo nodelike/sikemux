@@ -881,24 +881,67 @@ pub async fn sign_in_on(
     Ok(SignInPage { url })
 }
 
-const UNKNOWN_KEY_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+/// Bounded inline wait for on-demand `Refusal::UnknownKey` `/v1/auth/config` recovery.
+pub const UNKNOWN_KEY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cooldown after a successful `/v1/auth/config` refresh that populated a valid join signing key.
+pub const UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Short negative cooldown after a failed or empty-key `/v1/auth/config` refresh so mid-rollout
+/// servers recover promptly without allowing request amplification.
+pub const UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// Refreshes `GET /v1/auth/config` for a non-Cloud server so existing self-hosted installs
-/// acquire initial or rotated `joinPublicKey`/`joinKeyId` metadata on startup, reconnect, or
-/// `Refusal::UnknownKey`. Returns `true` when the server's validated join signing key changed.
-pub async fn refresh_auth_config_on(core: &Core, server: &ServerContext) -> bool {
+struct AuthConfigRefreshFlightGuard {
+    server: Arc<ServerContext>,
+    done_tx: watch::Sender<bool>,
+    outcome: Option<super::registry::AuthConfigRefreshOutcome>,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+}
+
+impl AuthConfigRefreshFlightGuard {
+    fn set_outcome(&mut self, outcome: super::registry::AuthConfigRefreshOutcome) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for AuthConfigRefreshFlightGuard {
+    fn drop(&mut self) {
+        let outcome = self
+            .outcome
+            .unwrap_or(super::registry::AuthConfigRefreshOutcome::FailedOrEmpty);
+        self.server.finish_auth_config_refresh(
+            outcome,
+            self.positive_cooldown,
+            self.negative_cooldown,
+        );
+        let _ = self.done_tx.send(true);
+    }
+}
+
+async fn refresh_auth_config_inner(
+    core: &Core,
+    server: &ServerContext,
+    no_cache: bool,
+) -> super::registry::AuthConfigRefreshOutcome {
     if server.is_cloud() {
-        return false;
+        return super::registry::AuthConfigRefreshOutcome::FailedOrEmpty;
     }
     let before_key = server.join_signing_key();
     let api_base = server.api_origin();
     let ca_path = server.extra_ca_certs();
-    match crate::accounts::auth_config::fetch_auth_config_for(
-        &api_base,
-        ca_path.as_deref().map(Path::new),
-    )
-    .await
-    {
+    let fetched = if no_cache {
+        crate::accounts::auth_config::fetch_auth_config_fresh_for(
+            &api_base,
+            ca_path.as_deref().map(Path::new),
+        )
+        .await
+    } else {
+        crate::accounts::auth_config::fetch_auth_config_for(
+            &api_base,
+            ca_path.as_deref().map(Path::new),
+        )
+        .await
+    };
+    match fetched {
         Ok(config) => {
             let entry_changed = server.update_from_auth_config(&config);
             if entry_changed {
@@ -907,32 +950,121 @@ pub async fn refresh_auth_config_on(core: &Core, server: &ServerContext) -> bool
             if server.is_primary() {
                 server_config::record_discovery(core, &config).await;
             }
-            server.join_signing_key() != before_key
+            let after_key = server.join_signing_key();
+            let key_changed = after_key != before_key;
+            let fetched_valid_key = config.join_public_key().is_some()
+                && config.join_key_id().is_some()
+                && after_key.is_some();
+            if fetched_valid_key {
+                super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed }
+            } else {
+                super::registry::AuthConfigRefreshOutcome::FailedOrEmpty
+            }
         }
         Err(error) => {
             eprintln!(
                 "sikemux core: could not refresh auth config for {}: {error}",
                 server.server_id
             );
-            false
+            super::registry::AuthConfigRefreshOutcome::FailedOrEmpty
         }
     }
 }
 
-/// Rate-limited (once per 60s per server) background `/v1/auth/config` refresh triggered when a
-/// non-Cloud server refuses a peer ticket with `Refusal::UnknownKey`. Re-triggers `dead_drop_ready`
-/// if the validated join signing key changed so queued envelopes are re-verified immediately.
-pub fn trigger_auth_config_refresh_on_unknown_key(core: &Arc<Core>, server: &Arc<ServerContext>) {
-    if server.is_cloud() || !server.try_claim_auth_config_refresh(UNKNOWN_KEY_REFRESH_COOLDOWN) {
-        return;
-    }
-    let core = core.clone();
-    let server = server.clone();
-    sikemux_base::runtime::spawn_task(async move {
-        if refresh_auth_config_on(&core, &server).await {
-            (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
+/// Refreshes `GET /v1/auth/config` for a non-Cloud server so existing self-hosted installs
+/// acquire initial or rotated `joinPublicKey`/`joinKeyId` metadata on startup or reconnect.
+/// Returns `true` when the server's validated join signing key changed.
+pub async fn refresh_auth_config_on(core: &Core, server: &ServerContext) -> bool {
+    matches!(
+        refresh_auth_config_inner(core, server, false).await,
+        super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed: true }
+    )
+}
+
+fn start_unknown_key_auth_config_refresh(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+) -> Option<watch::Receiver<bool>> {
+    match server.begin_auth_config_refresh() {
+        super::registry::AuthConfigRefreshFlight::Skipped => None,
+        super::registry::AuthConfigRefreshFlight::Wait(rx) => Some(rx),
+        super::registry::AuthConfigRefreshFlight::Leader { done_tx, done_rx } => {
+            let core = Arc::clone(core);
+            let server = Arc::clone(server);
+            sikemux_base::runtime::spawn_task(async move {
+                let mut guard = AuthConfigRefreshFlightGuard {
+                    server: Arc::clone(&server),
+                    done_tx,
+                    outcome: None,
+                    positive_cooldown,
+                    negative_cooldown,
+                };
+                let outcome = refresh_auth_config_inner(&core, &server, true).await;
+                guard.set_outcome(outcome);
+                drop(guard);
+                if matches!(
+                    outcome,
+                    super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed: true }
+                ) {
+                    (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
+                }
+            });
+            Some(done_rx)
         }
-    });
+    }
+}
+
+/// Bounded single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh triggered inline when
+/// a non-Cloud server refuses a peer ticket with `Refusal::UnknownKey`. Returns `true` when a
+/// refresh flight completed within `timeout` so the caller should re-verify the ticket once inline.
+pub async fn refresh_auth_config_on_unknown_key_with(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    timeout: Duration,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+) -> bool {
+    let Some(mut rx) =
+        start_unknown_key_auth_config_refresh(core, server, positive_cooldown, negative_cooldown)
+    else {
+        return false;
+    };
+    tokio::time::timeout(timeout, async {
+        let _ = rx.wait_for(|done| *done).await;
+    })
+    .await
+    .is_ok()
+}
+
+/// Bounded inline single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh using the
+/// default timeout (3s), positive cooldown (60s), and negative cooldown (5s).
+pub async fn refresh_auth_config_on_unknown_key(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+) -> bool {
+    refresh_auth_config_on_unknown_key_with(
+        core,
+        server,
+        UNKNOWN_KEY_REFRESH_TIMEOUT,
+        UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+    )
+    .await
+}
+
+/// Fire-and-forget single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh triggered
+/// when a non-Cloud server refuses a ticket with `Refusal::UnknownKey` in background paths (such
+/// as dead-drop pulls). Coalesces with any active inline refresh and applies the 60s positive /
+/// 5s negative cooldown. Re-triggers `dead_drop_ready` if the validated join signing key changed.
+pub fn trigger_auth_config_refresh_on_unknown_key(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let _ = start_unknown_key_auth_config_refresh(
+        core,
+        server,
+        UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+    );
 }
 
 /// Runs `signing` as the sign-in under way on `server`, in place of any other, until it ends, is

@@ -2596,8 +2596,8 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
         created_at_ms: 1,
     };
 
-    // Case 1: Host A unreachable + Host B explicitly Refused("unknown_key") -> MUST surface error,
-    // NEVER mask behind Host A being unreachable or fall back to dead-drop.
+    // Case 1: Host A unreachable + Host B explicitly Refused("bad_signature") -> MUST surface
+    // error, NEVER mask behind Host A being unreachable or fall back to dead-drop.
     let target_refusal = A2ATarget {
         org: canonical_org.clone(),
         local_project_id: None,
@@ -2617,7 +2617,7 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
             let is_b = host == host_b_match;
             async move {
                 if is_b {
-                    V2SendOutcome::Refused("unknown_key".into())
+                    V2SendOutcome::Refused("bad_signature".into())
                 } else {
                     V2SendOutcome::Unreachable
                 }
@@ -2627,7 +2627,7 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
     .await;
     assert_eq!(
         refusal_res.unwrap_err(),
-        "unknown_key",
+        "bad_signature",
         "explicit refusal from reachable host must not be masked by an offline sibling host"
     );
     assert!(
@@ -3164,4 +3164,226 @@ async fn send_agent_message_rejects_mismatched_target_server_and_canonical_org_p
         matches!(err, A2ASendError::Permanent(ref reason) if reason.contains("not target server")),
         "expected permanent cross-server mismatch error, got: {err:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_a2a_message_unknown_key_retries_once_and_falls_back_to_outbox() {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_accounts::peer::{
+        ticket_v2_message, PeerAgentMessage, PeerAgentMessageKind, ProjectBinding,
+    };
+    use sikemux_remote::server::registry::ServerEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let sender_secret = iroh::SecretKey::from_bytes(&[81u8; 32]);
+    let sender_host = sender_secret.public().to_string();
+    let signer_secret = iroh::SecretKey::from_bytes(&[82u8; 32]);
+    let dead_drop_posts = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let dead_drop_posts_srv = Arc::clone(&dead_drop_posts);
+    let sender_host_srv = sender_host.clone();
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let dd_posts = Arc::clone(&dead_drop_posts_srv);
+            let from_host = sender_host_srv.clone();
+            let signer = signer_secret.clone();
+            tokio::spawn(async move {
+                let (method, path, body) = read_http_request(&mut stream).await;
+                let (status, resp_body) = if method == "POST"
+                    && path == "/v1/account/peer-tickets/v2"
+                {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+                    let to = req["to"].as_str().unwrap_or("").to_owned();
+                    let from_org = req["fromOrg"].as_str().unwrap_or("org-swishx").to_owned();
+                    let now = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+                    let mut ticket = PeerTicketV2 {
+                        v: 2,
+                        key_id: "prod-1".into(),
+                        from_org: from_org.clone(),
+                        to_org: from_org,
+                        project_scope: req["projectScope"].as_str().map(str::to_owned),
+                        member: "usr_ankit".into(),
+                        member_name: "Ankit".into(),
+                        from: from_host,
+                        to,
+                        caps: vec![CAP_A2A.into()],
+                        revocation_epoch: 0,
+                        issued_at: now - 5,
+                        expires_at: now + 300,
+                        signature: String::new(),
+                    };
+                    let sig = signer.sign(ticket_v2_message(&ticket).as_bytes());
+                    ticket.signature = hex::encode(sig.to_bytes());
+                    ("200 OK", serde_json::to_string(&ticket).unwrap())
+                } else if method == "POST" && path == "/v1/account/dead-drops" {
+                    dd_posts.fetch_add(1, Ordering::SeqCst);
+                    (
+                        "201 Created",
+                        r#"{"queued":true,"duplicate":false,"messageId":"unexpected"}"#.to_owned(),
+                    )
+                } else {
+                    ("404 Not Found", "{}".to_owned())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee.remote
+        .stand_in(sender_secret, Some("usr_ankit"), Vec::new());
+    let canonical_org = ee.canonical_org_id("org-swishx");
+    let receiver_host = iroh::SecretKey::from_bytes(&[83u8; 32])
+        .public()
+        .to_string();
+
+    let target = A2ATarget {
+        org: canonical_org.clone(),
+        local_project_id: None,
+        member: "usr_kishore".into(),
+        hosts: vec![receiver_host],
+        server_id: Some(ee.server_id.clone()),
+    };
+
+    let make_msg = |id: &str| PeerAgentMessage {
+        message_id: id.into(),
+        thread_id: format!("thr-{id}"),
+        kind: PeerAgentMessageKind::Chat,
+        reply_to: None,
+        from_org: canonical_org.clone(),
+        from_org_slug: None,
+        from_member: "usr_ankit".into(),
+        from_member_name: "Ankit".into(),
+        from_agent: "Chief".into(),
+        from_agent_cli: None,
+        to_agent: Some("Chief".into()),
+        project: ProjectBinding::ProjectUid(crate::server::shares::org_space_key_str(
+            &canonical_org,
+        )),
+        project_name: Some("SwishX".into()),
+        body: "Hello from Ankit".into(),
+        work: None,
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+
+    // Case A: First attempt gets `unknown_key`, single brief retry succeeds cleanly.
+    let attempts_a = Arc::new(AtomicUsize::new(0));
+    let attempts_a_cb = Arc::clone(&attempts_a);
+    let res_a = send_a2a_message_with(
+        &core,
+        &target,
+        make_msg("msg-retry-ok"),
+        None,
+        None,
+        true,
+        move |_server, _ticket, _host, _frame| {
+            let n = attempts_a_cb.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    V2SendOutcome::Refused("unknown_key".into())
+                } else {
+                    V2SendOutcome::Delivered
+                }
+            }
+        },
+    )
+    .await
+    .expect("single retry after unknown_key should deliver directly");
+    assert_eq!(res_a.delivery, A2ADeliveryMethod::Direct);
+    assert_eq!(attempts_a.load(Ordering::SeqCst), 2);
+    assert!(core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("usr_kishore"))
+        .is_empty());
+
+    // Case B: Persistent `unknown_key` with `enqueue_on_offline == true` retries once then
+    // enqueues to the durable A2A outbox instead of dropping the message (and never dead-drops).
+    let attempts_b = Arc::new(AtomicUsize::new(0));
+    let attempts_b_cb = Arc::clone(&attempts_b);
+    let res_b = send_a2a_message_with(
+        &core,
+        &target,
+        make_msg("msg-outbox-fallback"),
+        None,
+        None,
+        true,
+        move |_server, _ticket, _host, _frame| {
+            attempts_b_cb.fetch_add(1, Ordering::SeqCst);
+            async move { V2SendOutcome::Refused("unknown_key".into()) }
+        },
+    )
+    .await
+    .expect("persistent unknown_key with enqueue_on_offline=true should enqueue to outbox");
+    assert_eq!(res_b.delivery, A2ADeliveryMethod::Outbox);
+    assert_eq!(
+        attempts_b.load(Ordering::SeqCst),
+        2,
+        "must retry exactly once before enqueueing to outbox"
+    );
+    assert_eq!(dead_drop_posts.load(Ordering::SeqCst), 0);
+    let queued = core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("usr_kishore"));
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, "msg-outbox-fallback");
+
+    // Case C: Persistent `unknown_key` with `enqueue_on_offline == false` retries once then
+    // returns Retryable("unknown_key") cleanly without spinning or enqueueing.
+    let attempts_c = Arc::new(AtomicUsize::new(0));
+    let attempts_c_cb = Arc::clone(&attempts_c);
+    let err_c = send_a2a_message_with_classified_and_backoff(
+        &core,
+        &target,
+        make_msg("msg-no-enqueue"),
+        None,
+        None,
+        false,
+        Duration::from_millis(10),
+        move |_server, _ticket, _host, _frame| {
+            attempts_c_cb.fetch_add(1, Ordering::SeqCst);
+            async move { V2SendOutcome::Refused("unknown_key".into()) }
+        },
+    )
+    .await
+    .expect_err("enqueue_on_offline=false must return Retryable unknown_key error");
+    assert_eq!(err_c, A2ASendError::Retryable("unknown_key".into()));
+    assert_eq!(
+        attempts_c.load(Ordering::SeqCst),
+        2,
+        "must retry at most once and never spin infinitely"
+    );
+    assert_eq!(
+        core.peer()
+            .outbox
+            .snapshot_for(Some(&canonical_org), Some("usr_kishore"))
+            .len(),
+        1,
+        "enqueue_on_offline=false must not enqueue another outbox entry"
+    );
+
+    mock_server.abort();
 }

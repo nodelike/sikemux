@@ -55,6 +55,7 @@ const OUTBOX_FILE: &str = "peer-outbox.json";
 const RECEIVED_IMAGES_DIR: &str = "received-images";
 const FORWARDED_PICTURES_DIR: &str = "forwarded-pictures";
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const UNKNOWN_KEY_RETRY_BACKOFF: Duration = Duration::from_millis(600);
 const MAX_OUTBOX_ITEMS: usize = 128;
 pub(crate) const OUTBOX_TTL_MS: u64 = 72 * 60 * 60 * 1000;
 const OUTBOX_BACKOFF_BASE_MS: u64 = 30 * 1000;
@@ -624,6 +625,10 @@ impl std::fmt::Display for A2ASendError {
     }
 }
 
+fn is_unknown_key_refusal(reason: &str) -> bool {
+    reason.to_ascii_lowercase().contains("unknown_key")
+}
+
 fn is_retryable_peer_refusal(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     lower.contains("unknown_key")
@@ -765,13 +770,14 @@ where
     F: FnMut(Arc<crate::server::registry::ServerContext>, PeerTicketV2, String, PeerSay) -> Fut,
     Fut: std::future::Future<Output = V2SendOutcome>,
 {
-    send_a2a_message_with_classified(
+    send_a2a_message_with_classified_and_backoff(
         core,
         target,
         message,
         project_root,
         caller_agent_id,
         enqueue_on_offline,
+        Duration::from_millis(10),
         send_direct,
     )
     .await
@@ -781,10 +787,38 @@ where
 async fn send_a2a_message_with_classified<F, Fut>(
     core: &Arc<Core>,
     target: &A2ATarget,
+    message: PeerAgentMessage,
+    project_root: Option<&Path>,
+    caller_agent_id: Option<&str>,
+    enqueue_on_offline: bool,
+    send_direct: F,
+) -> Result<A2ASendResult, A2ASendError>
+where
+    F: FnMut(Arc<crate::server::registry::ServerContext>, PeerTicketV2, String, PeerSay) -> Fut,
+    Fut: std::future::Future<Output = V2SendOutcome>,
+{
+    send_a2a_message_with_classified_and_backoff(
+        core,
+        target,
+        message,
+        project_root,
+        caller_agent_id,
+        enqueue_on_offline,
+        UNKNOWN_KEY_RETRY_BACKOFF,
+        send_direct,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_a2a_message_with_classified_and_backoff<F, Fut>(
+    core: &Arc<Core>,
+    target: &A2ATarget,
     mut message: PeerAgentMessage,
     project_root: Option<&Path>,
     caller_agent_id: Option<&str>,
     enqueue_on_offline: bool,
+    unknown_key_retry_backoff: Duration,
     mut send_direct: F,
 ) -> Result<A2ASendResult, A2ASendError>
 where
@@ -989,6 +1023,7 @@ where
     let mut last_retryable_err: Option<String> = None;
     let mut last_permanent_ticket_err: Option<String> = None;
     let mut had_transient_host = false;
+    let mut retried_unknown_key = false;
 
     let project_id = target
         .local_project_id
@@ -1030,7 +1065,18 @@ where
             id: 1,
             message: Box::new(message.clone()),
         };
-        match send_direct(server.clone(), ticket, host.clone(), frame).await {
+        let mut outcome =
+            send_direct(server.clone(), ticket.clone(), host.clone(), frame.clone()).await;
+        if let V2SendOutcome::Refused(ref reason) = outcome {
+            if !retried_unknown_key && is_unknown_key_refusal(reason) {
+                retried_unknown_key = true;
+                if !unknown_key_retry_backoff.is_zero() {
+                    tokio::time::sleep(unknown_key_retry_backoff).await;
+                }
+                outcome = send_direct(server.clone(), ticket, host.clone(), frame).await;
+            }
+        }
+        match outcome {
             V2SendOutcome::Delivered => {
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::Direct,
@@ -1079,6 +1125,28 @@ where
 
     // Never mask an explicit refusal from a reachable host behind another host being offline.
     if let Some(reason) = last_refused {
+        if is_unknown_key_refusal(&reason) {
+            if enqueue_on_offline {
+                core.peer().outbox.enqueue(OutboxEntry::new(
+                    message.message_id.clone(),
+                    target.org.clone(),
+                    target.member.clone(),
+                    hosts,
+                    epoch_ms(),
+                    QueuedKind::AgentMessage {
+                        message: Box::new(message),
+                    },
+                ));
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::Outbox,
+                    note: Some(
+                        "Peer host has not refreshed the server signing key yet (unknown_key); queued in local outbox for automatic retry."
+                            .into(),
+                    ),
+                });
+            }
+            return Err(A2ASendError::Retryable(reason));
+        }
         return Err(if is_retryable_peer_refusal(&reason) {
             A2ASendError::Retryable(reason)
         } else {

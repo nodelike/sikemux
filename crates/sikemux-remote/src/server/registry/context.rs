@@ -160,6 +160,34 @@ pub(crate) fn default_server_name(server_id: &ServerId, api_origin: &str) -> Str
         .unwrap_or_else(|| server_id.as_str().to_owned())
 }
 
+/// Result of a forced `/v1/auth/config` refresh used to choose the positive vs negative cooldown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthConfigRefreshOutcome {
+    /// `/v1/auth/config` succeeded and advertised a valid `joinPublicKey` + `joinKeyId`.
+    KeyPopulated { key_changed: bool },
+    /// Fetch failed or `/v1/auth/config` returned missing/malformed join key metadata.
+    FailedOrEmpty,
+}
+
+/// Single-flight coordination handle for on-demand `/v1/auth/config` refreshes per server.
+pub enum AuthConfigRefreshFlight {
+    /// Caller owns the active single-flight fetch and must finish via `finish_auth_config_refresh`.
+    Leader {
+        done_tx: tokio::sync::watch::Sender<bool>,
+        done_rx: tokio::sync::watch::Receiver<bool>,
+    },
+    /// Another refresh is already in flight for this server; await `done_rx` to coalesce.
+    Wait(tokio::sync::watch::Receiver<bool>),
+    /// Refresh skipped (Cloud server or currently inside cooldown window).
+    Skipped,
+}
+
+#[derive(Default)]
+struct AuthConfigRefreshState {
+    in_flight: Option<tokio::sync::watch::Receiver<bool>>,
+    cooldown_until: Option<Instant>,
+}
+
 /// One isolated server plane (`0..N` in `ServerRegistry`).
 ///
 /// Owns its own:
@@ -172,7 +200,7 @@ pub struct ServerContext {
     pub server_id: ServerId,
     entry: Mutex<ServerEntry>,
     reach: Mutex<(ServerReach, Option<String>)>,
-    last_auth_config_refresh: Mutex<Option<Instant>>,
+    auth_config_refresh: Mutex<AuthConfigRefreshState>,
     /// `<data_dir>/servers/<server_id>` (when a data directory is configured).
     pub root_dir: Option<PathBuf>,
     /// `<data_dir>/servers/<server_id>/account`
@@ -214,7 +242,7 @@ impl ServerContext {
             server_id,
             entry: Mutex::new(entry),
             reach: Mutex::new((ServerReach::SignedOut, None)),
-            last_auth_config_refresh: Mutex::new(None),
+            auth_config_refresh: Mutex::new(AuthConfigRefreshState::default()),
             root_dir,
             account_dir,
             remote_path,
@@ -355,6 +383,62 @@ impl ServerContext {
         changed
     }
 
+    /// Acquires or joins the per-server single-flight `/v1/auth/config` refresh slot at `now`.
+    /// Always returns `Skipped` for Cloud servers or while an active cooldown has not elapsed.
+    pub fn begin_auth_config_refresh_at(&self, now: Instant) -> AuthConfigRefreshFlight {
+        if self.is_cloud() {
+            return AuthConfigRefreshFlight::Skipped;
+        }
+        let mut state = self.auth_config_refresh.locked();
+        if let Some(existing) = state.in_flight.as_ref().filter(|rx| !*rx.borrow()) {
+            return AuthConfigRefreshFlight::Wait(existing.clone());
+        }
+        if state.cooldown_until.is_some_and(|until| now < until) {
+            return AuthConfigRefreshFlight::Skipped;
+        }
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        state.in_flight = Some(done_rx.clone());
+        AuthConfigRefreshFlight::Leader { done_tx, done_rx }
+    }
+
+    /// Acquires or joins the per-server single-flight `/v1/auth/config` refresh slot now.
+    pub fn begin_auth_config_refresh(&self) -> AuthConfigRefreshFlight {
+        self.begin_auth_config_refresh_at(Instant::now())
+    }
+
+    /// Completes the active single-flight `/v1/auth/config` refresh at `now`, setting a longer
+    /// positive cooldown when a valid key was populated or a short negative cooldown otherwise.
+    pub fn finish_auth_config_refresh_at(
+        &self,
+        now: Instant,
+        outcome: AuthConfigRefreshOutcome,
+        positive_cooldown: Duration,
+        negative_cooldown: Duration,
+    ) {
+        let cooldown = match outcome {
+            AuthConfigRefreshOutcome::KeyPopulated { .. } => positive_cooldown,
+            AuthConfigRefreshOutcome::FailedOrEmpty => negative_cooldown,
+        };
+        let mut state = self.auth_config_refresh.locked();
+        state.in_flight = None;
+        state.cooldown_until = Some(now + cooldown);
+    }
+
+    /// Completes the active single-flight `/v1/auth/config` refresh now.
+    pub fn finish_auth_config_refresh(
+        &self,
+        outcome: AuthConfigRefreshOutcome,
+        positive_cooldown: Duration,
+        negative_cooldown: Duration,
+    ) {
+        self.finish_auth_config_refresh_at(
+            Instant::now(),
+            outcome,
+            positive_cooldown,
+            negative_cooldown,
+        );
+    }
+
     /// Rate-limits on-demand `/v1/auth/config` refreshes (e.g. after `Refusal::UnknownKey`).
     /// Always returns `false` for Cloud servers.
     pub fn try_claim_auth_config_refresh(&self, cooldown: Duration) -> bool {
@@ -362,11 +446,13 @@ impl ServerContext {
             return false;
         }
         let now = Instant::now();
-        let mut last = self.last_auth_config_refresh.locked();
-        if last.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
+        let mut state = self.auth_config_refresh.locked();
+        if state.in_flight.as_ref().is_some_and(|rx| !*rx.borrow())
+            || state.cooldown_until.is_some_and(|until| now < until)
+        {
             return false;
         }
-        *last = Some(now);
+        state.cooldown_until = Some(now + cooldown);
         true
     }
 

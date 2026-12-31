@@ -4,7 +4,7 @@
 pub mod context;
 pub mod migrate;
 
-pub use context::{ServerContext, ServerEntry};
+pub use context::{AuthConfigRefreshFlight, AuthConfigRefreshOutcome, ServerContext, ServerEntry};
 pub use migrate::{migrate_legacy_remote_file, PersistedRegistry};
 
 use std::collections::BTreeMap;

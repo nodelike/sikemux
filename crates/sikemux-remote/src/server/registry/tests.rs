@@ -607,3 +607,80 @@ fn ee_join_keys_fail_closed_and_peer_device_may_sign_is_server_scoped() {
         "Peer::Device stamped with EE server_id must fail Cloud may_sign even if device id exists on Cloud"
     );
 }
+
+#[test]
+fn auth_config_refresh_distinguishes_positive_negative_cooldowns_and_single_flight() {
+    use super::{AuthConfigRefreshFlight, AuthConfigRefreshOutcome};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = ServerRegistry::new(Some(dir.path()), None);
+    let cloud = registry.primary();
+    let ee_entry =
+        ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+    let ee = registry.add_or_update(ee_entry, false).unwrap();
+
+    let pos = Duration::from_secs(60);
+    let neg = Duration::from_secs(5);
+    let t0 = Instant::now();
+
+    // Cloud never refreshes /v1/auth/config on UnknownKey.
+    assert!(matches!(
+        cloud.begin_auth_config_refresh_at(t0),
+        AuthConfigRefreshFlight::Skipped
+    ));
+
+    // 1. First caller on EE wins the single-flight leader slot; concurrent caller coalesces.
+    let (done_tx, _done_rx) = match ee.begin_auth_config_refresh_at(t0) {
+        AuthConfigRefreshFlight::Leader { done_tx, done_rx } => (done_tx, done_rx),
+        _ => panic!("expected Leader for initial EE refresh"),
+    };
+    let wait_rx = match ee.begin_auth_config_refresh_at(t0 + Duration::from_millis(50)) {
+        AuthConfigRefreshFlight::Wait(rx) => rx,
+        _ => panic!("expected concurrent caller to coalesce onto active flight"),
+    };
+    assert!(!*wait_rx.borrow());
+
+    // 2. Failed or empty-key refresh sets the short 5s negative cooldown (NOT 60s).
+    let t1 = t0 + Duration::from_millis(100);
+    ee.finish_auth_config_refresh_at(t1, AuthConfigRefreshOutcome::FailedOrEmpty, pos, neg);
+    let _ = done_tx.send(true);
+    assert!(*wait_rx.borrow());
+
+    assert!(
+        matches!(
+            ee.begin_auth_config_refresh_at(t1 + Duration::from_secs(4)),
+            AuthConfigRefreshFlight::Skipped
+        ),
+        "negative cooldown must block anti-amplification retries within 5s"
+    );
+
+    let t2 = t1 + Duration::from_secs(5);
+    let (done_tx2, _done_rx2) = match ee.begin_auth_config_refresh_at(t2) {
+        AuthConfigRefreshFlight::Leader { done_tx, done_rx } => (done_tx, done_rx),
+        _ => panic!("must allow retry once 5s negative cooldown elapses"),
+    };
+
+    // 3. Key-populated refresh sets the full 60s positive cooldown.
+    let t3 = t2 + Duration::from_millis(100);
+    ee.finish_auth_config_refresh_at(
+        t3,
+        AuthConfigRefreshOutcome::KeyPopulated { key_changed: true },
+        pos,
+        neg,
+    );
+    let _ = done_tx2.send(true);
+
+    assert!(matches!(
+        ee.begin_auth_config_refresh_at(t3 + Duration::from_secs(5)),
+        AuthConfigRefreshFlight::Skipped
+    ));
+    assert!(matches!(
+        ee.begin_auth_config_refresh_at(t3 + Duration::from_secs(59)),
+        AuthConfigRefreshFlight::Skipped
+    ));
+    assert!(matches!(
+        ee.begin_auth_config_refresh_at(t3 + Duration::from_secs(60)),
+        AuthConfigRefreshFlight::Leader { .. }
+    ));
+}
