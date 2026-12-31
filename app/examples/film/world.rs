@@ -1015,6 +1015,21 @@ impl World {
                     json!({ "orgId": org, "member": member, "name": name, "posture": posture });
                 self.call("setTeammateA2ATrust", set)?;
             }
+            "chat-share" => {
+                let name = step.text(0)?;
+                let origin = (self.origin.as_deref())
+                    .context("only a scene on a recorded team has teammates to share a chat")?;
+                let shared = teammates::ChatShared {
+                    project: self.project()?.0.clone(),
+                    title: step.text(1)?.to_owned(),
+                    note: step.text(3).ok().map(str::to_owned),
+                    html: std::fs::read_to_string(self.scene_path(step.text(2)?))?,
+                };
+                self.teammate_sends(name, |teammates, core| {
+                    self.runtime
+                        .block_on(teammates.share_chat(core, origin, name, &shared))
+                })?;
+            }
             "work-status" => {
                 let name = step.text(0)?;
                 let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;

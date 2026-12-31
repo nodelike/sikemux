@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gift card refunds fail</title>
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; padding: 24px 28px 40px; background: #0b0b0d; color: #e7e5ef; font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+.wrap { max-width: 720px; margin: 0 auto; }
+.head { border-bottom: 1px solid #1e1e21; padding-bottom: 14px; margin-bottom: 20px; }
+.head h1 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
+.meta { color: #8f8d9a; font-size: 12.5px; }
+.msg { margin-bottom: 16px; padding: 12px 14px; border-radius: 10px; border: 1px solid #1e1e21; }
+.msg.user { background: #171719; }
+.msg.agent { background: #131316; }
+.who { font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: #8f8d9a; margin-bottom: 6px; font-weight: 600; }
+.body { white-space: pre-wrap; word-break: break-word; color: #e7e5ef; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <h1>Gift card refunds fail</h1>
+    <div class="meta">storefront · @Juno · Opus 5.6</div>
+  </div>
+  <div class="msg user"><div class="who">Prompt</div><div class="body">Refunds paid by gift card fail with a 500. Find out why before Thursday's launch.</div></div><div class="msg agent"><div class="who">@Juno</div><div class="body">The refund endpoint looks up the card charge first and stops when there isn't one. Gift card orders never have a card charge, so every one of them ends in a 500.<br><br>I can make it refund to the balance the order was paid from. That touches src/refunds/issue.ts and one test.</div></div><div class="msg user"><div class="who">Prompt</div><div class="body">Do that. Does a part refund work too?</div></div><div class="msg agent"><div class="who">@Juno</div><div class="body">Yes. A part refund goes back to the gift card first, then to the card for whatever is left.<br><br>I added both cases to the refund tests and they pass. 38 passed, 0 failed.</div></div><div class="msg user"><div class="who">Prompt</div><div class="body">What happens to the ones that already failed?</div></div><div class="msg agent"><div class="who">@Juno</div><div class="body">There are 14 of them since Monday, all still marked as pending. They can be sent again safely, because nothing was paid out the first time.<br><br>I left them alone. Someone should decide whether to send them all at once or check each one.</div></div>
+</div>
+</body>
+</html>

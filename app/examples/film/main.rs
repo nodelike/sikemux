@@ -102,6 +102,9 @@
 //!                               the teammate NAME sends a work request over the peer link, from
 //!                               their agent AGENT or `-` for none, naming the comma-separated
 //!                               FILES and carrying the page PAGE, beside the scene
+//!   chat-share NAME "TITLE" PAGE ["NOTE"]
+//!                               the teammate NAME sends a copy of a chat of theirs over the peer
+//!                               link, written out as the page PAGE beside the scene
 //!   work-status NAME STAGE TASK "TITLE" ["NOTE"]
 //!                               NAME reports the request TITLE the person sent them as research,
 //!                               build, declined or done, as their task TASK or `-` for none
@@ -287,7 +290,7 @@ fn main() -> anyhow::Result<()> {
     let asks = (steps.iter()).any(|step| {
         matches!(
             step.verb.as_str(),
-            "ask" | "work-request" | "work-status" | "a2a" | "trust"
+            "ask" | "chat-share" | "work-request" | "work-status" | "a2a" | "trust"
         )
     });
     let account = (steps.iter())

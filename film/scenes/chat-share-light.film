@@ -1,0 +1,18 @@
+# Chats between teammates on a project Acme shares, on a light theme: Maya shares a copy of one of theirs, which
+# opens read only on the desk and stays in the rail's Library and the full one, then the person
+# sends a chat of their own from the team's list and from the chat's own menu.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies team-thread.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Rimuru
+title "Checkout layout"
+say "Build the new checkout form."
+settle 6
+chat-share Maya "Gift card refunds fail" pages/shared-chat.html "Found the cause. Can you decide what to do with the 14 that already failed?"
+settle 4
+snap chat-share-light-rail

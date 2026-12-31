@@ -8,8 +8,9 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
 use sikemux_accounts::peer::{
-    AgentDeliveryStatus, ForwardedPageBlob, PeerAgentMessage, PeerAgentMessageKind, PeerHear,
-    PeerSay, PeerTicketV2, PeerWorkMeta, ProjectBinding, WorkRequestStatus, CAP_A2A, PEER_ALPN,
+    AgentDeliveryStatus, ForwardedPageBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
+    PeerAgentMessageKind, PeerHear, PeerSay, PeerTicketV2, PeerWorkMeta, ProjectBinding,
+    WorkRequestStatus, CAP_A2A, PEER_ALPN,
 };
 use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
@@ -528,6 +529,32 @@ impl Teammates {
         link.taken(PeerSay::AgentMessage { id: 1, message }).await
     }
 
+    /// `name` sends the core a copy of a chat about the project known by `origin`, and hears
+    /// whether it took it: `Err` holds why not, as when the person has yet to let `name` in.
+    pub(super) async fn share_chat(
+        &self,
+        core: &CoreClient,
+        origin: &str,
+        name: &str,
+        shared: &ChatShared,
+    ) -> anyhow::Result<Result<(), String>> {
+        let link = self.link(core, name).await?;
+        let item = Box::new(GiveItemPayload {
+            item_id: request_id(name, &shared.title),
+            project_key: hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes())),
+            project_name: shared.project.clone(),
+            kind: GiveItemKind::Chat,
+            title: shared.title.clone(),
+            note: shared.note.clone(),
+            html: shared.html.clone(),
+            image_b64: None,
+            image_name: None,
+            chat_baton: None,
+            chat_transcript_tail: None,
+        });
+        link.taken(PeerSay::GiveItem { id: 1, item }).await
+    }
+
     /// A teammate's agent says something to the person's agents in a team thread of a project the
     /// org shares, and hears whether the core took it.
     pub(super) async fn agent_chat(
@@ -724,6 +751,14 @@ pub(super) struct WorkAsked {
     pub(super) agent: Option<String>,
     pub(super) files: Vec<String>,
     pub(super) pages: Vec<ForwardedPageBlob>,
+}
+
+/// A chat a teammate sends a copy of, as their core wrote it out.
+pub(super) struct ChatShared {
+    pub(super) project: String,
+    pub(super) title: String,
+    pub(super) note: Option<String>,
+    pub(super) html: String,
 }
 
 /// Where a scene says a work request stands, with the task it became.
