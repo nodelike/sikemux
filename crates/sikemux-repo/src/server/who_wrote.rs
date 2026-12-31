@@ -27,6 +27,7 @@ use super::listed::{Listed, Reach};
 use super::{Core, CoreResult};
 
 mod ci;
+mod repos;
 
 /// Commits whose footers are remembered, and sessions whose titles are.
 const MAX_REMEMBERED: usize = 4096;
@@ -535,27 +536,61 @@ fn ranges(lines: &[(u64, u64)]) -> String {
         .join(", ")
 }
 
-/// Where `target` is read: the folder its relative path starts from, and the
-/// checkout that holds it. A path is read in the checkout it lies in; a commit,
-/// ref or run in the caller's own checkout `own`.
-fn checkout_of(project: &Path, own: &Path, target: &str) -> Result<(PathBuf, PathBuf), String> {
-    let top = |dir: &Path| {
+struct ResolvedCheckout {
+    dir: PathBuf,
+    top: PathBuf,
+    target: String,
+    origin: Option<String>,
+    is_primary: bool,
+}
+
+/// Where a non-URL `target` is read: the folder its relative path starts from,
+/// the checkout that holds it, the effective target (with any sibling repo
+/// alias stripped), its remote origin, and whether it is the project's primary
+/// repository.
+fn checkout_of_with_repos(
+    project: &Path,
+    own: &Path,
+    target: &str,
+    project_repos: &[repos::ProjectRepo],
+) -> Result<ResolvedCheckout, String> {
+    let top_of = |dir: &Path| {
         git(dir, &["rev-parse", "--show-toplevel"])
             .ok()
             .map(|top| PathBuf::from(top.trim()))
+            .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top))
     };
-    let path = target.split(char::is_whitespace).next().unwrap_or(target);
-    let path = path
-        .rsplit_once(':')
-        .filter(|(_, spec)| line_range(spec).is_some())
-        .map_or(path, |(path, _)| path);
-    let path = Path::new(path);
+    let origin_of = |top: &Path| {
+        git(top, &["remote", "get-url", "origin"])
+            .ok()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+    };
+    let finish = |dir: PathBuf, top: PathBuf, effective: String| {
+        let matched = repos::find_by_top(project_repos, &top);
+        let origin = origin_of(&top).or_else(|| matched.and_then(|r| r.origin.clone()));
+        let is_primary = matched.is_none_or(|r| r.is_primary);
+        ResolvedCheckout {
+            dir,
+            top,
+            target: effective,
+            origin,
+            is_primary,
+        }
+    };
+
+    let first_token = target.split(char::is_whitespace).next().unwrap_or(target);
+    let path_str = match split_path_and_range(first_token) {
+        Some((p, _)) => p,
+        None => first_token,
+    };
+    let path = Path::new(path_str);
     if path.is_absolute() {
         let folder = (path.ancestors())
             .find(|folder| folder.is_dir())
             .unwrap_or(project);
-        if let Some(top) = top(folder) {
-            return Ok((folder.to_owned(), top));
+        if let Some(top) = top_of(folder) {
+            return Ok(finish(folder.to_owned(), top, target.to_owned()));
         }
     } else {
         for base in [own, project] {
@@ -567,25 +602,72 @@ fn checkout_of(project: &Path, own: &Path, target: &str) -> Result<(PathBuf, Pat
                 .ancestors()
                 .find(|folder| folder.is_dir())
                 .unwrap_or(base);
-            if let Some(top) = top(folder) {
-                return Ok((base.to_owned(), top));
+            if let Some(top) = top_of(folder) {
+                return Ok(finish(base.to_owned(), top, target.to_owned()));
             }
         }
         if let Some(repo) = repo_below(project, path)? {
-            if let Some(top) = top(&repo) {
-                return Ok((repo, top));
+            if let Some(top) = top_of(&repo) {
+                return Ok(finish(repo, top, target.to_owned()));
+            }
+        }
+        if let Some((repo, stripped)) = repos::match_repo_alias(project_repos, target) {
+            if let Some(top) = repo.top.clone() {
+                let origin = origin_of(&top).or_else(|| repo.origin.clone());
+                return Ok(ResolvedCheckout {
+                    dir: top.clone(),
+                    top,
+                    target: stripped,
+                    origin,
+                    is_primary: repo.is_primary,
+                });
             }
         }
     }
-    [own, project]
+
+    let default_pair = [own, project]
         .into_iter()
-        .find_map(|dir| Some((dir.to_owned(), top(dir)?)))
-        .ok_or_else(|| {
-            format!(
-                "{} is not a git checkout; name a file inside one of the checkouts it holds",
-                project.display()
-            )
-        })
+        .find_map(|dir| Some((dir.to_owned(), top_of(dir)?)))
+        .or_else(|| {
+            project_repos
+                .iter()
+                .find(|repo| repo.is_primary && repo.top.is_some())
+                .or_else(|| project_repos.iter().find(|repo| repo.top.is_some()))
+                .and_then(|repo| repo.top.clone().map(|top| (top.clone(), top)))
+        });
+
+    let Some((default_dir, default_top)) = default_pair else {
+        return Err(format!(
+            "{} is not a git checkout; name a file inside one of the checkouts it holds",
+            project.display()
+        ));
+    };
+
+    if !target.contains(char::is_whitespace)
+        && is_hash(target)
+        && !ci::is_commit(&default_top, target)
+    {
+        if let Some(repo) = repos::find_commit_repo(project_repos, &default_top, target) {
+            if let Some(top) = repo.top.clone() {
+                let origin = origin_of(&top).or_else(|| repo.origin.clone());
+                return Ok(ResolvedCheckout {
+                    dir: top.clone(),
+                    top,
+                    target: target.to_owned(),
+                    origin,
+                    is_primary: repo.is_primary,
+                });
+            }
+        }
+    }
+
+    Ok(finish(default_dir, default_top, target.to_owned()))
+}
+
+#[cfg(test)]
+fn checkout_of(project: &Path, own: &Path, target: &str) -> Result<(PathBuf, PathBuf), String> {
+    let resolved = checkout_of_with_repos(project, own, target, &[])?;
+    Ok((resolved.dir, resolved.top))
 }
 
 /// The agents the edit record has uncommitted lines of in `path`, among
@@ -746,8 +828,10 @@ pub fn behind(
     target: &str,
     most: usize,
 ) -> Result<Vec<Behind>, String> {
-    let (dir, top) = checkout_of(project, project, target)?;
-    let found = resolve(&dir, &top, target)?;
+    let (_, project_repos) = repos::collect(core, None, project, project);
+    let checkout = checkout_of_with_repos(project, project, target, &project_repos)?;
+    let found = resolve(&checkout.dir, &checkout.top, &checkout.target)?;
+    let top = checkout.top;
     let hashes: Vec<&str> = (found.commits.iter())
         .map(|(hash, _)| hash.as_str())
         .filter(|hash| *hash != UNCOMMITTED)
@@ -782,11 +866,167 @@ pub fn behind(
         .collect())
 }
 
-/// What a `who_wrote` target names: commits found here, or a CI run to read
-/// from the code host first.
+/// What a `who_wrote` target names: commits found here, a CI run to read from
+/// the code host, or a pull/merge request whose commits come from the code host.
 enum Asked {
     Found(Found),
     Ci(ci::Asked),
+    Pull { number: u64, slug: String },
+}
+
+struct Prepared {
+    top: PathBuf,
+    origin: Option<String>,
+    is_primary: bool,
+    asked: Asked,
+    uncommitted: Vec<Value>,
+}
+
+fn prepare_url_target(
+    project_repos: &[repos::ProjectRepo],
+    parsed: repos::ParsedUrl,
+) -> Result<(PathBuf, Option<String>, bool, Asked), String> {
+    let matched = repos::resolve_url_repo(project_repos, &parsed)?;
+    let asked = match parsed.kind {
+        repos::UrlKind::Run { run_id, job_id } => Asked::Ci(ci::Asked::Run {
+            id: run_id,
+            job: job_id,
+            expected_slug: Some(parsed.slug),
+        }),
+        repos::UrlKind::Commit { sha } => {
+            let spec = format!("{sha}^{{commit}}");
+            let hash = git(
+                &matched.top,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "--end-of-options",
+                    &spec,
+                ],
+            )
+            .map_err(|_| {
+                format!(
+                    "commit {sha} is not in this checkout of {}; fetch it first",
+                    matched.slug
+                )
+            })?;
+            let mut found = Found::new("commit");
+            found.commits.push((hash.trim().to_owned(), Vec::new()));
+            Asked::Found(found)
+        }
+        repos::UrlKind::Pull { number } => Asked::Pull {
+            number,
+            slug: matched.slug,
+        },
+        repos::UrlKind::File { rest, range } => {
+            let file = repos::resolve_blob_file(&matched.top, &rest).ok_or_else(|| {
+                format!("{rest} is not a file in this checkout of {}", matched.slug)
+            })?;
+            let mut found = match range {
+                Some(range) => blame(&matched.top, &file, range)?,
+                None => {
+                    let mut found = Found::new("file");
+                    found.commits = latest(&matched.top, &file, MAX_COMMITS)?;
+                    found
+                }
+            };
+            found.path = Some(file);
+            Asked::Found(found)
+        }
+        repos::UrlKind::Other => {
+            return Err(format!(
+                "unsupported URL for {}; pass a CI run URL, commit URL, pull request URL, or file URL",
+                matched.slug
+            ));
+        }
+    };
+    Ok((matched.top, matched.remote_url, matched.is_primary, asked))
+}
+
+async fn resolve_pull(
+    core: &Core,
+    origin: &str,
+    picks: &BTreeMap<String, sikemux_view::workspace::CodeHostChoice>,
+    top: PathBuf,
+    number: u64,
+    slug: String,
+) -> Result<(Found, HashMap<String, Value>), String> {
+    let repo = ci::timed(ci::ASK_BUDGET, codehost::find(core, origin, picks)).await?;
+    let (pull_res, commits_res) = tokio::join!(
+        ci::timed(ci::ASK_BUDGET, codehost::pull(&repo, number)),
+        ci::timed(ci::ASK_BUDGET, codehost::pull_commits(&repo, number)),
+    );
+    let pull = pull_res.ok();
+    let mut shas: Vec<String> = Vec::new();
+    let mut push_sha = |sha: &str| {
+        let sha = sha.trim();
+        if !sha.is_empty() && !shas.iter().any(|seen| seen.eq_ignore_ascii_case(sha)) {
+            shas.push(sha.to_owned());
+        }
+    };
+    match commits_res {
+        Ok(list) => {
+            for item in list.iter().rev() {
+                if let Some(sha) = item.get("sha").and_then(Value::as_str) {
+                    push_sha(sha);
+                }
+            }
+        }
+        Err(err) if pull.is_none() => return Err(err),
+        Err(_) => {}
+    }
+    if let Some(pr) = pull.as_ref() {
+        if let Some(sha) = pr.get("mergeCommitSha").and_then(Value::as_str) {
+            push_sha(sha);
+        }
+        if let Some(sha) = pr.get("headSha").and_then(Value::as_str) {
+            push_sha(sha);
+        }
+    }
+    if shas.is_empty() {
+        return Err(format!(
+            "the code host did not list any commits for pull request #{number} in {slug}"
+        ));
+    }
+    let total_pr = shas.len();
+    let found = blocking(move || {
+        let mut local: Vec<String> = Vec::new();
+        for sha in &shas {
+            if ci::is_commit(&top, sha) {
+                local.push(sha.clone());
+            }
+        }
+        if local.is_empty() {
+            return Err(format!(
+                "the commits of pull request #{number} in {slug} are not in this checkout; fetch them first"
+            )
+            .into());
+        }
+        let mut found = Found::new("pull");
+        if local.len() < total_pr {
+            found.notes.push(format!(
+                "Showing {} of {} commits in pull request #{number} present in this checkout.",
+                local.len(),
+                total_pr
+            ));
+        }
+        if local.len() > MAX_COMMITS {
+            found.total = Some(local.len());
+        }
+        found.commits = local.into_iter().map(|sha| (sha, Vec::new())).collect();
+        Ok(found)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    let mut known_pulls = HashMap::new();
+    if let Some(pr) = pull {
+        for (sha, _) in &found.commits {
+            known_pulls.insert(sha.clone(), pr.clone());
+        }
+    }
+    Ok((found, known_pulls))
 }
 
 pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
@@ -799,19 +1039,31 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         .ok_or("target must be a CI run, a commit, a file, file:line, file:start-end, or a test")?
         .to_owned();
     let project = PathBuf::from(&request.project);
-    let own = (request.agent_id.as_deref())
+    let agent_id = request.agent_id.clone();
+    let own = (agent_id.as_deref())
         .and_then(|agent_id| core.workspaces().agent(agent_id))
         .map_or_else(|| project.clone(), |agent| agent.cwd);
+    let run_paths = codehost::run_paths(core);
+    let job_paths = codehost::job_paths(core);
     let core_for_owners = core.clone();
-    let (top, origin, asked, uncommitted) = blocking(move || {
-        let (dir, top) = checkout_of(&project, &own, &target)?;
-        let origin = git(&top, &["remote", "get-url", "origin"])
-            .ok()
-            .map(|url| url.trim().to_owned());
-        let asked = match ci::asked(&core_for_owners, &top, &target)? {
-            Some(run) => Asked::Ci(run),
-            None => Asked::Found(resolve(&dir, &top, &target)?),
-        };
+    let (project_picks, prepared) = blocking(move || {
+        let (project_info, project_repos) =
+            repos::collect(&core_for_owners, agent_id.as_deref(), &project, &own);
+        let project_picks = project_info.map(|info| info.code_hosts);
+        let (top, origin, is_primary, asked) =
+            match repos::parse_target_url(&target, &run_paths, &job_paths)? {
+                Some(parsed) => prepare_url_target(&project_repos, parsed)?,
+                None => {
+                    let checkout = checkout_of_with_repos(&project, &own, &target, &project_repos)?;
+                    let asked = match ci::asked(&checkout.top, &checkout.target)? {
+                        Some(run) => Asked::Ci(run),
+                        None => {
+                            Asked::Found(resolve(&checkout.dir, &checkout.top, &checkout.target)?)
+                        }
+                    };
+                    (checkout.top, checkout.origin, checkout.is_primary, asked)
+                }
+            };
         let uncommitted = match &asked {
             Asked::Found(found) => found
                 .path
@@ -821,27 +1073,54 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     uncommitted_by(&core_for_owners, &top, path, asked)
                 })
                 .unwrap_or_default(),
-            Asked::Ci(_) => Vec::new(),
+            Asked::Ci(_) | Asked::Pull { .. } => Vec::new(),
         };
-        Ok((top, origin, asked, uncommitted))
+        Ok((
+            project_picks,
+            Prepared {
+                top,
+                origin,
+                is_primary,
+                asked,
+                uncommitted,
+            },
+        ))
     })
     .await
     .map_err(|error| error.to_string())?;
-    let (found, ci) = match asked {
-        Asked::Found(found) => (found, None),
+    let Prepared {
+        top,
+        origin,
+        is_primary,
+        asked,
+        uncommitted,
+    } = prepared;
+    let picks = if is_primary {
+        project_picks.unwrap_or_else(|| codehost::picks(core, Path::new(&request.project)))
+    } else {
+        BTreeMap::new()
+    };
+    let (found, ci, mut pulls) = match asked {
+        Asked::Found(found) => (found, None, HashMap::new()),
         Asked::Ci(run) => {
             let origin = origin
                 .as_deref()
                 .ok_or("this project has no origin remote to find its CI runs on")?;
-            let picks = codehost::picks(core, Path::new(&request.project));
             let ci = ci::find(core, origin, &picks, run).await?;
             let top = top.clone();
-            blocking(move || Ok((ci::commits(&top, &ci)?, Some(ci))))
+            blocking(move || Ok((ci::commits(&top, &ci)?, Some(ci), HashMap::new())))
                 .await
                 .map_err(|error| error.to_string())?
         }
+        Asked::Pull { number, slug } => {
+            let origin = origin
+                .as_deref()
+                .ok_or("this project has no origin remote to read pull requests on")?;
+            let (found, known_pulls) =
+                resolve_pull(core, origin, &picks, top.clone(), number, slug).await?;
+            (found, None, known_pulls)
+        }
     };
-    let picks = codehost::picks(core, &top);
     let asking = core.clone();
     let core = core.clone();
     let (found, mut commits) = blocking(move || {
@@ -886,10 +1165,12 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     })
     .await
     .map_err(|error| error.to_string())?;
-    let mut pulls: HashMap<String, Value> = HashMap::new();
     if let Some(origin) = origin {
         let mut asked = tokio::task::JoinSet::new();
-        for (commit, _) in commits.iter().filter(|(_, owners)| owners.is_empty()) {
+        for (commit, _) in commits
+            .iter()
+            .filter(|(commit, owners)| owners.is_empty() && !pulls.contains_key(&commit.hash))
+        {
             let (origin, picks, hash) = (origin.clone(), picks.clone(), commit.hash.clone());
             let core = asking.clone();
             asked.spawn(async move {
@@ -1055,5 +1336,227 @@ mod tests {
         let (dir, top) = checkout_of(&root, &service, &commit).unwrap();
         assert_eq!(top, service);
         assert_eq!(resolve(&dir, &top, &commit).unwrap().kind, "commit");
+    }
+
+    #[test]
+    fn url_and_non_url_targets_resolve_primary_and_catalog_sibling_and_reject_foreign() {
+        use sikemux_view::org_catalog::GitProvider;
+        use sikemux_view::workspace::{AttachedRepo, ProjectInfo};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        let (primary, primary_sha) = repo_with_file(&root, "sikemux");
+        let (sibling, sibling_sha) = repo_with_file(&root, "sikemux-ee");
+        git(
+            &primary,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:nodelike/sikemux.git",
+            ],
+        )
+        .unwrap();
+        git(
+            &sibling,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:nodelike/sikemux-ee.git",
+            ],
+        )
+        .unwrap();
+
+        let mk_attached =
+            |id: &str, name: &str, path: PathBuf, primary_flag: bool, slug: &str| AttachedRepo {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                path: Some(path),
+                primary: primary_flag,
+                identity: None,
+                git: None,
+                code_host: None,
+                org_repo_id: Some(format!("org-{id}")),
+                remote_url: Some(format!("https://github.com/{slug}.git")),
+                repo_slug: Some(slug.to_owned()),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".to_owned()),
+                suggested_local_path: None,
+                existing_project: None,
+            };
+        let info = ProjectInfo {
+            id: "proj-sikemux".to_owned(),
+            name: "Sikemux".to_owned(),
+            path: primary.clone(),
+            repos: vec![
+                mk_attached("r1", "sikemux", primary.clone(), true, "nodelike/sikemux"),
+                mk_attached(
+                    "r2",
+                    "sikemux-ee",
+                    sibling.clone(),
+                    false,
+                    "nodelike/sikemux-ee",
+                ),
+            ],
+            ..Default::default()
+        };
+        let project_repos = repos::collect_from(Some(&info), &primary, &primary);
+
+        // 1. Primary repo CI run URL -> accepted and resolved to primary repo.
+        let parsed_primary = repos::parse_target_url(
+            "https://github.com/nodelike/sikemux/actions/runs/51698652680",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let (top, origin, is_primary, asked) =
+            prepare_url_target(&project_repos, parsed_primary).unwrap();
+        assert_eq!(top, primary);
+        assert_eq!(
+            origin.as_deref(),
+            Some("https://github.com/nodelike/sikemux")
+        );
+        assert!(is_primary);
+        assert!(matches!(
+            asked,
+            Asked::Ci(ci::Asked::Run {
+                ref id,
+                job: None,
+                expected_slug: Some(ref slug),
+            }) if id == "51698652680" && slug == "nodelike/sikemux"
+        ));
+
+        // 2. Catalog-attached sibling repo CI run URL -> accepted and resolved to sibling repo.
+        let parsed_sibling_run = repos::parse_target_url(
+            "https://github.com/nodelike/sikemux-ee/actions/runs/51698652689",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let (top, origin, is_primary, asked) =
+            prepare_url_target(&project_repos, parsed_sibling_run).unwrap();
+        assert_eq!(top, sibling);
+        assert_eq!(
+            origin.as_deref(),
+            Some("https://github.com/nodelike/sikemux-ee")
+        );
+        assert!(!is_primary);
+        assert!(matches!(
+            asked,
+            Asked::Ci(ci::Asked::Run {
+                ref id,
+                job: None,
+                expected_slug: Some(ref slug),
+            }) if id == "51698652689" && slug == "nodelike/sikemux-ee"
+        ));
+
+        // 3. Catalog-attached sibling repo commit URL -> resolves commit in sibling checkout.
+        let parsed_sibling_commit = repos::parse_target_url(
+            &format!("https://github.com/nodelike/sikemux-ee/commit/{sibling_sha}"),
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let (top, _, is_primary, asked) =
+            prepare_url_target(&project_repos, parsed_sibling_commit).unwrap();
+        assert_eq!(top, sibling);
+        assert!(!is_primary);
+        match asked {
+            Asked::Found(found) => {
+                assert_eq!(found.kind, "commit");
+                assert_eq!(found.commits.len(), 1);
+                assert_eq!(found.commits[0].0, sibling_sha);
+            }
+            _ => panic!("expected commit Found"),
+        }
+
+        // 4. Catalog-attached sibling repo PR URL -> resolved to sibling checkout & PR number.
+        let parsed_sibling_pr =
+            repos::parse_target_url("https://github.com/nodelike/sikemux-ee/pull/77", &[], &[])
+                .unwrap()
+                .unwrap();
+        let (top, origin, is_primary, asked) =
+            prepare_url_target(&project_repos, parsed_sibling_pr).unwrap();
+        assert_eq!(top, sibling);
+        assert_eq!(
+            origin.as_deref(),
+            Some("https://github.com/nodelike/sikemux-ee")
+        );
+        assert!(!is_primary);
+        assert!(matches!(
+            asked,
+            Asked::Pull {
+                number: 77,
+                ref slug,
+            } if slug == "nodelike/sikemux-ee"
+        ));
+
+        // 5. Catalog-attached sibling repo blob URL -> blames line in sibling checkout.
+        let parsed_sibling_blob = repos::parse_target_url(
+            "https://github.com/nodelike/sikemux-ee/blob/main/src/main.txt#L1",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let (top, _, _, asked) = prepare_url_target(&project_repos, parsed_sibling_blob).unwrap();
+        assert_eq!(top, sibling);
+        match asked {
+            Asked::Found(found) => {
+                assert_eq!(found.kind, "lines");
+                assert_eq!(found.path.as_deref(), Some("src/main.txt"));
+                assert_eq!(found.commits[0].0, sibling_sha);
+            }
+            _ => panic!("expected lines Found"),
+        }
+
+        // 6. Unattached foreign repo URL -> rejected cleanly listing project's allowed repos.
+        let parsed_foreign =
+            repos::parse_target_url("https://github.com/other/repo/actions/runs/99999", &[], &[])
+                .unwrap()
+                .unwrap();
+        let err = match prepare_url_target(&project_repos, parsed_foreign) {
+            Ok(_) => panic!("expected foreign repo URL to be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("other/repo")
+                && err.contains("nodelike/sikemux")
+                && err.contains("nodelike/sikemux-ee"),
+            "unexpected rejection error: {err}"
+        );
+
+        // 7. Non-URL targets: primary SHA stays on primary; sibling SHA & alias resolve to sibling.
+        let primary_co =
+            checkout_of_with_repos(&primary, &primary, &primary_sha, &project_repos).unwrap();
+        assert_eq!(primary_co.top, primary);
+        assert!(primary_co.is_primary);
+
+        let sibling_co =
+            checkout_of_with_repos(&primary, &primary, &sibling_sha, &project_repos).unwrap();
+        assert_eq!(sibling_co.top, sibling);
+        assert!(!sibling_co.is_primary);
+
+        let alias_co = checkout_of_with_repos(
+            &primary,
+            &primary,
+            "sikemux-ee/src/main.txt:1",
+            &project_repos,
+        )
+        .unwrap();
+        assert_eq!(alias_co.top, sibling);
+        assert_eq!(alias_co.target, "src/main.txt:1");
+        assert!(!alias_co.is_primary);
+        assert_eq!(
+            resolve(&alias_co.dir, &alias_co.top, &alias_co.target)
+                .unwrap()
+                .path
+                .as_deref(),
+            Some("src/main.txt")
+        );
     }
 }
