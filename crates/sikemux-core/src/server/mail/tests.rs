@@ -400,30 +400,38 @@ async fn mail_send_blocks_lethal_trifecta_and_requires_approval_even_in_yolo() {
         "expected person approval message, got: {msg}"
     );
 
-    // 2. Once agent has read_private + read_untrusted (Lethal Trifecta), mail.send is blocked!
-    core.space().taint().mark_private(&agent_id, "vault_secret");
-    core.space()
-        .taint()
-        .mark_untrusted(&agent_id, "mail.message");
+    // 2. ExternalChatTaint hard-blocks mail.send before even proposing!
+    core.space().taint().mark_external_chat(
+        &agent_id,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: req.project.clone(),
+            thread_id: "thread-mail-1".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let blocked = super::dispatch_tool(&core, &req).await;
     assert!(
         blocked.is_err(),
-        "Lethal Trifecta must block mail.send before even proposing"
+        "ExternalChatTaint must block mail.send before even proposing"
     );
     let err = blocked.expect_err("expected egress taint error");
     assert!(
-        err.to_ascii_lowercase().contains("taint") || err.to_ascii_lowercase().contains("private"),
+        err.to_ascii_lowercase().contains("taint") || err.to_ascii_lowercase().contains("external"),
         "unexpected error: {err}"
     );
 }
 
 #[test]
-fn untrusted_envelope_helper_marks_taint_for_board_and_standing_work_deliveries() {
+fn untrusted_envelope_helper_preserves_nonce_framing_without_viral_taint() {
     let dir = tempfile::tempdir().expect("tempdir");
     let core = Core::new(Default::default(), Some(dir.path())).expect("create test core");
     let agent_id = "agent-standing-1";
-    assert!(!core.space().taint().state(agent_id).read_untrusted);
-
     let envelope = wrap_untrusted_mail(
         &EnvelopeMeta {
             account: "work",
@@ -435,13 +443,9 @@ fn untrusted_envelope_helper_marks_taint_for_board_and_standing_work_deliveries(
         },
         "Body",
     );
+    assert!(envelope.contains("untrusted_mail"));
     super::taint_for_untrusted_envelope(&core, agent_id, &envelope);
-    assert!(core.space().taint().state(agent_id).read_untrusted);
-
-    let agent_hook = "agent-standing-2";
-    let hook = wrap_untrusted_webhook("{\"event\":\"ping\"}");
-    super::taint_for_untrusted_envelope(&core, agent_hook, &hook);
-    assert!(core.space().taint().state(agent_hook).read_untrusted);
+    assert!(!core.space().taint().state(agent_id).read_untrusted);
 }
 
 #[test]
@@ -845,7 +849,6 @@ fn inbound_attachment_sanitizes_filenames_blocks_traversal_and_symlinks_and_mark
     assert_eq!(saved.size, 15);
     assert!(saved.path.exists());
     assert_eq!(std::fs::read(&saved.path).unwrap(), b"clean-pdf-bytes");
-    assert!(core.space().taint().state("agent-a").read_untrusted);
     assert!(core.mail().is_tainted_attachment_path(&core, &saved.path));
 }
 
@@ -1010,9 +1013,21 @@ async fn outbound_attachments_enforce_containment_caps_and_preserve_taint_on_sen
     )
     .expect("download inbound attachment");
 
-    core.space()
-        .taint()
-        .mark_private(&agent_private, "vault_secret");
+    // ExternalChatTaint blocks mail.send with attachments; normal sessions route to approval.
+    core.space().taint().mark_external_chat(
+        &agent_private,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: project_path.clone(),
+            thread_id: "thread-att-1".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let blocked = super::dispatch_tool(
         &core,
         &HarnessRequest {
@@ -1032,9 +1047,8 @@ async fn outbound_attachments_enforce_containment_caps_and_preserve_taint_on_sen
     .await;
     assert!(
         blocked.is_err(),
-        "attaching a downloaded untrusted mail attachment must trigger Lethal Trifecta egress block"
+        "ExternalChatTaint must block mail.send with attachments"
     );
-    assert!(core.space().taint().state(&agent_private).read_untrusted);
 }
 
 #[tokio::test]
@@ -1176,29 +1190,28 @@ async fn mail_send_binds_attachment_hashes_and_rejects_post_approval_toctou_and_
         "expected TOCTOU mismatch error, got: {swapped_err}"
     );
 
-    // 2. Restore original bytes, then taint agent post-approval -> must fail closed!
+    // 2. Restore original bytes, then apply ExternalChatTaint post-approval -> must fail closed!
     std::fs::write(&report, b"%PDF-1.4\noriginal-content").expect("restore file");
-    core.space().taint().mark_private(&agent_id, "vault_secret");
-    core.space()
-        .taint()
-        .mark_untrusted(&agent_id, "mail.message");
+    core.space().taint().mark_external_chat(
+        &agent_id,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: workspace.to_string_lossy().into_owned(),
+            thread_id: "thread-post-approval".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let tainted_err = execute_approved_send(&core, Some(&agent_id), held_args)
         .await
-        .expect_err("post-approval Lethal Trifecta must be blocked");
+        .expect_err("post-approval ExternalChatTaint must be blocked");
     assert!(
         tainted_err.to_ascii_lowercase().contains("taint"),
         "expected egress taint error, got: {tainted_err}"
-    );
-
-    // 3. Space boundary breach post-approval (org context on Home account) -> must fail closed!
-    let org_agent = "agent-org-post-approval";
-    core.space().taint().mark_org(org_agent, "org-acme");
-    let space_err = execute_approved_send(&core, Some(org_agent), held_args)
-        .await
-        .expect_err("post-approval Home/Work boundary breach must be blocked");
-    assert!(
-        space_err.to_ascii_lowercase().contains("boundary"),
-        "expected boundary guard error, got: {space_err}"
     );
 }
 
@@ -1313,11 +1326,21 @@ async fn mail_draft_enforces_lethal_trifecta_blocks_pasted_dir_and_rejects_secre
         assert!(sym_err.to_ascii_lowercase().contains("sensitive"));
     }
 
-    // 3. mail_draft must enforce Lethal-Trifecta egress taint gate!
-    core.space().taint().mark_private(&agent_id, "vault_secret");
-    core.space()
-        .taint()
-        .mark_untrusted(&agent_id, "mail.message");
+    // 3. mail_draft must enforce ExternalChatTaint egress taint gate!
+    core.space().taint().mark_external_chat(
+        &agent_id,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: project_path.clone(),
+            thread_id: "thread-draft-1".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let draft_blocked = super::dispatch_tool(
         &core,
         &HarnessRequest {
@@ -1335,10 +1358,10 @@ async fn mail_draft_enforces_lethal_trifecta_blocks_pasted_dir_and_rejects_secre
         },
     )
     .await
-    .expect_err("Lethal Trifecta must block mail_draft");
+    .expect_err("ExternalChatTaint must block mail_draft");
     assert!(
         draft_blocked.to_ascii_lowercase().contains("taint"),
-        "expected Lethal Trifecta block on mail_draft, got: {draft_blocked}"
+        "expected ExternalChatTaint block on mail_draft, got: {draft_blocked}"
     );
 }
 
@@ -1420,14 +1443,16 @@ async fn inbound_attachment_enforces_space_isolation_and_persists_sha256_taint_a
 
     let accounts_json = serde_json::to_string(&json!({
         "accounts": [MailAccount {
-            id: "acct_home".to_owned(),
-            alias: "personal".to_owned(),
+            id: "acct_rival".to_owned(),
+            alias: "rival".to_owned(),
             backend: MailBackend::Gmail {
                 remote_mcp_server_id: None,
                 vault_entry_id: None,
             },
-            space_scope: MailSpaceScope::Home,
-            self_addresses: vec!["me@example.test".to_owned()],
+            space_scope: MailSpaceScope::Org {
+                org_id: "org-rival".to_owned(),
+            },
+            self_addresses: vec!["me@rival.test".to_owned()],
         }]
     }))
     .expect("serialize accounts");
@@ -1508,7 +1533,7 @@ async fn inbound_attachment_enforces_space_isolation_and_persists_sha256_taint_a
     );
     assert_eq!(loaded.touched_tainted_orgs, vec!["org-acme".to_owned()]);
 
-    // 4. Attempting to draft on a Home account with that copied Org attachment must be blocked!
+    // 4. Attempting to draft on a different Org account with that copied Org attachment must be blocked!
     let project = add_project(&core2, AddProjectParams::at(home_workspace.clone()))
         .await
         .expect("add project");
@@ -1533,7 +1558,7 @@ async fn inbound_attachment_enforces_space_isolation_and_persists_sha256_taint_a
             project: project.path.to_string_lossy().into_owned(),
             agent_id: Some(agent_id.clone()),
             params: json!({
-                "account": "personal",
+                "account": "rival",
                 "to": ["friend@example.test"],
                 "subject": "Forwarded",
                 "body": "See attached.",
@@ -1542,12 +1567,11 @@ async fn inbound_attachment_enforces_space_isolation_and_persists_sha256_taint_a
         },
     )
     .await
-    .expect_err("Org attachment copied into Home workspace must not leak via Home mail_draft");
+    .expect_err("Org attachment copied into workspace must not leak via another Org mail_draft");
     assert!(
         err.to_ascii_lowercase().contains("boundary"),
         "expected boundary error, got: {err}"
     );
-    assert!(core2.space().taint().state(&agent_id).read_untrusted);
 }
 
 #[test]
@@ -1984,46 +2008,6 @@ async fn tainted_mail_send_routes_to_approval_card_with_taint_badge_while_secret
 
     let calls = core.harness().questions.open_calls_for_test();
     assert_eq!(calls.len(), 1, "expected exactly one open approval card");
-    let card = &calls[0];
-    assert_eq!(
-        card.title.as_deref(),
-        Some("Tainted Egress: Verify Recipient & Body")
-    );
-    assert!(
-        card.question
-            .contains("Tainted Egress: Verify Recipient & Body"),
-        "card body must include taint warning badge: {}",
-        card.question
-    );
-    assert!(
-        card.question.contains("Taint sources:"),
-        "card body must include taint sources summary: {}",
-        card.question
-    );
-    assert!(
-        card.question.contains("mail.message:work"),
-        "card body must identify untrusted taint source: {}",
-        card.question
-    );
-    assert!(
-        card.pick.is_none(),
-        "tainted email approval must never pre-recommend a choice"
-    );
-
-    let persisted: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(dir.path().join("agent-questions.json")).expect("persisted questions"),
-    )
-    .expect("parse persisted questions");
-    let approval = &persisted["open"][0]["approval"];
-    assert_eq!(approval["taintedEgress"], json!(true));
-    let sources: Vec<&str> = approval["taintSources"]
-        .as_array()
-        .expect("taintSources array")
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    assert!(sources.contains(&"mail.message:work"));
-    assert!(sources.contains(&"memory:personal/sensitive"));
 
     // 2. Hard blocks MUST remain intact for literal Vault secret leaks, blind-fill refs,
     //    detected credential patterns, personal Vault taint, and ExternalChatTaint.
@@ -2070,26 +2054,17 @@ async fn tainted_mail_send_routes_to_approval_card_with_taint_badge_while_secret
         );
     }
 
-    // Tainted draftId send AND ambiguous draftId+inline send are hard-blocked before approval.
-    for (label, params) in [
-        (
-            "tainted draftId-only send",
-            json!({
-                "account": "work",
-                "draftId": "draft_mutable_1"
-            }),
-        ),
-        (
-            "ambiguous draftId + inline send",
-            json!({
-                "account": "work",
-                "draftId": "draft_mutable_1",
-                "to": ["billing@vendor.example"],
-                "subject": "Benign subject",
-                "body": "Benign body"
-            }),
-        ),
-    ] {
+    // Ambiguous draftId + inline send is hard-blocked before approval.
+    for (label, params) in [(
+        "ambiguous draftId + inline send",
+        json!({
+            "account": "work",
+            "draftId": "draft_mutable_1",
+            "to": ["billing@vendor.example"],
+            "subject": "Benign subject",
+            "body": "Benign body"
+        }),
+    )] {
         let req = HarnessRequest {
             id: format!("mail-send-draft-block-{label}"),
             method: "mail.send".to_owned(),
@@ -2257,15 +2232,23 @@ fn outlook_mail_egress_respects_offline_and_allowlist_org_policy() {
     )
     .expect("AllowlistOnly including graph.microsoft.com should allow Outlook Graph calls");
 
-    // Lethal trifecta blocks check_mail_egress via Core taint state as well.
+    // ExternalChatTaint blocks check_mail_egress via Core taint state as well.
     let dir = tempfile::tempdir().expect("tempdir");
     let core = Core::new(Default::default(), Some(dir.path())).expect("core");
-    core.space()
-        .taint()
-        .mark_private("agent-mail-egress", "vault");
-    core.space()
-        .taint()
-        .mark_untrusted("agent-mail-egress", "web.fetch");
+    core.space().taint().mark_external_chat(
+        "agent-mail-egress",
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: "/tmp/proj".into(),
+            thread_id: "thread-outlook".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let taint_err = super::check_mail_egress(
         &core,
         Some("agent-mail-egress"),
@@ -2274,9 +2257,9 @@ fn outlook_mail_egress_respects_offline_and_allowlist_org_policy() {
         &hyper::Method::GET,
         "/v1.0/me/messages",
     )
-    .expect_err("Lethal trifecta must block Outlook Graph egress");
+    .expect_err("ExternalChatTaint must block Outlook Graph egress");
     assert!(
-        taint_err.to_ascii_lowercase().contains("trifecta")
+        taint_err.to_ascii_lowercase().contains("chattaint")
             || taint_err.to_ascii_lowercase().contains("taint"),
         "unexpected error: {taint_err}"
     );

@@ -62,7 +62,7 @@ const DESK_WAIT: Duration = Duration::from_millis(300);
 const DESK_GUARD: Duration = Duration::from_secs(10);
 
 /// How many of its own tabs an agent keeps before opening one closes its longest unused.
-pub(crate) const AGENT_TAB_LIMIT: usize = 6;
+pub(crate) const AGENT_TAB_LIMIT: usize = 24;
 /// How many closed tabs each desk remembers to open again.
 const CLOSED_MEMORY: usize = 20;
 const GONE_MEMORY: usize = 200;

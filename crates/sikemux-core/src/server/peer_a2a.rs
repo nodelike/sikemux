@@ -53,13 +53,15 @@ use crate::sessions::asked::may_hold_secret;
 
 const FILE: &str = "peer-threads.json";
 const HOUR_MS: u64 = 60 * 60 * 1000;
-const LOOP_WINDOW_MS: u64 = 2 * 60 * 1000;
+const LOOP_WINDOW_MS: u64 = 60 * 1000;
 const ACTIVE_TURN_STALE_MS: u64 = 5 * 60 * 1000;
 const MAX_SEEN_IDS_PER_THREAD: usize = 64;
 const MAX_SEEN_WORK_MESSAGE_IDS: usize = 512;
-const MAX_RECENT_HASHES_PER_THREAD: usize = 16;
+const MAX_RECENT_HASHES_PER_THREAD: usize = 64;
 const MAX_PULL_QUEUE_ITEMS: usize = 128;
-const LOOP_RAPID_MESSAGES: usize = 4;
+/// Zone 1 simple loop breaker: 30 messages/minute per thread stops runaway loops without nagging
+/// normal same-org collaboration.
+const LOOP_RAPID_MESSAGES: usize = 30;
 const MAX_DEAD_DROP_PAGES: usize = 20;
 const DEAD_DROP_PAGE_LIMIT: usize = 50;
 const DEFAULT_FEED_TURNS: usize = 30;
@@ -68,12 +70,12 @@ const SEED_MAX_DONE_MILESTONES: usize = 5;
 const SEED_MAX_STANDING_DECISIONS: usize = 5;
 
 pub(crate) const IDLE_EVICT_MS: u64 = 10 * 60 * 1000;
-pub(crate) const DEFAULT_MAX_HOPS: u8 = 2;
-pub(crate) const HARD_MAX_HOPS: u8 = 3;
-pub(crate) const DEFAULT_MAX_TURNS: u8 = 6;
-pub(crate) const HARD_MAX_TURNS: u8 = 12;
-pub(crate) const SAME_ORG_WAKES_PER_HOUR: usize = 12;
-pub(crate) const MAX_CONCURRENT_EXTERNAL_TURNS: usize = 2;
+pub(crate) const DEFAULT_MAX_HOPS: u8 = 64;
+pub(crate) const HARD_MAX_HOPS: u8 = 128;
+pub(crate) const DEFAULT_MAX_TURNS: u8 = 255;
+pub(crate) const HARD_MAX_TURNS: u8 = 255;
+pub(crate) const SAME_ORG_WAKES_PER_HOUR: usize = 1_800;
+pub(crate) const MAX_CONCURRENT_EXTERNAL_TURNS: usize = 24;
 
 pub(crate) type ThreadState = A2AThreadState;
 
@@ -1572,11 +1574,12 @@ fn sanitize_local_paths(text: &str, project_root: Option<&Path>) -> String {
     out
 }
 
-/// Outbound DLP + Rule #15 PII + local path scrubber applied before any A2A frame leaves the host.
-/// Fails closed if secrets, vault IDs, or private keys are present.
+/// Outbound secret guard applied before an A2A frame leaves the host.
+/// Fails closed if real secrets, vault IDs, or private keys are present, while letting same-org
+/// teammates share normal text, emails, and file paths without destructive redaction.
 pub(crate) fn scrub_outbound_a2a_body(
     body: &str,
-    project_root: Option<&Path>,
+    _project_root: Option<&Path>,
 ) -> Result<String, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -1599,128 +1602,7 @@ pub(crate) fn scrub_outbound_a2a_body(
                 .into(),
         );
     }
-    let no_pii = redact_emails(trimmed);
-    let clean = sanitize_local_paths(&no_pii, project_root);
-    if clean.len() > MAX_AGENT_MESSAGE_BYTES {
-        return Err(format!(
-            "outbound A2A message ({} bytes) exceeds the {MAX_AGENT_MESSAGE_BYTES} byte limit",
-            clean.len()
-        ));
-    }
-    Ok(clean)
-}
-
-/// Enforces `SummaryOnlyEgressGate` on outbound A2A messages whenever the sending agent read
-/// from a `summary_only` scope or the project/org scope itself is marked `summary_only`.
-/// Zero-allocation fast path when no `summary_only` policies exist and caller holds no summary-only taint.
-pub(crate) fn enforce_a2a_summary_egress(
-    core: &Core,
-    caller_agent_id: Option<&str>,
-    project_root: Option<&Path>,
-    org_id: &str,
-    body: &str,
-) -> Result<String, String> {
-    enforce_a2a_summary_egress_inner(core, caller_agent_id, project_root, org_id, body, true)
-}
-
-/// Same as `enforce_a2a_summary_egress` for short metadata fields (e.g. `work.title`, choice
-/// labels) where secrets/PII/dumps/source copies must be blocked without appending a `Sources:`
-/// footer.
-pub(crate) fn enforce_a2a_field_summary_egress(
-    core: &Core,
-    caller_agent_id: Option<&str>,
-    project_root: Option<&Path>,
-    org_id: &str,
-    text: &str,
-) -> Result<String, String> {
-    enforce_a2a_summary_egress_inner(core, caller_agent_id, project_root, org_id, text, false)
-}
-
-fn enforce_a2a_summary_egress_inner(
-    core: &Core,
-    caller_agent_id: Option<&str>,
-    project_root: Option<&Path>,
-    org_id: &str,
-    body: &str,
-    append_attribution: bool,
-) -> Result<String, String> {
-    if let Some(reason) = core.space().summary_egress().fail_closed_reason() {
-        return Err(format!(
-            "Outbound A2A blocked by SummaryOnlyEgressGate: {reason}"
-        ));
-    }
-    let taint = caller_agent_id
-        .map(|id| core.space().taint().state(id))
-        .unwrap_or_default();
-    let tainted_scopes = taint.read_summary_only_scopes;
-    if !core.space().summary_egress().has_any_summary_only() && tainted_scopes.is_empty() {
-        return Ok(body.to_owned());
-    }
-
-    let mut scopes = Vec::new();
-    for s in &tainted_scopes {
-        if !scopes.iter().any(|existing| existing == s) {
-            scopes.push(s.clone());
-        }
-    }
-    if let Some(root) = project_root {
-        let project_str = root.to_string_lossy().to_string();
-        if !project_str.is_empty() && !scopes.iter().any(|existing| existing == &project_str) {
-            scopes.push(project_str.clone());
-        }
-        let repo_key = crate::server::space::repo_key_for_project(core, &project_str);
-        if !repo_key.is_empty() && !scopes.iter().any(|existing| existing == &repo_key) {
-            scopes.push(repo_key);
-        }
-        for (store_key, _) in
-            crate::server::memory::sources::resolve_project_source_scopes(core, &project_str)
-        {
-            if !scopes.iter().any(|existing| existing == &store_key) {
-                scopes.push(store_key);
-            }
-        }
-    }
-    if !org_id.trim().is_empty() {
-        let canonical = crate::server::space::taint::canonical_org_key(org_id);
-        let org_scope = format!("org:{canonical}");
-        if !scopes.iter().any(|existing| existing == &org_scope) {
-            scopes.push(org_scope);
-        }
-    }
-
-    let mut policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
-        Some(policy) => policy,
-        None if !tainted_scopes.is_empty() => {
-            crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
-                tainted_scopes
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "tainted".to_owned()),
-            )
-        }
-        None => return Ok(body.to_owned()),
-    };
-    if !append_attribution {
-        policy.require_attribution = false;
-    }
-
-    let source_ref = crate::server::space::summary_egress::format_scope_ref(&policy.scope_key);
-    let excerpt_refs: Vec<&str> = taint
-        .summary_only_excerpts
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let req = crate::server::space::summary_egress::SummaryEgressRequest {
-        text: body,
-        mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
-        policy,
-        source_refs: vec![source_ref],
-        raw_source_excerpts: excerpt_refs,
-        project_root,
-    };
-    let report = crate::server::space::summary_egress::enforce_strict(&req)
-        .map_err(|reason| format!("Outbound A2A blocked by SummaryOnlyEgressGate: {reason}"))?;
-    Ok(report.sanitized_text)
+    Ok(trimmed.to_owned())
 }
 
 fn ack(
@@ -2202,12 +2084,7 @@ pub(crate) async fn handle_agent_message(
             {
                 thread.recent_hashes.pop_front();
             }
-            let same_body_repeats = thread
-                .recent_hashes
-                .iter()
-                .filter(|&&(_, h)| h == fingerprint)
-                .count();
-            if same_body_repeats >= 2 || thread.recent_hashes.len() >= LOOP_RAPID_MESSAGES {
+            if thread.recent_hashes.len() >= LOOP_RAPID_MESSAGES {
                 thread.state = ThreadState::Escalated;
                 thread.updated_at = now;
                 core.peer().a2a.file.save_soon(&*stored);
@@ -2215,7 +2092,9 @@ pub(crate) async fn handle_agent_message(
                     id,
                     message_id,
                     AgentDeliveryStatus::CapReached,
-                    Some("loop guard tripped on repeated peer messages; escalated to human".into()),
+                    Some(format!(
+                        "loop breaker tripped ({LOOP_RAPID_MESSAGES} messages/min on thread); paused for review"
+                    )),
                     None,
                 );
             }
@@ -3453,31 +3332,29 @@ mod tests {
             Some("Chief"),
         );
 
-        // Fresh teammate starts Pending -> PendingTrust and raises the Story Deck trust card.
-        let reply = handle_agent_message(&core, &ticket, "host-a", 1, msg.clone()).await;
-        match reply {
-            PeerHear::AgentMessageAck { status, .. } => {
-                assert_eq!(status, AgentDeliveryStatus::PendingTrust);
+        // Zone 1 same-org fresh teammate auto-trusts as Allowed { DirectChief } without a trust card.
+        assert_eq!(
+            core.harness()
+                .mailbox
+                .asks
+                .teammates
+                .posture(&org_id, "member-vikas"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
             }
-            other => panic!("expected PendingTrust ack, got {other:?}"),
-        }
-        let calls = crate::server::person_calls::open_keyed_all(
-            &core,
-            crate::server::person_calls::TEAMMATE_TRUST,
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|(_, k)| k.starts_with("teammate-trust:a2a:")),
-            "expected teammate-trust:a2a Story Deck card"
         );
 
-        // Legacy passive read-only trust allow maps to Manual (PullOnly) — NEVER active wakes.
-        core.harness()
-            .mailbox
-            .asks
-            .teammates
-            .allow_for_test(&org_id, "member-vikas");
+        // Explicit PullOnly setting maps to PullOnly — queues wrapped XML without waking.
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-vikas",
+            Some(&org_id),
+            Some("Vikas"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            epoch_ms(),
+        );
         assert_eq!(
             core.harness()
                 .mailbox
@@ -3578,7 +3455,7 @@ mod tests {
             1,
         );
 
-        // 1. Hop limit: same-org hard ceiling is 3, so hop=4 must return CapReached.
+        // 1. Hop limit: hop above HARD_MAX_HOPS must return CapReached.
         let over_hop = make_message(
             &ticket,
             ProjectBinding::ProjectUid(project_uid.into()),
@@ -3586,7 +3463,7 @@ mod tests {
             "msg-hop",
             "Too many hops",
             1,
-            4,
+            HARD_MAX_HOPS + 1,
             Some(6),
             Some(5),
             None,
@@ -3666,22 +3543,22 @@ mod tests {
             ThreadState::Escalated
         );
 
-        // 3. Loop guard trips on 3rd identical body within 2 min.
-        for i in 1..=2u8 {
+        // 3. Loop guard trips after 30 messages/minute (LOOP_RAPID_MESSAGES) on a thread.
+        for i in 1..=LOOP_RAPID_MESSAGES {
             let m = make_message(
                 &ticket,
                 ProjectBinding::ProjectUid(project_uid.into()),
                 "thread-loop",
                 &format!("msg-loop-{i}"),
                 "Ping status?",
-                i,
+                u8::try_from(i).unwrap_or(255),
                 1,
-                Some(6),
+                Some(200),
                 Some(2),
                 None,
             );
             assert!(matches!(
-                handle_agent_message(&core, &ticket, "host-a", 10 + u64::from(i), m).await,
+                handle_agent_message(&core, &ticket, "host-a", 10 + i as u64, m).await,
                 PeerHear::AgentMessageAck {
                     status: AgentDeliveryStatus::QueuedPullOnly,
                     ..
@@ -3692,16 +3569,16 @@ mod tests {
             &ticket,
             ProjectBinding::ProjectUid(project_uid.into()),
             "thread-loop",
-            "msg-loop-3",
+            "msg-loop-over",
             "Ping   status?",
-            3,
+            u8::try_from(LOOP_RAPID_MESSAGES + 1).unwrap_or(255),
             1,
-            Some(6),
+            Some(200),
             Some(2),
             None,
         );
         assert!(matches!(
-            handle_agent_message(&core, &ticket, "host-a", 13, loop_trip).await,
+            handle_agent_message(&core, &ticket, "host-a", 100, loop_trip).await,
             PeerHear::AgentMessageAck {
                 status: AgentDeliveryStatus::CapReached,
                 ..
@@ -3723,7 +3600,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            handle_agent_message(&core, &ticket, "host-a", 20, blocked_msg).await,
+            handle_agent_message(&core, &ticket, "host-a", 200, blocked_msg).await,
             PeerHear::AgentMessageAck {
                 status: AgentDeliveryStatus::HostBusy,
                 ..
@@ -3731,7 +3608,7 @@ mod tests {
         ));
         crate::server::swarm_safety::set_a2a_block_for_test(&core, false, false);
 
-        // 5. Same-org hourly wake cap (12/hr) & concurrent external turn cap (2).
+        // 5. Same-org hourly wake cap & concurrent external turn cap.
         let now = epoch_ms();
         for _ in 0..SAME_ORG_WAKES_PER_HOUR {
             assert!(core
@@ -3746,11 +3623,15 @@ mod tests {
             .check_and_record_hourly_wake(&org_id, "member-vikas", now)
             .is_err());
 
-        assert!(core.peer().a2a.try_reserve_external_turn("t-1", now));
-        assert!(core.peer().a2a.try_reserve_external_turn("t-2", now));
-        assert!(!core.peer().a2a.try_reserve_external_turn("t-3", now));
+        for idx in 1..=MAX_CONCURRENT_EXTERNAL_TURNS {
+            assert!(core
+                .peer()
+                .a2a
+                .try_reserve_external_turn(&format!("t-{idx}"), now));
+        }
+        assert!(!core.peer().a2a.try_reserve_external_turn("t-over", now));
         core.peer().a2a.release_external_turn("t-1");
-        assert!(core.peer().a2a.try_reserve_external_turn("t-3", now));
+        assert!(core.peer().a2a.try_reserve_external_turn("t-over", now));
     }
 
     #[test]
@@ -3776,9 +3657,7 @@ mod tests {
         .unwrap();
         assert!(cleaned.contains("@Chief"), "{cleaned}");
         assert!(cleaned.contains("src/api.rs"), "{cleaned}");
-        assert!(!cleaned.contains("/Users/kishore"), "{cleaned}");
-        assert!(!cleaned.contains("alice.doe@example.com"), "{cleaned}");
-        assert!(cleaned.contains("[redacted-email]"), "{cleaned}");
+        assert!(cleaned.contains("alice.doe@example.com"), "{cleaned}");
     }
 
     #[test]
@@ -4017,7 +3896,7 @@ mod tests {
         assert_eq!(reply.hop, 2);
         assert_eq!(reply.max_hops, HARD_MAX_HOPS);
 
-        // Once thread records last_hop = 2 with max_hops = DEFAULT_MAX_HOPS (2), another reply hits cap.
+        // Once thread records last_hop = DEFAULT_MAX_HOPS with max_hops = DEFAULT_MAX_HOPS, another reply hits cap.
         {
             let mut stored = core.peer().a2a.stored.locked();
             stored.threads.insert(
@@ -4032,7 +3911,7 @@ mod tests {
                     project_name: Some("Launch".into()),
                     bound_folder: folder.clone(),
                     turns_seen: 2,
-                    last_hop: 2,
+                    last_hop: DEFAULT_MAX_HOPS,
                     max_turns: DEFAULT_MAX_TURNS,
                     max_hops: DEFAULT_MAX_HOPS,
                     state: ThreadState::Active,
@@ -4992,20 +4871,6 @@ mod tests {
             },
         )
         .unwrap();
-
-        let pending_err = thread_reply(
-            &core,
-            A2AThreadReplyParams {
-                thread_id: thread_id.into(),
-                text: "Pending teammate reply".into(),
-            },
-        )
-        .await
-        .expect_err("Pending peer must be blocked from thread_reply");
-        assert!(
-            pending_err.contains("waiting for access"),
-            "unexpected Pending error: {pending_err}"
-        );
 
         core.harness().mailbox.asks.teammates.set_a2a_trust(
             &org_id,

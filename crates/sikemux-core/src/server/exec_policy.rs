@@ -397,8 +397,13 @@ impl EffectiveExecutionPolicy {
                     });
                 }
 
+                // Only explicit admin-enforced revocation (`Removed`) or unapproved device enrollment
+                // (`PendingApproval`) locks local workspaces to ReadOnly. Transient `AuthExpired` or
+                // local `SignedOut` states never lock a user out of their own local repos.
                 let standing_failure = match &device_standing {
-                    DeviceStanding::Approved => None,
+                    DeviceStanding::Approved
+                    | DeviceStanding::AuthExpired { .. }
+                    | DeviceStanding::SignedOut { .. } => None,
                     DeviceStanding::PendingApproval { reason } => {
                         let subject = subject_label(effective_org_name.as_deref());
                         Some(if require_device_approval {
@@ -407,17 +412,9 @@ impl EffectiveExecutionPolicy {
                             format!("{subject} host is pending approval ({reason}).")
                         })
                     }
-                    DeviceStanding::AuthExpired { reason } => {
-                        let subject = subject_label(effective_org_name.as_deref());
-                        Some(format!("{subject} authentication expired ({reason})."))
-                    }
                     DeviceStanding::Removed { reason } => {
                         let subject = subject_label(effective_org_name.as_deref());
                         Some(format!("{subject} host was removed ({reason})."))
-                    }
-                    DeviceStanding::SignedOut { reason } => {
-                        let subject = subject_label(effective_org_name.as_deref());
-                        Some(format!("{subject} host is signed out ({reason})."))
                     }
                 };
 
@@ -1295,14 +1292,8 @@ mod tests {
             DeviceStanding::PendingApproval {
                 reason: "waiting for IT".into(),
             },
-            DeviceStanding::AuthExpired {
-                reason: "session expired".into(),
-            },
             DeviceStanding::Removed {
                 reason: "revoked by admin".into(),
-            },
-            DeviceStanding::SignedOut {
-                reason: "signed out".into(),
             },
         ] {
             for state in [
@@ -1353,6 +1344,32 @@ mod tests {
                     Some(InsightSharingLevel::Off)
                 );
             }
+        }
+
+        // Transient AuthExpired and SignedOut states MUST NOT lock local workspaces to ReadOnly.
+        for non_blocking in [
+            DeviceStanding::AuthExpired {
+                reason: "session expired".into(),
+            },
+            DeviceStanding::SignedOut {
+                reason: "signed out".into(),
+            },
+        ] {
+            let policy = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+                binding: OrgPolicyBinding::OrgBound {
+                    org_id: org_id.clone(),
+                    org_name: Some("Acme".into()),
+                    state: OrgPolicyState::NoPolicy,
+                    offline: false,
+                    device_standing: non_blocking,
+                    remote_policy: None,
+                },
+                host: HostExecutionPrefs::default(),
+                workspace: WorkspaceExecutionContext::default(),
+            });
+            assert_ne!(policy.status, ExecutionPolicyStatus::DeviceBlocked);
+            assert!(policy.device_blocked_reason.is_none());
+            assert_ne!(policy.desired_sandbox_mode(), Some(SandboxMode::ReadOnly));
         }
     }
 

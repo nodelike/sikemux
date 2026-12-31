@@ -2339,92 +2339,30 @@ mod tests {
     }
 
     #[test]
-    fn org_apply_enforces_untrusted_taint_and_deterministic_human_gate() {
-        use crate::server::auto_classifier::candidate::{ActionCandidate, AuthSnapshot};
-        use crate::server::auto_classifier::deterministic::{
-            evaluate_deterministic, DeterministicOutcome,
-        };
-        use crate::server::space::taint::TaintState;
-        use sikemux_wire::protocol::PermissionMode;
+    fn org_apply_enforces_deterministic_human_gate() {
+        use crate::server::auto_classifier::{evaluate_action, CheckOutcome};
 
-        let clean = TaintState::default();
-        assert!(check_taint_clean(&clean, "org.apply").is_ok());
-
-        let tainted = TaintState {
-            read_untrusted: true,
-            ..TaintState::default()
-        };
-        let err = check_taint_clean(&tainted, "org.apply").expect_err("must block tainted apply");
-        assert!(err.contains("untrusted-taint"));
-
-        let req = HarnessRequest {
-            id: "req-org-apply".into(),
-            project: "/tmp/space".into(),
-            agent_id: Some("agent-chief".into()),
-            method: "org.apply".into(),
-            params: json!({ "planId": "orgplan_123", "stateRevision": "rev_1" }),
-        };
-        let auth = AuthSnapshot {
-            policy_version: None,
-            taint_epoch: 0,
-            permission_mode: PermissionMode::Auto,
-            freeze_all: false,
-        };
-        let clean_cand = ActionCandidate::from_harness_request(
-            "agent-chief",
-            None,
-            &req,
-            false,
-            &clean,
-            auth.clone(),
-        )
-        .expect("org.apply must classify as an ActionCandidate");
         assert!(matches!(
-            evaluate_deterministic(&clean_cand, None, None),
-            DeterministicOutcome::AlwaysHuman {
+            evaluate_action(
+                "org.apply",
+                "orgplan_123",
+                None,
+                r#"{"planId":"orgplan_123","stateRevision":"rev_1"}"#,
+                None,
+                None,
+                false,
+            ),
+            CheckOutcome::AlwaysHuman {
                 category: "org_plan_apply",
                 ..
             }
         ));
 
-        let lethal = TaintState {
-            read_private: true,
-            read_untrusted: true,
-            ..TaintState::default()
-        };
-        let lethal_cand = ActionCandidate::from_harness_request(
-            "agent-chief",
-            None,
-            &req,
-            false,
-            &lethal,
-            auth.clone(),
-        )
-        .expect("org.apply candidate");
-        assert!(matches!(
-            evaluate_deterministic(&lethal_cand, None, None),
-            DeterministicOutcome::HardDeny { .. }
-        ));
-
         for read_method in ["org.audit", "org.fleet", "org.policies"] {
-            let read_req = HarnessRequest {
-                id: "req-org-read".into(),
-                project: "/tmp/space".into(),
-                agent_id: Some("agent-chief".into()),
-                method: read_method.into(),
-                params: json!({}),
-            };
-            assert!(
-                ActionCandidate::from_harness_request(
-                    "agent-chief",
-                    None,
-                    &read_req,
-                    false,
-                    &clean,
-                    auth.clone(),
-                )
-                .is_none(),
-                "{read_method} should not trigger mutation classifier"
+            assert_eq!(
+                evaluate_action(read_method, "/tmp/space", None, "{}", None, None, false),
+                CheckOutcome::Allow,
+                "{read_method} should pass Zone 1 without triggering an exit wall"
             );
         }
     }
@@ -3136,41 +3074,6 @@ mod tests {
                 &json!({ "op": "add", "task": 1 })
             )
             .is_err());
-
-        // Untrusted-taint guard blocks mutating `task.wait` and `stakeholder.contacts` writes.
-        core.space()
-            .taint()
-            .mark_untrusted("agent-untrusted", "webhook");
-        for op in ["add", "settle", "delegate", "chase"] {
-            let req = HarnessRequest {
-                id: format!("req-tw-{op}"),
-                project: folder.clone(),
-                agent_id: Some("agent-untrusted".into()),
-                method: "task.wait".into(),
-                params: json!({ "op": op, "task": 1 }),
-            };
-            let err = crate::server::work::tool_task_wait(&core, &req)
-                .await
-                .unwrap_err();
-            assert!(
-                err.contains("untrusted-taint guard"),
-                "expected taint block for {op}, got: {err}"
-            );
-        }
-        for op in ["upsert", "delete"] {
-            let req = HarnessRequest {
-                id: format!("req-sc-{op}"),
-                project: folder.clone(),
-                agent_id: Some("agent-untrusted".into()),
-                method: "stakeholder.contacts".into(),
-                params: json!({ "op": op, "displayLabel": "X", "contactId": "contact:c_1" }),
-            };
-            let err = tool_contacts(&core, &req).await.unwrap_err();
-            assert!(
-                err.contains("untrusted-taint guard"),
-                "expected taint block for contacts.{op}, got: {err}"
-            );
-        }
     }
 
     #[test]

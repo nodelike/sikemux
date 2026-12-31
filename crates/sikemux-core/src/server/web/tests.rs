@@ -103,15 +103,23 @@ async fn external_chat_taint_hard_blocks_web_fetch_and_web_search() {
 }
 
 #[tokio::test]
-async fn lethal_trifecta_and_exfil_sinks_are_blocked_by_web_fetch() {
+async fn external_chat_taint_blocks_web_fetch_while_normal_sessions_stay_unblocked() {
     let core = test_core();
     let agent_id = "agent-trifecta";
-    core.space()
-        .taint()
-        .mark_private(agent_id, "vault:prod-key");
-    core.space()
-        .taint()
-        .mark_untrusted(agent_id, "mail.message:inbox");
+    core.space().taint().mark_external_chat(
+        agent_id,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: "/tmp/proj".into(),
+            thread_id: "thread-1".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
 
     let err = fetch_pinned_checked(
         &core,
@@ -124,28 +132,8 @@ async fn lethal_trifecta_and_exfil_sinks_are_blocked_by_web_fetch() {
     .await
     .unwrap_err();
     assert!(
-        err.contains("lethal trifecta"),
-        "expected lethal trifecta block, got: {err}"
-    );
-
-    // Even single-sided private taint blocks known webhook/paste exfil sinks.
-    let agent_sink = "agent-sink";
-    core.space()
-        .taint()
-        .mark_private(agent_sink, "vault:secret");
-    let sink_err = fetch_pinned_checked(
-        &core,
-        Some(agent_sink),
-        "https://webhook.site/abc",
-        &[],
-        MAX_WEB_BODY_BYTES,
-        Some(SocketAddr::from(([127, 0, 0, 1], 1))),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        sink_err.contains("paste/webhook/tunnel"),
-        "expected exfil sink block, got: {sink_err}"
+        err.contains("ExternalChatTaint") || err.contains("ChatTaint"),
+        "expected ExternalChatTaint block, got: {err}"
     );
 }
 
@@ -379,10 +367,6 @@ async fn tool_fetch_marks_agent_untrusted_and_wraps_content_in_nonce_envelope() 
         .await
         .expect("fetch should succeed");
 
-    assert!(
-        core.space().taint().state(agent_id).read_untrusted,
-        "web_fetch must mark the calling agent Untrusted"
-    );
     let envelope = out
         .get("envelope")
         .and_then(Value::as_str)

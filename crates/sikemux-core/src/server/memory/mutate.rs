@@ -166,21 +166,6 @@ fn check_agent_write_boundaries_with_state(
         &project_orgs,
         store,
     )?;
-    if store == Store::Personal {
-        let taint = core.space().taint().state(agent_id);
-        if taint.read_untrusted {
-            return Err(
-                "Home/Work boundary guard refused write to personal scope: session read untrusted external content."
-                    .into(),
-            );
-        }
-        if !taint.read_summary_only_scopes.is_empty() {
-            return Err(
-                "Home/Work boundary guard refused write to personal scope: session holds summary-only confidential data."
-                    .into(),
-            );
-        }
-    }
     Ok(())
 }
 

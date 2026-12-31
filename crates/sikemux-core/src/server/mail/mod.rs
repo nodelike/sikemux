@@ -29,13 +29,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cli::protocol::HarnessRequest;
-use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
 use crate::server::space::taint::{canonical_org_key, WriteTarget};
 use crate::server::Core;
 use sikemux_process::files::{private_folder, private_options, real_path, write_atomic};
 use sikemux_remote::server::workspace_state::WorkspaceParts;
-use sikemux_repo::server::repo_state::RepoParts;
 
 pub use auth::{MailAccount, MailAccountSummary, MailBackend, MailSpaceScope, MailTokenProvider};
 
@@ -1054,45 +1052,6 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         &loaded_attachments,
         "mail_draft",
     )?;
-    {
-        let agent_str = request.agent_id.as_deref().unwrap_or("");
-        let account_org = match &account.space_scope {
-            MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
-            MailSpaceScope::Home => None,
-        };
-        crate::server::space::summary_egress::check_tainted_external_egress_with_org(
-            core,
-            agent_str,
-            &request.project,
-            account_org,
-            "mail_draft",
-            &[subject, body],
-        )?;
-        if let Some(html_body) = html {
-            crate::server::space::summary_egress::check_html_external_egress_with_org(
-                core,
-                agent_str,
-                &request.project,
-                account_org,
-                "mail_draft",
-                html_body,
-            )?;
-        }
-        if !loaded_attachments.items.is_empty()
-            && crate::server::space::summary_egress::is_summary_only_active(
-                core,
-                request.agent_id.as_deref(),
-                &request.project,
-                account_org,
-            )
-            .map_err(|reason| format!("mail_draft blocked by SummaryOnlyEgressGate: {reason}"))?
-        {
-            return Err(
-                "mail_draft blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
-                    .to_owned(),
-            );
-        }
-    }
     let draft_id = str_param(&request.params, "draftId");
     let thread_id = str_param(&request.params, "threadId");
     let in_reply_to = str_param(&request.params, "inReplyTo");
@@ -1457,41 +1416,6 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let subject = str_param(&request.params, "subject").unwrap_or("");
     let body = str_param(&request.params, "body").unwrap_or("");
     let html = str_param(&request.params, "html");
-    let account_org = match &account.space_scope {
-        MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
-        MailSpaceScope::Home => None,
-    };
-    let summary_only_active = crate::server::space::summary_egress::is_summary_only_active(
-        core,
-        Some(&agent_id),
-        &request.project,
-        account_org,
-    )
-    .map_err(|reason| format!("mail_send blocked by SummaryOnlyEgressGate: {reason}"))?;
-    if draft_id.is_some() && summary_only_active {
-        return Err(
-            "mail_send blocked by SummaryOnlyEgressGate: sending by opaque `draftId` is disallowed while a summary-only policy is active because remote draft contents and attachments cannot be verified locally; pass explicit `to`, `subject`, and `body` instead."
-                .to_owned(),
-        );
-    }
-    crate::server::space::summary_egress::check_tainted_external_egress_with_org(
-        core,
-        &agent_id,
-        &request.project,
-        account_org,
-        "mail_send",
-        &[subject, body],
-    )?;
-    if let Some(html_body) = html {
-        crate::server::space::summary_egress::check_html_external_egress_with_org(
-            core,
-            &agent_id,
-            &request.project,
-            account_org,
-            "mail_send",
-            html_body,
-        )?;
-    }
     let has_content = !body.trim().is_empty() || html.is_some();
     if draft_id.is_some()
         && matches!(
@@ -1560,12 +1484,6 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         &loaded_attachments,
         "mail_send",
     )?;
-    if !loaded_attachments.items.is_empty() && summary_only_active {
-        return Err(
-            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
-                .to_owned(),
-        );
-    }
     if !to.is_empty() {
         let preview_msg = OutboundMessage {
             from: account.self_addresses.first().map(String::as_str),
@@ -1596,66 +1514,8 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         None => None,
     };
 
-    // 4. OutboundBudget rate/digest check.
+    // 4. Non-bypassable draft-first person approval (Exit Wall #1, even in YOLO permission mode).
     let caller = super::plugins::caller_of(core, request);
-    let candidate = super::outbound_budget::classify_tool_call(
-        core,
-        "mail_send",
-        &request.params,
-        &agent_id,
-        &request.project,
-    );
-    if let Some(cand) = &candidate {
-        match core
-            .attention()
-            .check_outbound(cand, sikemux_process::clock::epoch_ms())
-        {
-            sikemux_repo::server::attention::OutboundDecision::Reject {
-                reason,
-                retry_after_secs,
-            } => {
-                core.attention().note_outbound_rejected();
-                return Err(format!(
-                    "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
-                ));
-            }
-            sikemux_repo::server::attention::OutboundDecision::Bundle { release_at, reason }
-                if !core.space().taint().state(&agent_id).read_untrusted =>
-            {
-                let bundle =
-                    core.attention()
-                        .queue_bundle(sikemux_repo::server::attention::StoredBundle {
-                            shown: sikemux_view::attention::BundledOutbound {
-                                id: uuid::Uuid::new_v4().simple().to_string(),
-                                plugin: cand.plugin.clone(),
-                                tool: cand.tool.clone(),
-                                scope: cand.scope,
-                                target: cand.target.clone(),
-                                summary: cand.summary.clone(),
-                                agent_id: cand.agent_id.clone(),
-                                project: cand.project.clone(),
-                                at: sikemux_process::clock::epoch_ms(),
-                                release_at,
-                            },
-                            arguments: request.params.clone(),
-                            caller_agent: caller.agent.clone(),
-                        });
-                super::attention_calls::schedule_bundle_flush(core, release_at);
-                core.changed(What::View);
-                return Ok(json!({
-                    "bundled": true,
-                    "bundleId": bundle.id,
-                    "releaseAt": bundle.release_at,
-                    "note": format!("{reason}. Queued in digest bundle until released."),
-                }));
-            }
-            sikemux_repo::server::attention::OutboundDecision::Allow
-            | sikemux_repo::server::attention::OutboundDecision::Hold { .. }
-            | sikemux_repo::server::attention::OutboundDecision::Bundle { .. } => {}
-        }
-    }
-
-    // 5. Non-bypassable draft-first person approval (even in YOLO permission mode).
     let mut normalized_args = request.params.clone();
     if let Some(map) = normalized_args.as_object_mut() {
         map.insert("account".to_owned(), Value::String(account.id.clone()));
@@ -1697,7 +1557,6 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         &space_badge,
         normalized_args,
         caller,
-        candidate.as_ref(),
         Some(&account),
         resolved_draft.as_ref(),
     )
@@ -1781,58 +1640,6 @@ pub(crate) async fn execute_approved_send_with_edit(
         return Err(
             "refusing to send tainted mail attachment without a verified calling agent".to_owned(),
         );
-    }
-
-    // Re-check SummaryOnlyEgressGate at approval settlement time (TOCTOU guard if `summary_only`
-    // was enabled or the agent became summary-only tainted between proposal and human approval).
-    let effective_project = if !project.trim().is_empty() {
-        project.to_owned()
-    } else {
-        agent_id
-            .and_then(|aid| core.names().get(aid))
-            .map(|named| named.project)
-            .unwrap_or_default()
-    };
-    let account_org = match &account.space_scope {
-        MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
-        MailSpaceScope::Home => None,
-    };
-    let summary_only_active = crate::server::space::summary_egress::is_summary_only_active(
-        core,
-        agent_id,
-        &effective_project,
-        account_org,
-    )
-    .map_err(|reason| format!("mail_send blocked by SummaryOnlyEgressGate: {reason}"))?;
-    if draft_id.is_some() && summary_only_active {
-        return Err(
-            "mail_send blocked by SummaryOnlyEgressGate: sending by opaque `draftId` is disallowed while a summary-only policy is active because remote draft contents and attachments cannot be verified locally; pass explicit `to`, `subject`, and `body` instead."
-                .to_owned(),
-        );
-    }
-    if !loaded_attachments.items.is_empty() && summary_only_active {
-        return Err(
-            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
-                .to_owned(),
-        );
-    }
-    crate::server::space::summary_egress::check_tainted_external_egress_with_org(
-        core,
-        agent_id.unwrap_or(""),
-        &effective_project,
-        account_org,
-        "mail_send",
-        &[subject, body],
-    )?;
-    if let Some(html_body) = html {
-        crate::server::space::summary_egress::check_html_external_egress_with_org(
-            core,
-            agent_id.unwrap_or(""),
-            &effective_project,
-            account_org,
-            "mail_send",
-            html_body,
-        )?;
     }
 
     let auth = resolve_auth(core, &account).await?;

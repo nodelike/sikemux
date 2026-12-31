@@ -1180,7 +1180,6 @@ pub(crate) fn agent_boundary_snapshot(
             read_private: state.read_private,
             read_personal_vault: state.read_personal_vault,
             read_orgs: state.read_orgs,
-            read_summary_only_scopes: state.read_summary_only_scopes,
         }
     };
     super::hosts::peers::PeerBoundary {
@@ -1300,7 +1299,7 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
     let (target_org, target_space, target_space_id) =
         resolve_agent_boundary(core, target_agent_id, target_project, None);
 
-    let crosses_boundary = caller_org != target_org || caller_space_id != target_space_id;
+    let _crosses_boundary = caller_org != target_org || caller_space_id != target_space_id;
     let mut taint = if caller.is_empty() {
         Default::default()
     } else {
@@ -1314,47 +1313,22 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
                 taint.read_orgs.push(org.clone());
             }
         }
-        for scope in &carried_taint.read_summary_only_scopes {
-            if !taint
-                .read_summary_only_scopes
-                .iter()
-                .any(|existing| existing == scope)
-            {
-                taint.read_summary_only_scopes.push(scope.clone());
-            }
-        }
     }
-    if crosses_boundary && !taint.read_summary_only_scopes.is_empty() {
-        return Err(
-            "Home/Work boundary guard refused cross-Space agent access from session holding summary-only confidential data."
-                .into(),
-        );
-    }
-    match target_org.as_deref() {
-        None => {
-            if !taint.read_orgs.is_empty() {
-                return Err(format!(
-                    "Home/Work boundary guard refused access to personal project from session holding work org context ({}).",
-                    taint.read_orgs.join(", ")
-                ));
-            }
+    if let Some(target_org) = target_org.as_deref() {
+        if taint.read_personal_vault {
+            return Err(
+                "Home/Work boundary guard refused access to org project from session holding personal vault secret data."
+                    .into(),
+            );
         }
-        Some(target_org) => {
-            if taint.read_private || taint.read_personal_vault {
-                return Err(
-                    "Home/Work boundary guard refused access to org project from session holding private personal or vault data."
-                        .into(),
-                );
-            }
-            if let Some(other_org) = taint
-                .read_orgs
-                .iter()
-                .find(|org| super::space::taint::canonical_org_key(org) != target_org)
-            {
-                return Err(format!(
-                    "Org boundary guard refused access to org {target_org} from session holding org {other_org} context."
-                ));
-            }
+        if let Some(other_org) = taint
+            .read_orgs
+            .iter()
+            .find(|org| super::space::taint::canonical_org_key(org) != target_org)
+        {
+            return Err(format!(
+                "Org boundary guard refused access to org {target_org} from session holding org {other_org} context."
+            ));
         }
     }
 
@@ -1367,13 +1341,14 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
         return Ok(SpaceAccessGrant::Normal);
     }
 
-    let boundary_err: Option<String> = if caller_org != target_org {
-        Some(
-            "Home/Work boundary guard refused cross-org agent access across isolated Spaces."
-                .into(),
-        )
-    } else {
-        match (&caller_space, &target_space) {
+    let boundary_err: Option<String> = match (caller_org.as_deref(), target_org.as_deref()) {
+        (Some(co), Some(to)) if co != to => Some(
+            "Org boundary guard refused cross-org agent access across isolated orgs.".into(),
+        ),
+        // Personal (`None`) <-> Own-Org (`Some(_)`) is allowed (Personal Vault secret isolation
+        // is enforced above); only distinct orgs are isolated from each other.
+        (None, Some(_)) | (Some(_), None) => None,
+        _ => match (&caller_space, &target_space) {
             (Some(cs), Some(ts)) => {
                 if cs.id == ts.id {
                     None

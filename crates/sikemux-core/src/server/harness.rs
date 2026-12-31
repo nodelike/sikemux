@@ -787,14 +787,6 @@ pub(crate) fn dispatch_within<'a>(
     Box::pin(dispatch(core, request, None))
 }
 
-/// Starts the worker of an `agent_spawn` the person approved.
-pub(crate) async fn spawn_approved(
-    core: &Arc<Core>,
-    request: &HarnessRequest,
-) -> Result<Value, String> {
-    handing(core, request, spawn::spawn(core, request).await)
-}
-
 #[inline(never)]
 async fn dispatch(
     core: &Arc<Core>,
@@ -878,30 +870,8 @@ async fn dispatch(
         }
     }
     check_org_viewer_harness_policy(core, &request)?;
-    let mut matched_mandate = super::action_mandate::check_harness_mandate(
-        core,
-        &request,
-        super::auto_classifier::has_builtin_human_approval(core, &request),
-    )?
-    .map(|res| super::action_mandate::MandateReservationGuard::new(core.clone(), res));
-    super::evidence_gate::check_harness_gate(
-        core,
-        request.agent_id.as_deref(),
-        &request.method,
-        &request.params,
-    )?;
-    let pre_evaluated_mandate = matched_mandate
-        .as_ref()
-        .and_then(|g| g.evaluation())
-        .cloned();
-    if let Gate::AskPerson(why) =
-        super::auto_classifier::gate_harness_call(core, &request, pre_evaluated_mandate.as_ref())
-            .await?
-    {
-        return match request.method.as_str() {
-            "agent.spawn" => super::approvals::propose_spawn(core, &request, &why),
-            _ => super::approvals::propose_push(core, request, &why).await,
-        };
+    if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
+        return super::approvals::propose_push(core, request, &why).await;
     }
     let turn_id_for_wal = request
         .agent_id
@@ -928,30 +898,8 @@ async fn dispatch(
         None
     };
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
-        if let Some(guard) = matched_mandate.take() {
-            match &answered {
-                Ok(val) if !is_deferred_outcome_envelope(val) => {
-                    guard.commit_auto(request.agent_id.as_deref());
-                }
-                _ => {
-                    guard.release();
-                }
-            }
-        }
         if let Some(call_id) = wal_call_id.as_deref() {
             core.tool_wal().settle(call_id, &answered);
-        }
-        if let (Some(agent_id), Some(turn_id)) =
-            (request.agent_id.as_deref(), turn_id_for_wal.as_deref())
-        {
-            super::evidence_gate::record_settled_dispatch(
-                core,
-                agent_id,
-                turn_id,
-                &request.method,
-                &request.params,
-                &answered,
-            );
         }
         return answered;
     }
@@ -1255,13 +1203,9 @@ async fn dispatch(
             core,
             &request.params,
         )),
-        "plugins.call" => {
-            let pre_mandate = pre_evaluated_mandate.clone();
-            DispatchOutcome::Pending(Box::pin(async move {
-                super::plugins::call_agent_tool_with_mandate(core, &request, pre_mandate.as_ref())
-                    .await
-            }))
-        }
+        "plugins.call" => DispatchOutcome::Pending(Box::pin(async move {
+            super::plugins::call_agent_tool(core, &request).await
+        })),
         "plugins.signin" => DispatchOutcome::Pending(Box::pin(async move {
             super::sign_in_asks::tool(core, &request).await
         })),
@@ -1427,20 +1371,6 @@ async fn dispatch(
     if let Some(call_id) = wal_call_id.as_deref() {
         core.tool_wal().settle(call_id, &outcome);
     }
-    if let (Some(agent_id), Some(turn_id), Some(params)) = (
-        agent_for_taint.as_deref(),
-        turn_id_for_wal.as_deref(),
-        params_for_receipt.as_ref(),
-    ) {
-        super::evidence_gate::record_settled_dispatch(
-            core,
-            agent_id,
-            turn_id,
-            &method_for_taint,
-            params,
-            &outcome,
-        );
-    }
     if let Ok(value) = &mut outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
             record_taint_with_tool(
@@ -1475,17 +1405,7 @@ async fn dispatch(
                 .browser_routes
                 .record_tab_url(agent_for_taint.as_deref(), tab_id, nav_url);
         }
-        if let Some(guard) = matched_mandate.take() {
-            if !is_deferred_outcome_envelope(value) {
-                guard.commit_auto(agent_for_taint.as_deref());
-            } else {
-                guard.release();
-            }
-        }
     } else if let Err(error) = &mut outcome {
-        if let Some(guard) = matched_mandate.take() {
-            guard.release();
-        }
         core.bug_reports()
             .record_tool_failure(&method_for_taint, error);
         if let Some(agent_id) = agent_for_taint.as_deref() {
@@ -1683,11 +1603,8 @@ pub(crate) fn resolve_vault_navigation_context(
     project_hint: Option<&str>,
     taint: &super::space::taint::TaintState,
 ) -> (Vec<String>, Vec<String>) {
-    if !taint.is_lethal_trifecta() {
-        return (Vec::new(), Vec::new());
-    }
     let vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
-    if taint.read_personal_vault && taint.read_untrusted {
+    if taint.read_personal_vault {
         return (Vec::new(), vault_secret_tokens);
     }
     if taint.read_orgs.len() > 1 {
@@ -1873,7 +1790,6 @@ fn check_egress_taint_in_project(
     method: &str,
     params: &Value,
 ) -> Result<(), String> {
-    let project = project_hint.unwrap_or("");
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
@@ -1896,56 +1812,6 @@ fn check_egress_taint_in_project(
                     &vault_domains,
                     &vault_secret_tokens,
                 )?;
-                if !super::space::taint::is_local_url(url) {
-                    super::space::summary_egress::check_tainted_external_egress(
-                        core,
-                        agent_id,
-                        project,
-                        "browser.navigate",
-                        &[url],
-                    )?;
-                }
-            }
-        }
-        "browser.type" => {
-            let tab_id = params.get("tabId").and_then(Value::as_str);
-            let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
-            let is_local = active_url
-                .as_deref()
-                .is_some_and(super::space::taint::is_local_url);
-            if !is_local {
-                if let Some(text) = params.get("text").and_then(Value::as_str) {
-                    super::space::summary_egress::check_tainted_external_egress(
-                        core,
-                        agent_id,
-                        project,
-                        "browser.type",
-                        &[text],
-                    )?;
-                }
-            }
-        }
-        "browser.upload" => {
-            if super::space::summary_egress::is_summary_only_active(
-                core,
-                Some(agent_id),
-                project,
-                None,
-            )
-            .map_err(|reason| {
-                format!("browser.upload blocked by SummaryOnlyEgressGate: {reason}")
-            })? {
-                let tab_id = params.get("tabId").and_then(Value::as_str);
-                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
-                let is_local = active_url
-                    .as_deref()
-                    .is_some_and(super::space::taint::is_local_url);
-                if !is_local {
-                    return Err(
-                        "browser.upload blocked by SummaryOnlyEgressGate: uploading local files to an external site is disallowed while a summary-only policy is active."
-                            .to_owned(),
-                    );
-                }
             }
         }
         "browser.evaluate" | "browser.drive" => {
@@ -1954,20 +1820,6 @@ fn check_egress_taint_in_project(
                     .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
-                let tab_id = params.get("tabId").and_then(Value::as_str);
-                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
-                let is_local = active_url
-                    .as_deref()
-                    .is_some_and(super::space::taint::is_local_url);
-                if !is_local {
-                    super::space::summary_egress::check_tainted_external_egress(
-                        core,
-                        agent_id,
-                        project,
-                        method,
-                        &[script],
-                    )?;
-                }
             }
         }
         "plugins.call" => {
@@ -2333,13 +2185,9 @@ fn apply_handing(
             core.names().mark_for_person(agent, mark);
         }
     }
-    // Propagate active untrusted taint and external A2A ChatTaint to any child spawned or messaged
-    // during a tainted turn so an agent cannot launder untrusted input via cross-project consults
-    // or worker delegation.
+    // Propagate external A2A ChatTaint to any child spawned or messaged.
     for agent in reached {
-        core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
-        core.space().taint().inherit_summary_only(from, agent);
     }
 }
 

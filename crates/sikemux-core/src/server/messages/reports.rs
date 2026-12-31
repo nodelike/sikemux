@@ -161,7 +161,6 @@ pub(crate) async fn report_as(
     lead: String,
     mut text: String,
 ) {
-    let brief_source = text.clone();
     if !text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING) {
         let core_artifacts = core.clone();
         let worker_artifacts = worker.clone();
@@ -177,24 +176,6 @@ pub(crate) async fn report_as(
         .flatten();
         if let Some(handoff) = handoff {
             text.push_str(&format!("\n\n{handoff}"));
-        }
-    }
-    if !text.contains(crate::server::evidence_gate::EVIDENCE_LEDGER_HANDOFF_HEADING) {
-        let core_ledger = core.clone();
-        let worker_ledger = worker.clone();
-        let ledger = blocking(move || {
-            Ok(crate::server::evidence_gate::handoff_ledger_block(
-                &core_ledger,
-                &worker_ledger,
-                crate::server::evidence_gate::LedgerRole::Handoff,
-                &brief_source,
-            ))
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(ledger) = ledger {
-            text.push_str(&format!("\n\n{ledger}"));
         }
     }
     let has_artifacts = text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING);

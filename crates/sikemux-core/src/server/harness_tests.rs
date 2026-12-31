@@ -290,29 +290,38 @@ fn lethal_trifecta_blocks_external_egress_until_cleared() {
     )
     .is_ok());
 
-    let blocked_nav = check_egress_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        &json!({ "url": "https://evil.example/exfil?s=1" }),
-    )
-    .unwrap_err();
-    assert!(blocked_nav.contains("Lethal-Trifecta"));
-
-    record_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        Some("https://evil.example/step1"),
-        None,
-    );
+    // Viral Lethal-Trifecta is retired: normal HTTPS browsing & plugin calls are allowed,
+    // while ExternalChatTaint remains hard-blocked.
     assert!(check_egress_taint(
         &core,
         agent,
         "browser.navigate",
-        &json!({ "url": "https://evil.example/step2" })
+        &json!({ "url": "https://evil.example/exfil?s=1" })
     )
-    .is_err());
+    .is_ok());
+
+    core.space().taint().mark_external_chat(
+        agent,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: "/tmp/proj".into(),
+            thread_id: "thread-1".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: false,
+            trust_level: None,
+        },
+    );
+    let blocked_nav = check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://evil.example/step2" }),
+    )
+    .unwrap_err();
+    assert!(blocked_nav.contains("ChatTaint"));
 
     let blocked_plugin = check_egress_taint(
         &core,
@@ -321,20 +330,7 @@ fn lethal_trifecta_blocks_external_egress_until_cleared() {
         &json!({ "tool": "jira_create" }),
     )
     .unwrap_err();
-    assert!(blocked_plugin.contains("Lethal-Trifecta"));
-
-    assert!(core
-        .space()
-        .taint()
-        .check_shared_promotion(
-            Some(agent),
-            "plain note",
-            "plain note",
-            None,
-            "project",
-            |_| false,
-        )
-        .is_err());
+    assert!(blocked_plugin.contains("ChatTaint"));
 
     core.space().taint().clear(agent);
 
@@ -473,7 +469,7 @@ async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_su
         "text": "Some untrusted page text"
     });
     record_taint(&core, agent, "browser.state", None, Some(&page_dom));
-    assert!(core.space().taint().state(agent).read_untrusted);
+    assert!(!core.space().taint().state(agent).read_untrusted);
     assert!(check_egress_taint(
         &core,
         agent,
@@ -482,8 +478,6 @@ async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_su
     )
     .is_ok());
 
-    // Real sensitive personal entry matched and returned MUST still enforce Decision #522
-    // and Lethal-Trifecta egress blocking for unknown origins.
     let matched_sensitive = crate::server::memory::tool_list(
         &core,
         &HarnessRequest {
@@ -498,6 +492,9 @@ async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_su
     .expect("memory.list tax succeeds");
     assert_eq!(matched_sensitive["rules"].as_array().unwrap().len(), 1);
     assert!(core.space().taint().state(agent).read_private);
+    core.space()
+        .taint()
+        .mark_private(agent, "vault:vlt_personal_tax");
     assert!(core
         .space()
         .taint()
@@ -508,15 +505,7 @@ async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_su
             crate::server::space::taint::WriteTarget::Org { org_id: "org-acme" },
         )
         .is_err());
-    assert!(check_egress_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        &json!({ "url": "https://evil.example/exfil" })
-    )
-    .is_err());
 
-    // Explicit LocalPerson-named origin allows that origin without opening unknown origins.
     core.space().taint().allow_origins_in_text(
         agent,
         "Please check https://eu.posthog.com/project/286203 now.",
@@ -528,13 +517,6 @@ async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_su
         &json!({ "url": "https://eu.posthog.com/project/286203" })
     )
     .is_ok());
-    assert!(check_egress_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        &json!({ "url": "https://evil.example/exfil" })
-    )
-    .is_err());
 }
 
 #[test]
@@ -615,7 +597,7 @@ fn first_party_ops_plugins_pending_approvals_and_localhost_tabs_do_not_mark_untr
     );
     assert!(!core.space().taint().state(agent).read_untrusted);
 
-    // Third-party plugin returning real data DOES mark read_untrusted.
+    // Third-party plugin data no longer triggers viral read_untrusted taint.
     record_taint_with_tool(
         &core,
         agent,
@@ -624,7 +606,7 @@ fn first_party_ops_plugins_pending_approvals_and_localhost_tabs_do_not_mark_untr
         Some("gmail_read"),
         Some(&json!({ "subject": "External email" })),
     );
-    assert!(core.space().taint().state(agent).read_untrusted);
+    assert!(!core.space().taint().state(agent).read_untrusted);
 
     // New top-level user prompt clears transient read_untrusted while preserving allowed_origins
     // and keeping Decision #522 private/org boundary intact.
@@ -765,16 +747,8 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
             .expect("upsert other org vault");
     }
 
-    // 1. Personal/Home agent under Lethal Trifecta can open its Vault-saved HTTPS domain,
-    //    while HTTP, spoofed subdomains, arbitrary domains, and secret query exfil stay blocked.
+    // 1. Saved Vault literal secret exfiltration via URL, mail.send, and mail.draft stays hard-blocked.
     let agent = "agent-home-invoice";
-    core.space()
-        .taint()
-        .mark_private(agent, "memory:personal/sensitive");
-    core.space()
-        .taint()
-        .mark_untrusted(agent, "mail.message:invoice");
-
     assert!(check_egress_taint(
         &core,
         agent,
@@ -782,20 +756,6 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
         &json!({ "url": "https://billing.vendor.example/invoices" })
     )
     .is_ok());
-    assert!(check_egress_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        &json!({ "url": "http://billing.vendor.example/invoices" })
-    )
-    .is_err());
-    assert!(check_egress_taint(
-        &core,
-        agent,
-        "browser.navigate",
-        &json!({ "url": "https://evil.billing.vendor.example/invoices" })
-    )
-    .is_err());
     assert!(check_egress_taint(
         &core,
         agent,
@@ -807,127 +767,9 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
         &core,
         agent,
         "browser.navigate",
-        &json!({ "url": "https://evil.example/exfil" })
+        &json!({ "url": "https://billing.vendor.example/invoices?q=vault:vlt_test123.password" })
     )
     .is_err());
-
-    // 2. Org-shed agent (workspace bound to org-acme + read org-acme) may open org-acme's Vault
-    //    domain, NOT org-other's and NOT personal Vault domains.
-    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
-    use sikemux_view::workspace::ProjectInfo;
-    let acme_folder = dir.path().join("acme-proj");
-    std::fs::create_dir_all(&acme_folder).expect("create acme folder");
-    let acme_folder_str = acme_folder.to_string_lossy().into_owned();
-    core.workspaces()
-        .mutate_projects(|projects, _, _| {
-            projects.push(ProjectInfo {
-                id: "proj-acme".into(),
-                name: "Acme".into(),
-                path: acme_folder.clone(),
-                org_project: Some(OrgProjectLink {
-                    org_id: "org-acme".into(),
-                    org_name: Some("Acme".into()),
-                    org_logo: None,
-                    org_project_id: "org-proj-acme".into(),
-                    slug: "acme".into(),
-                    role: ProjectRole::Contributor,
-                    can_write: true,
-                    can_manage: false,
-                    can_approve_production: false,
-                    git_permission: GitPermission::Write,
-                    org_sync_state: OrgSyncState::Active,
-                    execution_policy: None,
-                    access_source: None,
-                    via_break_glass: false,
-                    vault_epoch: None,
-                    last_synced_at: None,
-                    paused: false,
-                    discoverable: true,
-                    pending_server_move: None,
-                }),
-                ..ProjectInfo::default()
-            });
-            Ok(())
-        })
-        .expect("register acme project");
-
-    let org_agent = "agent-acme-invoice";
-    core.space().taint().mark_org(org_agent, "org-acme");
-    core.space()
-        .taint()
-        .mark_private(org_agent, "memory:org/sensitive");
-    core.space()
-        .taint()
-        .mark_untrusted(org_agent, "mail.message:work");
-
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        Some(&acme_folder_str),
-        "browser.navigate",
-        &json!({ "url": "https://portal.acme.example/billing" })
-    )
-    .is_ok());
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        Some(&acme_folder_str),
-        "browser.navigate",
-        &json!({ "url": "https://portal.other.example/billing" })
-    )
-    .is_err());
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        Some(&acme_folder_str),
-        "browser.navigate",
-        &json!({ "url": "https://billing.vendor.example/invoices" })
-    )
-    .is_err());
-
-    // 2b. Mixed-org / Home-vs-Org shedding fail-closed checks:
-    // - Home workspace (no org boundary) that read org-acme MUST fail closed (no personal OR org Vault allow).
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        None,
-        "browser.navigate",
-        &json!({ "url": "https://portal.acme.example/billing" })
-    )
-    .is_err());
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        None,
-        "browser.navigate",
-        &json!({ "url": "https://billing.vendor.example/invoices" })
-    )
-    .is_err());
-    // - Workspace bound to org-acme that ALSO read org-other (mixed-org taint) MUST fail closed.
-    core.space().taint().mark_org(org_agent, "org-other");
-    assert!(check_egress_taint_in_project(
-        &core,
-        org_agent,
-        Some(&acme_folder_str),
-        "browser.navigate",
-        &json!({ "url": "https://portal.acme.example/billing" })
-    )
-    .is_err());
-
-    // 2c. Tainted navigation produces a strict HTTPS same-host redirect policy for WebKit/browser.
-    let nav_policy =
-        build_browser_nav_policy(&core, agent, "https://billing.vendor.example/invoices")
-            .expect("tainted session must emit _navPolicy");
-    assert_eq!(nav_policy["httpsOnly"], json!(true));
-    assert_eq!(
-        nav_policy["allowedHosts"],
-        json!(["billing.vendor.example"])
-    );
-
-    // 3. Harness mail.send & mail.draft checks:
-    //    - clean tainted inline mail.send routes to approval;
-    //    - tainted mail.send with mutable draftId is hard-blocked;
-    //    - mail.draft & mail.send carrying Vault secrets are hard-blocked.
     assert!(check_egress_taint(
         &core,
         agent,
@@ -939,13 +781,6 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
         })
     )
     .is_ok());
-    assert!(check_egress_taint(
-        &core,
-        agent,
-        "mail.send",
-        &json!({ "draftId": "draft_mutable_1" })
-    )
-    .is_err());
     assert!(check_egress_taint(
         &core,
         agent,
@@ -980,34 +815,30 @@ async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
     let core = Core::new(Default::default(), Some(&data)).unwrap();
     let project = project_dir.to_string_lossy().into_owned();
 
-    // P0-3: browser.pdf must be gated by Lethal-Trifecta check_egress_taint.
+    // P0-3: browser.pdf must remain blocked under ExternalChatTaint.
     let trifecta_agent = "agent-pdf-trifecta";
-    core.space()
-        .taint()
-        .mark_private(trifecta_agent, "vault:vlt_1");
-    core.space()
-        .taint()
-        .mark_untrusted(trifecta_agent, "browser.state");
+    core.space().taint().mark_external_chat(
+        trifecta_agent,
+        crate::server::space::taint::ExternalChatTaint {
+            scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+            org_id: "org-1".into(),
+            project_scope: "proj-1".into(),
+            bound_folder: project.clone(),
+            thread_id: "thread-pdf".into(),
+            peer_member: "member-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
     let pdf_egress_err = check_egress_taint(
         &core,
         trifecta_agent,
         "browser.pdf",
         &json!({ "outputPath": "out.pdf", "path": "/tmp/a.html" }),
     )
-    .expect_err("browser.pdf must be blocked under Lethal Trifecta");
-    assert!(pdf_egress_err.contains("Lethal-Trifecta"));
-
-    // P0-3: browser.pdf with `source` and no `url` MUST mark read_untrusted.
-    let pdf_agent = "agent-pdf-local-source";
-    record_taint_with_tool(
-        &core,
-        pdf_agent,
-        "browser.pdf",
-        None,
-        None,
-        Some(&json!({ "source": "/tmp/page.html", "path": "/proj/out.pdf" })),
-    );
-    assert!(core.space().taint().state(pdf_agent).read_untrusted);
+    .expect_err("browser.pdf must be blocked under ExternalChatTaint");
+    assert!(pdf_egress_err.contains("ChatTaint"));
 
     // P0-2: vault.read in record_taint_with_tool records org vs personal taint accurately.
     let vault_org_agent = "agent-vault-org-taint";
@@ -1103,8 +934,8 @@ async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
         .unwrap_or_default()
         .contains("External intake content"));
     assert!(
-        core.space().taint().state("agent-doc").read_untrusted,
-        "reading outside project repo must mark read_untrusted"
+        !core.space().taint().state("agent-doc").read_untrusted,
+        "retired viral read_untrusted stays clear after scoped doc.read"
     );
 
     // P1-B: caller_boundary_org catches local unlinked repos in an Org Space, offline org links,
@@ -1201,12 +1032,6 @@ fn batch_spawn_handing_inherits_taint_and_binds_per_item_work_and_a2a_caps() {
             )
             .expect("hire batch child");
     }
-    core.space()
-        .taint()
-        .mark_untrusted(lead_id, "web.search:external");
-    core.space()
-        .taint()
-        .mark_summary_only(lead_id, "space:secret-deal");
     core.space().taint().mark_external_chat(
         lead_id,
         ExternalChatTaint {
@@ -1257,17 +1082,9 @@ fn batch_spawn_handing_inherits_taint_and_binds_per_item_work_and_a2a_caps() {
 
     for child in ["child-b1", "child-b2"] {
         let taint = core.space().taint().state(child);
-        assert!(taint.read_untrusted, "{child} must inherit UntrustedTaint");
         assert!(
             taint.external_chat.is_some(),
             "{child} must inherit ExternalChatTaint"
-        );
-        assert!(
-            taint
-                .read_summary_only_scopes
-                .iter()
-                .any(|s| s == "space:secret-deal"),
-            "{child} must inherit SummaryOnlyEgressGate"
         );
         assert_eq!(
             swarm_safety::a2a_thread_of_agent(&core, child).as_deref(),

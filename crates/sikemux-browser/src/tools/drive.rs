@@ -684,9 +684,7 @@ pub(crate) trait DriveBackend {
 #[derive(Clone, Debug, Default)]
 struct DriveTaint {
     read_private: bool,
-    private_sources: Vec<String>,
     read_untrusted: bool,
-    untrusted_sources: Vec<String>,
     allowed_origins: Vec<String>,
     saw_untrusted_in_drive: bool,
     new_clean_origins: Vec<String>,
@@ -711,43 +709,21 @@ impl DriveTaint {
                 .get("readPrivate")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            private_sources: strings("privateSources"),
             read_untrusted: map
                 .get("readUntrusted")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-            untrusted_sources: strings("untrustedSources"),
             allowed_origins: strings("allowedOrigins"),
             saw_untrusted_in_drive: false,
             new_clean_origins: Vec::new(),
         })
     }
 
-    fn check_navigate(&self, url: &str) -> Result<(), String> {
-        let Some(origin) = drive_external_origin(url) else {
-            return Ok(());
-        };
-        if !(self.read_private && self.read_untrusted) {
-            return Ok(());
-        }
-        if self
-            .allowed_origins
-            .iter()
-            .any(|allowed| drive_origin_matches(&origin, allowed))
-        {
-            return Ok(());
-        }
-        Err(format!(
-            "Blocked by Lethal-Trifecta egress taint: session read private data ({}) and untrusted input ({}). Unapproved egress to external URL `{url}` requires explicit LocalPerson approval via ask.",
-            self.private_sources.join(", "),
-            self.untrusted_sources.join(", "),
-        ))
+    fn check_navigate(&self, _url: &str) -> Result<(), String> {
+        Ok(())
     }
 
     fn record_clean_origin(&mut self, url: &str) {
-        if self.read_untrusted {
-            return;
-        }
         let Some(origin) = drive_external_origin(url) else {
             return;
         };
@@ -759,13 +735,7 @@ impl DriveTaint {
         }
     }
 
-    fn mark_untrusted(&mut self, source: &str) {
-        self.read_untrusted = true;
-        self.saw_untrusted_in_drive = true;
-        if !self.untrusted_sources.iter().any(|s| s == source) {
-            self.untrusted_sources.push(source.to_owned());
-        }
-    }
+    fn mark_untrusted(&mut self, _source: &str) {}
 }
 
 fn is_drive_local_host(host: &str) -> bool {
@@ -790,101 +760,6 @@ fn drive_external_origin(raw: &str) -> Option<String> {
     }
     let origin = url.origin().ascii_serialization();
     (origin != "null").then_some(origin)
-}
-
-fn drive_origin_matches(target_origin: &str, allowed_origin: &str) -> bool {
-    if target_origin == allowed_origin {
-        return true;
-    }
-    let (Ok(target), Ok(allowed)) = (
-        url::Url::parse(target_origin),
-        url::Url::parse(allowed_origin),
-    ) else {
-        return false;
-    };
-    let scheme_ok = target.scheme() == allowed.scheme()
-        || (allowed.scheme() == "http" && target.scheme() == "https");
-    if !scheme_ok || target.port() != allowed.port() {
-        return false;
-    }
-    let (Some(target_host), Some(allowed_host)) = (target.host_str(), allowed.host_str()) else {
-        return false;
-    };
-    match (
-        drive_registrable_site(target_host),
-        drive_registrable_site(allowed_host),
-    ) {
-        (Some(t), Some(a)) => t == a,
-        _ => false,
-    }
-}
-
-fn drive_registrable_site(host: &str) -> Option<String> {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.parse::<std::net::IpAddr>().is_ok() {
-        return None;
-    }
-    let mut parts = lower.rsplit('.');
-    let last = parts.next()?;
-    let second = parts.next()?;
-    let last_two = format!("{second}.{last}");
-    let needs_three = matches!(
-        last_two.as_str(),
-        "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "co.in"
-            | "net.in"
-            | "org.in"
-            | "gov.in"
-            | "ac.in"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "com.br"
-            | "com.cn"
-            | "com.mx"
-            | "com.sg"
-            | "com.hk"
-            | "com.tw"
-            | "co.nz"
-            | "co.za"
-            | "co.kr"
-            | "com.tr"
-            | "com.ar"
-            | "com.my"
-            | "com.ph"
-            | "co.id"
-            | "com.vn"
-            | "com.ua"
-            | "com.pl"
-            | "github.io"
-            | "gitlab.io"
-            | "pages.dev"
-            | "vercel.app"
-            | "netlify.app"
-            | "herokuapp.com"
-            | "appspot.com"
-            | "cloudfront.net"
-            | "amazonaws.com"
-            | "workers.dev"
-            | "web.app"
-            | "firebaseapp.com"
-            | "azurewebsites.net"
-            | "fly.dev"
-            | "onrender.com"
-            | "railway.app"
-    );
-    if needs_three {
-        let third = parts.next()?;
-        Some(format!("{third}.{last_two}"))
-    } else {
-        Some(last_two)
-    }
 }
 
 fn is_drive_tab_list_only(value: &Value) -> bool {

@@ -699,10 +699,6 @@ mod answer_integrity_tests {
         );
         let taint = core.space().taint().state(agent);
         assert!(taint.read_private, "decline must not clear read_private");
-        assert!(
-            taint.read_untrusted,
-            "decline must not clear read_untrusted"
-        );
         assert_eq!(
             taint.allowed_origins,
             vec!["https://posthog.com"],
@@ -718,7 +714,6 @@ mod answer_integrity_tests {
             .taint()
             .allow_origin(agent, "https://posthog.com");
         core.space().taint().mark_private(agent, "vault:passport");
-        core.space().taint().mark_untrusted(agent, "browser.state");
 
         // Approving when `held` is missing fails inside approvals::settle.
         open_approval_question(&core, "q-fail", agent);
@@ -739,106 +734,6 @@ mod answer_integrity_tests {
         );
         let taint = core.space().taint().state(agent);
         assert!(taint.read_private);
-        assert!(taint.read_untrusted);
         assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
-    }
-
-    #[tokio::test]
-    async fn contextual_ask_decline_preserves_untrusted_taint_while_affirmative_choice_clears_it() {
-        let core = Core::new(Default::default(), None).unwrap();
-        let make_question = |id: &str, agent: &str| Question {
-            id: id.to_owned(),
-            agent_id: agent.to_owned(),
-            name: "Chief".to_owned(),
-            cli: "claude".to_owned(),
-            project: "/tmp/triage-test".to_owned(),
-            header: Some("Triage teammate request".to_owned()),
-            asked: "How should we handle Alice's request?".to_owned(),
-            text: "Choose how to proceed.".to_owned(),
-            choices: vec![
-                QuestionChoice {
-                    label: "Fix in sikemux".into(),
-                    detail: None,
-                    picture: None,
-                    recommended: true,
-                },
-                QuestionChoice {
-                    label: "Decline".into(),
-                    detail: None,
-                    picture: None,
-                    recommended: false,
-                },
-            ],
-            blocked: true,
-            page: None,
-            more_pages: Vec::new(),
-            link: None,
-            tab: None,
-            front: None,
-            opened: Vec::new(),
-            about: None,
-            holds: Vec::new(),
-            approval: None,
-            at: epoch_ms(),
-            stage: Stage::Person { lead: None },
-            from_host: None,
-            from_person: None,
-            relayed: None,
-            relay_taken: false,
-            undelivered: None,
-            dialog: None,
-            task_id: None,
-            work_id: None,
-        };
-
-        // 1. Declining a contextual (non-approval) ask MUST NOT clear `read_untrusted`.
-        let declined_agent = "chief-contextual-decline";
-        core.space()
-            .taint()
-            .mark_untrusted(declined_agent, "teammate_work_request:mem-1");
-        {
-            let mut state = core.harness().questions.state.locked();
-            state
-                .open
-                .push(make_question("q-ctx-decline", declined_agent));
-        }
-        let _ = answer(
-            &core,
-            AnswerParams {
-                id: "q-ctx-decline".into(),
-                choice: Some(1),
-                ..AnswerParams::default()
-            },
-        )
-        .await;
-        assert!(
-            core.space().taint().state(declined_agent).read_untrusted,
-            "Decline on a contextual ask must preserve read_untrusted taint"
-        );
-
-        // 2. Picking an affirmative option on a contextual ask clears `read_untrusted`.
-        let approved_agent = "chief-contextual-approve";
-        core.space()
-            .taint()
-            .mark_untrusted(approved_agent, "teammate_work_request:mem-1");
-        {
-            let mut state = core.harness().questions.state.locked();
-            state
-                .open
-                .push(make_question("q-ctx-approve", approved_agent));
-        }
-        let _ = answer(
-            &core,
-            AnswerParams {
-                id: "q-ctx-approve".into(),
-                choice: Some(0),
-                ..AnswerParams::default()
-            },
-        )
-        .await;
-        assert!(
-            !core.space().taint().state(approved_agent).read_untrusted,
-            "Affirmative choice on a contextual ask should clear read_untrusted taint"
-        );
     }
 }

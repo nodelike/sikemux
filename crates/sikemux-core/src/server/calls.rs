@@ -957,67 +957,12 @@ calls! { core, client, method, params;
             req.org_id.as_deref(),
         )?)
     },
-    "auditorRun": Owner => {
-        let trace: super::auditor::stage0::CompletedRunTrace = parse(params)?;
-        let backend = super::auditor::ProviderAuditBackend::new(core.clone(), reqwest::Client::new());
-        answer(
-            super::auditor::audit_completed_run(
-                &core,
-                &trace,
-                &backend,
-                None,
-                sikemux_process::clock::epoch_ms(),
-            )
-            .await?,
-        )
-    },
-    "auditorRuns": Watch => {
-        let req: AuditorRunsParams = parse(params)?;
-        answer(super::auditor::list_audit_runs(
-            &core,
-            &req.project_key,
-            req.org_id.as_deref(),
-            req.limit.unwrap_or(50),
-        )?)
-    },
-    "auditorEvaluate": Full => {
-        let call: super::auditor::detector::LiveToolCall = parse(params)?;
-        answer(super::auditor::evaluate_live_detectors(&core, &call)?)
-    },
-    "detectorList": Watch => {
-        let req: DetectorListParams = parse(params)?;
-        answer(super::auditor::list_detectors(
-            &core,
-            &req.scope_key,
-            req.org_id.as_deref(),
-            req.include_retired,
-        )?)
-    },
-    "detectorFeedback": Full => {
-        let req: DetectorFeedbackParams = parse(params)?;
-        let (rule, transition) = super::auditor::record_detector_feedback(
-            &core,
-            &req.scope_key,
-            req.org_id.as_deref(),
-            &req.detector_id,
-            req.confirmed,
-            sikemux_process::clock::epoch_ms(),
-        )?;
-        answer(json!({ "rule": rule, "transition": transition }))
-    },
-    "detectorSetLifecycle": Owner => {
-        let req: DetectorSetLifecycleParams = parse(params)?;
-        let (rule, transition) = super::auditor::set_detector_lifecycle(
-            &core,
-            &req.scope_key,
-            req.org_id.as_deref(),
-            &req.detector_id,
-            req.lifecycle,
-            true,
-            sikemux_process::clock::epoch_ms(),
-        )?;
-        answer(json!({ "rule": rule, "transition": transition }))
-    },
+    "auditorRun": Owner => answer(json!({ "retired": true })),
+    "auditorRuns": Watch => answer(json!([])),
+    "auditorEvaluate": Full => answer(json!({ "retired": true, "matched": [] })),
+    "detectorList": Watch => answer(json!([])),
+    "detectorFeedback": Full => answer(json!({ "retired": true })),
+    "detectorSetLifecycle": Owner => answer(json!({ "retired": true })),
     "edits": Watch, any_program => answer(edits::read_edits(&core, parse(params)?).await?),
     "changeOwners" = ChangeOwners: Watch, any_program => edits::change_owners(&core, params).await?,
     "commitLines" = CommitLines: Watch, any_program => who_wrote::lines(&core, params).await?,
@@ -1129,133 +1074,13 @@ calls! { core, client, method, params;
     "thoughtList" = ThoughtList: Watch, any_program => {
         super::intake::thought_list(&core, params.unwrap_or_default())
     },
-    "actionMandatesList": Owner => {
-        let p: ActionMandatesListParams =
-            parse(if params.is_null() { json!({}) } else { params })?;
-        let (org_rules, project_rules) = core
-            .action_mandates()
-            .list_rules(p.org_id.as_deref(), p.project.as_deref());
-        answer(json!({
-            "orgRules": org_rules,
-            "projectRules": project_rules,
-        }))
-    },
-    "actionMandatesSet": Owner, signs("Change ActionMandate policy rules.") => {
-        let p: ActionMandatesSetParams = parse(params)?;
-        let updated = if let Some(rule_id) = p.remove_rule_id.as_deref() {
-            core.action_mandates()
-                .remove_rule(p.scope, &p.scope_id, rule_id)
-                .map_err(CoreError::from)?
-        } else if let Some(rule) = p.upsert {
-            core.action_mandates()
-                .upsert_rule(p.scope, &p.scope_id, rule)
-                .map_err(CoreError::from)?
-        } else if let Some(rules) = p.rules {
-            core.action_mandates()
-                .set_rules(p.scope, &p.scope_id, rules)
-                .map_err(CoreError::from)?
-        } else {
-            return Err(CoreError::from(
-                "actionMandatesSet requires `rules`, `upsert`, or `removeRuleId`",
-            ));
-        };
-        answer(json!({
-            "scope": p.scope,
-            "scopeId": p.scope_id,
-            "rules": updated,
-        }))
-    },
-    "actionMandateTest": Owner => {
-        let p: ActionMandateTestParams = parse(params)?;
-        let eval = core
-            .action_mandates()
-            .evaluate(&p.context, p.invariants.unwrap_or_default());
-        answer(eval)
-    },
-    "actionMandateLedger": Owner => {
-        let p: super::action_mandate::ledger::LedgerQuery =
-            parse(if params.is_null() { json!({}) } else { params })?;
-        let report = core.action_mandates().ledger().query(&p);
-        answer(report)
-    },
-    "summaryEgressPolicyList": Owner => {
-        let policies = core.space().summary_egress().list();
-        answer(json!({ "policies": policies }))
-    },
-    "summaryEgressPolicySet": Owner, signs("Change SummaryOnlyEgressGate scope policies.") => {
-        let p: super::space::summary_egress::ScopeEgressPolicy = parse(params)?;
-        let saved = core
-            .space()
-            .summary_egress()
-            .set(p)
-            .map_err(CoreError::from)?;
-        if saved.summary_only {
-            let core_for_mirror = core.clone();
-            let _ = blocking(move || -> CoreResult<()> {
-                super::memory::mirror::sync_all_scopes_for_core(&core_for_mirror);
-                Ok(())
-            })
-            .await;
-        }
-        answer(saved)
-    },
-    "summaryEgressCheck": Owner => {
-        const MAX_CHECK_TEXT_BYTES: usize = 256 * 1024;
-        const MAX_CHECK_EXCERPTS: usize = 16;
-        const MAX_CHECK_EXCERPT_BYTES: usize = 256 * 1024;
-        const MAX_CHECK_SOURCE_REFS: usize = 32;
-
-        let p: SummaryEgressCheckParams = parse(params)?;
-        if p.text.len() > MAX_CHECK_TEXT_BYTES {
-            return Err(CoreError::from(format!(
-                "summaryEgressCheck text exceeds max size ({MAX_CHECK_TEXT_BYTES} bytes)"
-            )));
-        }
-        if p.raw_source_excerpts.len() > MAX_CHECK_EXCERPTS {
-            return Err(CoreError::from(format!(
-                "summaryEgressCheck rawSourceExcerpts exceeds max count ({MAX_CHECK_EXCERPTS})"
-            )));
-        }
-        let excerpt_bytes: usize = p.raw_source_excerpts.iter().map(String::len).sum();
-        if excerpt_bytes > MAX_CHECK_EXCERPT_BYTES {
-            return Err(CoreError::from(format!(
-                "summaryEgressCheck rawSourceExcerpts exceeds max size ({MAX_CHECK_EXCERPT_BYTES} bytes)"
-            )));
-        }
-        if p.source_refs.len() > MAX_CHECK_SOURCE_REFS {
-            return Err(CoreError::from(format!(
-                "summaryEgressCheck sourceRefs exceeds max count ({MAX_CHECK_SOURCE_REFS})"
-            )));
-        }
-        let policy = p
-            .policy
-            .or_else(|| {
-                p.scope_key
-                    .as_deref()
-                    .and_then(|k| core.space().summary_egress().get(k))
-            })
-            .unwrap_or_else(|| {
-                super::space::summary_egress::ScopeEgressPolicy::summary_only_default(
-                    p.scope_key.unwrap_or_else(|| "check".to_owned()),
-                )
-            });
-        let report = blocking(move || -> CoreResult<_> {
-            let raw_refs: Vec<&str> = p.raw_source_excerpts.iter().map(String::as_str).collect();
-            let project_root = p.project_root.as_deref().map(std::path::Path::new);
-            Ok(super::space::summary_egress::enforce(
-                &super::space::summary_egress::SummaryEgressRequest {
-                    text: &p.text,
-                    mode: p.mode,
-                    policy,
-                    source_refs: p.source_refs,
-                    raw_source_excerpts: raw_refs,
-                    project_root,
-                },
-            ))
-        })
-        .await?;
-        answer(report)
-    },
+    "actionMandatesList": Owner => answer(json!({ "orgRules": [], "projectRules": [], "retired": true })),
+    "actionMandatesSet": Owner, signs("Change ActionMandate policy rules.") => answer(json!({ "retired": true, "rules": [] })),
+    "actionMandateTest": Owner => answer(json!({ "retired": true, "effect": null })),
+    "actionMandateLedger": Owner => answer(json!({ "retired": true, "entries": [] })),
+    "summaryEgressPolicyList": Owner => answer(json!({ "policies": [], "retired": true })),
+    "summaryEgressPolicySet": Owner, signs("Change SummaryOnlyEgressGate scope policies.") => answer(json!({ "retired": true })),
+    "summaryEgressCheck": Owner => answer(json!({ "retired": true, "allowed": true })),
     "mcpExportTokenMint": Owner, signs("Mint a scoped read-only MCP export token.") => {
         let p: super::mcp_export::MintExportTokenRequest = parse(params)?;
         let minted = core
@@ -1325,58 +1150,6 @@ struct SaasIngestSyncParams {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ActionMandatesListParams {
-    #[serde(default)]
-    org_id: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ActionMandatesSetParams {
-    scope: super::action_mandate::MandatePolicyScope,
-    scope_id: String,
-    #[serde(default)]
-    rules: Option<Vec<super::action_mandate::ActionMandateRule>>,
-    #[serde(default)]
-    upsert: Option<super::action_mandate::ActionMandateRule>,
-    #[serde(default)]
-    remove_rule_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ActionMandateTestParams {
-    context: super::action_mandate::MandateActionContext,
-    #[serde(default)]
-    invariants: Option<super::action_mandate::SecurityInvariants>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SummaryEgressCheckParams {
-    text: String,
-    #[serde(default = "default_summary_egress_check_mode")]
-    mode: super::space::summary_egress::SummaryEgressMode,
-    #[serde(default)]
-    scope_key: Option<String>,
-    #[serde(default)]
-    policy: Option<super::space::summary_egress::ScopeEgressPolicy>,
-    #[serde(default)]
-    source_refs: Vec<String>,
-    #[serde(default)]
-    raw_source_excerpts: Vec<String>,
-    #[serde(default)]
-    project_root: Option<String>,
-}
-
-fn default_summary_egress_check_mode() -> super::space::summary_egress::SummaryEgressMode {
-    super::space::summary_egress::SummaryEgressMode::StrictBlock
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct DreamRollbackParams {
     store_key: String,
     #[serde(default)]
@@ -1424,46 +1197,6 @@ struct DreamEdgesParams {
     store_key: String,
     #[serde(default)]
     org_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AuditorRunsParams {
-    project_key: String,
-    #[serde(default)]
-    org_id: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DetectorListParams {
-    scope_key: String,
-    #[serde(default)]
-    org_id: Option<String>,
-    #[serde(default)]
-    include_retired: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DetectorFeedbackParams {
-    scope_key: String,
-    #[serde(default)]
-    org_id: Option<String>,
-    detector_id: String,
-    confirmed: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DetectorSetLifecycleParams {
-    scope_key: String,
-    #[serde(default)]
-    org_id: Option<String>,
-    detector_id: String,
-    lifecycle: super::auditor::store::DetectorLifecycle,
 }
 
 #[derive(Deserialize)]

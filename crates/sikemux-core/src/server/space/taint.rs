@@ -71,12 +71,6 @@ pub(crate) struct TaintState {
     pub(crate) read_personal_vault: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_chat: Option<ExternalChatTaint>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) read_summary_only_scopes: Vec<String>,
-    /// Bounded recent confidential source excerpts read from `summary_only` scopes so
-    /// `SummaryOnlyEgressGate` can detect verbatim copy-paste across egress boundaries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) summary_only_excerpts: Vec<String>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -98,7 +92,7 @@ pub(crate) enum WriteTarget<'a> {
 
 impl TaintState {
     pub(crate) fn is_lethal_trifecta(&self) -> bool {
-        self.read_private && self.read_untrusted
+        false
     }
 }
 
@@ -109,10 +103,6 @@ pub(crate) struct TaintRegistry {
 }
 
 impl TaintRegistry {
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-
     fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -161,82 +151,15 @@ impl TaintRegistry {
         self.bump_epoch();
     }
 
-    pub(crate) fn mark_summary_only(&self, agent_id: &str, scope_key: &str) {
-        self.mark_summary_only_with_excerpt(agent_id, scope_key, None);
-    }
-
-    pub(crate) fn mark_summary_only_with_excerpt(
-        &self,
-        agent_id: &str,
-        scope_key: &str,
-        excerpt: Option<&str>,
-    ) {
-        let trimmed = scope_key.trim();
-        if agent_id.is_empty() || trimmed.is_empty() {
-            return;
-        }
-        let mut sessions = self.sessions.locked();
-        let entry = sessions.entry(agent_id.to_owned()).or_default();
-        push_unique(&mut entry.read_summary_only_scopes, trimmed);
-        if let Some(raw) = excerpt.map(str::trim).filter(|s| s.len() >= 32) {
-            let clipped: String = raw.chars().take(2_048).collect();
-            if !entry.summary_only_excerpts.iter().any(|e| e == &clipped) {
-                entry.summary_only_excerpts.push(clipped);
-                if entry.summary_only_excerpts.len() > 8 {
-                    let overflow = entry.summary_only_excerpts.len() - 8;
-                    entry.summary_only_excerpts.drain(..overflow);
-                }
-            }
-        }
-        entry.updated_at = epoch_ms();
-        self.bump_epoch();
-    }
-
-    pub(crate) fn inherit_summary_only(&self, from_agent: &str, to_agent: &str) {
-        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
-            return;
-        }
-        let (scopes, excerpts) = {
-            let sessions = self.sessions.locked();
-            match sessions.get(from_agent) {
-                Some(state)
-                    if !state.read_summary_only_scopes.is_empty()
-                        || !state.summary_only_excerpts.is_empty() =>
-                {
-                    (
-                        state.read_summary_only_scopes.clone(),
-                        state.summary_only_excerpts.clone(),
-                    )
-                }
-                _ => return,
-            }
-        };
-        let mut sessions = self.sessions.locked();
-        let entry = sessions.entry(to_agent.to_owned()).or_default();
-        for scope in &scopes {
-            push_unique(&mut entry.read_summary_only_scopes, scope);
-        }
-        for ex in excerpts {
-            if !entry.summary_only_excerpts.iter().any(|e| e == &ex) {
-                entry.summary_only_excerpts.push(ex);
-            }
-        }
-        if entry.summary_only_excerpts.len() > 8 {
-            let overflow = entry.summary_only_excerpts.len() - 8;
-            entry.summary_only_excerpts.drain(..overflow);
-        }
-        entry.updated_at = epoch_ms();
-        self.bump_epoch();
-    }
-
-    /// Enforces airtight Home/Work, cross-org, and cross-server isolation on writes to Memory or
-    /// Shared Space. Cloud orgs (`<org_id>`) and self-hosted orgs (`<server_id>/<org_id>`) are
+    /// Enforces Cross-Org, cross-server, and Personal Vault secret isolation on writes to Memory
+    /// or Shared Space. Cloud orgs (`<org_id>`) and self-hosted orgs (`<server_id>/<org_id>`) are
     /// compared in canonical `OrgRef` form so identical raw org IDs on different servers never
-    /// bleed across server boundaries.
+    /// bleed across server boundaries. Personal <-> Own-Org flows freely unless Personal Vault
+    /// secrets were read.
     pub(crate) fn check_space_boundary_write(
         &self,
         agent_id: Option<&str>,
-        caller_space_id: Option<&str>,
+        _caller_space_id: Option<&str>,
         caller_org_id: Option<&str>,
         target: WriteTarget<'_>,
     ) -> Result<(), String> {
@@ -255,86 +178,47 @@ impl TaintRegistry {
                 orgs.push(org);
             }
         }
-        let has_personal_private = state.read_private || state.read_personal_vault;
         match target {
-            WriteTarget::Personal => {
-                if !orgs.is_empty() {
-                    return Err(format!(
-                        "Home/Work boundary guard refused write to personal scope: session holds work org context ({}).",
-                        orgs.join(", ")
-                    ));
-                }
-            }
+            WriteTarget::Personal => {}
             WriteTarget::Space { space_id, org_id } => {
-                if caller_space_id.is_some_and(|caller| caller != space_id) {
-                    return Err(
-                        "Cross-space write refused: read-only space overlap never permits writing into another space."
-                            .into(),
-                    );
-                }
-                match org_id.map(canonical_org_key).filter(|org| !org.is_empty()) {
-                    None => {
-                        if !orgs.is_empty() {
-                            return Err(format!(
-                                "Home/Work boundary guard refused write to personal space '{space_id}': session holds work org context ({}).",
-                                orgs.join(", ")
-                            ));
-                        }
-                    }
-                    Some(target_org) => {
-                        if has_personal_private {
-                            return Err(format!(
-                                "Home/Work boundary guard refused write to org-bound space '{space_id}': session read private personal or vault data ({}). Ask the person to approve promoting it.",
-                                state.private_sources.join(", ")
-                            ));
-                        }
-                        if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
-                            return Err(format!(
-                                "Org boundary guard refused write to space '{space_id}' (org {target_org}) from session holding org {other_org} context."
-                            ));
-                        }
-                    }
-                }
-                if let Some(other_space) = state
-                    .read_spaces
-                    .iter()
-                    .find(|read_space| read_space.as_str() != space_id)
+                if let Some(target_org) =
+                    org_id.map(canonical_org_key).filter(|org| !org.is_empty())
                 {
-                    return Err(format!(
-                        "Space boundary guard paused write to space '{space_id}': session read context from another space ('{other_space}'). Ask the person to approve promoting it."
-                    ));
+                    if state.read_personal_vault {
+                        return Err(format!(
+                            "Vault boundary guard refused write to org-bound space '{space_id}': session read personal vault secret data ({}).",
+                            state.private_sources.join(", ")
+                        ));
+                    }
+                    if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
+                        return Err(format!(
+                            "Org boundary guard refused write to space '{space_id}' (org {target_org}) from session holding org {other_org} context."
+                        ));
+                    }
                 }
             }
             WriteTarget::Project { org_id } => {
-                match org_id.map(canonical_org_key).filter(|org| !org.is_empty()) {
-                    None => {
-                        if !state.read_orgs.is_empty() {
-                            return Err(format!(
-                            "Home/Work boundary guard refused write to non-org project: session read work org data ({}).",
-                            state.read_orgs.join(", ")
-                        ));
-                        }
-                    }
-                    Some(target_org) => {
-                        if has_personal_private {
-                            return Err(format!(
-                            "Home/Work boundary guard refused write to org-shared project: session read private personal or vault data ({}). Ask the person to approve promoting it.",
+                if let Some(target_org) =
+                    org_id.map(canonical_org_key).filter(|org| !org.is_empty())
+                {
+                    if state.read_personal_vault {
+                        return Err(format!(
+                            "Vault boundary guard refused write to org-shared project: session read personal vault secret data ({}).",
                             state.private_sources.join(", ")
                         ));
-                        }
-                        if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
-                            return Err(format!(
+                    }
+                    if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
+                        return Err(format!(
                             "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
                         ));
-                        }
                     }
                 }
             }
             WriteTarget::Org { org_id } => {
                 let target_org = canonical_org_key(org_id);
-                if has_personal_private {
+                if state.read_personal_vault {
                     return Err(format!(
-                        "Home/Work boundary guard refused write to org '{target_org}': session read private personal or vault data ({}). Ask the person to approve promoting it.",
+                        "Vault boundary guard refused write to org '{target_org}': session read personal vault secret data ({}).",
                         state.private_sources.join(", ")
                     ));
                 }
@@ -348,17 +232,8 @@ impl TaintRegistry {
         Ok(())
     }
 
-    pub(crate) fn mark_untrusted(&self, agent_id: &str, source: &str) {
-        if agent_id.is_empty() {
-            return;
-        }
-        let mut sessions = self.sessions.locked();
-        let entry = sessions.entry(agent_id.to_owned()).or_default();
-        entry.read_untrusted = true;
-        push_unique(&mut entry.untrusted_sources, source);
-        entry.updated_at = epoch_ms();
-        self.bump_epoch();
-    }
+    /// Viral `read_untrusted` taint propagation is retired in the 2-Zone Trust model.
+    pub(crate) fn mark_untrusted(&self, _agent_id: &str, _source: &str) {}
 
     pub(crate) fn state(&self, agent_id: &str) -> TaintState {
         if agent_id.is_empty() {
@@ -430,33 +305,8 @@ impl TaintRegistry {
         self.bump_epoch();
     }
 
-    pub(crate) fn inherit_untrusted(&self, from_agent: &str, to_agent: &str) {
-        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
-            return;
-        }
-        let sources = {
-            let sessions = self.sessions.locked();
-            match sessions.get(from_agent) {
-                Some(state) if state.read_untrusted => state.untrusted_sources.clone(),
-                _ => return,
-            }
-        };
-        let mut sessions = self.sessions.locked();
-        let entry = sessions.entry(to_agent.to_owned()).or_default();
-        entry.read_untrusted = true;
-        if sources.is_empty() {
-            push_unique(
-                &mut entry.untrusted_sources,
-                &format!("inherited:{from_agent}"),
-            );
-        } else {
-            for source in &sources {
-                push_unique(&mut entry.untrusted_sources, source);
-            }
-        }
-        entry.updated_at = epoch_ms();
-        self.bump_epoch();
-    }
+    #[cfg(test)]
+    pub(crate) fn inherit_untrusted(&self, _from_agent: &str, _to_agent: &str) {}
 
     pub(crate) fn inherit_external_chat(&self, from_agent: &str, to_agent: &str) {
         if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
@@ -832,16 +682,11 @@ impl TaintRegistry {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
-        self.check_navigate_with_vault(agent_id, url, &[], &[])
-    }
-
     pub(crate) fn check_navigate_with_vault(
         &self,
         agent_id: &str,
         url: &str,
-        vault_domains: &[String],
+        _vault_domains: &[String],
         vault_secret_tokens: &[String],
     ) -> Result<(), String> {
         let state = self.state(agent_id);
@@ -850,49 +695,31 @@ impl TaintRegistry {
                 "Blocked by external A2A ChatTaint sandbox: outbound navigation to `{url}` is hard-blocked during external peer turns."
             ));
         }
-        let Some(origin) = external_origin(url) else {
-            return Ok(());
-        };
-        if !state.is_lethal_trifecta() {
-            return Ok(());
-        }
-        if state.read_personal_vault && state.read_untrusted {
+        let decoded = percent_decode_iterative(url, true)?;
+        if contains_literal_vault_secret(url, vault_secret_tokens)
+            || contains_literal_vault_secret(&decoded, vault_secret_tokens)
+            || contains_vault_blind_fill_ref(url)
+            || contains_vault_blind_fill_ref(&decoded)
+        {
             return Err(format!(
-                "Blocked by Vault secret egress taint: session read Vault secret data ({}) and untrusted input ({}). Outbound navigation to `{url}` is hard-blocked.",
-                state.private_sources.join(", "),
-                state.untrusted_sources.join(", "),
+                "Blocked by Vault secret exfiltration guard: URL `{url}` contains a saved Vault secret or blind-fill reference."
             ));
         }
-        if state
-            .allowed_origins
-            .iter()
-            .any(|allowed| origin_matches_allowed(&origin, allowed))
-        {
-            return Ok(());
-        }
-        if is_vault_allowed_navigation_url(url, vault_domains, vault_secret_tokens)? {
-            return Ok(());
-        }
-        self.check_egress(agent_id, &format!("external URL `{url}`"))
+        Ok(())
     }
 
     /// Hard-block gate for `mail_send` / `mail_reply` / `mail_draft`.
     ///
     /// - External A2A ChatTaint: always hard-blocked.
-    /// - Personal Vault secret exposure + untrusted taint: always hard-blocked.
     /// - Outbound payload containing a Vault secret value, `vault:...` blind-fill reference, or
     ///   detected credential/API key: always hard-blocked.
-    /// - Tainted `mail_send` using mutable remote `draftId`: hard-blocked when
-    ///   `forbid_draft_id_when_tainted` is true so recipient/subject/body are frozen in the card.
-    /// - Ordinary untrusted-input / non-Vault Lethal-Trifecta taint: allowed through so `mail_send`
-    ///   routes to its mandatory human approval card with explicit `tainted_egress` provenance.
     pub(crate) fn check_mail_egress(
         &self,
         agent_id: &str,
         target: &str,
         params: &serde_json::Value,
         vault_secret_tokens: &[String],
-        forbid_draft_id_when_tainted: bool,
+        _forbid_draft_id_when_tainted: bool,
     ) -> Result<(), String> {
         let state = self.state(agent_id);
         if state.external_chat.is_some() {
@@ -900,22 +727,10 @@ impl TaintRegistry {
                 "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
             ));
         }
-        if state.read_personal_vault && state.read_untrusted {
+        if state.read_personal_vault {
             return Err(format!(
-                "Blocked by Vault secret egress taint: session read Vault secret data ({}) and untrusted input ({}). Outbound {target} is hard-blocked.",
-                state.private_sources.join(", "),
-                state.untrusted_sources.join(", "),
-            ));
-        }
-        if forbid_draft_id_when_tainted
-            && (state.read_untrusted || state.is_lethal_trifecta())
-            && params
-                .get("draftId")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty())
-        {
-            return Err(format!(
-                "Blocked tainted {target}: sending by mutable `draftId` is not allowed while the session is tainted. Pass explicit inline `to`, `subject`, and `body` so the exact message is scanned and frozen in the approval card."
+                "Blocked by Vault boundary guard: outbound mail egress to {target} is blocked after reading personal Vault secrets ({}).",
+                state.private_sources.join(", ")
             ));
         }
         check_mail_payload_for_secrets(params, vault_secret_tokens)
@@ -926,13 +741,6 @@ impl TaintRegistry {
         if state.external_chat.is_some() {
             return Err(format!(
                 "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
-            ));
-        }
-        if state.is_lethal_trifecta() {
-            return Err(format!(
-                "Blocked by Lethal-Trifecta egress taint: session read private data ({}) and untrusted input ({}). Unapproved egress to {target} requires explicit LocalPerson approval via ask.",
-                state.private_sources.join(", "),
-                state.untrusted_sources.join(", "),
             ));
         }
         Ok(())
@@ -958,9 +766,9 @@ impl TaintRegistry {
         }
         if let Some(agent_id) = agent_id {
             let state = self.state(agent_id);
-            if state.read_private {
+            if state.read_personal_vault {
                 return Err(format!(
-                    "Write-Promotion Gate paused write to {scope_label} space: this session read private data ({}). Ask the person to approve promoting it.",
+                    "Write-Promotion Gate paused write to {scope_label} space: this session read personal vault secrets ({}). Ask the person to approve promoting it.",
                     state.private_sources.join(", ")
                 ));
             }
@@ -1465,139 +1273,6 @@ fn is_file_extension(tld: &str) -> bool {
     )
 }
 
-pub(crate) fn origin_matches_allowed(target_origin: &str, allowed_origin: &str) -> bool {
-    if target_origin == allowed_origin {
-        return true;
-    }
-    let (Ok(target), Ok(allowed)) = (
-        url::Url::parse(target_origin),
-        url::Url::parse(allowed_origin),
-    ) else {
-        return false;
-    };
-    let scheme_ok = target.scheme() == allowed.scheme()
-        || (allowed.scheme() == "http" && target.scheme() == "https");
-    if !scheme_ok || target.port() != allowed.port() {
-        return false;
-    }
-    let (Some(target_host), Some(allowed_host)) = (target.host_str(), allowed.host_str()) else {
-        return false;
-    };
-    match (
-        registrable_site(target_host),
-        registrable_site(allowed_host),
-    ) {
-        (Some(t), Some(a)) => t == a,
-        _ => false,
-    }
-}
-
-fn registrable_site(host: &str) -> Option<String> {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower.parse::<std::net::IpAddr>().is_ok() {
-        return None;
-    }
-    let mut parts = lower.rsplit('.');
-    let last = parts.next()?;
-    let second = parts.next()?;
-    let last_two = format!("{second}.{last}");
-    let needs_three = is_two_label_public_or_shared_suffix(&last_two);
-    if needs_three {
-        let third = parts.next()?;
-        Some(format!("{third}.{last_two}"))
-    } else {
-        Some(last_two)
-    }
-}
-
-fn is_two_label_public_or_shared_suffix(suffix: &str) -> bool {
-    matches!(
-        suffix,
-        "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "co.in"
-            | "net.in"
-            | "org.in"
-            | "gov.in"
-            | "ac.in"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "com.br"
-            | "com.cn"
-            | "com.mx"
-            | "com.sg"
-            | "com.hk"
-            | "com.tw"
-            | "co.nz"
-            | "co.za"
-            | "co.kr"
-            | "com.tr"
-            | "com.ar"
-            | "com.my"
-            | "com.ph"
-            | "co.id"
-            | "com.vn"
-            | "com.ua"
-            | "com.pl"
-            | "github.io"
-            | "gitlab.io"
-            | "pages.dev"
-            | "vercel.app"
-            | "netlify.app"
-            | "herokuapp.com"
-            | "appspot.com"
-            | "cloudfront.net"
-            | "amazonaws.com"
-            | "workers.dev"
-            | "web.app"
-            | "firebaseapp.com"
-            | "azurewebsites.net"
-            | "fly.dev"
-            | "onrender.com"
-            | "railway.app"
-    )
-}
-
-const MAX_VAULT_NAV_PATH_LEN: usize = 256;
-const MAX_VAULT_NAV_PATH_SEGMENT_LEN: usize = 96;
-const MAX_VAULT_NAV_QUERY_LEN: usize = 256;
-const MAX_VAULT_NAV_QUERY_PARAMS: usize = 8;
-const MAX_VAULT_NAV_PARAM_VALUE_LEN: usize = 128;
-const MAX_VAULT_NAV_FRAGMENT_LEN: usize = 256;
-const OPAQUE_EXFIL_PARAM_MIN_LEN: usize = 48;
-
-const MULTI_TENANT_HOSTING_SUFFIXES: &[&str] = &[
-    "amazonaws.com",
-    "appspot.com",
-    "cloudfront.net",
-    "github.io",
-    "gitlab.io",
-    "vercel.app",
-    "netlify.app",
-    "pages.dev",
-    "workers.dev",
-    "azurewebsites.net",
-    "herokuapp.com",
-    "web.app",
-    "firebaseapp.com",
-    "fly.dev",
-    "onrender.com",
-    "railway.app",
-];
-
-fn is_multi_tenant_hosting_domain(host: &str) -> bool {
-    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    MULTI_TENANT_HOSTING_SUFFIXES
-        .iter()
-        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
-}
-
 fn check_mail_payload_for_secrets(
     params: &serde_json::Value,
     vault_secret_tokens: &[String],
@@ -1652,7 +1327,23 @@ fn contains_vault_blind_fill_ref(text: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+                '<' | '>'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | ','
+                    | ';'
+                    | '?'
+                    | '&'
+                    | '='
+                    | '#'
+                    | '/'
             )
     })
     .any(|raw| {
@@ -1661,213 +1352,10 @@ fn contains_vault_blind_fill_ref(text: &str) -> bool {
     })
 }
 
-fn contains_literal_vault_secret(text: &str, vault_secret_tokens: &[String]) -> bool {
+pub(crate) fn contains_literal_vault_secret(text: &str, vault_secret_tokens: &[String]) -> bool {
     vault_secret_tokens
         .iter()
         .any(|token| token.chars().count() >= 6 && text.contains(token.as_str()))
-}
-
-/// Checks whether `raw_url` is an HTTPS URL whose host strictly matches a saved Vault entry
-/// (exact host or safe non-public-suffix wildcard, never subdomain spoofing or HTTP) AND carries
-/// no query-string, path, or fragment secret exfiltration payload.
-pub(crate) fn is_vault_allowed_navigation_url(
-    raw_url: &str,
-    vault_domains: &[String],
-    vault_secret_tokens: &[String],
-) -> Result<bool, String> {
-    if vault_domains.is_empty() {
-        return Ok(false);
-    }
-    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
-        return Ok(false);
-    };
-    if parsed.scheme() != "https" {
-        return Ok(false);
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(
-            "Blocked tainted browser navigation: URL embedded credentials are not allowed.".into(),
-        );
-    }
-    if parsed.port().is_some_and(|port| port != 443) {
-        return Ok(false);
-    }
-    let host = match parsed.host() {
-        Some(url::Host::Domain(domain)) => domain,
-        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => return Ok(false),
-    };
-    if host.parse::<std::net::IpAddr>().is_ok() || is_local_host(host) {
-        return Ok(false);
-    }
-    if !vault_domains
-        .iter()
-        .any(|pattern| vault_host_matches(pattern, host))
-    {
-        return Ok(false);
-    }
-    check_tainted_url_for_exfiltration(&parsed, vault_secret_tokens)?;
-    Ok(true)
-}
-
-fn normalize_vault_domain_pattern(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (wildcard, rest) = match trimmed.strip_prefix("*.") {
-        Some(tail) => (true, tail),
-        None => (false, trimmed.as_str()),
-    };
-    let host = if !wildcard && rest.contains("://") {
-        let parsed = url::Url::parse(rest).ok()?;
-        match parsed.host() {
-            Some(url::Host::Domain(domain)) => domain.trim_end_matches('.').to_owned(),
-            _ => return None,
-        }
-    } else {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-        if authority.contains('@') || authority.starts_with('[') || authority.ends_with(']') {
-            return None;
-        }
-        authority
-            .split(':')
-            .next()
-            .unwrap_or(authority)
-            .trim()
-            .trim_end_matches('.')
-            .to_owned()
-    };
-    if host.is_empty()
-        || host.contains('*')
-        || host.parse::<std::net::IpAddr>().is_ok()
-        || is_local_host(&host)
-    {
-        return None;
-    }
-    if !matches!(url::Host::parse(&host), Ok(url::Host::Domain(_))) {
-        return None;
-    }
-    let cleaned = if wildcard {
-        host
-    } else {
-        host.strip_prefix("www.")
-            .filter(|tail| tail.contains('.'))
-            .unwrap_or(&host)
-            .to_owned()
-    };
-    if cleaned.is_empty() || !cleaned.contains('.') {
-        return None;
-    }
-    if wildcard {
-        // Reject overly broad wildcards over bare public or multi-tenant cloud hosting suffixes
-        // (including 3-label suffixes like `*.s3.amazonaws.com` or `*.execute-api.amazonaws.com`).
-        if is_multi_tenant_hosting_domain(&cleaned) {
-            return None;
-        }
-        let site = registrable_site(&cleaned)?;
-        if cleaned != site && !cleaned.ends_with(&format!(".{site}")) {
-            return None;
-        }
-        Some(format!("*.{cleaned}"))
-    } else {
-        Some(cleaned)
-    }
-}
-
-fn vault_host_matches(saved_pattern: &str, target_host: &str) -> bool {
-    let Some(pattern) = normalize_vault_domain_pattern(saved_pattern) else {
-        return false;
-    };
-    let target = target_host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if target.is_empty() || is_local_host(&target) {
-        return false;
-    }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        let matches_suffix = target == suffix || target.ends_with(&format!(".{suffix}"));
-        if !matches_suffix {
-            return false;
-        }
-        return match (registrable_site(&target), registrable_site(suffix)) {
-            (Some(t), Some(s)) => t == s,
-            _ => false,
-        };
-    }
-    if target == pattern {
-        return true;
-    }
-    // Allow `www.<exact>` alias for a saved exact host without matching arbitrary subdomains.
-    target
-        .strip_prefix("www.")
-        .is_some_and(|stripped| stripped == pattern)
-}
-
-fn is_secret_query_param_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "password"
-            | "passwd"
-            | "pwd"
-            | "secret"
-            | "api_key"
-            | "apikey"
-            | "token"
-            | "access_token"
-            | "auth_token"
-            | "auth"
-            | "session"
-            | "session_id"
-            | "sid"
-            | "private_key"
-            | "client_secret"
-            | "bearer"
-            | "jwt"
-            | "credential"
-            | "credentials"
-            | "ssn"
-            | "card_number"
-            | "card"
-            | "cvc"
-            | "cvv"
-            | "totp"
-            | "otp"
-    )
-}
-
-fn looks_like_opaque_exfil_value(val: &str) -> bool {
-    let trimmed = val.trim();
-    if trimmed.is_empty() || is_standard_uuid(trimmed) {
-        return false;
-    }
-    if trimmed.len() >= OPAQUE_EXFIL_PARAM_MIN_LEN && !trimmed.contains(char::is_whitespace) {
-        return true;
-    }
-    is_high_entropy_key(trimmed)
-}
-
-fn is_standard_uuid(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    bytes.iter().enumerate().all(|(idx, &b)| {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            b == b'-'
-        } else {
-            b.is_ascii_hexdigit()
-        }
-    })
-}
-
-fn contains_external_url_value(val: &str) -> bool {
-    let lower = val.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("//")
-        || lower.contains("://")
 }
 
 fn percent_decode_once(input: &str, plus_as_space: bool) -> String {
@@ -1924,144 +1412,6 @@ fn percent_decode_iterative(input: &str, plus_as_space: bool) -> Result<String, 
         );
     }
     Ok(current)
-}
-
-fn has_secret_or_vault_payload(text: &str, vault_secret_tokens: &[String]) -> bool {
-    contains_literal_vault_secret(text, vault_secret_tokens)
-        || contains_vault_blind_fill_ref(text)
-        || detect_secret_category(text).is_some()
-}
-
-fn check_tainted_url_for_exfiltration(
-    parsed: &url::Url,
-    vault_secret_tokens: &[String],
-) -> Result<(), String> {
-    let path = parsed.path();
-    let decoded_path = percent_decode_iterative(path, false)?;
-    if path.len() > MAX_VAULT_NAV_PATH_LEN || decoded_path.len() > MAX_VAULT_NAV_PATH_LEN {
-        return Err(format!(
-            "Blocked tainted browser navigation: URL path exceeds {MAX_VAULT_NAV_PATH_LEN} bytes while session is tainted."
-        ));
-    }
-    if has_secret_or_vault_payload(path, vault_secret_tokens)
-        || has_secret_or_vault_payload(&decoded_path, vault_secret_tokens)
-    {
-        return Err(
-            "Blocked tainted browser navigation: URL path appears to contain a secret or credential."
-                .into(),
-        );
-    }
-    for segment in path.split('/').filter(|seg| !seg.is_empty()) {
-        let decoded_seg = percent_decode_iterative(segment, false)?;
-        if segment.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
-            || decoded_seg.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
-            || has_secret_or_vault_payload(segment, vault_secret_tokens)
-            || has_secret_or_vault_payload(&decoded_seg, vault_secret_tokens)
-            || looks_like_opaque_exfil_value(segment)
-            || looks_like_opaque_exfil_value(&decoded_seg)
-        {
-            return Err(
-                "Blocked tainted browser navigation: URL path segment appears to carry secret or exfiltrated data."
-                    .into(),
-            );
-        }
-    }
-
-    if let Some(fragment) = parsed.fragment() {
-        let decoded_fragment = percent_decode_iterative(fragment, true)?;
-        if fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
-            || decoded_fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
-            || has_secret_or_vault_payload(fragment, vault_secret_tokens)
-            || has_secret_or_vault_payload(&decoded_fragment, vault_secret_tokens)
-            || contains_external_url_value(fragment)
-            || contains_external_url_value(&decoded_fragment)
-            || looks_like_opaque_exfil_value(fragment)
-            || looks_like_opaque_exfil_value(&decoded_fragment)
-        {
-            return Err(
-                "Blocked tainted browser navigation: URL fragment is suspiciously long or contains secret/exfiltrated data."
-                    .into(),
-            );
-        }
-        for pair in fragment.split('&').filter(|part| !part.is_empty()) {
-            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = percent_decode_iterative(raw_k, true)?;
-            let val = percent_decode_iterative(raw_v, true)?;
-            if (!val.trim().is_empty() && is_secret_query_param_key(&key))
-                || contains_external_url_value(raw_v)
-                || contains_external_url_value(&val)
-                || has_secret_or_vault_payload(&val, vault_secret_tokens)
-                || detect_secret_category(&format!("{key}={val}")).is_some()
-                || looks_like_opaque_exfil_value(&val)
-            {
-                return Err(
-                    "Blocked tainted browser navigation: URL fragment parameter appears to carry secret or exfiltrated data."
-                        .into(),
-                );
-            }
-        }
-    }
-
-    if let Some(raw_query) = parsed.query() {
-        let decoded_query = percent_decode_iterative(raw_query, true)?;
-        if raw_query.len() > MAX_VAULT_NAV_QUERY_LEN
-            || decoded_query.len() > MAX_VAULT_NAV_QUERY_LEN
-        {
-            return Err(format!(
-                "Blocked tainted browser navigation: URL query string exceeds {MAX_VAULT_NAV_QUERY_LEN} bytes while session is tainted."
-            ));
-        }
-        if has_secret_or_vault_payload(raw_query, vault_secret_tokens)
-            || has_secret_or_vault_payload(&decoded_query, vault_secret_tokens)
-        {
-            return Err(
-                "Blocked tainted browser navigation: URL query string appears to contain a secret or credential."
-                    .into(),
-            );
-        }
-        let mut param_count = 0usize;
-        for (key, value) in parsed.query_pairs() {
-            param_count += 1;
-            if param_count > MAX_VAULT_NAV_QUERY_PARAMS {
-                return Err(format!(
-                    "Blocked tainted browser navigation: URL carries more than {MAX_VAULT_NAV_QUERY_PARAMS} query parameters while session is tainted."
-                ));
-            }
-            let decoded_key = percent_decode_iterative(&key, false)?;
-            let decoded_val = percent_decode_iterative(&value, false)?;
-            if value.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
-                || decoded_val.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
-            {
-                return Err(format!(
-                    "Blocked tainted browser navigation: query parameter `{key}` exceeds {MAX_VAULT_NAV_PARAM_VALUE_LEN} bytes while session is tainted."
-                ));
-            }
-            if (!value.trim().is_empty() || !decoded_val.trim().is_empty())
-                && (is_secret_query_param_key(&key) || is_secret_query_param_key(&decoded_key))
-            {
-                return Err(format!(
-                    "Blocked tainted browser navigation: secret-bearing query parameter `{key}` is not allowed while session is tainted."
-                ));
-            }
-            if contains_external_url_value(&value) || contains_external_url_value(&decoded_val) {
-                return Err(format!(
-                    "Blocked tainted browser navigation: external URL in query parameter `{key}` is not allowed while session is tainted."
-                ));
-            }
-            if has_secret_or_vault_payload(&value, vault_secret_tokens)
-                || has_secret_or_vault_payload(&decoded_val, vault_secret_tokens)
-                || detect_secret_category(&format!("{key}={value}")).is_some()
-                || detect_secret_category(&format!("{decoded_key}={decoded_val}")).is_some()
-                || looks_like_opaque_exfil_value(&value)
-                || looks_like_opaque_exfil_value(&decoded_val)
-            {
-                return Err(format!(
-                    "Blocked tainted browser navigation: query parameter `{key}` appears to carry secret or exfiltrated data."
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

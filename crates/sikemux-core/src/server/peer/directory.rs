@@ -446,7 +446,7 @@ pub(crate) fn teammates_summary(
             "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\")."
         ),
         (None, Some(target)) => format!(
-            "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\"), agent(action: \"teammate\", to: \"{target}\", ...), or ask(to: \"{target}\", ...)."
+            "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\"), call(name: \"agent_teammate\", arguments: {{ to: \"{target}\", kind: \"work_request\", ... }}), or ask(to: \"{target}\", ...)."
         ),
         (None, None) => "Teammates in your org become reachable once they connect this org project or share a repository."
             .to_owned(),

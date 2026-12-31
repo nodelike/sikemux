@@ -1622,12 +1622,7 @@ async fn external_a2a_chat_taint_blocks_auto_sign_in_cards_on_tool_and_ask() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_ok_and_skips_advisor_success(
-) {
-    use super::super::action_mandate::ledger::{LedgerQuery, MandateDisposition};
-    use super::super::action_mandate::{
-        ActionMandateRule, MandateEffect, MandatePolicyScope, MandateSurface, TrustBoundary,
-    };
+async fn needs_sign_in_envelope_skips_advisor_success() {
     use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
     use crate::server::chat::Origin;
     use sikemux_chat::server::chat_state::ChatParts;
@@ -1655,7 +1650,6 @@ async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_
         .put_agent_draft(draft.as_object().cloned().unwrap())
         .unwrap();
 
-    // Start a live chat turn so harness::dispatch records an evidence_gate receipt.
     let launch = ChatLaunch {
         agent_id: agent_id.to_owned(),
         provider: "claude".to_owned(),
@@ -1687,28 +1681,6 @@ async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_
         json!({ "text": "Post update in Slack", "paths": [] }),
     );
     chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
-
-    // Install an Allow ActionMandate matching connector calls so harness::dispatch reserves it.
-    let allow_rule = ActionMandateRule {
-        id: "allow.slack.posts".into(),
-        label: Some("Allow Slack posts".into()),
-        enabled: true,
-        surface: MandateSurface::Connector,
-        trust_boundary: TrustBoundary::External,
-        scope_pattern: None,
-        group_pattern: None,
-        tool_pattern: Some("slack_*".into()),
-        domain_pattern: None,
-        recipient_pattern: None,
-        min_amount: None,
-        max_amount: None,
-        effect: MandateEffect::Allow,
-        approvers: Vec::new(),
-        note: None,
-    };
-    core.action_mandates()
-        .upsert_rule(MandatePolicyScope::Project, &project_str, allow_rule)
-        .unwrap();
 
     // Seed 2 prior advisor failures so a 3rd failure triggers UNDERCALL_NUDGE ONLY if
     // the deferred needsSignIn response did NOT falsely reset consecutive_failures to 0.
@@ -1743,43 +1715,7 @@ async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_
     assert_eq!(reply["needsSignIn"], json!(true));
     assert_eq!(reply["connectorId"], json!("sikemux.slack"));
 
-    // 1. Mandate reservation must be released, never committed as ExecutedAuto.
-    let ledger = core.action_mandates().ledger().query(&LedgerQuery {
-        project: Some(project_str.clone()),
-        ..Default::default()
-    });
-    assert!(
-        !ledger
-            .entries
-            .iter()
-            .any(|entry| entry.disposition == MandateDisposition::ExecutedAuto),
-        "needsSignIn must release mandate instead of committing ExecutedAuto: {:?}",
-        ledger.entries
-    );
-
-    // 2. ChatTaint must NOT be marked read_untrusted for a deferred needsSignIn envelope.
-    assert!(
-        !core.space().taint().state(agent_id).read_untrusted,
-        "needsSignIn envelope must not taint agent as read_untrusted"
-    );
-
-    // 3. Evidence gate receipt must record exit_ok == false.
-    let receipts = core.evidence_gate().receipts_for_agent(agent_id);
-    let receipt = receipts
-        .iter()
-        .find(|r| r.tool_name == "plugins.call")
-        .expect("plugins.call receipt recorded");
-    assert!(
-        !receipt.exit_ok,
-        "needsSignIn receipt must record exit_ok: false"
-    );
-    assert!(
-        receipt.brief_summary.contains("needs sign-in"),
-        "unexpected receipt summary: {}",
-        receipt.brief_summary
-    );
-
-    // 4. Advisor must NOT have recorded a success (next failure must hit threshold 3 -> nudge).
+    // Advisor must NOT have recorded a success (next failure must hit threshold 3 -> nudge).
     let nudge = core.harness().advisor.observe_tool_outcome(
         &advisor_key,
         "plugins.call",
@@ -1792,35 +1728,19 @@ async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_
         "needsSignIn must not falsely record advisor success and reset consecutive_failures"
     );
 
-    // Control: once signed in, the same call succeeds and DOES commit the Allow mandate + taint.
+    // Control: once signed in, the same call succeeds cleanly.
     *fake.tool_failure.lock().unwrap() = None;
     let ok_req = HarnessRequest {
         id: "dispatch-slack-2".into(),
         method: "plugins.call".into(),
         params: json!({ "tool": "slack_list_channels", "arguments": { "channel": "eng" } }),
         agent_id: Some(agent_id.into()),
-        project: project_str.clone(),
+        project: project_str,
     };
     let ok_reply = super::super::harness::dispatch_for_test(&core, ok_req)
         .await
         .unwrap();
     assert_eq!(ok_reply["ok"], json!(true));
-    let ledger_after = core.action_mandates().ledger().query(&LedgerQuery {
-        project: Some(project_str),
-        ..Default::default()
-    });
-    assert!(
-        ledger_after
-            .entries
-            .iter()
-            .any(|entry| entry.disposition == MandateDisposition::ExecutedAuto),
-        "control succeeding call must commit Allow mandate: {:?}",
-        ledger_after.entries
-    );
-    assert!(
-        core.space().taint().state(agent_id).read_untrusted,
-        "control succeeding non-first-party connector call must mark read_untrusted"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

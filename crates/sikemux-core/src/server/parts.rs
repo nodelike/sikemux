@@ -18,13 +18,12 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    action_mandate, agent_vault, auto_classifier, batons, bug_reports, chief, device_view,
-    egress_proxy, evidence_gate, finished, git, goal_summary, goals, harness, headless_browser,
-    hooks, host_mode, host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail,
-    mcp_discovery, mcp_export, memory, mods, notch, now, org_catalog, org_ops, outside, pictures,
-    pins, project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space,
-    spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice,
-    work_graph, Core,
+    agent_vault, batons, bug_reports, chief, device_view, egress_proxy, finished, git,
+    goal_summary, goals, harness, headless_browser, hooks, host_mode, host_stats, hosts, inbox,
+    intake, layout, lifecycle, line, m365, mail, mcp_discovery, mcp_export, memory, mods, notch,
+    now, org_catalog, org_ops, outside, pictures, pins, project_cards, project_mgmt, remote_image,
+    saas_ingest, session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks,
+    tool_wal, tools, triggers, updates, voice, work_graph, Core,
 };
 
 pub(crate) struct Fields {
@@ -81,14 +80,11 @@ pub(crate) struct Fields {
     pub(super) batons: batons::Batons,
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
-    pub(super) auto_classifier: auto_classifier::AutoClassifier,
-    pub(super) action_mandates: action_mandate::ActionMandates,
     pub(super) egress_proxy: egress_proxy::EgressProxy,
     pub(super) voice: voice::Voice,
     pub(super) host_mode: host_mode::HostModeState,
     pub(super) leases: hosts::lease::LeaseStore,
     pub(super) tool_wal: tool_wal::ToolWal,
-    pub(super) evidence_gate: evidence_gate::EvidenceLedger,
     pub(super) intake: intake::Intake,
     pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
     pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
@@ -148,14 +144,11 @@ pub(crate) trait Parts {
     fn batons(&self) -> &batons::Batons;
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
-    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
-    fn action_mandates(&self) -> &action_mandate::ActionMandates;
     fn egress_proxy(&self) -> &egress_proxy::EgressProxy;
     fn voice(&self) -> &voice::Voice;
     fn host_mode(&self) -> &host_mode::HostModeState;
     fn leases(&self) -> &hosts::lease::LeaseStore;
     fn tool_wal(&self) -> &tool_wal::ToolWal;
-    fn evidence_gate(&self) -> &evidence_gate::EvidenceLedger;
     fn intake(&self) -> &intake::Intake;
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
@@ -356,10 +349,6 @@ impl Parts for Core {
         &self.kept::<Fields>().swarm_safety
     }
 
-    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier {
-        &self.kept::<Fields>().auto_classifier
-    }
-
     fn egress_proxy(&self) -> &egress_proxy::EgressProxy {
         &self.kept::<Fields>().egress_proxy
     }
@@ -378,10 +367,6 @@ impl Parts for Core {
 
     fn tool_wal(&self) -> &tool_wal::ToolWal {
         &self.kept::<Fields>().tool_wal
-    }
-
-    fn evidence_gate(&self) -> &evidence_gate::EvidenceLedger {
-        &self.kept::<Fields>().evidence_gate
     }
 
     fn intake(&self) -> &intake::Intake {
@@ -419,15 +404,11 @@ impl Parts for Core {
     fn mcp_export(&self) -> &mcp_export::McpExport {
         &self.kept::<Fields>().mcp_export
     }
-
-    fn action_mandates(&self) -> &action_mandate::ActionMandates {
-        &self.kept::<Fields>().action_mandates
-    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 63];
+    fn parts(&self) -> [&dyn Part; 61];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -443,10 +424,9 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 63] {
+    fn parts(&self) -> [&dyn Part; 61] {
         [
             self.harness(),
-            self.action_mandates(),
             self.headless_browser(),
             self.outside(),
             self.person_calls(),
@@ -466,7 +446,6 @@ impl PartCore for Core {
             self.voice(),
             self.leases(),
             self.tool_wal(),
-            self.evidence_gate(),
             self.intake(),
             self.waits(),
             self.inbox(),

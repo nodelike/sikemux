@@ -1,6 +1,5 @@
 pub mod about;
 mod account_calls;
-pub(crate) mod action_mandate;
 pub use sikemux_remote::server::account;
 pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
@@ -18,10 +17,8 @@ pub mod agent_updates;
 pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
-pub mod auditor;
 pub(crate) mod auto_classifier;
 pub(crate) mod egress_proxy;
-pub mod evidence_gate;
 pub(crate) mod tool_wal;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;
@@ -143,7 +140,6 @@ mod now;
 pub(crate) use sikemux_remote::server::notify;
 pub use sikemux_workspace::server::open_files;
 pub mod org_catalog;
-mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
 pub(crate) use sikemux_serve::server::part;
@@ -569,7 +565,6 @@ impl ServerCore for Core {
         );
         let leases = hosts::lease::LeaseStore::new(data_dir);
         let tool_wal = tool_wal::ToolWal::new(data_dir);
-        let evidence_gate = evidence_gate::EvidenceLedger::new(data_dir);
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -692,14 +687,11 @@ impl ServerCore for Core {
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
-                    auto_classifier: auto_classifier::AutoClassifier::default(),
-                    action_mandates: action_mandate::ActionMandates::new(data_dir),
                     egress_proxy: egress_proxy::EgressProxy::default(),
                     voice: voice::Voice::new(data_dir),
                     host_mode,
                     leases,
                     tool_wal,
-                    evidence_gate,
                     intake: intake::Intake::new(data_dir),
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),

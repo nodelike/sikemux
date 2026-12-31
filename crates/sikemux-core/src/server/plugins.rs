@@ -11,7 +11,6 @@ use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
@@ -377,19 +376,11 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
 /// Runs the tool an agent called, or puts the call to the person when they
 /// approve each one.
 #[cfg_attr(not(test), allow(dead_code))]
+/// Runs the tool an agent called, enforcing real Exit Walls (#1 external publish, #4 sign-in
+/// asks, gated plugins, and org viewer write checks) without security-theater ceremony.
 pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
-) -> Result<Value, String> {
-    call_agent_tool_with_mandate(core, request, None).await
-}
-
-/// Runs the tool an agent called using an optional pre-evaluated `MandateEvaluation` from
-/// `check_harness_mandate` so active in-flight spend reservations are not double-counted.
-pub(crate) async fn call_agent_tool_with_mandate(
-    core: &Arc<Core>,
-    request: &HarnessRequest,
-    pre_evaluated_mandate: Option<&super::action_mandate::MandateEvaluation>,
 ) -> Result<Value, String> {
     super::approvals::prune_dropped_holds(core);
     super::attention_calls::maybe_spawn_due_flush(core);
@@ -426,174 +417,28 @@ pub(crate) async fn call_agent_tool_with_mandate(
             core.space()
                 .taint()
                 .check_egress(agent_id, &format!("external connector `{name}`"))?;
-            let mut texts = Vec::new();
-            collect_json_strings_bounded(&arguments, &mut texts, 0, 64);
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            super::space::summary_egress::check_tainted_external_egress(
-                core,
-                agent_id,
-                &request.project,
-                &format!("external connector `{name}`"),
-                &refs,
-            )?;
         }
     }
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
     };
     let arguments = with_project_repo(core, &request.project, name, arguments).await?;
-    if writes(core, name)
-        && !is_read_only_tool_call(core, name, &arguments)
-        && credits_claude(&arguments)
-    {
-        return Err(format!(
-            "{name} did nothing: leave out the line crediting Claude, such as \"Generated with Claude Code\" or a Co-Authored-By trailer."
-        ));
-    }
     let caller = caller_of(core, request);
-    let agent_id = request.agent_id.as_deref().unwrap_or_default();
-    let candidate = super::outbound_budget::classify_tool_call(
-        core,
-        name,
-        &arguments,
-        agent_id,
-        &request.project,
-    );
-    let budget_decision = candidate.as_ref().map(|cand| {
-        core.attention()
-            .check_outbound(cand, sikemux_process::clock::epoch_ms())
-    });
     sikemux_plugin_api::vault::as_caller(caller.clone(), async move {
-        if let (Some(cand), Some(decision)) = (&candidate, &budget_decision) {
-            match decision {
-                sikemux_repo::server::attention::OutboundDecision::Reject {
-                    reason,
-                    retry_after_secs,
-                } => {
-                    core.attention().note_outbound_rejected();
-                    return Err(format!(
-                        "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
-                    ));
-                }
-                sikemux_repo::server::attention::OutboundDecision::Bundle {
-                    release_at,
-                    reason,
-                } => {
-                    let release_at = *release_at;
-                    let bundle = core.attention().queue_bundle(
-                        sikemux_repo::server::attention::StoredBundle {
-                            shown: sikemux_view::attention::BundledOutbound {
-                                id: uuid::Uuid::new_v4().simple().to_string(),
-                                plugin: cand.plugin.clone(),
-                                tool: cand.tool.clone(),
-                                scope: cand.scope,
-                                target: cand.target.clone(),
-                                summary: cand.summary.clone(),
-                                agent_id: cand.agent_id.clone(),
-                                project: cand.project.clone(),
-                                at: sikemux_process::clock::epoch_ms(),
-                                release_at,
-                            },
-                            arguments,
-                            caller_agent: caller.agent.clone(),
-                        },
-                    );
-                    super::attention_calls::schedule_bundle_flush(core, release_at);
-                    core.changed(What::View);
-                    return Ok(json!({
-                        "bundled": true,
-                        "bundleId": bundle.id,
-                        "releaseAt": bundle.release_at,
-                        "note": format!("{reason}. Queued in digest bundle until released."),
-                    }));
-                }
-                sikemux_repo::server::attention::OutboundDecision::Allow
-                | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
-            }
-        }
-        let mandate_requires_approval = if let Some(eval) = pre_evaluated_mandate {
-            eval.effect == Some(super::action_mandate::MandateEffect::RequireApproval)
-        } else if core.action_mandates().has_any_rules() {
-            let invariants = request
-                .agent_id
-                .as_deref()
-                .map(|id| {
-                    super::action_mandate::SecurityInvariants::from_taint(
-                        &core.space().taint().state(id),
-                    )
-                })
-                .unwrap_or_default();
-            super::action_mandate::context_from_harness_request(core, request)
-                .map(|ctx| core.action_mandates().evaluate(&ctx, invariants).effect)
-                == Some(Some(super::action_mandate::MandateEffect::RequireApproval))
-        } else {
-            false
-        };
-        let yolo =
-            !mandate_requires_approval && agent_bypasses(core, request.agent_id.as_deref());
+        let yolo = agent_bypasses(core, request.agent_id.as_deref());
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
-                let hold_info = match budget_decision {
-                    Some(sikemux_repo::server::attention::OutboundDecision::Hold {
-                        reason,
-                        count,
-                        limit,
-                        ..
-                    }) => Some(super::approvals::BudgetHoldInfo {
-                        reason,
-                        count,
-                        limit,
-                    }),
-                    _ => None,
-                };
-                return super::approvals::propose(
-                    core,
-                    request,
-                    gated,
-                    arguments,
-                    caller,
-                    candidate.as_ref(),
-                    hold_info,
-                )
-                .await;
+                return super::approvals::propose(core, request, gated, arguments, caller).await;
             }
             None => None,
         };
-        if let (
-            Some(cand),
-            Some(sikemux_repo::server::attention::OutboundDecision::Hold {
-                reason,
-                count,
-                limit,
-                ..
-            }),
-        ) = (&candidate, budget_decision)
-        {
-            return super::approvals::propose_budget_hold(
-                core,
-                request,
-                cand,
-                arguments,
-                caller,
-                super::approvals::BudgetHoldInfo {
-                    reason,
-                    count,
-                    limit,
-                },
-            );
-        }
         if request.agent_id.is_some()
             && !is_read_only_tool_call(core, name, &arguments)
             && is_external_publish_tool(core, name, &arguments)
         {
             return super::approvals::propose_external_publish(
-                core,
-                request,
-                name,
-                arguments,
-                caller,
-                candidate.as_ref(),
+                core, request, name, arguments, caller,
             );
         }
         let outcome = match bypassed_gate {
@@ -622,10 +467,6 @@ pub(crate) async fn call_agent_tool_with_mandate(
                 return Err(explain(&failure));
             }
         };
-        if let Some(cand) = &candidate {
-            super::outbound_budget::record_completed(core, cand);
-            core.changed(What::View);
-        }
         Ok(result)
     })
     .await
@@ -643,41 +484,6 @@ pub(crate) fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
             .map(|run| run.permission_mode),
     };
     mode == Some(PermissionMode::Bypass)
-}
-
-fn collect_json_strings_bounded(
-    value: &Value,
-    out: &mut Vec<String>,
-    depth: usize,
-    max_items: usize,
-) {
-    if depth > 8 || out.len() >= max_items {
-        return;
-    }
-    match value {
-        Value::String(s) => {
-            if !s.trim().is_empty() {
-                out.push(s.clone());
-            }
-        }
-        Value::Array(items) => {
-            for item in items.iter().take(64) {
-                if out.len() >= max_items {
-                    break;
-                }
-                collect_json_strings_bounded(item, out, depth + 1, max_items);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values().take(64) {
-                if out.len() >= max_items {
-                    break;
-                }
-                collect_json_strings_bounded(item, out, depth + 1, max_items);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -783,10 +589,6 @@ fn writes(core: &Core, tool: &str) -> bool {
             let kind = tool.row.as_ref().and_then(|row| row.get("kind"));
             !matches!(kind.and_then(Value::as_str), Some("read" | "search"))
         })
-}
-
-pub(crate) fn is_write_tool(core: &Core, tool: &str) -> bool {
-    writes(core, tool)
 }
 
 pub(crate) fn manifest_tool_origin(core: &Core, tool: &str) -> Option<(String, String)> {
@@ -1403,11 +1205,6 @@ fn remote_tool_info(core: &Core, tool: &str) -> Option<RemoteToolMeta> {
         .and_then(|(_, map)| map.get(tool).cloned())
 }
 
-pub(crate) fn remote_tool_origin(core: &Core, tool: &str) -> Option<(String, String)> {
-    let meta = remote_tool_info(core, tool)?;
-    Some((meta.plugin, meta.action))
-}
-
 pub(crate) fn direct_tool_call_target(core: &Core, tool: &str) -> Option<(String, String)> {
     if let Some((plugin, method)) = manifest_tool_origin(core, tool) {
         return Some((plugin, method));
@@ -2019,13 +1816,33 @@ fn has_token(text: &str, token: &str) -> bool {
         || text.contains(&format!("_{token}_"))
 }
 
+fn split_plugin_and_action(core: &Core, tool_name: &str) -> (String, String) {
+    if let Some((plugin, method)) = direct_tool_call_target(core, tool_name) {
+        return (plugin, method);
+    }
+    if let Some((prefix, rest)) = tool_name.split_once('_') {
+        return (prefix.to_owned(), rest.to_owned());
+    }
+    (tool_name.to_owned(), tool_name.to_owned())
+}
+
+fn is_read_action_name(action: &str) -> bool {
+    const READ_PREFIXES: &[&str] = &[
+        "list", "get", "read", "search", "query", "fetch", "view", "show", "status", "check",
+        "find", "describe", "inspect", "count", "summary", "info", "whoami", "me", "lookup",
+    ];
+    READ_PREFIXES.iter().any(|p| {
+        action == *p || action.starts_with(&format!("{p}_")) || action.starts_with(&format!("{p}."))
+    })
+}
+
 pub(crate) fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
-    let (plugin, parsed_action) = super::outbound_budget::split_plugin_and_action(core, name);
+    let (plugin, parsed_action) = split_plugin_and_action(core, name);
     if sikemux_repo::server::attention::is_dev_or_ops_plugin(&plugin) {
         return false;
     }
     let parsed_action_lower = parsed_action.to_ascii_lowercase();
-    if super::outbound_budget::is_read_action(&parsed_action_lower) {
+    if is_read_action_name(&parsed_action_lower) {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -2140,15 +1957,6 @@ pub(crate) fn is_external_publish_tool(core: &Core, name: &str, arguments: &Valu
     .iter()
     .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
     external_channel && send_verb
-}
-
-fn credits_claude(value: &Value) -> bool {
-    match value {
-        Value::String(text) => super::edits::footer::credits_claude(text),
-        Value::Array(items) => items.iter().any(credits_claude),
-        Value::Object(fields) => fields.values().any(credits_claude),
-        _ => false,
-    }
 }
 
 /// An agent ran the tool `tool`, which may be one of a plugin's writes.

@@ -601,10 +601,10 @@ async fn linked_host_deliver_here_peers_here_read_here_and_note_enforce_space_is
             spaces: vec![
                 SpaceInfo {
                     id: "space-home".into(),
-                    name: "Home".into(),
+                    name: "OtherOrg".into(),
                     icon: "user".into(),
                     browser_profile: None,
-                    org_id: None,
+                    org_id: Some("org-other".into()),
                     chief: None,
                     overlap_spaces: Vec::new(),
                 },
@@ -684,7 +684,7 @@ async fn linked_host_deliver_here_peers_here_read_here_and_note_enforce_space_is
     seat(home_caller, "LocalHome", &home_proj);
 
     let home_boundary = PeerBoundary {
-        org_id: None,
+        org_id: Some("org-other".into()),
         space_id: Some("space-home".into()),
         ..Default::default()
     };
@@ -744,7 +744,7 @@ async fn linked_host_deliver_here_peers_here_read_here_and_note_enforce_space_is
     )
     .await
     .unwrap_err();
-    assert!(rejected_cross_space.contains("Home/Work boundary guard"));
+    assert!(rejected_cross_space.contains("boundary guard"));
     assert!(
         core.hosts().peers.get("agent-rejected-home").is_none(),
         "rejected cross-Space sender must never be cached in peers"
@@ -863,7 +863,7 @@ async fn linked_host_deliver_here_peers_here_read_here_and_note_enforce_space_is
     )
     .await
     .unwrap_err();
-    assert!(read_cross_err.contains("Home/Work boundary guard"));
+    assert!(read_cross_err.contains("boundary guard"));
 
     // 4. peers::note refuses to leak remote Org Space peer metadata to a Home Space caller,
     //    while still showing it to a same-Space Org caller.

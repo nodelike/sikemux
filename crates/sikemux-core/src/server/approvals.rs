@@ -20,13 +20,10 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
-use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{CoreError, CoreResult};
 use sikemux_plugin_api::vault::{as_caller, Caller};
 use sikemux_process::sync::Locked;
-use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
 use sikemux_trust::{canonical_json_digest, ExactCallToken};
-use sikemux_view::attention::{OutboundHold, OutboundScope};
 use sikemux_view::calls::{
     AnswerCallParams, ApprovalAttachment, ApprovalEdits, ApprovalPreview, ApprovalRecipient,
     ApprovalRecipientRole, ApprovalRecipientScope, ApprovalTaintedEgress,
@@ -95,19 +92,6 @@ pub(crate) struct Held {
     resolved_base: Option<Value>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct BudgetRecord {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) hold_id: Option<String>,
-    pub(crate) plugin: String,
-    pub(crate) tool: String,
-    pub(crate) scope: OutboundScope,
-    pub(crate) target: String,
-    pub(crate) agent_id: String,
-    pub(crate) project: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ApprovalDedupKey {
     agent_id: String,
@@ -119,41 +103,16 @@ struct ApprovalDedupKey {
 #[derive(Clone)]
 struct OpenApprovalMeta {
     dedup_key: Option<ApprovalDedupKey>,
-    hold_id: Option<String>,
 }
 
 #[derive(Default)]
 struct ApprovalTracker {
     open: HashMap<String, OpenApprovalMeta>,
-    settling_holds: HashSet<String>,
-    dropped_holds: HashSet<String>,
 }
 
 fn tracker() -> &'static Mutex<ApprovalTracker> {
     static TRACKER: OnceLock<Mutex<ApprovalTracker>> = OnceLock::new();
     TRACKER.get_or_init(Mutex::default)
-}
-
-struct SettlingHoldGuard(Option<String>);
-
-impl SettlingHoldGuard {
-    fn enter(hold_id: Option<&str>) -> Self {
-        let Some(id) = hold_id else {
-            return Self(None);
-        };
-        let mut guard = tracker().locked();
-        guard.settling_holds.insert(id.to_owned());
-        guard.dropped_holds.remove(id);
-        Self(Some(id.to_owned()))
-    }
-}
-
-impl Drop for SettlingHoldGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.0.take() {
-            tracker().locked().settling_holds.remove(&id);
-        }
-    }
 }
 
 fn hash_arguments(arguments: &Value) -> String {
@@ -190,44 +149,8 @@ fn has_duplicate_open_approval(core: &Core, key: &ApprovalDedupKey) -> bool {
     })
 }
 
-/// Clears any `OutboundHold` whose backing approval question was withdrawn or dropped.
-pub(crate) fn prune_dropped_holds(core: &Core) {
-    let to_clear: Vec<String> = {
-        let mut guard = tracker().locked();
-        if guard.dropped_holds.is_empty() {
-            return;
-        }
-        let tracker = &mut *guard;
-        let open_ids = core.harness().questions.open_ids();
-        let live_holds: HashSet<String> = open_ids
-            .iter()
-            .filter_map(|qid| tracker.open.get(qid)?.hold_id.clone())
-            .collect();
-        let settling = &tracker.settling_holds;
-        let mut clear = Vec::new();
-        tracker.dropped_holds.retain(|hold_id| {
-            if live_holds.contains(hold_id) {
-                return false;
-            }
-            if settling.contains(hold_id) {
-                return true;
-            }
-            clear.push(hold_id.clone());
-            false
-        });
-        clear
-    };
-    let mut cleared_any = false;
-    for hold_id in to_clear {
-        if core.attention().is_hold(&hold_id) {
-            core.attention().clear_hold(&hold_id);
-            cleared_any = true;
-        }
-    }
-    if cleared_any {
-        core.changed(What::View);
-    }
-}
+/// No-op hook retained for callers; OutboundBudget holds have been retired.
+pub(crate) fn prune_dropped_holds(_core: &Core) {}
 
 /// A call waiting on the person, kept with its question; what it holds is kept apart.
 #[derive(Clone, Serialize, Deserialize)]
@@ -243,8 +166,6 @@ pub(crate) struct Approval {
     agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     args_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    budget: Option<BudgetRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exact_call_token: Option<ExactCallToken>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -283,9 +204,7 @@ impl Approval {
     }
 
     pub(crate) fn is_budget_hold(&self) -> bool {
-        self.budget
-            .as_ref()
-            .is_some_and(|record| record.hold_id.is_some())
+        false
     }
 
     #[cfg(test)]
@@ -311,12 +230,6 @@ impl Approval {
             method: self.method.clone(),
             args_hash: self.args_hash.clone()?,
         })
-    }
-
-    fn hold_id(&self) -> Option<&str> {
-        self.budget
-            .as_ref()
-            .and_then(|record| record.hold_id.as_deref())
     }
 }
 
@@ -373,9 +286,6 @@ impl Keeper {
     /// still be acted on.
     pub(crate) fn restore(&mut self, id: &str, approval: &mut Approval) -> bool {
         if self.sender.is_none() {
-            if let Some(hold_id) = approval.hold_id() {
-                tracker().locked().dropped_holds.insert(hold_id.to_owned());
-            }
             return false;
         }
         let held = sikemux_keychain::read(SERVICE, id)
@@ -391,14 +301,10 @@ impl Keeper {
                 approval.held = Some(Arc::new(held));
                 self.kept.insert(id.to_owned());
                 let mut guard = tracker().locked();
-                if let Some(hold_id) = approval.hold_id() {
-                    guard.dropped_holds.remove(hold_id);
-                }
                 guard.open.insert(
                     id.to_owned(),
                     OpenApprovalMeta {
                         dedup_key: approval.dedup_key(),
-                        hold_id: approval.hold_id().map(str::to_owned),
                     },
                 );
                 true
@@ -407,9 +313,6 @@ impl Keeper {
                 eprintln!(
                     "sikemux core: dropped approval {id}, whose call could not be read: {error}"
                 );
-                if let Some(hold_id) = approval.hold_id() {
-                    tracker().locked().dropped_holds.insert(hold_id.to_owned());
-                }
                 self.forget(id);
                 false
             }
@@ -418,15 +321,7 @@ impl Keeper {
 
     pub(crate) fn forget(&mut self, id: &str) {
         self.kept.remove(id);
-        let mut guard = tracker().locked();
-        if let Some(meta) = guard.open.remove(id) {
-            if let Some(hold_id) = meta.hold_id {
-                if !guard.settling_holds.contains(&hold_id) {
-                    guard.dropped_holds.insert(hold_id);
-                }
-            }
-        }
-        drop(guard);
+        tracker().locked().open.remove(id);
         if let Some(sender) = &self.sender {
             let _ = sender.send(Keep::Delete(id.to_owned()));
         }
@@ -438,14 +333,10 @@ impl Keeper {
         let mut guard = tracker().locked();
         for (id, approval) in waiting {
             now.insert(id.to_owned());
-            if let Some(hold_id) = approval.hold_id() {
-                guard.dropped_holds.remove(hold_id);
-            }
             guard.open.insert(
                 id.to_owned(),
                 OpenApprovalMeta {
                     dedup_key: approval.dedup_key(),
-                    hold_id: approval.hold_id().map(str::to_owned),
                 },
             );
             if let Some(sender) = &self.sender {
@@ -458,13 +349,7 @@ impl Keeper {
             }
         }
         for gone in self.kept.difference(&now) {
-            if let Some(meta) = guard.open.remove(gone) {
-                if let Some(hold_id) = meta.hold_id {
-                    if !guard.settling_holds.contains(&hold_id) {
-                        guard.dropped_holds.insert(hold_id);
-                    }
-                }
-            }
+            guard.open.remove(gone);
             if let Some(sender) = &self.sender {
                 let _ = sender.send(Keep::Delete(gone.clone()));
             }
@@ -473,21 +358,82 @@ impl Keeper {
     }
 }
 
-fn budget_record_for(
-    candidate: &OutboundCandidate,
-    hold_id: Option<String>,
-    agent_id: &str,
-    project: &str,
-) -> BudgetRecord {
-    BudgetRecord {
-        hold_id,
-        plugin: candidate.plugin.clone(),
-        tool: candidate.tool.clone(),
-        scope: candidate.scope,
-        target: candidate.target.clone(),
-        agent_id: agent_id.to_owned(),
-        project: project.to_owned(),
+/// Shared submission pipeline for Zone 2 Exit Wall approval asks (dedup + ExactCallToken + ask).
+struct ExitGateAsk {
+    plugin: String,
+    method: String,
+    direct: bool,
+    agent_tool: Option<String>,
+    header: String,
+    text: String,
+    choices: Vec<QuestionChoice>,
+    does: Vec<Does>,
+    arguments: Value,
+    caller: Caller,
+    resolved_base: Option<Value>,
+    preview: Option<ApprovalPreview>,
+    tainted_egress: bool,
+    taint_sources: Vec<String>,
+    duplicate_message: &'static str,
+    sent_message: &'static str,
+}
+
+fn submit_exit_gate_ask(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    ask: ExitGateAsk,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&ask.arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: ask.plugin.clone(),
+        method: ask.method.clone(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(ask.duplicate_message));
     }
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        &ask.plugin,
+        &ask.method,
+        ask.agent_tool.as_deref(),
+        &ask.arguments,
+    )?;
+    let approval = Approval {
+        plugin: ask.plugin,
+        method: ask.method,
+        direct: ask.direct,
+        agent_tool: ask.agent_tool,
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        exact_call_token: Some(exact_call_token),
+        tainted_egress: ask.tainted_egress,
+        taint_sources: ask.taint_sources,
+        preview: ask.preview,
+        does: ask.does,
+        held: Some(Arc::new(Held {
+            arguments: ask.arguments,
+            caller: ask.caller,
+            resolved_base: ask.resolved_base,
+        })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        ask.header,
+        ask.text,
+        ask.choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(ask.sent_message))
 }
 
 /// Checks the call and puts it to the person, answering the agent that it waits on them.
@@ -497,8 +443,6 @@ pub(crate) async fn propose(
     gated: Gated,
     arguments: Value,
     caller: Caller,
-    candidate: Option<&OutboundCandidate>,
-    hold_info: Option<BudgetHoldInfo>,
 ) -> Result<Value, String> {
     let agent_id = request
         .agent_id
@@ -506,10 +450,10 @@ pub(crate) async fn propose(
         .ok_or("this tool needs the calling agent's id")?;
     let args_hash = hash_arguments(&arguments);
     let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
+        agent_id,
         plugin: gated.plugin.clone(),
         method: gated.method.clone(),
-        args_hash: args_hash.clone(),
+        args_hash,
     };
     if has_duplicate_open_approval(core, &dedup_key) {
         return Ok(json!(
@@ -540,201 +484,28 @@ pub(crate) async fn propose(
             recommended: false,
         })
         .collect();
-    let (text, pending_hold, budget) = match (candidate, hold_info) {
-        (Some(cand), Some(info)) => {
-            let hold_id = uuid::Uuid::new_v4().simple().to_string();
-            let hold = OutboundHold {
-                id: hold_id.clone(),
-                plugin: cand.plugin.clone(),
-                tool: cand.tool.clone(),
-                scope: cand.scope,
-                target: cand.display_target.clone(),
-                reason: info.reason.clone(),
-                agent_id: agent_id.clone(),
-                project: request.project.clone(),
-                at: sikemux_process::clock::epoch_ms(),
-                count_in_window: info.count,
-                limit: info.limit,
-            };
-            (
-                format!("{}\n\nOutbound budget hold: {}", proposal.text, info.reason),
-                Some(hold),
-                Some(budget_record_for(
-                    cand,
-                    Some(hold_id),
-                    &agent_id,
-                    &request.project,
-                )),
-            )
-        }
-        (Some(cand), None) => (
-            proposal.text,
-            None,
-            Some(budget_record_for(cand, None, &agent_id, &request.project)),
-        ),
-        (None, _) => (proposal.text, None, None),
-    };
-    let exact_call_token = issue_exact_call_token(
+    submit_exit_gate_ask(
         core,
-        &agent_id,
-        &gated.plugin,
-        &gated.method,
-        None,
-        &arguments,
-    )?;
-    let approval = Approval {
-        plugin: gated.plugin,
-        method: gated.method,
-        direct: true,
-        agent_tool: None,
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget,
-        exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
-        preview: None,
-        does,
-        held: Some(Arc::new(Held {
+        request,
+        ExitGateAsk {
+            plugin: gated.plugin,
+            method: gated.method,
+            direct: true,
+            agent_tool: None,
+            header: proposal.header,
+            text: proposal.text,
+            choices,
+            does,
             arguments,
             caller,
             resolved_base: None,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        proposal.header,
-        text,
-        choices,
-        approval,
-    )?;
-    if let Some(hold) = pending_hold {
-        core.attention().record_hold(hold);
-        core.changed(What::View);
-    }
-    Ok(json!(
-        "Sent to the person to approve. Stop here and end your turn without guessing: what they decide comes to you as a message."
-    ))
-}
-
-pub(crate) struct BudgetHoldInfo {
-    pub(crate) reason: String,
-    pub(crate) count: u32,
-    pub(crate) limit: u32,
-}
-
-/// Holds an outbound tool call that exceeded OutboundBudget and raises an immediate breakthrough ask.
-pub(crate) fn propose_budget_hold(
-    core: &Arc<Core>,
-    request: &HarnessRequest,
-    candidate: &OutboundCandidate,
-    arguments: Value,
-    caller: Caller,
-    info: BudgetHoldInfo,
-) -> Result<Value, String> {
-    let BudgetHoldInfo {
-        reason,
-        count,
-        limit,
-    } = info;
-    let agent_id = request
-        .agent_id
-        .clone()
-        .ok_or("this tool needs the calling agent's id")?;
-    let (plugin, method, direct) = match plugins::direct_tool_call_target(core, &candidate.tool) {
-        Some((plugin, method)) => (plugin, method, true),
-        None => (candidate.plugin.clone(), candidate.tool.clone(), false),
-    };
-    let args_hash = hash_arguments(&arguments);
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: plugin.clone(),
-        method: method.clone(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "An identical approval request is already held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."
-        ));
-    }
-    let hold_id = uuid::Uuid::new_v4().simple().to_string();
-    let hold = OutboundHold {
-        id: hold_id.clone(),
-        plugin: candidate.plugin.clone(),
-        tool: candidate.tool.clone(),
-        scope: candidate.scope,
-        target: candidate.display_target.clone(),
-        reason: reason.clone(),
-        agent_id: agent_id.clone(),
-        project: request.project.clone(),
-        at: sikemux_process::clock::epoch_ms(),
-        count_in_window: count,
-        limit,
-    };
-    let header = format!("Outbound budget: {}", candidate.display_target);
-    let text = format!("{reason}.\n\nPending action: {}", candidate.summary);
-    let choices = vec![
-        QuestionChoice {
-            label: "Allow once".into(),
-            detail: Some("Run this outbound send anyway".into()),
-            picture: None,
-            recommended: false,
+            preview: None,
+            tainted_egress: false,
+            taint_sources: Vec::new(),
+            duplicate_message: "An identical approval request is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message.",
+            sent_message: "Sent to the person to approve. Stop here and end your turn without guessing: what they decide comes to you as a message.",
         },
-        QuestionChoice {
-            label: "Refuse".into(),
-            detail: Some("Hold and do not send".into()),
-            picture: None,
-            recommended: false,
-        },
-    ];
-    let exact_call_token = issue_exact_call_token(
-        core,
-        &agent_id,
-        &plugin,
-        &method,
-        Some(&candidate.tool),
-        &arguments,
-    )?;
-    let approval = Approval {
-        plugin,
-        method,
-        direct,
-        agent_tool: Some(candidate.tool.clone()),
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget: Some(budget_record_for(
-            candidate,
-            Some(hold_id),
-            &agent_id,
-            &request.project,
-        )),
-        exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
-        preview: None,
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
-            arguments,
-            caller,
-            resolved_base: None,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        header,
-        text,
-        choices,
-        approval,
-    )?;
-    core.attention().record_hold(hold);
-    core.changed(What::View);
-    Ok(json!(
-        "Held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."
-    ))
+    )
 }
 
 fn extract_domain_from_email(addr: &str) -> Option<String> {
@@ -857,24 +628,20 @@ pub(crate) fn classify_recipients(
 
 fn tainted_egress_warning(core: &Core, agent_id: &str) -> Option<ApprovalTaintedEgress> {
     let state = core.space().taint().state(agent_id);
-    if !state.is_lethal_trifecta() && state.external_chat.is_none() && !state.read_untrusted {
-        return None;
+    let ext = state.external_chat.as_ref()?;
+    let mut untrusted_sources = state.untrusted_sources;
+    let peer_src = format!("external_chat:{}", ext.peer_member);
+    if !untrusted_sources.contains(&peer_src) {
+        untrusted_sources.push(peer_src);
     }
-    let reason = if state.is_lethal_trifecta() {
-        "Session read both private data and untrusted external content.".to_owned()
-    } else if let Some(ext) = &state.external_chat {
-        format!(
+    Some(ApprovalTaintedEgress {
+        badge: "External Peer Context: Verify Recipient & Body".to_owned(),
+        reason: format!(
             "Session received an external peer message from {}.",
             ext.peer_member
-        )
-    } else {
-        "Session read untrusted external content before proposing this outbound action.".to_owned()
-    };
-    Some(ApprovalTaintedEgress {
-        badge: "Tainted Egress: Verify Recipient & Body".to_owned(),
-        reason,
+        ),
         private_sources: state.private_sources,
-        untrusted_sources: state.untrusted_sources,
+        untrusted_sources,
     })
 }
 
@@ -959,7 +726,6 @@ pub(crate) fn propose_external_publish(
     tool_name: &str,
     arguments: Value,
     caller: Caller,
-    candidate: Option<&OutboundCandidate>,
 ) -> Result<Value, String> {
     let agent_id = request
         .agent_id
@@ -976,18 +742,6 @@ pub(crate) fn propose_external_publish(
             (plugin, tool_name.to_owned(), false)
         }
     };
-    let args_hash = hash_arguments(&arguments);
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: plugin.clone(),
-        method: method.clone(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "An identical external publish request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-        ));
-    }
     let header = format!("Confirm external publish: {tool_name}");
     let str_arg = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|key| {
@@ -1081,48 +835,29 @@ pub(crate) fn propose_external_publish(
             recommended: false,
         },
     ];
-    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
-    let exact_call_token = issue_exact_call_token(
-        core,
-        &agent_id,
-        &plugin,
-        &method,
-        Some(tool_name),
-        &arguments,
-    )?;
     let (is_tainted_egress, taint_sources) = taint_flags_from_warning(tainted_egress.as_ref());
-    let approval = Approval {
-        plugin,
-        method,
-        direct,
-        agent_tool: Some(tool_name.to_owned()),
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget,
-        exact_call_token: Some(exact_call_token),
-        tainted_egress: is_tainted_egress,
-        taint_sources,
-        preview: Some(preview),
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
+    submit_exit_gate_ask(
+        core,
+        request,
+        ExitGateAsk {
+            plugin,
+            method,
+            direct,
+            agent_tool: Some(tool_name.to_owned()),
+            header,
+            text,
+            choices,
+            does: vec![Does::Approve, Does::Decline],
             arguments,
             caller,
             resolved_base: None,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        header,
-        text,
-        choices,
-        approval,
-    )?;
-    core.changed(What::View);
-    Ok(json!(
-        "External publish requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-    ))
+            preview: Some(preview),
+            tainted_egress: is_tainted_egress,
+            taint_sources,
+            duplicate_message: "An identical external publish request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+            sent_message: "External publish requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+        },
+    )
 }
 
 /// Non-bypassable draft-first confirmation for `mail_send` (always asked even in YOLO mode).
@@ -1137,7 +872,6 @@ pub(crate) fn propose_mail_send(
     space_badge: &str,
     arguments: Value,
     caller: Caller,
-    candidate: Option<&OutboundCandidate>,
     account: Option<&super::mail::auth::MailAccount>,
     resolved_draft: Option<&super::mail::ResolvedMailDraft>,
 ) -> Result<Value, String> {
@@ -1145,18 +879,6 @@ pub(crate) fn propose_mail_send(
         .agent_id
         .clone()
         .ok_or("this tool needs the calling agent's id")?;
-    let args_hash = hash_arguments(&arguments);
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: "mail".to_owned(),
-        method: "mail.send".to_owned(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "An identical mail_send request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-        ));
-    }
 
     let draft_id = arguments
         .get("draftId")
@@ -1467,47 +1189,28 @@ pub(crate) fn propose_mail_send(
             recommended: false,
         },
     ];
-    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
-    let exact_call_token = issue_exact_call_token(
+    submit_exit_gate_ask(
         core,
-        &agent_id,
-        "mail",
-        "mail.send",
-        Some("mail_send"),
-        &arguments,
-    )?;
-    let approval = Approval {
-        plugin: "mail".to_owned(),
-        method: "mail.send".to_owned(),
-        direct: false,
-        agent_tool: Some("mail_send".to_owned()),
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget,
-        exact_call_token: Some(exact_call_token),
-        tainted_egress: is_tainted_egress,
-        taint_sources,
-        preview: Some(preview),
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
+        request,
+        ExitGateAsk {
+            plugin: "mail".to_owned(),
+            method: "mail.send".to_owned(),
+            direct: false,
+            agent_tool: Some("mail_send".to_owned()),
+            header,
+            text,
+            choices,
+            does: vec![Does::Approve, Does::Decline],
             arguments,
             caller,
             resolved_base,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        header,
-        text,
-        choices,
-        approval,
-    )?;
-    core.changed(What::View);
-    Ok(json!(
-        "Sending email requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-    ))
+            preview: Some(preview),
+            tainted_egress: is_tainted_egress,
+            taint_sources,
+            duplicate_message: "An identical mail_send request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+            sent_message: "Sending email requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+        },
+    )
 }
 
 /// Non-bypassable confirmation for `microsoft_calendar_create` (always asked even in YOLO mode).
@@ -1520,25 +1223,7 @@ pub(crate) fn propose_microsoft_calendar_create(
     space_badge: &str,
     arguments: Value,
     caller: Caller,
-    candidate: Option<&OutboundCandidate>,
 ) -> Result<Value, String> {
-    let agent_id = request
-        .agent_id
-        .clone()
-        .ok_or("this tool needs the calling agent's id")?;
-    let args_hash = hash_arguments(&arguments);
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: "microsoft".to_owned(),
-        method: "microsoft.calendar.create".to_owned(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "An identical microsoft_calendar_create request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-        ));
-    }
-
     let subject = arguments
         .get("subject")
         .and_then(Value::as_str)
@@ -1633,47 +1318,28 @@ pub(crate) fn propose_microsoft_calendar_create(
             recommended: false,
         },
     ];
-    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
-    let exact_call_token = issue_exact_call_token(
+    submit_exit_gate_ask(
         core,
-        &agent_id,
-        "microsoft",
-        "microsoft.calendar.create",
-        Some("microsoft_calendar_create"),
-        &arguments,
-    )?;
-    let approval = Approval {
-        plugin: "microsoft".to_owned(),
-        method: "microsoft.calendar.create".to_owned(),
-        direct: false,
-        agent_tool: Some("microsoft_calendar_create".to_owned()),
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget,
-        exact_call_token: Some(exact_call_token),
-        preview: None,
-        tainted_egress: false,
-        taint_sources: Vec::new(),
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
+        request,
+        ExitGateAsk {
+            plugin: "microsoft".to_owned(),
+            method: "microsoft.calendar.create".to_owned(),
+            direct: false,
+            agent_tool: Some("microsoft_calendar_create".to_owned()),
+            header,
+            text,
+            choices,
+            does: vec![Does::Approve, Does::Decline],
             arguments,
             caller,
             resolved_base: None,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        header,
-        text,
-        choices,
-        approval,
-    )?;
-    core.changed(What::View);
-    Ok(json!(
-        "Creating a Microsoft Calendar event requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-    ))
+            preview: None,
+            tainted_egress: false,
+            taint_sources: Vec::new(),
+            duplicate_message: "An identical microsoft_calendar_create request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+            sent_message: "Creating a Microsoft Calendar event requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+        },
+    )
 }
 
 /// Non-bypassable confirmation for `external_request_create` (always asked even in YOLO mode).
@@ -1683,24 +1349,11 @@ pub(crate) fn propose_external_request(
     request: &HarnessRequest,
     arguments: Value,
     caller: Caller,
-    candidate: Option<&OutboundCandidate>,
 ) -> Result<Value, String> {
     let agent_id = request
         .agent_id
         .clone()
         .ok_or("this tool needs the calling agent's id")?;
-    let args_hash = hash_arguments(&arguments);
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: "external_request".to_owned(),
-        method: "request.create".to_owned(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "An identical external_request_create call already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-        ));
-    }
 
     let title = arguments
         .get("title")
@@ -1809,15 +1462,6 @@ pub(crate) fn propose_external_request(
             recommended: false,
         },
     ];
-    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
-    let exact_call_token = issue_exact_call_token(
-        core,
-        &agent_id,
-        "external_request",
-        "request.create",
-        Some("external_request_create"),
-        &arguments,
-    )?;
     let preview_body = arguments
         .get("summary")
         .and_then(Value::as_str)
@@ -1855,38 +1499,28 @@ pub(crate) fn propose_external_request(
         editable_fields: Vec::new(),
         batch_group_key: None,
     };
-    let approval = Approval {
-        plugin: "external_request".to_owned(),
-        method: "request.create".to_owned(),
-        direct: false,
-        agent_tool: Some("external_request_create".to_owned()),
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget,
-        exact_call_token: Some(exact_call_token),
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
+    submit_exit_gate_ask(
+        core,
+        request,
+        ExitGateAsk {
+            plugin: "external_request".to_owned(),
+            method: "request.create".to_owned(),
+            direct: false,
+            agent_tool: Some("external_request_create".to_owned()),
+            header,
+            text,
+            choices,
+            does: vec![Does::Approve, Does::Decline],
             arguments,
             caller,
             resolved_base: None,
-        })),
-        tainted_egress: is_tainted_egress,
-        taint_sources,
-        preview: Some(preview),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        header,
-        text,
-        choices,
-        approval,
-    )?;
-    core.changed(What::View);
-    Ok(json!(
-        "Creating an external magic approval link requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
-    ))
+            preview: Some(preview),
+            tainted_egress: is_tainted_egress,
+            taint_sources,
+            duplicate_message: "An identical external_request_create call already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+            sent_message: "Creating an external magic approval link requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message.",
+        },
+    )
 }
 
 /// Blocking human approval card for Tier 2 (bulk local / merge / connect_org) and Tier 3
@@ -2012,7 +1646,6 @@ pub(crate) fn propose_project_apply(
         agent_tool: Some("project_apply".to_owned()),
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
-        budget: None,
         exact_call_token: Some(exact_call_token),
         tainted_egress: is_tainted_egress,
         taint_sources,
@@ -2152,7 +1785,6 @@ pub(crate) fn propose_org_apply(
         agent_tool: Some(agent_tool.to_owned()),
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
-        budget: None,
         exact_call_token: Some(exact_call_token),
         tainted_egress: is_tainted_egress,
         taint_sources,
@@ -2304,7 +1936,6 @@ pub(crate) async fn propose_push(
         agent_tool: None,
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
-        budget: None,
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
@@ -2328,153 +1959,6 @@ pub(crate) async fn propose_push(
     Ok(answer(
         "Sent to the person to approve. Stop here and end your turn without retrying or asking them again: what they decide comes to you as a message.",
     ))
-}
-
-/// Puts an `agent_spawn` Auto Mode left to the person on an approval card, which starts the
-/// worker exactly as the agent asked for it.
-pub(crate) fn propose_spawn(
-    core: &Arc<Core>,
-    request: &HarnessRequest,
-    why: &str,
-) -> Result<Value, String> {
-    let agent_id = request
-        .agent_id
-        .clone()
-        .ok_or("this tool needs the calling agent's id")?;
-    let arguments = serde_json::to_value(request).map_err(|error| error.to_string())?;
-    // The request's own id is new on every try, so it does not tell two calls apart.
-    let args_hash = hash_arguments(&json!({
-        "project": request.project,
-        "params": request.params,
-    }));
-    let dedup_key = ApprovalDedupKey {
-        agent_id: agent_id.clone(),
-        plugin: "agent".to_owned(),
-        method: "agent.spawn".to_owned(),
-        args_hash: args_hash.clone(),
-    };
-    if has_duplicate_open_approval(core, &dedup_key) {
-        return Ok(json!(
-            "This worker is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message."
-        ));
-    }
-    let text_of = |name: &str| {
-        request
-            .params
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
-    let title = crate::text::clipped(
-        &crate::text::one_line(text_of("title").unwrap_or("a worker")),
-        80,
-    );
-    let cli = crate::text::clipped(
-        &crate::text::one_line(text_of("cli").unwrap_or("a helper")),
-        40,
-    );
-    let brief = crate::text::one_line(text_of("prompt").unwrap_or_default());
-    let mut details = Vec::new();
-    for (label, key) in [
-        ("Host", "host"),
-        ("Mode", "mode"),
-        ("Project", "project"),
-        ("Repo", "repo"),
-    ] {
-        if let Some(value) = text_of(key) {
-            details.push(format!(
-                "- {label}: {}",
-                crate::text::clipped(&crate::text::one_line(value), 120)
-            ));
-        }
-    }
-    match (text_of("checkout"), text_of("branch")) {
-        (Some(checkout), Some(branch)) => details.push(format!(
-            "- Checkout: {} (branch {})",
-            crate::text::clipped(&crate::text::one_line(checkout), 40),
-            crate::text::clipped(&crate::text::one_line(branch), 120),
-        )),
-        (Some(checkout), None) => details.push(format!(
-            "- Checkout: {}",
-            crate::text::clipped(&crate::text::one_line(checkout), 40),
-        )),
-        (None, Some(branch)) => details.push(format!(
-            "- Branch: {}",
-            crate::text::clipped(&crate::text::one_line(branch), 120),
-        )),
-        (None, None) => {}
-    }
-    if let Some(resume) = text_of("resume") {
-        details.push(format!(
-            "- Resume: {}",
-            crate::text::clipped(&crate::text::one_line(resume), 120)
-        ));
-    }
-    let mut sections = vec![format!("Start {cli} on \"{title}\".")];
-    if !details.is_empty() {
-        sections.push(details.join("\n"));
-    }
-    sections.push(format!("Its brief: {}", crate::text::clipped(&brief, 400)));
-    sections.push(format!("Auto Mode left this to you: {why}"));
-    let text = sections.join("\n\n");
-    let choices = vec![
-        QuestionChoice {
-            label: "Start it".into(),
-            detail: Some("Just this once, with this brief".into()),
-            picture: None,
-            recommended: false,
-        },
-        QuestionChoice {
-            label: "Refuse".into(),
-            detail: Some("Start nothing".into()),
-            picture: None,
-            recommended: false,
-        },
-    ];
-    let exact_call_token =
-        issue_exact_call_token(core, &agent_id, "agent", "agent.spawn", None, &arguments)?;
-    let approval = Approval {
-        plugin: "agent".to_owned(),
-        method: "agent.spawn".to_owned(),
-        direct: true,
-        agent_tool: None,
-        agent_id: Some(agent_id.clone()),
-        args_hash: Some(args_hash),
-        budget: None,
-        exact_call_token: Some(exact_call_token),
-        tainted_egress: false,
-        taint_sources: Vec::new(),
-        preview: None,
-        does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held {
-            arguments,
-            caller: plugins::caller_of(core, request),
-            resolved_base: None,
-        })),
-    };
-    questions::put_to_person(
-        core,
-        &agent_id,
-        &request.project,
-        format!("Start {title}?"),
-        text,
-        choices,
-        approval,
-    )?;
-    Ok(json!(
-        "Sent to the person to approve; nothing is started yet. Stop here and end your turn without retrying or asking them again: once they approve, Sikemux starts it itself, and what they decide comes to you as a message."
-    ))
-}
-
-/// Starts the worker the person approved. A failure is told to the agent, as the approval is
-/// spent and the card cannot be answered again.
-async fn spawn_approved(core: &Arc<Core>, held: &Value) -> Result<Value, String> {
-    let request: HarnessRequest =
-        serde_json::from_value(held.clone()).map_err(|error| error.to_string())?;
-    Ok(super::harness::spawn_approved(core, &request)
-        .await
-        .unwrap_or_else(|why| json!(format!("But it did not start: {why}"))))
 }
 
 /// Makes the push or land the person approved, unless the checkout moved on since. A failure is
@@ -3072,7 +2556,6 @@ pub(crate) async fn settle_with_edits(
         method,
         direct,
         agent_tool,
-        budget,
         ..
     } = approval;
     let Some(picked_idx) = choice else {
@@ -3088,8 +2571,6 @@ pub(crate) async fn settle_with_edits(
     if has_edits && !matches!(action, Does::Approve) {
         return Err("Inline edits can only be submitted when approving an action.".to_owned());
     }
-    let hold_id = budget.as_ref().and_then(|record| record.hold_id.as_deref());
-    let _settling = SettlingHoldGuard::enter(hold_id);
     let held = || {
         approval
             .held
@@ -3187,29 +2668,13 @@ pub(crate) async fn settle_with_edits(
                     ),
                 )
                 .await?
-            } else if plugin == "agent" && method == "agent.spawn" {
-                as_caller(
-                    held.caller.clone(),
-                    Box::pin(spawn_approved(core, &effective_arguments)),
-                )
-                .await?
             } else if *direct || agent_tool.is_none() {
-                let raw_agent_id = approval
-                    .agent_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .or_else(|| {
-                        budget
-                            .as_ref()
-                            .map(|record| record.agent_id.as_str())
-                            .filter(|id| !id.is_empty())
-                    });
-                let project_hint = budget.as_ref().map_or("", |record| record.project.as_str());
+                let raw_agent_id = approval.agent_id.as_deref().filter(|id| !id.is_empty());
                 if let Some(tool_name) = agent_tool.as_deref() {
                     plugins::check_org_viewer_git_pr_write_for_context(
                         core,
                         raw_agent_id,
-                        project_hint,
+                        "",
                         tool_name,
                         &effective_arguments,
                     )?;
@@ -3217,7 +2682,7 @@ pub(crate) async fn settle_with_edits(
                     plugins::check_org_viewer_git_pr_direct_call(
                         core,
                         raw_agent_id,
-                        project_hint,
+                        "",
                         plugin,
                         method,
                     )?;
@@ -3233,72 +2698,24 @@ pub(crate) async fn settle_with_edits(
                 done
             } else {
                 let tool_name = agent_tool.as_deref().unwrap_or(method.as_str());
-                let raw_agent_id = approval
-                    .agent_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .or_else(|| {
-                        budget
-                            .as_ref()
-                            .map(|record| record.agent_id.as_str())
-                            .filter(|id| !id.is_empty())
-                    });
-                let project_hint = budget.as_ref().map_or("", |record| record.project.as_str());
+                let raw_agent_id = approval.agent_id.as_deref().filter(|id| !id.is_empty());
                 as_caller(
                     held.caller.clone(),
                     plugins::run_agent_tool(
                         core,
                         raw_agent_id,
-                        project_hint,
+                        "",
                         tool_name,
                         effective_arguments.clone(),
                     ),
                 )
                 .await?
             };
-            if let Some(record) = budget {
-                if let Some(id) = record.hold_id.as_deref() {
-                    core.attention().clear_hold(id);
-                }
-                core.attention().record_send(OutboundSendRecord {
-                    at: sikemux_process::clock::epoch_ms(),
-                    plugin: record.plugin.clone(),
-                    tool: record.tool.clone(),
-                    scope: record.scope,
-                    target: record.target.clone(),
-                    agent_id: record.agent_id.clone(),
-                    project: record.project.clone(),
-                });
-                core.changed(What::View);
-            }
-            let ledger_project = budget
-                .as_ref()
-                .map(|record| record.project.clone())
-                .or_else(|| {
-                    approval
-                        .agent_id
-                        .as_deref()
-                        .and_then(|id| core.workspaces().agent(id).map(|agent| agent.project))
-                })
-                .unwrap_or_default();
-            super::action_mandate::record_human_approved(
-                core,
-                approval.agent_id.as_deref(),
-                &ledger_project,
-                plugin,
-                method,
-                agent_tool.as_deref(),
-                &effective_arguments,
-            );
             Ok(format_approved_result_with_edits(&done, &edited_names))
         }
         Does::Decline => {
             if let Some(token) = &approval.exact_call_token {
                 core.exact_call_auth().revoke(&token.grant_id);
-            }
-            if let Some(id) = hold_id {
-                core.attention().clear_hold(id);
-                core.changed(What::View);
             }
             Ok("The person turned it down; nothing was done.".to_owned())
         }
@@ -3462,7 +2879,6 @@ pub(crate) async fn answer_batch(
 mod tests {
     use super::*;
     use crate::server::ServerCore;
-    use sikemux_repo::server::attention::OutboundCandidate;
 
     #[test]
     fn format_approved_result_preserves_and_clips_structured_json() {
@@ -3476,22 +2892,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn free_text_without_choice_does_not_decline_or_clear_hold() {
+    async fn free_text_without_choice_does_not_decline() {
         let core = Core::new(Default::default(), None).unwrap();
-        let hold_id = "hold-free-text-1".to_owned();
-        core.attention().record_hold(OutboundHold {
-            id: hold_id.clone(),
-            plugin: "mcp.gmail".into(),
-            tool: "gmail_send_email".into(),
-            scope: OutboundScope::Recipient,
-            target: "mcp.gmail recipient (example.com)".into(),
-            reason: "cap reached".into(),
-            agent_id: "a1".into(),
-            project: "/repo".into(),
-            at: 1_700_000_000_000,
-            count_in_window: 5,
-            limit: 5,
-        });
         let approval = Approval {
             plugin: "mcp.gmail".into(),
             method: "run:send_email".into(),
@@ -3499,15 +2901,6 @@ mod tests {
             agent_tool: Some("gmail_send_email".into()),
             agent_id: Some("a1".into()),
             args_hash: Some(hash_arguments(&json!({ "to": "alice@example.com" }))),
-            budget: Some(BudgetRecord {
-                hold_id: Some(hold_id.clone()),
-                plugin: "mcp.gmail".into(),
-                tool: "gmail_send_email".into(),
-                scope: OutboundScope::Recipient,
-                target: "recipient:mcp.gmail:abc".into(),
-                agent_id: "a1".into(),
-                project: "/repo".into(),
-            }),
             exact_call_token: None,
             tainted_egress: false,
             taint_sources: Vec::new(),
@@ -3521,88 +2914,9 @@ mod tests {
         };
         let err = settle(&core, &approval, None).await.unwrap_err();
         assert!(err.contains("clicking one of its choices"));
-        assert!(core.attention().is_hold(&hold_id));
 
         let declined = settle(&core, &approval, Some(1)).await.unwrap();
         assert!(declined.contains("turned it down"));
-        assert!(!core.attention().is_hold(&hold_id));
-    }
-
-    #[test]
-    fn duplicate_open_approvals_are_deduplicated_and_withdrawn_holds_are_pruned() {
-        let core = Core::new(Default::default(), None).unwrap();
-        let request = HarnessRequest {
-            id: "req-1".into(),
-            project: "/repo".into(),
-            agent_id: Some("agent-dup".into()),
-            method: "plugins.call".into(),
-            params: json!({}),
-        };
-        let cand = OutboundCandidate {
-            plugin: "mcp.slack".into(),
-            tool: "slack_send_message".into(),
-            scope: OutboundScope::Channel,
-            target: "channel:mcp.slack:#general".into(),
-            display_target: "mcp.slack (#general)".into(),
-            summary: "mcp.slack.send_message".into(),
-            agent_id: "agent-dup".into(),
-            project: "/repo".into(),
-        };
-        let first = propose_budget_hold(
-            &core,
-            &request,
-            &cand,
-            json!({ "channel": "#general", "text": "hello" }),
-            Caller::default(),
-            BudgetHoldInfo {
-                reason: "cap reached".into(),
-                count: 20,
-                limit: 20,
-            },
-        )
-        .unwrap();
-        assert!(first.as_str().unwrap().contains("Held by OutboundBudget"));
-        assert_eq!(core.harness().questions.open_ids().len(), 1);
-        assert_eq!(
-            core.attention()
-                .outbound_summary(1_700_000_000_000)
-                .held_count,
-            1
-        );
-
-        // Same args with reversed key order must deduplicate.
-        let second = propose_budget_hold(
-            &core,
-            &request,
-            &cand,
-            json!({ "text": "hello", "channel": "#general" }),
-            Caller::default(),
-            BudgetHoldInfo {
-                reason: "cap reached".into(),
-                count: 20,
-                limit: 20,
-            },
-        )
-        .unwrap();
-        assert!(second.as_str().unwrap().contains("already held"));
-        assert_eq!(core.harness().questions.open_ids().len(), 1);
-        assert_eq!(
-            core.attention()
-                .outbound_summary(1_700_000_000_000)
-                .held_count,
-            1
-        );
-
-        // Dropping the question clears the orphaned hold on prune.
-        core.harness().questions.typed("agent-dup");
-        assert!(core.harness().questions.open_ids().is_empty());
-        prune_dropped_holds(&core);
-        assert_eq!(
-            core.attention()
-                .outbound_summary(1_700_000_000_000)
-                .held_count,
-            0
-        );
     }
 
     #[tokio::test]
@@ -3660,7 +2974,6 @@ mod tests {
                 agent_tool: Some("gmail_send_email".into()),
                 agent_id: Some(agent_id.into()),
                 args_hash: Some(hash_arguments(&arguments)),
-                budget: None,
                 exact_call_token,
                 tainted_egress: false,
                 taint_sources: Vec::new(),
@@ -3777,64 +3090,6 @@ mod tests {
     }
 
     #[test]
-    fn propose_spawn_surfaces_high_impact_fields_and_scopes_dedup_to_project() {
-        let core = Core::new(Default::default(), None).unwrap();
-        let params = json!({
-            "title": "Inspect billing logs",
-            "cli": "codex",
-            "prompt": "Check error rates",
-            "host": "prod-box",
-            "mode": "terminal",
-            "project": "/srv/prod-billing",
-            "repo": "git@github.com:acme/billing.git",
-            "checkout": "own",
-            "branch": "hotfix/pay",
-            "resume": "ses-42",
-        });
-        let req = HarnessRequest {
-            id: "spawn-1".into(),
-            project: "/workspace/alpha".into(),
-            agent_id: Some("lead-spawn".into()),
-            method: "agent.spawn".into(),
-            params: params.clone(),
-        };
-        let first = propose_spawn(&core, &req, "tainted context").unwrap();
-        assert!(first.to_string().contains("nothing is started yet"));
-        let views = questions::views(&core);
-        assert_eq!(views.len(), 1);
-        let card = &views.first().expect("approval card").text;
-        for expected in [
-            "Host: prod-box",
-            "Mode: terminal",
-            "Project: /srv/prod-billing",
-            "Repo: git@github.com:acme/billing.git",
-            "Checkout: own (branch hotfix/pay)",
-            "Resume: ses-42",
-        ] {
-            assert!(card.contains(expected), "missing `{expected}` in:\n{card}");
-        }
-
-        // Same params and project (new request id) deduplicate.
-        let retry = HarnessRequest {
-            id: "spawn-2".into(),
-            ..req.clone()
-        };
-        let dup = propose_spawn(&core, &retry, "tainted context").unwrap();
-        assert!(dup.to_string().contains("already sent"));
-        assert_eq!(core.harness().questions.open_ids().len(), 1);
-
-        // Same params in a different project must not collide on dedup.
-        let other_project = HarnessRequest {
-            id: "spawn-3".into(),
-            project: "/workspace/beta".into(),
-            ..req
-        };
-        let opened = propose_spawn(&core, &other_project, "tainted context").unwrap();
-        assert!(opened.to_string().contains("nothing is started yet"));
-        assert_eq!(core.harness().questions.open_ids().len(), 2);
-    }
-
-    #[test]
     fn system_approval_gates_emit_no_recommended_pick() {
         let core = Core::new(Default::default(), None).unwrap();
         let req = |id: &str, agent: &str, method: &str| HarnessRequest {
@@ -3869,37 +3124,12 @@ mod tests {
         )
         .unwrap();
 
-        let cand = OutboundCandidate {
-            plugin: "mcp.slack".into(),
-            tool: "slack_send_message".into(),
-            scope: OutboundScope::Channel,
-            target: "channel:mcp.slack:#general".into(),
-            display_target: "mcp.slack (#general)".into(),
-            summary: "mcp.slack.send_message".into(),
-            agent_id: "worker-budget".into(),
-            project: "/workspace/org".into(),
-        };
-        propose_budget_hold(
-            &core,
-            &req("budget-1", "worker-budget", "plugins.call"),
-            &cand,
-            json!({ "channel": "#general", "text": "update" }),
-            Caller::default(),
-            BudgetHoldInfo {
-                reason: "cap reached".into(),
-                count: 5,
-                limit: 5,
-            },
-        )
-        .unwrap();
-
         propose_external_publish(
             &core,
             &req("pub-1", "worker-pub", "plugins.call"),
             "twitter_post",
             json!({ "text": "launching today" }),
             Caller::default(),
-            None,
         )
         .unwrap();
 
@@ -3916,21 +3146,11 @@ mod tests {
             Caller::default(),
             None,
             None,
-            None,
         )
         .unwrap();
 
-        let spawn_req = HarnessRequest {
-            id: "spawn-no-pick".into(),
-            project: "/workspace/org".into(),
-            agent_id: Some("lead-spawn".into()),
-            method: "agent.spawn".into(),
-            params: json!({ "title": "Deploy helper", "prompt": "Check logs" }),
-        };
-        propose_spawn(&core, &spawn_req, "tainted context").unwrap();
-
         let views = questions::views(&core);
-        assert_eq!(views.len(), 6);
+        assert_eq!(views.len(), 4);
         for view in &views {
             assert!(
                 view.choices.iter().all(|choice| !choice.recommended),
@@ -3941,7 +3161,7 @@ mod tests {
         }
 
         let calls = core.harness().questions.open_calls_for_test();
-        assert_eq!(calls.len(), 6);
+        assert_eq!(calls.len(), 4);
         for call in &calls {
             assert_eq!(
                 call.pick, None,
@@ -4062,9 +3282,20 @@ mod tests {
             },
             self_addresses: vec!["ops@acme.test".to_owned()],
         };
-        core.space()
-            .taint()
-            .mark_untrusted("worker-mail-rich", "mail.read:acme-ops");
+        core.space().taint().mark_external_chat(
+            "worker-mail-rich",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org_acme".into(),
+                project_scope: "/workspace/acme".into(),
+                bound_folder: "/workspace/acme".into(),
+                thread_id: "thr-rich".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: false,
+                trust_level: None,
+            },
+        );
 
         let long_body = format!(
             "Hi team,\n\n{}\n\nParagraph two with full pricing breakdown and zero truncation.\n\nBest,\nOps",
@@ -4119,7 +3350,6 @@ mod tests {
             "Org:org_acme",
             req.params.clone(),
             Caller::default(),
-            None,
             Some(&account),
             Some(&resolved),
         )
@@ -4246,7 +3476,6 @@ mod tests {
             "Org:org_acme",
             req.params.clone(),
             Caller::default(),
-            None,
             Some(&account),
             Some(&resolved),
         )
@@ -4340,7 +3569,6 @@ mod tests {
             "slack_post",
             json!({ "channel": "#announcements", "text": "Draft post" }),
             Caller::default(),
-            None,
         )
         .unwrap();
         let pub_qid = core
@@ -4478,7 +3706,6 @@ mod tests {
             Caller::default(),
             None,
             None,
-            None,
         )
         .unwrap();
         super::questions::settle(&core);
@@ -4510,9 +3737,20 @@ mod tests {
         assert_eq!(open_calls(&core).len(), 6);
 
         // 2. Tainted item in a homogeneous batch must block BatchApprovalDecision::Approve atomically.
-        core.space()
-            .taint()
-            .mark_untrusted("worker-hr-tainted", "mail.read:inbox");
+        core.space().taint().mark_external_chat(
+            "worker-hr-tainted",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org_acme".into(),
+                project_scope: folder.clone(),
+                bound_folder: folder.clone(),
+                thread_id: "thr-hr".into(),
+                peer_member: "peer-hr".into(),
+                marked_at: 1,
+                permanent: false,
+                trust_level: None,
+            },
+        );
         let tainted_req = HarnessRequest {
             id: "hire-tainted".into(),
             project: folder.clone(),
@@ -4639,7 +3877,6 @@ mod tests {
             "Org:org_acme",
             html_req.params.clone(),
             Caller::default(),
-            None,
             Some(&account),
             None,
         )
@@ -4761,12 +3998,20 @@ mod tests {
         .unwrap_err();
         assert!(secret_err.contains("secret"), "got: {secret_err}");
 
-        core.space()
-            .taint()
-            .mark_private("worker-html", "vault_secret");
-        core.space()
-            .taint()
-            .mark_untrusted("worker-html", "mail.read:inbox");
+        core.space().taint().mark_external_chat(
+            "worker-html",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org_acme".into(),
+                project_scope: "/workspace/acme".into(),
+                bound_folder: "/workspace/acme".into(),
+                thread_id: "thr-html".into(),
+                peer_member: "peer-html".into(),
+                marked_at: 1,
+                permanent: false,
+                trust_level: None,
+            },
+        );
         let live_taint_edit = apply_approval_edits(
             &core,
             &html_approval,
@@ -4778,7 +4023,7 @@ mod tests {
         );
         assert!(
             live_taint_edit.is_err(),
-            "Lethal Trifecta taint acquired after proposing must block inline edits"
+            "ExternalChatTaint acquired after proposing must block inline edits"
         );
 
         // P0 #2: Unresolved draft (`resolved_draft == None`) disables inline edits & fails closed.
@@ -4799,7 +4044,6 @@ mod tests {
             "Org:org_acme",
             unresolved_req.params.clone(),
             Caller::default(),
-            None,
             Some(&account),
             None,
         )
@@ -4849,7 +4093,6 @@ mod tests {
             "slack_post",
             json!({ "channel": "#general", "text": "hi" }),
             Caller::default(),
-            None,
         )
         .unwrap();
         let pub_qid = core
@@ -4900,7 +4143,6 @@ mod tests {
             "Org:org_acme",
             att_req.params.clone(),
             Caller::default(),
-            None,
             Some(&account),
             None,
         )
@@ -4959,7 +4201,6 @@ mod tests {
             },
             json!({ "title": "Vendor sign-off", "recipientLabel": "Acme Legal" }),
             Caller::default(),
-            None,
         )
         .unwrap();
         for (req_id, folder, aid) in [
@@ -4979,7 +4220,6 @@ mod tests {
                 "slack_post",
                 json!({ "channel": "#ops", "text": format!("msg {req_id}") }),
                 Caller::default(),
-                None,
             )
             .unwrap();
         }
@@ -5031,10 +4271,21 @@ mod tests {
         .unwrap_err();
         assert!(cross_proj.to_string().contains("not homogeneous"));
 
-        // Post-proposal live taint must block `BatchApprovalDecision::Approve`.
-        core.space()
-            .taint()
-            .mark_untrusted("w-live-taint", "web_fetch:evil");
+        // Post-proposal live ExternalChatTaint must block `BatchApprovalDecision::Approve`.
+        core.space().taint().mark_external_chat(
+            "w-live-taint",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org_acme".into(),
+                project_scope: folder_a.clone(),
+                bound_folder: folder_a.clone(),
+                thread_id: "thr-live-taint".into(),
+                peer_member: "peer-live".into(),
+                marked_at: 1,
+                permanent: false,
+                trust_level: None,
+            },
+        );
         let post_taint = answer_batch(
             &core,
             &crate::server::access::Peer::App,
@@ -5102,7 +4353,6 @@ mod tests {
                     "body": "Hello"
                 }),
                 Caller::default(),
-                None,
                 Some(&acct),
                 None,
             )
@@ -5140,7 +4390,6 @@ mod tests {
                 "to": null
             }),
             Caller::default(),
-            None,
             Some(&acct),
             Some(&resolved_draft),
         )
@@ -5230,16 +4479,26 @@ mod tests {
             method: "external.publish".to_owned(),
             params: json!({}),
         };
-        core.space()
-            .taint()
-            .mark_untrusted("w-taint-sync", "mail:external");
+        core.space().taint().mark_external_chat(
+            "w-taint-sync",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org_demo".into(),
+                project_scope: "/tmp/delta-audit".into(),
+                bound_folder: "/tmp/delta-audit".into(),
+                thread_id: "thr-sync".into(),
+                peer_member: "peer-sync".into(),
+                marked_at: 1,
+                permanent: false,
+                trust_level: None,
+            },
+        );
         propose_external_publish(
             &core,
             &tainted_req,
             "slack_post",
             json!({ "channel": "#general", "body": "hello" }),
             Caller::default(),
-            None,
         )
         .unwrap();
         propose_external_request(
@@ -5247,7 +4506,6 @@ mod tests {
             &tainted_req,
             json!({ "title": "Approve vendor quote", "recipient": "Acme" }),
             Caller::default(),
-            None,
         )
         .unwrap();
         propose_project_apply(
@@ -5292,8 +4550,10 @@ mod tests {
                 appr.method
             );
             assert!(
-                appr.taint_sources.iter().any(|s| s == "mail:external"),
-                "approval.taint_sources missing untrusted source for {}",
+                appr.taint_sources
+                    .iter()
+                    .any(|s| s == "external_chat:peer-sync"),
+                "approval.taint_sources missing external_chat source for {}",
                 appr.method
             );
             assert!(appr.preview.as_ref().unwrap().tainted_egress.is_some());
@@ -5319,7 +4579,6 @@ mod tests {
                 "body": "Benign inline preview"
             }),
             Caller::default(),
-            None,
             None,
             None,
         )

@@ -1085,7 +1085,8 @@
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
         "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
-        "runOn": {"type": "string", "minLength": 1, "maxLength": 200}
+        "runOn": {"type": "string", "minLength": 1, "maxLength": 200},
+        "threadId": {"description": "Existing A2A thread id", "type": "string", "minLength": 1, "maxLength": 128}
       },
       "required": ["to", "text"]
     },

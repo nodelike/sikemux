@@ -98,7 +98,7 @@ pub(crate) fn with_teammates(
                 example_org_target.as_deref(),
             ) {
                 (Some(target), _) | (None, Some(target)) => format!(
-                    "Teammates on this org project: coordinate via active A2A using agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\"). Delivery follows the receiver's TeammatePosture (Manual queues until pulled; Active wakes their @Chief). Send work requests/deliverables with agent(action: \"teammate\") or route a human question with ask(to: \"{target}\")."
+                    "Teammates on this org project: coordinate via active A2A using agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\"). Send work requests/deliverables with call(name: \"agent_teammate\", arguments: {{ to: \"{target}\", kind: \"work_request\", ... }}) or route a human question with ask(to: \"{target}\")."
                 ),
                 (None, None) => "Org teammates become reachable once they connect this org project or share a repository."
                     .to_owned(),

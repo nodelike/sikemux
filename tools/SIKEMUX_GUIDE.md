@@ -236,7 +236,7 @@ Skills are folders with `SKILL.md` (frontmatter `name`, `description`, body). Us
 
 ## agents: Agents, spawning, decisions, and git
 
-Every agent has a lifetime `@Name` and `agentId`. Always prefix names with `@` so the transcript draws pills. Reach Sikemux agents via `agent` tools (`list`, `send`, `spawn`, `read`, `wait`, `close`, `stop`, `sessions`, `account`, `hire`, `teammate`), never CLI SendMessage.
+Every agent has a lifetime `@Name` and `agentId`. Always prefix names with `@` so the transcript draws pills. Reach Sikemux agents via `agent` actions (`list`, `send`, `spawn`, `read`, `wait`, `close`, `stop`) or gateway `call` (`agent_sessions`, `agent_account`, `agent_hire`, `agent_teammate`), never CLI SendMessage.
 
 ### Messaging, reading, and teammates
 - Keep messages sparse: answers, decisions, blockers, or new work only (no thanks/acks; lead with outcome and paths/commits, not file dumps). If you report to a lead, write your final report as your turn answer instead of calling `agent_send`.

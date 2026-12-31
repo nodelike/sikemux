@@ -9,8 +9,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::attention::{
     AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionWeekStats, BundledOutbound,
-    InboundFirewallSummary, OutboundBudgetRule, OutboundBudgetSummary, OutboundHold, OutboundScope,
-    OverflowMode,
+    InboundFirewallSummary, OutboundBudgetSummary, OutboundHold, OutboundScope,
 };
 use sikemux_view::calls::PersonCall;
 use sikemux_view::proof::ProofState;
@@ -247,113 +246,8 @@ impl AttentionKernel {
         })
     }
 
-    pub fn check_outbound(&self, candidate: &OutboundCandidate, now_ms: u64) -> OutboundDecision {
-        let stored = self.state.locked();
-        if !stored.policy.outbound_budget_enabled {
-            return OutboundDecision::Allow;
-        }
-        let Some(rule) = matching_rule(&stored.policy.outbound_rules, candidate) else {
-            return OutboundDecision::Allow;
-        };
-
-        if let Some(cooldown_secs) = rule.release_cooldown_secs.filter(|&secs| secs > 0) {
-            let cooldown_ms = cooldown_secs.saturating_mul(1000);
-            let latest = stored
-                .sends
-                .iter()
-                .filter(|send| {
-                    send.scope == candidate.scope
-                        && send.target == candidate.target
-                        && now_ms.saturating_sub(send.at) < cooldown_ms
-                })
-                .map(|send| send.at)
-                .max();
-            if let Some(last_at) = latest {
-                let remaining_secs = last_at
-                    .saturating_add(cooldown_ms)
-                    .saturating_sub(now_ms)
-                    .div_ceil(1000)
-                    .max(1);
-                let reason = format!(
-                    "Release cooldown active for {} ({} left)",
-                    candidate.display_target,
-                    format_duration(remaining_secs)
-                );
-                return match rule.overflow {
-                    OverflowMode::RejectWithBackoff => OutboundDecision::Reject {
-                        reason,
-                        retry_after_secs: remaining_secs,
-                    },
-                    OverflowMode::BundleIntoDigest => OutboundDecision::Bundle {
-                        release_at: last_at.saturating_add(cooldown_ms),
-                        reason,
-                    },
-                    OverflowMode::HoldForPersonCall | OverflowMode::Unknown => {
-                        OutboundDecision::Hold {
-                            reason,
-                            count: 1,
-                            limit: rule.max_sends,
-                            retry_after_secs: remaining_secs,
-                        }
-                    }
-                };
-            }
-        }
-
-        let window_ms = rule.window_secs.saturating_mul(1000);
-        let cutoff = now_ms.saturating_sub(window_ms);
-        let mut oldest_in_window: Option<u64> = None;
-        let mut count: u32 = 0;
-        for send in &stored.sends {
-            if send.scope == candidate.scope && send.target == candidate.target && send.at >= cutoff
-            {
-                count = count.saturating_add(1);
-                oldest_in_window = Some(oldest_in_window.map_or(send.at, |cur| cur.min(send.at)));
-            }
-        }
-
-        if count < rule.max_sends {
-            return OutboundDecision::Allow;
-        }
-
-        let retry_after_secs = oldest_in_window
-            .map(|oldest| {
-                oldest
-                    .saturating_add(window_ms)
-                    .saturating_sub(now_ms)
-                    .div_ceil(1000)
-                    .max(1)
-            })
-            .unwrap_or(rule.window_secs.max(60));
-        let reason = format!(
-            "Outbound cap reached for {} ({}/{} in {})",
-            candidate.display_target,
-            count,
-            rule.max_sends,
-            format_duration(rule.window_secs)
-        );
-        match rule.overflow {
-            OverflowMode::RejectWithBackoff => OutboundDecision::Reject {
-                reason,
-                retry_after_secs,
-            },
-            OverflowMode::BundleIntoDigest => {
-                let bundle_ms = rule
-                    .bundle_window_secs
-                    .unwrap_or(30 * 60)
-                    .saturating_mul(1000);
-                OutboundDecision::Bundle {
-                    release_at: now_ms.saturating_add(bundle_ms),
-                    reason,
-                }
-            }
-            OverflowMode::HoldForPersonCall | OverflowMode::Unknown => OutboundDecision::Hold {
-                reason,
-                count,
-                limit: rule.max_sends,
-                retry_after_secs,
-            },
-        }
+    pub fn check_outbound(&self, _candidate: &OutboundCandidate, _now_ms: u64) -> OutboundDecision {
+        OutboundDecision::Allow
     }
 
     pub fn record_send(&self, record: OutboundSendRecord) {
@@ -862,27 +756,6 @@ fn is_email_slug(slug: &str) -> bool {
     )
 }
 
-fn matching_rule<'a>(
-    rules: &'a [OutboundBudgetRule],
-    candidate: &OutboundCandidate,
-) -> Option<&'a OutboundBudgetRule> {
-    let allow_wildcard = !is_dev_or_ops_plugin(&candidate.plugin);
-    let scoped = rules.iter().filter(|rule| rule.scope == candidate.scope);
-    let mut best: Option<(&OutboundBudgetRule, usize)> = None;
-    for rule in scoped {
-        if rule.target_pattern.trim() == "*" && !allow_wildcard {
-            continue;
-        }
-        let score = pattern_match_score(&rule.target_pattern, &candidate.plugin, &candidate.target);
-        if let Some(score) = score {
-            if best.is_none_or(|(_, cur)| score > cur) {
-                best = Some((rule, score));
-            }
-        }
-    }
-    best.map(|(rule, _)| rule)
-}
-
 fn extract_raw_target<'a>(plugin: &str, slug: &str, target: &'a str) -> Option<&'a str> {
     let after_scope = target
         .strip_prefix("channel:")
@@ -965,18 +838,6 @@ fn pattern_match_score(pattern: &str, plugin: &str, target: &str) -> Option<usiz
         }
     }
     None
-}
-
-fn format_duration(secs: u64) -> String {
-    if secs >= 3600 {
-        let hours = secs.div_ceil(3600);
-        format!("{hours}h")
-    } else if secs >= 60 {
-        let mins = secs.div_ceil(60);
-        format!("{mins}m")
-    } else {
-        format!("{secs}s")
-    }
 }
 
 pub fn now_ms() -> u64 {

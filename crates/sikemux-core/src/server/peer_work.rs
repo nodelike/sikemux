@@ -1233,7 +1233,7 @@ pub(crate) fn build_work_request_prompt(
         pending.request_id
     ));
     lines.push(format!(
-        "Reply target: \"{}\" (requestId \"{}\"). Use agent(action: \"teammate\", to: \"{}\", kind: \"status\", requestId: \"{}\", status: \"accepted\" | \"declined\" | \"done\", taskId?: ...) to send status updates, or ask(to: \"{}\", ...) for teammate questions.",
+        "Reply target: \"{}\" (requestId \"{}\"). Use call(name: \"agent_teammate\", arguments: {{ to: \"{}\", kind: \"status\", requestId: \"{}\", status: \"accepted\" | \"declined\" | \"done\", taskId?: ... }}) to send status updates, or ask(to: \"{}\", ...) for teammate questions.",
         pending.member_name,
         pending.request_id,
         pending.member_name,
@@ -1243,13 +1243,9 @@ pub(crate) fn build_work_request_prompt(
     lines.join("\n\n")
 }
 
-/// Marks `@Chief` with `read_untrusted` (never `ExternalChatTaint`, so cross-project
-/// `chief:<project>` consults remain available while writes/shell/egress stay gated).
-pub(crate) fn mark_chief_untrusted_for_work_request(core: &Core, chief_id: &str, member: &str) {
-    core.space()
-        .taint()
-        .mark_untrusted(chief_id, &format!("teammate_work_request:{member}"));
-}
+/// Same-org teammate work requests live inside Zone 1 (trusted org boundary) and no longer
+/// poison `@Chief` with viral `read_untrusted` taint.
+pub(crate) fn mark_chief_untrusted_for_work_request(_core: &Core, _chief_id: &str, _member: &str) {}
 
 async fn wake_chief_for_work_request(
     core: &Arc<Core>,

@@ -70,8 +70,6 @@ const REMOTE_FREEZE_WAIT: Duration = Duration::from_secs(6);
 /// caller times out and retries into a duplicate.
 const SPAWN_QUEUE_WAIT: Duration = Duration::from_secs(30);
 const ESCAPE: &[u8] = b"\x1b";
-pub(crate) const DEFAULT_A2A_THREAD_SPEND_CAP_USD: f64 = 1.00;
-pub(crate) const DEFAULT_A2A_HOURLY_SPEND_CAP_USD: f64 = 5.00;
 const A2A_HOURLY_WINDOW_MS: u64 = 60 * 60 * 1000;
 const A2A_BUCKET_MS: u64 = 60 * 1000;
 
@@ -726,13 +724,11 @@ fn record_a2a_hourly_bucket_locked(state: &mut State, now: u64, delta_usd: f64) 
 }
 
 fn effective_a2a_caps(state: &State) -> (f64, f64) {
+    // Only enforce A2A spend caps when explicitly configured; default 0.0 means unlimited so
+    // Zone 1 same-org collaboration isn't halted mid-thread.
     (
-        state
-            .a2a_thread_cap_usd
-            .unwrap_or(DEFAULT_A2A_THREAD_SPEND_CAP_USD),
-        state
-            .a2a_hourly_cap_usd
-            .unwrap_or(DEFAULT_A2A_HOURLY_SPEND_CAP_USD),
+        state.a2a_thread_cap_usd.unwrap_or(0.0),
+        state.a2a_hourly_cap_usd.unwrap_or(0.0),
     )
 }
 

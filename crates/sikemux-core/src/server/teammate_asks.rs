@@ -428,14 +428,9 @@ impl Teammates {
             .postures
             .get(&trust_key(org, member))
             .or_else(|| matching.first().copied());
-        record
-            .filter(|record| {
-                matches!(
-                    record.state,
-                    A2ATrustPosture::Allowed { level } if level != A2ATrustLevel::PullOnly
-                )
-            })
-            .map_or(WorkIntakeMode::AskFirst, |record| record.work_intake)
+        // Zone 1 (same-org teammates): auto-triage by default unless explicitly set to AskFirst,
+        // PullOnly, Paused, or Revoked.
+        record.map_or(WorkIntakeMode::AutoTriageChief, |record| record.work_intake)
     }
 
     pub(crate) fn set_work_intake_mode(
@@ -493,7 +488,8 @@ impl Teammates {
     }
 
     /// Returns the unified coordination posture for `(scope_id, member)`.
-    /// Fails closed across canonical vs legacy bare org keys: any matching `Revoked` wins.
+    /// Zone 1 (verified same-org teammates) defaults to `Allowed { DirectChief }` with zero
+    /// first-contact pairing ceremony; explicit `Revoked` or `Paused` still wins fail-closed.
     pub(crate) fn posture(&self, scope_id: &str, member: &str) -> TeammatePosture {
         let kept = self.kept.locked();
         let mut fallback: Option<TeammatePosture> = None;
@@ -516,7 +512,9 @@ impl Teammates {
         if let Some(record) = kept.postures.get(&trust_key(scope_id, member)) {
             return record.state;
         }
-        fallback.unwrap_or(A2ATrustPosture::Pending)
+        fallback.unwrap_or(A2ATrustPosture::Allowed {
+            level: A2ATrustLevel::DirectChief,
+        })
     }
 
     /// Compatibility alias for callers reading the unified posture store.
@@ -627,14 +625,20 @@ impl Teammates {
                 } else if any_paused {
                     A2ATrustPosture::Paused
                 } else {
-                    kept.postures
-                        .get(&chosen_key)
-                        .map_or(A2ATrustPosture::Pending, |r| r.state)
+                    kept.postures.get(&chosen_key).map_or(
+                        A2ATrustPosture::Allowed {
+                            level: A2ATrustLevel::DirectChief,
+                        },
+                        |r| r.state,
+                    )
                 };
                 let save = changed.then(|| self.file.prepare(&*kept)).flatten();
                 (state, save)
             } else {
                 let headline = sikemux_fold::first_words(preview);
+                let default_state = A2ATrustPosture::Allowed {
+                    level: A2ATrustLevel::DirectChief,
+                };
                 kept.postures.insert(
                     exact_key,
                     A2ATrustRecord {
@@ -648,13 +652,13 @@ impl Teammates {
                             name.to_owned()
                         },
                         picture,
-                        state: A2ATrustPosture::Pending,
+                        state: default_state,
                         updated_at: now,
                         first_message_preview: (!headline.is_empty()).then_some(headline),
-                        work_intake: WorkIntakeMode::AskFirst,
+                        work_intake: WorkIntakeMode::AutoTriageChief,
                     },
                 );
-                (A2ATrustPosture::Pending, self.file.prepare(&*kept))
+                (default_state, self.file.prepare(&*kept))
             }
         };
         if let Some(save) = save {
@@ -2345,7 +2349,9 @@ mod tests {
         );
         assert_eq!(
             teammates.posture("srv_bbbbbbbbbbbbbbbb/org_shared", "mem-3"),
-            A2ATrustPosture::Pending
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            }
         );
     }
 

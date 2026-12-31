@@ -2312,6 +2312,7 @@ impl PageIndex {
         .flatten()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn share_for_scope_title(
         &self,
         project: &str,

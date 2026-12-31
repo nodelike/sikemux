@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::cli::protocol::HarnessRequest;
-use crate::server::changed::ChangedCore;
 use crate::server::egress_proxy;
 use crate::server::mail::mime::extract_email_address;
 use crate::server::mail::outlook::{
@@ -17,8 +16,7 @@ use crate::server::mail::sanitize::{
     sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode,
 };
 use crate::server::parts::Parts;
-use crate::server::{Core, What};
-use sikemux_repo::server::repo_state::RepoParts;
+use crate::server::Core;
 
 use super::auth::{
     force_refresh_token, is_unauthorized, resolve_account, resolve_bearer_token, M365Service,
@@ -323,63 +321,8 @@ pub(crate) async fn tool_create(
     // 2. Validate payload and scan subject/location/body for credential sentinels & secrets.
     let _validated = validate_and_build_event(&request.params)?;
 
-    // 3. OutboundBudget rate/digest check.
+    // 3. Non-bypassable person confirmation (Exit Wall #1, even in YOLO mode).
     let caller = crate::server::plugins::caller_of(core, request);
-    let candidate = crate::server::outbound_budget::classify_tool_call(
-        core,
-        "microsoft_calendar_create",
-        &request.params,
-        &agent_id,
-        &request.project,
-    );
-    if let Some(cand) = &candidate {
-        match core
-            .attention()
-            .check_outbound(cand, sikemux_process::clock::epoch_ms())
-        {
-            sikemux_repo::server::attention::OutboundDecision::Reject {
-                reason,
-                retry_after_secs,
-            } => {
-                core.attention().note_outbound_rejected();
-                return Err(format!(
-                    "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
-                ));
-            }
-            sikemux_repo::server::attention::OutboundDecision::Bundle { release_at, reason } => {
-                let bundle =
-                    core.attention()
-                        .queue_bundle(sikemux_repo::server::attention::StoredBundle {
-                            shown: sikemux_view::attention::BundledOutbound {
-                                id: uuid::Uuid::new_v4().simple().to_string(),
-                                plugin: cand.plugin.clone(),
-                                tool: cand.tool.clone(),
-                                scope: cand.scope,
-                                target: cand.target.clone(),
-                                summary: cand.summary.clone(),
-                                agent_id: cand.agent_id.clone(),
-                                project: cand.project.clone(),
-                                at: sikemux_process::clock::epoch_ms(),
-                                release_at,
-                            },
-                            arguments: request.params.clone(),
-                            caller_agent: caller.agent.clone(),
-                        });
-                crate::server::attention_calls::schedule_bundle_flush(core, release_at);
-                core.changed(What::View);
-                return Ok(json!({
-                    "bundled": true,
-                    "bundleId": bundle.id,
-                    "releaseAt": bundle.release_at,
-                    "note": format!("{reason}. Queued in digest bundle until released."),
-                }));
-            }
-            sikemux_repo::server::attention::OutboundDecision::Allow
-            | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
-        }
-    }
-
-    // 4. Non-bypassable person confirmation (even in YOLO mode).
     let mut normalized_args = request.params.clone();
     if let Some(map) = normalized_args.as_object_mut() {
         map.insert("account".to_owned(), Value::String(account.id.clone()));
@@ -395,7 +338,6 @@ pub(crate) async fn tool_create(
         &space_badge,
         normalized_args,
         caller,
-        candidate.as_ref(),
     )
 }
 

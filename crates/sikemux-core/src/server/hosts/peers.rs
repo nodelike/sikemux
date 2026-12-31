@@ -50,16 +50,11 @@ pub(crate) struct PeerTaint {
     pub(crate) read_personal_vault: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) read_orgs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) read_summary_only_scopes: Vec<String>,
 }
 
 impl PeerTaint {
     pub(crate) fn is_empty(&self) -> bool {
-        !self.read_private
-            && !self.read_personal_vault
-            && self.read_orgs.is_empty()
-            && self.read_summary_only_scopes.is_empty()
+        !self.read_private && !self.read_personal_vault && self.read_orgs.is_empty()
     }
 }
 

@@ -72,7 +72,6 @@ mod closed_chat_history;
 mod core;
 #[cfg(unix)]
 mod custom_agents;
-mod evidence_gate;
 #[cfg(unix)]
 mod handoff;
 #[cfg(unix)]

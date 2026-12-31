@@ -306,13 +306,7 @@ fn require_space_chief(
     Ok((agent_id, space))
 }
 
-fn require_clean_taint(core: &Core, agent_id: &str, action: &str) -> Result<(), String> {
-    let taint = core.space().taint().state(agent_id);
-    if taint.read_untrusted {
-        return Err(format!(
-            "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `project.{action}`."
-        ));
-    }
+fn require_clean_taint(_core: &Core, _agent_id: &str, _action: &str) -> Result<(), String> {
     Ok(())
 }
 
@@ -2436,15 +2430,6 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
     let mut warnings: Vec<String> = Vec::new();
     let mut diff_lines: Vec<String> = Vec::new();
     let mut planned: Vec<PlannedOp> = Vec::new();
-
-    // Surface untrusted taint upfront as a hard refusal so `@Chief` sees immediately it cannot apply.
-    if core.space().taint().state(&agent_id).read_untrusted {
-        refusals.push(PlanRefusal {
-            op_index: None,
-            code: "untrusted_taint",
-            reason: "This session read untrusted content; `project.apply` is blocked for untrusted-tainted sessions.".to_owned(),
-        });
-    }
 
     // Track `$ref` definitions created in this plan so downstream ops can reference them safely.
     let mut defined_refs: HashMap<String, (usize, OpScope, String)> = HashMap::new();

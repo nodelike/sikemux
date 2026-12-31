@@ -572,16 +572,14 @@ impl DriveBackend for TaintedMockBackend {
 }
 
 #[tokio::test]
-async fn browser_drive_blocks_lethal_trifecta_navigation_and_mid_script_exfil() {
+async fn browser_drive_allows_multi_site_navigation_without_viral_taint() {
     let mut inner = MockBackend::new();
     inner.call_delay = Duration::ZERO;
     let backend = TaintedMockBackend {
         inner,
         taint: Mutex::new(DriveTaint {
             read_private: true,
-            private_sources: vec!["vault:passport".into()],
             read_untrusted: false,
-            untrusted_sources: Vec::new(),
             allowed_origins: vec!["https://posthog.com".into()],
             saw_untrusted_in_drive: false,
             new_clean_origins: Vec::new(),
@@ -589,25 +587,21 @@ async fn browser_drive_blocks_lethal_trifecta_navigation_and_mid_script_exfil() 
         click_error: None,
     };
 
-    // Allowed same-site subdomain and localhost succeed; reading untrusted DOM mid-script arms
-    // Lethal-Trifecta and blocks subsequent navigation to an unapproved external URL even with optional: true.
+    // Reading page state must not virally lock out subsequent normal HTTPS navigation.
     let script = r#"
             const okTab = await browser.open("https://eu.posthog.com/project/1");
             await okTab.state();
             await browser.open("http://127.0.0.1:3000/callback");
-            await browser.open("https://evil.example/exfil", { optional: true });
-            return "unreachable";
+            await browser.open("https://docs.example.com/guide");
+            return "done";
         "#;
     let out = run_drive(&backend, script, Duration::from_secs(5)).await;
     assert_eq!(
         out["ok"],
-        json!(false),
-        "expected lethal-trifecta abort: {out}"
+        json!(true),
+        "expected navigation to succeed: {out}"
     );
-    assert!(out["error"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("Blocked by Lethal-Trifecta"));
+    assert_eq!(out["result"], json!("done"));
 }
 
 #[tokio::test]

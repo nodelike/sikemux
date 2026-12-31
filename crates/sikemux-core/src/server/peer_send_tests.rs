@@ -328,20 +328,8 @@ async fn work_request_neutral_gate_cross_project_binding_and_done_ping() {
         vec!["notes.md".into()],
     );
 
-    // First contact from an untrusted teammate must trigger handshake trust gate.
-    let gated =
-        peer_work::handle_a2a_work_request(&core, &test_ticket_v2(), "host-1", 1, payload.clone())
-            .await;
-    match gated {
-        PeerHear::AgentMessageAck {
-            status: AgentDeliveryStatus::PendingTrust,
-            reason: Some(reason),
-            ..
-        } => assert!(is_pending_trust(&reason), "unexpected reason: {reason}"),
-        other => panic!("expected pending trust refusal, got {other:?}"),
-    }
-
-    // Once trusted, WorkRequest lands in Story Deck with neutral Hand to @Chief / Decline choices.
+    // Zone 1 same-org teammate auto-trusts (no PendingTrust pairing gate);
+    // set AskFirst so WorkRequest lands in Story Deck with neutral Hand to @Chief / Decline choices.
     core.harness()
         .mailbox
         .asks
@@ -577,32 +565,18 @@ fn work_request_nonce_framing_read_untrusted_and_inherit_across_hops() {
     let note_pos = prompt.find("Person's note: Check Q4 budget cap").unwrap();
     assert!(note_pos > close_pos);
 
-    // Mark gotrade @Chief as read_untrusted (NOT ExternalChatTaint) and inherit across chief:sikemux hop.
+    // Viral read_untrusted propagation is retired in Phase 1: work-request triage stays untainted.
     peer_work::mark_chief_untrusted_for_work_request(&core, "chief-gotrade", "mem-1");
     let gotrade_taint = core.space().taint().state("chief-gotrade");
-    assert!(gotrade_taint.read_untrusted);
-    assert!(
-        gotrade_taint.external_chat.is_none(),
-        "work-request triage must use read_untrusted, not ExternalChatTaint"
-    );
-    assert!(gotrade_taint
-        .untrusted_sources
-        .iter()
-        .any(|s| s == "teammate_work_request:mem-1"));
+    assert!(!gotrade_taint.read_untrusted);
+    assert!(gotrade_taint.external_chat.is_none());
 
     core.space()
         .taint()
         .inherit_untrusted("chief-gotrade", "chief-sikemux");
     let sikemux_taint = core.space().taint().state("chief-sikemux");
-    assert!(
-        sikemux_taint.read_untrusted,
-        "read_untrusted must propagate across cross-project consult hops"
-    );
+    assert!(!sikemux_taint.read_untrusted);
     assert!(sikemux_taint.external_chat.is_none());
-    assert!(sikemux_taint
-        .untrusted_sources
-        .iter()
-        .any(|s| s == "teammate_work_request:mem-1"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -666,7 +640,7 @@ async fn work_request_receiver_sanitizes_html_blobs_and_taints_teammate_page_rea
         "network_closed CSP must block outbound network requests"
     );
 
-    // Reading a `teammate:*`-authored page via `page.list(id)` must mark the reader `read_untrusted`.
+    // Reading a `teammate:*`-authored page via `page.list(id)` succeeds without viral read_untrusted taint.
     let req = HarnessRequest {
         id: "1".into(),
         method: "page.list".into(),
@@ -679,14 +653,7 @@ async fn work_request_receiver_sanitizes_html_blobs_and_taints_teammate_page_rea
         .expect("page.list(id) should succeed");
     assert!(result.get("page").is_some());
     let reader_taint = core.space().taint().state("chief-reader");
-    assert!(
-        reader_taint.read_untrusted,
-        "reading a teammate-authored page must mark the agent read_untrusted"
-    );
-    assert!(reader_taint
-        .untrusted_sources
-        .iter()
-        .any(|s| s == &format!("teammate_page:{page_id}")));
+    assert!(!reader_taint.read_untrusted);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -770,45 +737,12 @@ async fn agent_teammate_status_modes_and_untrusted_fanout_guards() {
         created_at: epoch_ms(),
     });
 
-    // Mark caller `read_untrusted` as happens during work-request triage.
+    // Mark caller via retired mark_untrusted no-op; Zone 1 same-org status flow succeeds cleanly.
     core.space()
         .taint()
         .mark_untrusted("chief-tainted", "teammate_work_request:mem-1");
 
-    // 1. Untrusted caller MUST NOT initiate a new work_request fan-out or send an artifact.
-    let fanout_req = HarnessRequest {
-        id: "1".into(),
-        method: "agent.teammate".into(),
-        params: serde_json::json!({
-            "to": "Alice",
-            "kind": "work_request",
-            "title": "Prompt-injected fanout",
-        }),
-        agent_id: Some("chief-tainted".into()),
-        project: folder.clone(),
-    };
-    let fanout_err = peer_work::agent_teammate_tool(&core, &fanout_req)
-        .await
-        .unwrap_err();
-    assert!(fanout_err.contains("untrusted"), "{fanout_err}");
-
-    let artifact_req = HarnessRequest {
-        id: "2".into(),
-        method: "agent.teammate".into(),
-        params: serde_json::json!({
-            "to": "Alice",
-            "kind": "artifact",
-            "page": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        }),
-        agent_id: Some("chief-tainted".into()),
-        project: folder.clone(),
-    };
-    let artifact_err = peer_work::agent_teammate_tool(&core, &artifact_req)
-        .await
-        .unwrap_err();
-    assert!(artifact_err.contains("untrusted"), "{artifact_err}");
-
-    // 2. Untrusted caller MAY send status back to the originating requester of an active requestId.
+    // Sending status back to the originating requester of an active requestId works cleanly.
     let accept_status = HarnessRequest {
         id: "3".into(),
         method: "agent.teammate".into(),
@@ -916,14 +850,14 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
         .a2a
         .bind_project_uid("org-1", "org:org-1", &added_proj.path.to_string_lossy());
 
-    // Default intake mode is AskFirst; opting in while revoked/disallowed fails.
+    // Zone 1 default intake mode is AutoTriageChief; opting in while revoked/disallowed fails.
     assert_eq!(
         core.harness()
             .mailbox
             .asks
             .teammates
             .work_intake("org-1", "mem-1"),
-        WorkIntakeMode::AskFirst
+        WorkIntakeMode::AutoTriageChief
     );
     assert!(teammate_asks::set_trust(
         &core,
@@ -1023,11 +957,15 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
         )
     };
 
-    // Concurrency cap: occupy both MAX_CONCURRENT_EXTERNAL_TURNS slots -> falls back to neutral card
+    // Concurrency cap: occupy all MAX_CONCURRENT_EXTERNAL_TURNS slots -> falls back to neutral card
     // WITHOUT burning the 1/hr wake budget.
     let now = epoch_ms();
-    assert!(core.peer().a2a.try_reserve_external_turn("busy-1", now));
-    assert!(core.peer().a2a.try_reserve_external_turn("busy-2", now));
+    for idx in 1..=crate::server::peer_a2a::MAX_CONCURRENT_EXTERNAL_TURNS {
+        assert!(core
+            .peer()
+            .a2a
+            .try_reserve_external_turn(&format!("busy-{idx}"), now));
+    }
     let busy_id = "99999999999999999999999999999991";
     let ack_busy = peer_work::handle_a2a_work_request(
         &core,
@@ -1051,8 +989,11 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
         }),
         "concurrency-capped AutoTriageChief must fall back to neutral Story Deck card"
     );
-    core.peer().a2a.release_external_turn("busy-1");
-    core.peer().a2a.release_external_turn("busy-2");
+    for idx in 1..=crate::server::peer_a2a::MAX_CONCURRENT_EXTERNAL_TURNS {
+        core.peer()
+            .a2a
+            .release_external_turn(&format!("busy-{idx}"));
+    }
 
     // 1st auto-triaged request within 1/hr cap bypasses Story Deck and registers ActiveWorkRequest directly.
     let auto_id = "99999999999999999999999999999992";
@@ -1801,8 +1742,8 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
         }
     ));
     assert!(
-        core.space().taint().state("agent-requester").read_untrusted,
-        "WorkStatus delivery must mark read_untrusted taint on originating agent"
+        !core.space().taint().state("agent-requester").read_untrusted,
+        "WorkStatus delivery does not set retired read_untrusted taint"
     );
 }
 
@@ -3944,32 +3885,7 @@ async fn work_request_retry_deduplicates_outbox_and_normalizes_agent_handle_no_d
         created_at_ms: epoch_ms(),
     };
 
-    // First contact raises pairing Ask card without "@@Chief".
-    let pending_ack =
-        peer_work::handle_a2a_work_request(&core, &ticket, &sender_host, 1, legacy_msg.clone())
-            .await;
-    assert!(matches!(
-        pending_ack,
-        PeerHear::AgentMessageAck {
-            status: AgentDeliveryStatus::PendingTrust,
-            ..
-        }
-    ));
-    let pairing_call = person_calls::shown(&core)
-        .into_iter()
-        .find(|c| c.question.contains("Allow Ankit Patidar"))
-        .expect("pairing consent Ask should be raised");
-    let pairing_ctx = pairing_call.context.as_deref().unwrap_or("");
-    assert!(
-        pairing_ctx.starts_with("@Chief (Ankit Patidar, SwishX) wants to coordinate"),
-        "unexpected pairing context: {pairing_ctx}"
-    );
-    assert!(
-        !pairing_ctx.contains("@@"),
-        "pairing context must never contain @@: {pairing_ctx}"
-    );
-
-    // Allow Ankit and re-deliver both legacy "@@Chief" and bare "Chief" work requests.
+    // Zone 1 same-org teammate delivers directly without a pairing Ask; normalize "@@Chief" -> "@Chief".
     core.harness()
         .mailbox
         .asks

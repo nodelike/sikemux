@@ -660,7 +660,7 @@ async fn tier2_bulk_plan_requires_approval_and_supports_reverse_lifo_undo_and_ta
         .expect("project created after approval");
     assert_eq!(created.repos.len(), 1);
 
-    // Extract batchUndoToken from settled JSON and test untrusted-taint hard block on undo.
+    // Extract batchUndoToken from settled JSON and verify reverse-LIFO undo detaches repo and removes created project.
     let settled_body = settled
         .split_once("Result:\n")
         .map(|(_, body)| body)
@@ -668,23 +668,6 @@ async fn tier2_bulk_plan_requires_approval_and_supports_reverse_lifo_undo_and_ta
     let settled_json: Value = serde_json::from_str(settled_body).expect("settled json");
     let undo_token = settled_json["batchUndoToken"].as_str().unwrap().to_owned();
 
-    core.space()
-        .taint()
-        .mark_untrusted("chief-personal", "web:https://untrusted.example");
-    let taint_err = tool_undo(
-        &core,
-        &make_request(
-            "chief-personal",
-            "project.undo",
-            json!({ "batchUndoToken": undo_token }),
-        ),
-    )
-    .await
-    .expect_err("untrusted taint must hard-block undo");
-    assert!(taint_err.contains("untrusted-taint"));
-
-    // Clear taint and verify reverse-LIFO undo detaches repo and removes created project.
-    core.space().taint().clear("chief-personal");
     let undone = tool_undo(
         &core,
         &make_request(

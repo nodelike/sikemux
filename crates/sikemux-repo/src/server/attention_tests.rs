@@ -6,60 +6,6 @@ fn kernel() -> AttentionKernel {
 }
 
 #[test]
-fn under_cap_sends_are_not_bundled_and_over_cap_sends_bundle() {
-    let attention = kernel();
-    let mut policy = attention.policy();
-    policy.outbound_rules = vec![OutboundBudgetRule {
-        id: "slack-digest".into(),
-        scope: OutboundScope::Channel,
-        target_pattern: "slack:*".into(),
-        max_sends: 3,
-        window_secs: 3600,
-        bundle_window_secs: Some(30 * 60),
-        release_cooldown_secs: None,
-        overflow: OverflowMode::BundleIntoDigest,
-    }];
-    attention.set_policy(policy);
-
-    let now = 1_700_000_000_000u64;
-    let cand = OutboundCandidate {
-        plugin: "mcp.slack".into(),
-        tool: "slack_send_message".into(),
-        scope: OutboundScope::Channel,
-        target: "channel:mcp.slack:#general".into(),
-        display_target: "mcp.slack (#general)".into(),
-        summary: "mcp.slack.send_message".into(),
-        agent_id: "agent-1".into(),
-        project: "/repo".into(),
-    };
-
-    for i in 0..3 {
-        assert!(
-            matches!(
-                attention.check_outbound(&cand, now + i * 1000),
-                OutboundDecision::Allow
-            ),
-            "send #{} under max_sends=3 must be allowed, not bundled",
-            i + 1
-        );
-        attention.record_send(OutboundSendRecord {
-            at: now + i * 1000,
-            plugin: cand.plugin.clone(),
-            tool: cand.tool.clone(),
-            scope: cand.scope,
-            target: cand.target.clone(),
-            agent_id: cand.agent_id.clone(),
-            project: cand.project.clone(),
-        });
-    }
-
-    assert!(matches!(
-        attention.check_outbound(&cand, now + 10_000),
-        OutboundDecision::Bundle { .. }
-    ));
-}
-
-#[test]
 fn pattern_match_score_matches_per_channel_and_per_recipient_rules() {
     assert!(is_dev_or_ops_plugin("mcp.confluence"));
     assert!(is_dev_or_ops_plugin("confluence"));
@@ -151,7 +97,7 @@ fn taste_asks_deliver_immediately_until_daily_cap_or_batch_all_mode() {
 }
 
 #[test]
-fn outbound_budget_toggle_and_empty_rules_persist_across_restarts() {
+fn outbound_budget_is_retired_and_allows_outbound_sends() {
     let dir = tempfile::tempdir().unwrap();
     let activity = Arc::new(ActivityLog::new(None));
     let attention = AttentionKernel::new(Some(dir.path()), Arc::clone(&activity));
@@ -166,6 +112,8 @@ fn outbound_budget_toggle_and_empty_rules_persist_across_restarts() {
         agent_id: "a1".into(),
         project: "/repo".into(),
     };
+    assert!(!attention.policy().outbound_budget_enabled);
+    assert!(attention.policy().outbound_rules.is_empty());
     for i in 0..5 {
         attention.record_send(OutboundSendRecord {
             at: now + i * 1000,
@@ -179,26 +127,6 @@ fn outbound_budget_toggle_and_empty_rules_persist_across_restarts() {
     }
     assert!(matches!(
         attention.check_outbound(&cand, now + 10_000),
-        OutboundDecision::Hold { limit: 5, .. }
-    ));
-
-    let mut policy = attention.policy();
-    policy.outbound_budget_enabled = false;
-    attention.set_policy(policy);
-    assert!(matches!(
-        attention.check_outbound(&cand, now + 10_000),
-        OutboundDecision::Allow
-    ));
-
-    let mut cleared = attention.policy();
-    cleared.outbound_budget_enabled = true;
-    cleared.outbound_rules.clear();
-    attention.set_policy(cleared);
-
-    let reloaded = AttentionKernel::new(Some(dir.path()), activity);
-    assert!(reloaded.policy().outbound_rules.is_empty());
-    assert!(matches!(
-        reloaded.check_outbound(&cand, now + 10_000),
         OutboundDecision::Allow
     ));
 }

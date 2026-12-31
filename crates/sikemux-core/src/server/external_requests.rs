@@ -333,56 +333,6 @@ pub(crate) async fn handle(core: &Arc<Core>, request: HarnessRequest) -> Result<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn enforce_external_request_summary_egress(
-    core: &Arc<Core>,
-    agent_id: &str,
-    project: &str,
-    title: &str,
-    summary: Option<&str>,
-    question: Option<&str>,
-    sender_label: Option<&str>,
-    recipient_label: Option<&str>,
-    page_revision: Option<&str>,
-    page_id: Option<&str>,
-) -> Result<(), String> {
-    let mut texts: Vec<&str> = vec![title];
-    if let Some(v) = summary {
-        texts.push(v);
-    }
-    if let Some(v) = question {
-        texts.push(v);
-    }
-    if let Some(v) = sender_label {
-        texts.push(v);
-    }
-    if let Some(v) = recipient_label {
-        texts.push(v);
-    }
-    if let Some(v) = page_revision {
-        texts.push(v);
-    }
-    crate::server::space::summary_egress::check_tainted_external_egress(
-        core,
-        agent_id,
-        project,
-        "request.create",
-        &texts,
-    )?;
-    if let Some(pid) = page_id {
-        if crate::pages::is_page_id(pid) {
-            super::harness::pages::enforce_page_share_summary_egress_for_caller(
-                core,
-                Some(agent_id),
-                project,
-                pid,
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
 fn optional_page_revision(params: &Value) -> Result<Option<String>, String> {
     let Some(raw) = optional_str(params, "pageRevision", MAX_PAGE_REVISION_CHARS)? else {
         return Ok(None);
@@ -536,22 +486,6 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         }
     }
 
-    // 2b. SummaryOnlyEgressGate enforcement on external magic-link metadata and any attached page
-    //     BEFORE proposing the approval card.
-    enforce_external_request_summary_egress(
-        core,
-        &agent_id,
-        &project,
-        &title,
-        summary.as_deref(),
-        question.as_deref(),
-        sender_label.as_deref(),
-        recipient_label.as_deref(),
-        page_revision.as_deref(),
-        page_id.as_deref(),
-    )
-    .await?;
-
     let allowed_actions = parse_allowed_actions(params)?;
     let response_policy = parse_policy(params)?;
     let ttl_seconds = parse_i64_range(
@@ -635,22 +569,9 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
 
     let args_value = Value::Object(normalized);
     let caller = super::plugins::caller_of(core, request);
-    let candidate = super::outbound_budget::classify_tool_call(
-        core,
-        "external_request_create",
-        &args_value,
-        &agent_id,
-        &request.project,
-    );
 
-    // 3. Always hold behind non-bypassable person confirmation (even in YOLO mode).
-    super::approvals::propose_external_request(
-        core,
-        request,
-        args_value,
-        caller,
-        candidate.as_ref(),
-    )
+    // 3. Always hold behind non-bypassable person confirmation (Exit Wall #1, even in YOLO mode).
+    super::approvals::propose_external_request(core, request, args_value, caller)
 }
 
 /// Executes an already human-approved `request.create` call (invoked exclusively from `approvals::settle`).
@@ -676,22 +597,6 @@ pub(crate) async fn execute_approved_create(
     let explicit_page_key = optional_str(arguments, "pageKey", 128)?;
     let page_revision = optional_page_revision(arguments)?;
     let work_id = arguments.get("work").and_then(Value::as_u64);
-
-    // 0. Re-enforce SummaryOnlyEgressGate right before sharing any local page or publishing the
-    //    external magic link so post-proposal page edits or policy changes fail closed.
-    enforce_external_request_summary_egress(
-        core,
-        agent_id,
-        &project,
-        &title,
-        summary.as_deref(),
-        question.as_deref(),
-        sender_label.as_deref(),
-        recipient_label.as_deref(),
-        page_revision.as_deref(),
-        page_id_input.as_deref(),
-    )
-    .await?;
 
     // 1. If a local 32-char artifact pageId was provided, share it via Sikemux's E2EE page share
     //    infrastructure so the external /r/<token>#<key> link reuses /p/<shareId>#<key>.
@@ -1144,41 +1049,6 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     let agent_status_str = optional_str(params, "agentStatus", 32)?;
     let status_label = optional_str(params, "statusLabel", MAX_STATUS_LABEL_CHARS)?;
 
-    let mut egress_texts: Vec<&str> = Vec::new();
-    if let Some(ref v) = text {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = actor_name {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = file_update_label {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = status_label {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = page_revision {
-        egress_texts.push(v);
-    }
-    crate::server::space::summary_egress::check_tainted_external_egress(
-        core,
-        &agent_id,
-        &project,
-        "request.reply",
-        &egress_texts,
-    )?;
-    if let Some(ref pid) = page_id_input {
-        if crate::pages::is_page_id(pid) {
-            super::harness::pages::enforce_page_share_summary_egress_for_caller(
-                core,
-                Some(&agent_id),
-                &project,
-                pid,
-            )
-            .await?;
-        }
-    }
-
     let file_paths: Vec<String> = match params.get("files") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => {
@@ -1200,21 +1070,6 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         }
         Some(_) => return Err("files must be an array of file path strings".to_owned()),
     };
-
-    if !file_paths.is_empty()
-        && crate::server::space::summary_egress::is_summary_only_active(
-            core,
-            Some(&agent_id),
-            &project,
-            None,
-        )
-        .map_err(|reason| format!("request.reply blocked by SummaryOnlyEgressGate: {reason}"))?
-    {
-        return Err(
-            "request.reply blocked by SummaryOnlyEgressGate: attaching raw workspace files is disallowed while a summary-only egress policy is active."
-                .to_owned(),
-        );
-    }
 
     if text.is_none()
         && file_update_label.is_none()
@@ -1464,24 +1319,6 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     let label = optional_str(params, "label", MAX_STATUS_LABEL_CHARS)?;
     let actor_name = optional_str(params, "actorName", MAX_LABEL_CHARS)?;
     let page_revision = optional_page_revision(params)?;
-
-    let mut egress_texts: Vec<&str> = Vec::new();
-    if let Some(ref v) = label {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = actor_name {
-        egress_texts.push(v);
-    }
-    if let Some(ref v) = page_revision {
-        egress_texts.push(v);
-    }
-    crate::server::space::summary_egress::check_tainted_external_egress(
-        core,
-        &agent_id,
-        &project,
-        "request.status",
-        &egress_texts,
-    )?;
 
     let matched = find_watch(core, &agent_id, &project, params)?;
     let (request_id, root_request_id, link_key_opt, watch_server_id) = match matched {
@@ -2282,11 +2119,21 @@ mod tests {
         let agent_id = "agent-ext-1";
         let (_dir, core, project_id, project) = test_core_with_agent(agent_id).await;
 
-        // 1. Lethal trifecta blocks external_request_create before even proposing approval.
-        core.space().taint().mark_private(agent_id, "vault:stripe");
-        core.space()
-            .taint()
-            .mark_untrusted(agent_id, "webhook_trigger");
+        // 1. ExternalChatTaint blocks external_request_create before even proposing approval.
+        core.space().taint().mark_external_chat(
+            agent_id,
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-1".into(),
+                project_scope: "proj-1".into(),
+                bound_folder: project.clone(),
+                thread_id: "thread-ext-1".into(),
+                peer_member: "member-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            },
+        );
         let blocked = handle(
             &core,
             make_req(
@@ -2303,7 +2150,7 @@ mod tests {
         .await;
         assert!(
             blocked.is_err(),
-            "expected egress taint guard to block request.create"
+            "expected ExternalChatTaint guard to block request.create"
         );
 
         // 2. Clean agent (even in PermissionMode::Bypass / YOLO) still gets a non-bypassable
@@ -2534,26 +2381,7 @@ mod tests {
             scope_id: None,
         };
         triggers::delivered(&core, approve_delivery).expect("callback delivered");
-        for _ in 0..32 {
-            if core.space().taint().state(agent_id).read_untrusted {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
 
-        let taint = core.space().taint().state(agent_id);
-        assert!(
-            taint.read_untrusted,
-            "woken agent must be marked untrusted after external callback"
-        );
-        assert!(
-            taint
-                .untrusted_sources
-                .iter()
-                .any(|s| s.starts_with("external_request:")),
-            "taint source must record external_request:<id>, got {:?}",
-            taint.untrusted_sources
-        );
         assert!(
             triggers::external_waits(&core, &project).is_empty(),
             "single_use approval must clear the active external wait trigger"
@@ -2812,47 +2640,23 @@ mod tests {
             );
         }
 
-        // 2. Auto Mode redact_summary redacts pageKey so raw E2EE keys never enter receipts.
-        let req = make_req(
-            agent_id,
-            &project,
+        // 2. Exit Wall #1 requires human approval for request.create.
+        let outcome = super::super::auto_classifier::evaluate_action(
             "request.create",
-            json!({
-                "title": "Share architecture spec",
-                "pageId": "AbCdEfGhIjKlMnOpQrStUv",
-                "pageKey": "TopSecretE2eeFragmentKey999",
-                "passcode": "4321",
-            }),
+            &project,
+            None,
+            "Share architecture spec",
+            None,
+            None,
+            false,
         );
-        let taint = core.space().taint().state(agent_id);
-        let auth = super::super::auto_classifier::candidate::AuthSnapshot {
-            policy_version: None,
-            taint_epoch: 0,
-            permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
-            freeze_all: false,
-        };
-        let candidate =
-            super::super::auto_classifier::candidate::ActionCandidate::from_harness_request(
-                agent_id, None, &req, false, &taint, auth,
-            )
-            .expect("classified by auto_classifier");
-        let summary_json = candidate.summary.to_string();
-        assert_eq!(
-            candidate.summary.get("pageKey").and_then(Value::as_str),
-            Some("<redacted>")
-        );
-        assert_eq!(
-            candidate.summary.get("passcode").and_then(Value::as_str),
-            Some("<redacted>")
-        );
-        assert!(
-            !summary_json.contains("TopSecretE2eeFragmentKey999"),
-            "pageKey must be redacted from ActionCandidate.summary: {summary_json}"
-        );
-        assert!(
-            !summary_json.contains("4321"),
-            "passcode must be redacted from ActionCandidate.summary: {summary_json}"
-        );
+        assert!(matches!(
+            outcome,
+            super::super::auto_classifier::CheckOutcome::AlwaysHuman {
+                category: "external_request",
+                ..
+            }
+        ));
 
         // 3. request.revoke rejects path traversal / invalid IDs before making any HTTP call.
         for bad_id in ["../../v1/devices", "short", "bad/id?foo=bar1234567890123"] {
@@ -3173,8 +2977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_p1_summary_egress_auto_classifier_plaintext_guard_and_download_checks() {
-        use crate::server::space::summary_egress::ScopeEgressPolicy;
+    async fn audit_p1_exit_wall_plaintext_guard_and_download_checks() {
         use sikemux_accounts::protocol::{ExternalRequestStatus, ExternalRequestUploadInfo};
 
         let agent_id = "agent-audit-p1";
@@ -3183,7 +2986,7 @@ mod tests {
         let key_str = random_link_key().unwrap();
         let key = decode_link_key(&key_str).unwrap();
 
-        // Register an E2EE watch so request.reply/status run past watch lookup into egress checks.
+        // Register an E2EE watch so request.status validates pageRevision before network calls.
         let watch = ExternalRequestWatch {
             request_id: root_id.clone(),
             root_request_id: root_id.clone(),
@@ -3210,58 +3013,7 @@ mod tests {
         )
         .expect("register watch");
 
-        // Enable summary_only egress policy on the project.
-        core.space()
-            .summary_egress()
-            .set(ScopeEgressPolicy::summary_only_default(project.clone()))
-            .expect("enable summary_only");
-
-        // Create a workspace file to attempt attaching under summary_only.
-        let file_path = Path::new(&project).join("secret-notes.txt");
-        std::fs::write(&file_path, b"confidential workspace document").expect("write file");
-
-        // P1 #1a: request.reply must block raw workspace file attachments under summary_only.
-        let reply_file_err = handle(
-            &core,
-            make_req(
-                agent_id,
-                &project,
-                "request.reply",
-                json!({
-                    "id": root_id,
-                    "files": ["secret-notes.txt"],
-                }),
-            ),
-        )
-        .await
-        .expect_err("raw file attachment must be blocked under summary_only");
-        assert!(
-            reply_file_err.contains("SummaryOnlyEgressGate"),
-            "unexpected error: {reply_file_err}"
-        );
-
-        // P1 #1b: request.status must enforce SummaryOnlyEgressGate on label & actorName.
-        let status_pii_err = handle(
-            &core,
-            make_req(
-                agent_id,
-                &project,
-                "request.status",
-                json!({
-                    "id": root_id,
-                    "state": "working",
-                    "label": "Checking contract for alice@example.com",
-                }),
-            ),
-        )
-        .await
-        .expect_err("PII in request.status label must be blocked under summary_only");
-        assert!(
-            status_pii_err.contains("SummaryOnlyEgressGate"),
-            "unexpected error: {status_pii_err}"
-        );
-
-        // P2 #6: strict pageRevision token format rejects prose/PII before any network call.
+        // Strict pageRevision token format rejects prose/PII before any network call.
         for bad_rev in [
             "v2 for alice@example.com",
             "rev with spaces",
@@ -3288,34 +3040,12 @@ mod tests {
             );
         }
 
-        // P1 #2: Auto-Mode classifier classifies request.reply and request.status as Cloud/Production.
-        let taint = core.space().taint().state(agent_id);
-        let auth = super::super::auto_classifier::candidate::AuthSnapshot {
-            policy_version: None,
-            taint_epoch: 0,
-            permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
-            freeze_all: false,
-        };
+        // Exit Wall #1 covers external request outbound mutations (`request.reply` / `request.status`).
         for method in ["request.reply", "request.status"] {
-            let req = make_req(agent_id, &project, method, json!({ "id": root_id }));
-            let candidate =
-                super::super::auto_classifier::candidate::ActionCandidate::from_harness_request(
-                    agent_id,
-                    None,
-                    &req,
-                    false,
-                    &taint,
-                    auth.clone(),
-                )
-                .unwrap_or_else(|| panic!("{method} must produce an ActionCandidate"));
-            assert_eq!(candidate.action, method);
-            assert_eq!(
-                candidate.surface,
-                super::super::auto_classifier::candidate::ActionSurface::Cloud
-            );
-            assert_eq!(
-                candidate.scope,
-                super::super::auto_classifier::candidate::ActionScope::Production
+            let wall = super::super::auto_classifier::match_exit_wall(method, &root_id, None, "");
+            assert!(
+                matches!(wall, Some(("external_request", _))),
+                "{method} must trigger Exit Wall #1 (external_request), got {wall:?}"
             );
         }
 

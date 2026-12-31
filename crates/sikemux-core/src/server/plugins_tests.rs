@@ -1,5 +1,6 @@
 use super::*;
 use crate::git::remote::with_real_ssh_host;
+use crate::server::repo_state::RepoParts;
 use crate::server::ServerCore;
 
 fn failure(category: FailureCategory, status: Option<u16>) -> PluginFailure {
@@ -1066,7 +1067,6 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         "bitbucket_merge",
         json!({ "id": 42 }),
         real_caller.clone(),
-        None,
     )
     .unwrap();
     let agent_tool_qid = core
@@ -1088,7 +1088,6 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         "github_enterprise_create_pull_request",
         json!({ "title": "Ship fix" }),
         real_caller.clone(),
-        None,
     )
     .unwrap();
     let direct_qid = core

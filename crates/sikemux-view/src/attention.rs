@@ -83,9 +83,9 @@ pub struct AttentionPolicy {
     pub outside_hourly_read_cap: u32,
     #[serde(default = "default_true")]
     pub suppress_worker_status_pings: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub outbound_budget_enabled: bool,
-    #[serde(default = "default_outbound_rules")]
+    #[serde(default)]
     pub outbound_rules: Vec<OutboundBudgetRule>,
 }
 
@@ -126,38 +126,7 @@ fn default_outside_hourly_read_cap() -> u32 {
 }
 
 pub fn default_outbound_rules() -> Vec<OutboundBudgetRule> {
-    vec![
-        OutboundBudgetRule {
-            id: "default:recipient".into(),
-            scope: OutboundScope::Recipient,
-            target_pattern: "*".into(),
-            max_sends: 5,
-            window_secs: 24 * 3600,
-            bundle_window_secs: None,
-            release_cooldown_secs: None,
-            overflow: OverflowMode::HoldForPersonCall,
-        },
-        OutboundBudgetRule {
-            id: "default:channel".into(),
-            scope: OutboundScope::Channel,
-            target_pattern: "*".into(),
-            max_sends: 20,
-            window_secs: 24 * 3600,
-            bundle_window_secs: Some(30 * 60),
-            release_cooldown_secs: None,
-            overflow: OverflowMode::HoldForPersonCall,
-        },
-        OutboundBudgetRule {
-            id: "default:release".into(),
-            scope: OutboundScope::Release,
-            target_pattern: "*".into(),
-            max_sends: 1,
-            window_secs: 72 * 3600,
-            bundle_window_secs: None,
-            release_cooldown_secs: Some(72 * 3600),
-            overflow: OverflowMode::HoldForPersonCall,
-        },
-    ]
+    Vec::new()
 }
 
 impl Default for AttentionPolicy {
@@ -176,8 +145,8 @@ impl Default for AttentionPolicy {
             outside_hourly_write_cap: default_outside_hourly_write_cap(),
             outside_hourly_read_cap: default_outside_hourly_read_cap(),
             suppress_worker_status_pings: true,
-            outbound_budget_enabled: true,
-            outbound_rules: default_outbound_rules(),
+            outbound_budget_enabled: false,
+            outbound_rules: Vec::new(),
         }
     }
 }

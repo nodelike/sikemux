@@ -1732,10 +1732,10 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
             spaces: vec![
                 SpaceInfo {
                     id: "space-home".into(),
-                    name: "Home".into(),
+                    name: "OtherOrg".into(),
                     icon: "user".into(),
                     browser_profile: None,
-                    org_id: None,
+                    org_id: Some("org-other".into()),
                     chief: None,
                     overlap_spaces: Vec::new(),
                 },
@@ -1832,7 +1832,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
             }
         };
 
-    // 1. Without a person-authored Rule #83, BOTH directions across Home <-> Org Space are refused.
+    // 1. Without a person-authored Rule #83, BOTH directions across isolated orgs are refused.
     let home_to_org = send(
         &core,
         &send_req(nettle_id, &home_proj, chief_id, "Cross-space ping"),
@@ -1840,8 +1840,8 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        home_to_org.contains("Home/Work boundary guard"),
-        "expected Home/Work refusal on inbound: {home_to_org}"
+        home_to_org.contains("boundary guard"),
+        "expected boundary refusal on inbound: {home_to_org}"
     );
     let org_to_home = send(
         &core,
@@ -1850,8 +1850,8 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        org_to_home.contains("Home/Work boundary guard"),
-        "expected Home/Work refusal on reply: {org_to_home}"
+        org_to_home.contains("boundary guard"),
+        "expected boundary refusal on reply: {org_to_home}"
     );
 
     // 2. An agent-authored personal rule CANNOT self-authorize cross-Space access.
@@ -1879,8 +1879,8 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        self_minted.contains("Home/Work boundary guard"),
-        "agent-authored personal rule must not bypass Home/Work guard: {self_minted}"
+        self_minted.contains("boundary guard"),
+        "agent-authored personal rule must not bypass boundary guard: {self_minted}"
     );
 
     // 3. Linked-host inbound delivery without a person-authored rule is ALSO refused on receiver,
@@ -1900,7 +1900,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
             question: None,
             run_on: None,
             from_boundary: Some(PeerBoundary {
-                org_id: None,
+                org_id: Some("org-other".into()),
                 space_id: Some("space-home".into()),
                 ..Default::default()
             }),
@@ -1910,7 +1910,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        blocked_remote.contains("Home/Work boundary guard"),
+        blocked_remote.contains("boundary guard"),
         "linked-host inbound cross-Space consult must be blocked: {blocked_remote}"
     );
 
@@ -1978,28 +1978,6 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "personal vault taint must block Rule #83 send into org Space: {vault_tainted}"
     );
 
-    // Session holding summary-only confidential data is blocked even with Rule #83.
-    let summary_tainted_id = "agent-nettle-summary-tainted";
-    seat_chat(summary_tainted_id, "NettleSummary", &home_proj);
-    core.space()
-        .taint()
-        .mark_summary_only(summary_tainted_id, "scope:confidential-deal");
-    let summary_err = send(
-        &core,
-        &send_req(
-            summary_tainted_id,
-            &home_proj,
-            chief_id,
-            "Leaking confidential summary",
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        summary_err.contains("summary-only confidential"),
-        "read_summary_only_scopes taint must block Rule #83 send: {summary_err}"
-    );
-
     // Session holding another org's context (`read_orgs`) is blocked even with Rule #83.
     let other_org_tainted_id = "agent-nettle-other-org";
     seat_chat(other_org_tainted_id, "NettleOtherOrg", &home_proj);
@@ -2060,7 +2038,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "Rule #83 cross-Space send must NEVER be framed as hop 1/2 consult: {chief_waiting:?}"
     );
 
-    // Reply from Org @Chief back to Home @Nettle remains blocked symmetrically.
+    // Reply from Org @Chief back to OtherOrg @Nettle remains blocked symmetrically.
     let reply_err = send(
         &core,
         &send_req(chief_id, &org_proj, clean_nettle, "Replying across Spaces"),
@@ -2068,11 +2046,11 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        reply_err.contains("Home/Work boundary guard"),
-        "Org -> Home reply must remain blocked: {reply_err}"
+        reply_err.contains("boundary guard"),
+        "Org -> OtherOrg reply must remain blocked: {reply_err}"
     );
 
-    // Unmentioned org agent in the same Org Space remains blocked from Home Space.
+    // Unmentioned org agent in the same Org Space remains blocked across isolated orgs.
     let other_org_err = send(
         &core,
         &send_req(
@@ -2085,7 +2063,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .unwrap_err();
     assert!(
-        other_org_err.contains("Home/Work boundary guard"),
+        other_org_err.contains("boundary guard"),
         "unmentioned org agent must remain blocked: {other_org_err}"
     );
 
@@ -2117,7 +2095,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
 
     // Even WITH Rule #83, non-team Report / Answer / unverified answered frames fail closed.
     let home_boundary = PeerBoundary {
-        org_id: None,
+        org_id: Some("org-other".into()),
         space_id: Some("space-home".into()),
         ..Default::default()
     };
@@ -2156,7 +2134,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         .await
         .unwrap_err();
         assert!(
-            forged_err.contains("Home/Work boundary guard"),
+            forged_err.contains("boundary guard"),
             "non-team {label} frame must fail closed: {forged_err}"
         );
     }
@@ -2192,38 +2170,6 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     assert!(
         remote_tainted_err.contains("Home/Work boundary guard"),
         "carried personal vault taint must block remote Rule #83: {remote_tainted_err}"
-    );
-
-    let remote_summary_tainted_err = from_host(
-        &core,
-        Some("mac"),
-        Carried {
-            to: chief_id.into(),
-            kind: MessageKind::Message,
-            from_id: "agent-remote-summary-tainted".into(),
-            from_name: "Nettle".into(),
-            cli: "claude".into(),
-            text: "Remote summary-only tainted attempt".into(),
-            note: None,
-            answered: None,
-            question: None,
-            run_on: None,
-            from_boundary: Some(PeerBoundary {
-                org_id: None,
-                space_id: Some("space-home".into()),
-                taint: super::super::hosts::peers::PeerTaint {
-                    read_summary_only_scopes: vec!["scope:secret-deal".into()],
-                    ..Default::default()
-                },
-            }),
-        },
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        remote_summary_tainted_err.contains("summary-only confidential"),
-        "carried summary-only taint must block remote Rule #83: {remote_summary_tainted_err}"
     );
 
     // Linked-host inbound Rule #83 report overrides any remote hop 1/2 note with one-way framing.

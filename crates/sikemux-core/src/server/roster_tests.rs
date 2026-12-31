@@ -162,10 +162,10 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
             spaces: vec![
                 SpaceInfo {
                     id: "space-personal".into(),
-                    name: "Personal".into(),
+                    name: "OtherOrg".into(),
                     icon: "user".into(),
                     browser_profile: None,
-                    org_id: None,
+                    org_id: Some("org-other".into()),
                     chief: None,
                     overlap_spaces: Vec::new(),
                 },
@@ -442,6 +442,15 @@ async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_ch
                     chief: Some("agent-space-chief-work".into()),
                     overlap_spaces: Vec::new(),
                 },
+                SpaceInfo {
+                    id: "space-other-org".into(),
+                    name: "OtherOrg".into(),
+                    icon: "building".into(),
+                    browser_profile: None,
+                    org_id: Some("org-other".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
             ],
         },
     )
@@ -450,12 +459,17 @@ async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_ch
     let root = tempfile::tempdir().unwrap();
     let home_dir = root.path().join("home-proj");
     let labs_dir = root.path().join("labs-proj");
+    let other_org_dir = root.path().join("other-org-proj");
     std::fs::create_dir_all(&home_dir).unwrap();
     std::fs::create_dir_all(&labs_dir).unwrap();
+    std::fs::create_dir_all(&other_org_dir).unwrap();
     let home_proj = add_project(&core, AddProjectParams::at(home_dir))
         .await
         .unwrap();
     let labs_proj = add_project(&core, AddProjectParams::at(labs_dir))
+        .await
+        .unwrap();
+    let other_org_proj = add_project(&core, AddProjectParams::at(other_org_dir))
         .await
         .unwrap();
     update_project(
@@ -468,9 +482,15 @@ async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_ch
         UpdateProjectParams::space(labs_proj.id.clone(), Some("space-labs".into())),
     )
     .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(other_org_proj.id.clone(), Some("space-other-org".into())),
+    )
+    .unwrap();
 
     let home_path = home_proj.path.to_string_lossy().into_owned();
     let labs_path = labs_proj.path.to_string_lossy().into_owned();
+    let other_org_path = other_org_proj.path.to_string_lossy().into_owned();
 
     // One-way read-only Space overlap allows List/Read from Home -> Labs,
     // but refuses Send because Labs could not reply symmetrically.
@@ -497,19 +517,19 @@ async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_ch
         "expected mutual overlap requirement: {one_way_send}"
     );
 
-    // Org Space Chief with empty caller_project MUST NOT fail open into Home Space.
+    // Org Space Chief with empty caller_project MUST NOT fail open into another Org Space.
     let space_chief_err = check_space_access(
         &core,
         "agent-space-chief-work",
         "",
-        &home_path,
-        "agent-home",
+        &other_org_path,
+        "agent-other-org",
         AccessMode::Send { explicit_id: true },
     )
     .unwrap_err();
     assert!(
-        space_chief_err.contains("Home/Work boundary guard"),
-        "empty-project Org Space chief must not bypass Home/Work boundary: {space_chief_err}"
+        space_chief_err.contains("Org boundary guard"),
+        "empty-project Org Space chief must not bypass Org boundary: {space_chief_err}"
     );
 
     // Mutual non-org overlap permits symmetric bidirectional Send.
@@ -1156,10 +1176,10 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
                 },
                 SpaceInfo {
                     id: "space-home".into(),
-                    name: "Home".into(),
+                    name: "AlphaOrg".into(),
                     icon: "user".into(),
                     browser_profile: None,
-                    org_id: None,
+                    org_id: Some("org-alpha".into()),
                     chief: None,
                     overlap_spaces: Vec::new(),
                 },
@@ -1613,7 +1633,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
         open_ask.about
     );
 
-    // Deliberate cross-Space explicit agent IDs MUST still trigger the Home/Work boundary guard.
+    // Deliberate cross-Space explicit agent IDs MUST still trigger the Org boundary guard.
     let explicit_close = close(
         &core,
         &req(
@@ -1629,7 +1649,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
         explicit_close["refused"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("Home/Work boundary guard"),
+            .contains("boundary guard"),
         "explicit cross-Space close must still be refused by boundary guard: {explicit_close:?}"
     );
 
@@ -1648,7 +1668,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
         explicit_stop["refused"][0]["reason"]
             .as_str()
             .unwrap()
-            .contains("Home/Work boundary guard"),
+            .contains("boundary guard"),
         "explicit cross-Space stop must still be refused by boundary guard: {explicit_stop:?}"
     );
 
@@ -1664,7 +1684,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
     .await
     .unwrap_err();
     assert!(
-        explicit_send.contains("Home/Work boundary guard"),
+        explicit_send.contains("boundary guard"),
         "explicit cross-Space send must still be refused by boundary guard: {explicit_send}"
     );
 
@@ -1680,7 +1700,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
     .await
     .unwrap_err();
     assert!(
-        explicit_read.contains("Home/Work boundary guard"),
+        explicit_read.contains("boundary guard"),
         "explicit cross-Space read must still be refused by boundary guard: {explicit_read}"
     );
 
@@ -1698,7 +1718,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
     .err()
     .expect("explicit open cross-Space wait must be refused by boundary guard");
     assert!(
-        explicit_wait_open.contains("Home/Work boundary guard"),
+        explicit_wait_open.contains("boundary guard"),
         "explicit open cross-Space wait must not bypass boundary guard: {explicit_wait_open}"
     );
 
@@ -1729,7 +1749,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
     .err()
     .expect("explicit unsettled closed cross-Space wait must be refused by boundary guard");
     assert!(
-        explicit_wait_closed_unsettled.contains("Home/Work boundary guard"),
+        explicit_wait_closed_unsettled.contains("boundary guard"),
         "explicit closed cross-Space wait must not bypass boundary guard: {explicit_wait_closed_unsettled}"
     );
 

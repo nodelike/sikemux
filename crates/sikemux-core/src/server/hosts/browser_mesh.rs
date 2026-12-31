@@ -106,6 +106,7 @@ impl BrowserRoutes {
         None
     }
 
+    #[allow(dead_code)]
     pub(crate) fn url_for(&self, agent_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
         let inner = self.inner.locked();
         if let Some(tab) = tab_id.filter(|id| !id.is_empty()) {

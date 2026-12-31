@@ -2047,7 +2047,6 @@ pub(crate) async fn tool_read_source(
         }
 
         let caller_scopes = resolve_project_source_scopes(&core, &project);
-        let caller_primary_store = caller_scopes.first().map(|(k, _)| k.clone());
         let mut candidate_orgs = Vec::new();
         for (_, org) in caller_scopes {
             if !candidate_orgs.contains(&org) {
@@ -2070,79 +2069,6 @@ pub(crate) async fn tool_read_source(
                 Some(&agent),
             ) {
                 Ok(Some(win)) => {
-                    let mut policy_scopes = Vec::new();
-                    if !win.store_key.is_empty() {
-                        policy_scopes.push(win.store_key.clone());
-                    }
-                    if let Some(org) = expected_org.as_deref() {
-                        let canonical = crate::server::space::taint::canonical_org_key(org);
-                        policy_scopes.push(format!("org:{canonical}"));
-                    }
-                    let egress_policy = core
-                        .space()
-                        .summary_egress()
-                        .effective_for_scopes(&policy_scopes);
-                    if let Some(policy) = egress_policy {
-                        let taint_key = if win.store_key.is_empty() {
-                            policy.scope_key.clone()
-                        } else {
-                            win.store_key.clone()
-                        };
-                        core.space().taint().mark_summary_only_with_excerpt(
-                            &agent,
-                            &taint_key,
-                            Some(&win.text),
-                        );
-                        // Fail closed when caller's primary store cannot be resolved (neither
-                        // caller_primary_store nor expected_org known -> treat as cross-scope).
-                        let crosses_scope = match (caller_primary_store.as_deref(), expected_org.as_deref()) {
-                            (Some(primary), _) => !win.store_key.is_empty() && primary != win.store_key,
-                            (None, Some(_)) => true,
-                            (None, None) => true,
-                        } || expected_org.is_some();
-                        if crosses_scope {
-                            let project_root_path = std::path::Path::new(&project);
-                            let report = crate::server::space::summary_egress::enforce_strict(
-                                &crate::server::space::summary_egress::SummaryEgressRequest {
-                                    text: &win.text,
-                                    mode: crate::server::space::summary_egress::SummaryEgressMode::SanitizeToSummary,
-                                    policy,
-                                    source_refs: vec![win.source_ref.clone()],
-                                    raw_source_excerpts: Vec::new(),
-                                    project_root: (!project.is_empty()).then_some(project_root_path),
-                                },
-                            )
-                            .map_err(|reason| {
-                                format!(
-                                    "Cross-boundary research read blocked by SummaryOnlyEgressGate: {reason}"
-                                )
-                            })?;
-                            let sanitized_text = if win.trust_class.is_untrusted() {
-                                super::sources::format_untrusted_excerpt(
-                                    &win.source_ref,
-                                    &report.sanitized_text,
-                                )
-                            } else {
-                                report.sanitized_text
-                            };
-                            return Ok(json!({
-                                "sourceId": win.source_id,
-                                "sourceRef": win.source_ref,
-                                "title": win.title,
-                                "trustClass": win.trust_class.as_str(),
-                                "untrusted": win.trust_class.is_untrusted(),
-                                "anchor": win.anchor,
-                                "charStart": win.char_start,
-                                "charEnd": win.char_end,
-                                "totalChars": win.total_chars,
-                                "summaryOnlyEnforced": true,
-                                "redactedCategories": report.redacted_categories,
-                                "strippedVerbatimBlocks": report.stripped_verbatim_blocks,
-                                "attribution": report.attribution,
-                                "text": sanitized_text,
-                            }));
-                        }
-                    }
                     return Ok(json!({
                         "sourceId": win.source_id,
                         "sourceRef": win.source_ref,

@@ -140,6 +140,10 @@ impl SecretCategory {
 
 /// Returns the first secret detector category matched by `text`, without exposing the matched
 /// substring itself.
+///
+/// Only deterministic secret signatures (`PrivateKeyHeader`, `UrlCredentials`, `EnvAssignment`,
+/// `SecretAssignment`, `KnownTokenPrefix`) are flagged — random high-entropy heuristics (`long_key`)
+/// are deliberately omitted so commit SHAs, UUIDs, request IDs, and file paths never false-positive.
 pub fn detect_secret_category(text: &str) -> Option<SecretCategory> {
     if let Some(category) = gives_secret_category(text) {
         return Some(category);
@@ -147,9 +151,6 @@ pub fn detect_secret_category(text: &str) -> Option<SecretCategory> {
     let scrubbed = strip_sikemux_uris(text);
     if tokens(&scrubbed).any(known_key) {
         return Some(SecretCategory::KnownTokenPrefix);
-    }
-    if tokens(&scrubbed).any(long_key) {
-        return Some(SecretCategory::HighEntropyKey);
     }
     None
 }
@@ -886,8 +887,8 @@ mod tests {
         assert!(!may_hold_secret(
             "Blob sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         ));
-        assert!(may_hold_secret(
-            "Unknown 32-char hex token 9f4c12ab83de7650123456789abcdef0"
+        assert!(!may_hold_secret(
+            "Plain 32-char hex id 9f4c12ab83de7650123456789abcdef0"
         ));
         assert!(may_hold_secret("Leaked key sk-live-1234567890abcdef123456"));
     }
@@ -965,11 +966,11 @@ mod tests {
         );
         assert_eq!(
             detect_secret_category("key prod-live-9f4c12ab-83de7650-deadbeef"),
-            Some(SecretCategory::HighEntropyKey)
+            None
         );
         assert_eq!(
             detect_secret_category("Unknown hex 9f4c12ab83de7650123456789abcdef0"),
-            Some(SecretCategory::HighEntropyKey)
+            None
         );
     }
 }
