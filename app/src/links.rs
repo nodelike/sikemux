@@ -11,7 +11,6 @@
 //! `sikemux://open-ask/<ask>` opens that ask beside its chat, as its card's Open ask does, for the
 //! notch.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
-//! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
 //! `sikemux://project/<id>` brings forward the project an organization shares under that id, as
 //! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
