@@ -52,7 +52,8 @@ pub mod welcome_dots;
 pub mod yolo;
 
 pub use controls::{
-    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant, LABEL_LINE,
+    corner_dot, count_badge, Button, Field, IconButton, OnClick, Segmented, Toggle, Variant,
+    LABEL_LINE,
 };
 pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};

@@ -1,5 +1,5 @@
-//! What a permission card asks about, its command or path. Each shows as much as the chat has
-//! room for and scrolls the rest, by pointer or key. When that is still too much the cards scroll
+//! What a permission asks about, its command or path. Each shows as much as the chat has room for
+//! and scrolls the rest, by pointer or key. When that is still too much the requests scroll
 //! together, so the message box under them stays whole.
 
 use super::*;
@@ -8,14 +8,14 @@ use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::ThemeStyled;
 use gpui_kit::{point, Bounds, FocusHandle, Pixels, RenderOnce, ScrollHandle};
 
-use crate::theme::{SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_XS};
+use crate::theme::{SPACE_2, SPACE_2H, SPACE_4, TEXT_SM, TEXT_XS};
 
 /// The least and most of a long text that shows before it scrolls.
 const LEAST: Pixels = px(54.);
 const MOST: Pixels = px(162.);
 const LINE: Pixels = px(18.);
-/// What the cards keep in the shortest pane, enough to read that one is waiting.
-const PEEK: Pixels = px(48.);
+/// What the requests keep in the shortest pane, enough to read that one is waiting.
+pub(super) const PEEK: Pixels = px(48.);
 
 const CONTEXT: &str = "PermissionAsked";
 
@@ -45,12 +45,12 @@ pub(super) fn install(cx: &mut App) {
     );
 }
 
-/// The room a chat's permission cards share.
+/// The room a chat's permission requests share.
 pub(super) struct CardRoom {
     scroll: ScrollHandle,
     /// How much of each asked text shows.
     each: Cell<Pixels>,
-    /// Part of a card is out of sight, so the scrollbar stays.
+    /// Part of a request is out of sight, so the scrollbar stays.
     hides: Cell<bool>,
     /// How much of each showed in this drawing, and how tall it is whole.
     drawn: RefCell<Vec<(Pixels, Pixels)>>,
@@ -68,34 +68,31 @@ impl Default for CardRoom {
 }
 
 impl CardRoom {
-    /// The cards one under another, giving way before the message box does.
-    pub fn holds(&self, cards: Vec<AnyElement>) -> Option<Div> {
-        (!cards.is_empty()).then(|| {
-            let bar = Scrollbar::vertical(&self.scroll).map(|bar| match self.hides.get() {
-                true => bar.mode(ScrollbarMode::Always),
-                false => bar,
-            });
-            let cards = div()
-                .id("permission-cards")
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .children(cards);
-            div()
-                .relative()
-                .min_h(PEEK)
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .fade_edges(SPACE_3, SPACE_3)
-                        .child(cards),
-                )
-                .child(div().absolute().top_0().right_0().bottom_0().child(bar))
-        })
+    /// The requests one under another, giving way before the message box does.
+    pub fn holds(&self, requests: impl IntoIterator<Item = impl IntoElement>) -> Div {
+        let hides = self.hides.get();
+        let bar =
+            Scrollbar::vertical(&self.scroll).when(hides, |bar| bar.mode(ScrollbarMode::Always));
+        let requests = div()
+            .id("permission-requests")
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(requests);
+        div()
+            .relative()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(hides, |requests| requests.fade_edges(SPACE_2H, SPACE_2H))
+                    .child(requests),
+            )
+            .child(div().absolute().top_0().right_0().bottom_0().child(bar))
     }
 
     /// Shares the height out again, once a drawing has left `rows` of it to the transcript. A
@@ -114,14 +111,14 @@ impl CardRoom {
         let was = self.each.get();
         let each = was.clamp(even(&wanted, left - px(2.)), even(&wanted, left));
         self.each.set(each);
-        // Scrolling by no more than the gap under the last card brings nothing into sight.
-        let hides = each == was && self.scroll.max_offset().y > SPACE_3;
+        // Scrolling by no more than the gap under the last answers brings nothing into sight.
+        let hides = each == was && self.scroll.max_offset().y > SPACE_2H;
         if self.hides.replace(hides) != hides || each != was {
             ui::redraw_after_paint(window, cx);
         }
     }
 
-    /// Scrolls the cards to what the keys have just moved to, clear of their faded edges.
+    /// Scrolls the requests to what the keys have just moved to, clear of their faded edges.
     pub fn reveal(&self, at: Bounds<Pixels>, window: &Window, cx: &mut App) {
         if ui::keyed::reveal(&self.scroll, at.dilate(SPACE_4)) {
             ui::redraw_after_paint(window, cx);
@@ -142,7 +139,7 @@ fn even(wanted: &[Pixels], mut left: Pixels) -> Pixels {
     MOST
 }
 
-/// One card's command, in a well of its own, or its path, in the title's face.
+/// One request's command, in a well of its own, or its path, in the title's face.
 #[derive(IntoElement)]
 pub(super) struct Asked {
     pub request: SharedString,
@@ -228,7 +225,7 @@ impl RenderOnce for Asked {
             .max_h(each)
             .overflow_y_scroll()
             .track_scroll(&kept.scroll)
-            // The cards around it scroll only once it has no further to go.
+            // The requests around it scroll only once it has no further to go.
             .on_scroll({
                 let kept = kept.clone();
                 move |_, _, cx| {
@@ -237,15 +234,18 @@ impl RenderOnce for Asked {
                     }
                 }
             })
-            .text_size(crate::theme::ui_text(TEXT_XS))
+            .line_height(LINE)
             .text_color(t.text_primary)
             .map(|words| match command {
                 true => words
                     .px(SPACE_2H)
                     .py(SPACE_2)
                     .font(theme::mono())
-                    .line_height(LINE),
-                false => words.font_weight(FontWeight::SEMIBOLD).pb(foot),
+                    .text_size(theme::ui_text(TEXT_XS)),
+                false => words
+                    .pb(foot)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(theme::ui_text(TEXT_SM)),
             })
             .child(text.clone());
         div()
