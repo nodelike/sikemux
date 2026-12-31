@@ -571,8 +571,21 @@ pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) ->
         return Some(folder);
     }
     for known in core.workspaces().projects() {
+        let folder = known.path.to_string_lossy().into_owned();
+        let org_matches = known
+            .org_project
+            .as_ref()
+            .is_some_and(|link| shares::orgs_equal(core, &link.org_id, org))
+            || shares::space_home_org(core, &folder)
+                .is_some_and(|space_org| shares::orgs_equal(core, &space_org, org))
+            || shares::shared_with(core, &folder)
+                .as_deref()
+                .is_some_and(|shared| shares::orgs_equal(core, shared, org));
+        if !org_matches {
+            continue;
+        }
         if shares::match_share_key(core, &known.path, project_key).is_some() {
-            return Some(known.path.to_string_lossy().into_owned());
+            return Some(folder);
         }
     }
     None

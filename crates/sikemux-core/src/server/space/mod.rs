@@ -139,6 +139,19 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
         resolved
     };
     if let Some(link) = shares::project_org_link(core, &folder) {
+        if let Some(canonical) = shares::canonical_org_id_typed(core, &link.org_id) {
+            let server_id = canonical.server_id();
+            if server_id.is_cloud() {
+                return shares::org_project_key_for_canonical(&canonical, &link.org_project_id);
+            }
+            let normalized_org = canonical.raw_org_id().normalized_for_server_key(&server_id);
+            return shares::key(&format!(
+                "orgproj:{}:{}:{}",
+                server_id.as_str(),
+                normalized_org,
+                link.org_project_id.trim()
+            ));
+        }
         let canonical = shares::canonical_org_id(core, &link.org_id);
         return shares::org_project_key_str(&canonical, &link.org_project_id);
     }
@@ -1500,5 +1513,122 @@ mod tests {
             .unwrap();
             assert_eq!(read["text"], json!(format!("Launch plan for {scope}")));
         }
+    }
+
+    #[tokio::test]
+    async fn project_scope_namespace_isolates_colliding_ee_servers_and_preserves_cloud() {
+        use crate::server::workspace::{self, AddProjectParamsExt};
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_accounts::RawOrgId;
+        use sikemux_calls::workspace::AddProjectParams;
+        use sikemux_remote::server::registry::ServerEntry;
+        use sikemux_view::org_catalog::OrgProjectLink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cloud_dir = dir.path().join("cloud-proj");
+        let ee_a_dir = dir.path().join("ee-a-proj");
+        let ee_b_dir = dir.path().join("ee-b-proj");
+        std::fs::create_dir_all(&cloud_dir).unwrap();
+        std::fs::create_dir_all(&ee_a_dir).unwrap();
+        std::fs::create_dir_all(&ee_b_dir).unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let add_ee = |api: &str, app: &str, name: &str| {
+            let cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+                "provider": "oidc",
+                "apiOrigin": api,
+                "appOrigin": app,
+                "serverName": name,
+                "oidc": {
+                    "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                    "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                    "clientId": "space-client",
+                    "scopes": ["openid", "profile", "email"],
+                    "providerKind": "microsoft",
+                    "label": "Microsoft"
+                }
+            }))
+            .unwrap();
+            let entry = ServerEntry::from_origin(api, None, Some(&cfg), false).unwrap();
+            core.servers().add_or_update(entry, false).unwrap()
+        };
+        let ee_a = add_ee(
+            "https://api.space-a.example.com",
+            "https://app.space-a.example.com",
+            "SpaceA",
+        );
+        let ee_b = add_ee(
+            "https://api.space-b.example.com",
+            "https://app.space-b.example.com",
+            "SpaceB",
+        );
+        let raw_org = RawOrgId::parse("org_same").unwrap();
+        let org_a = ee_a.canonical_org(&raw_org).into_inner();
+        let org_b = ee_b.canonical_org(&raw_org).into_inner();
+
+        let p_cloud = workspace::add_project(&core, AddProjectParams::at(cloud_dir))
+            .await
+            .unwrap();
+        let p_a = workspace::add_project(&core, AddProjectParams::at(ee_a_dir))
+            .await
+            .unwrap();
+        let p_b = workspace::add_project(&core, AddProjectParams::at(ee_b_dir))
+            .await
+            .unwrap();
+
+        let make_link = |org_id: &str| -> OrgProjectLink {
+            serde_json::from_value(json!({
+                "orgId": org_id,
+                "orgProjectId": "op_shared",
+                "slug": "shared",
+                "role": "lead",
+                "canWrite": true,
+                "orgSyncState": "active"
+            }))
+            .unwrap()
+        };
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for (id, org_id) in [
+                    (&p_cloud.id, raw_org.as_str()),
+                    (&p_a.id, org_a.as_str()),
+                    (&p_b.id, org_b.as_str()),
+                ] {
+                    if let Some(p) = projects.iter_mut().find(|p| &p.id == id) {
+                        p.org_project = Some(make_link(org_id));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let key_cloud = repo_key_for_project(&core, &p_cloud.path.to_string_lossy());
+        let key_a = repo_key_for_project(&core, &p_a.path.to_string_lossy());
+        let key_b = repo_key_for_project(&core, &p_b.path.to_string_lossy());
+
+        // Cloud keeps its exact legacy repo_key and Scope::Project namespace.
+        assert_eq!(
+            key_cloud,
+            shares::org_project_key_str(raw_org.as_str(), "op_shared")
+        );
+
+        let ns_cloud = Scope::Project {
+            repo_key: key_cloud,
+        }
+        .namespace();
+        let ns_a = Scope::Project { repo_key: key_a }.namespace();
+        let ns_b = Scope::Project { repo_key: key_b }.namespace();
+        assert_ne!(
+            ns_a, ns_b,
+            "EE Server A and EE Server B must not share a space namespace"
+        );
+        assert_ne!(
+            ns_a, ns_cloud,
+            "EE Server A must not collide with Cloud space namespace"
+        );
+        assert_ne!(
+            ns_b, ns_cloud,
+            "EE Server B must not collide with Cloud space namespace"
+        );
     }
 }

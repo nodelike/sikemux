@@ -235,9 +235,6 @@ pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutono
 /// `Tampered`) on an eligible signed-in server and should attempt an on-demand refresh before
 /// failing closed.
 pub(crate) fn needs_on_demand_refresh_for_org(core: &Core, org_id: &str) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org_id) else {
         return false;
     };
@@ -251,9 +248,6 @@ pub(crate) fn needs_on_demand_refresh_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     resolve_org_id_for_project_or_cwd(core, project_key, cwd)
         .is_some_and(|org_id| needs_on_demand_refresh_for_org(core, &org_id))
 }
@@ -261,9 +255,6 @@ pub(crate) fn needs_on_demand_refresh_for_project_or_cwd(
 /// Whether the org governing `agent_id` needs an on-demand refresh for an expired signed policy
 /// before failing closed.
 pub(crate) fn needs_on_demand_refresh_for_agent(core: &Core, agent_id: &str) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) else {
         return false;
     };
@@ -273,9 +264,6 @@ pub(crate) fn needs_on_demand_refresh_for_agent(core: &Core, agent_id: &str) -> 
 /// If `org_id`'s cached policy is `Stale` due to `expires_at` (never `Tampered`) on an eligible
 /// signed-in server, awaits one bounded single-flight refresh before callers re-evaluate policy.
 pub(crate) async fn refresh_if_expired_for_org(core: &Arc<Core>, org_id: &str) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org_id) else {
         return false;
     };
@@ -289,9 +277,6 @@ pub(crate) async fn refresh_if_expired_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd).or_else(|| {
         core.hosts()
             .team
@@ -311,9 +296,6 @@ pub(crate) async fn refresh_if_expired_for_cwd(core: &Arc<Core>, cwd: &Path) -> 
 
 /// Bounded single-flight refresh when the org governing `agent_id` has an expired cached policy.
 pub(crate) async fn refresh_if_expired_for_agent(core: &Arc<Core>, agent_id: &str) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
         if refresh_if_expired_for_project_or_cwd(core, project.as_deref(), &cwd).await {
             return true;
@@ -337,9 +319,6 @@ pub(crate) async fn refresh_if_expired_for_agent_or_cwd(
     agent_id: &str,
     cwd: &Path,
 ) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     let agent_org = agent_project_and_cwd(core, agent_id).and_then(|(project, agent_cwd)| {
         resolve_org_id_for_project_or_cwd(core, project.as_deref(), &agent_cwd)
     });
@@ -361,9 +340,6 @@ pub(crate) async fn refresh_if_expired_for_cwd_or_agent(
     cwd: &Path,
     agent_id: Option<&str>,
 ) -> bool {
-    if exec_policy::env_policy_override().is_some() {
-        return false;
-    }
     if let Some(org_id) = resolve_org_id_for_project_or_cwd(core, None, cwd) {
         return refresh_if_expired_for_org(core, &org_id).await;
     }

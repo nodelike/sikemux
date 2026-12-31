@@ -201,6 +201,11 @@ impl Account {
         self.shown.locked().clone()
     }
 
+    /// True only when an in-process test injected an account view via `stand_in`.
+    pub fn is_stood_in(&self) -> bool {
+        self.stood_in.load(Ordering::Acquire)
+    }
+
     /// The orgs the account holds a seat in, or None while this host has not heard which.
     pub fn orgs(&self) -> Option<Vec<AccountOrg>> {
         let shown = self.shown.locked();
@@ -1006,11 +1011,11 @@ pub async fn sign_out_on(
     server.account.set_orgs_policy_reachable(true);
     server.account.clear_autonomy_policies();
     server.account.max_policy_versions.locked().clear();
-    forget_on(core, server).await?;
     server.account.stood_in.store(false, Ordering::Release);
+    let forget_result = forget_on(core, server).await;
     show_on(core, server).await;
     (core.remote_above().autonomy_policies_changed)(core);
-    Ok(())
+    forget_result
 }
 
 pub async fn note_fold_done(core: &Core, fold_id: String) {

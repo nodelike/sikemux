@@ -1906,3 +1906,178 @@ async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respe
 
     let _ = local_folder;
 }
+
+#[tokio::test]
+async fn local_folder_for_key_and_resolve_bound_folder_isolate_colliding_multiserver_projects() {
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_accounts::auth_config::AuthConfig;
+    use sikemux_accounts::peer::{PeerTicketV2, ProjectBinding, CAP_A2A};
+    use sikemux_accounts::RawOrgId;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::org_catalog::OrgProjectLink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("ee-a-proj");
+    let dir_b = dir.path().join("ee-b-proj");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let add_ee = |api: &str, app: &str, name: &str| {
+        let cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": api,
+            "appOrigin": app,
+            "serverName": name,
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "test-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .unwrap();
+        let entry = ServerEntry::from_origin(api, None, Some(&cfg), false).unwrap();
+        core.servers().add_or_update(entry, false).unwrap()
+    };
+    let ee_a = add_ee(
+        "https://api.ee-a.example.com",
+        "https://app.ee-a.example.com",
+        "EE-A",
+    );
+    let ee_b = add_ee(
+        "https://api.ee-b.example.com",
+        "https://app.ee-b.example.com",
+        "EE-B",
+    );
+    let raw_org = RawOrgId::parse("org-shared").unwrap();
+    let org_a = ee_a.canonical_org(&raw_org).into_inner();
+    let org_b = ee_b.canonical_org(&raw_org).into_inner();
+    let make_info = |org_id: &str, org_name: &str| AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.to_owned(),
+            name: org_name.to_owned(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    };
+    ee_a.account.stand_in(make_info(&org_a, "EE-A"));
+    ee_b.account.stand_in(make_info(&org_b, "EE-B"));
+
+    let proj_a = workspace::add_project(&core, AddProjectParams::at(dir_a))
+        .await
+        .unwrap();
+    let folder_a = proj_a.path.to_string_lossy().into_owned();
+    let shared_project_id = "op-colliding";
+    let shared_key = shares::org_project_key_str(&org_a, shared_project_id);
+    assert_eq!(
+        shared_key,
+        shares::org_project_key_str(&org_b, shared_project_id)
+    );
+
+    let make_link = |org_id: &str, paused: bool| -> OrgProjectLink {
+        serde_json::from_value(serde_json::json!({
+            "orgId": org_id,
+            "orgProjectId": shared_project_id,
+            "slug": "shared",
+            "role": "lead",
+            "canWrite": true,
+            "orgSyncState": "active",
+            "paused": paused
+        }))
+        .unwrap()
+    };
+
+    // Only Server A's project exists locally (paused so shared_folder skips it and falls through
+    // to local_folder_for_key's fallback scan). Server B MUST NOT route into Server A's folder.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == proj_a.id) {
+                p.org_project = Some(make_link(&org_a, true));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        crate::server::peer::local_folder_for_key(&core, &org_b, &shared_key),
+        None,
+        "local_folder_for_key must not route Server B into Server A's colliding project"
+    );
+    assert_eq!(
+        crate::server::peer::local_folder_for_key(&core, &org_a, &shared_key),
+        Some(folder_a.clone()),
+        "local_folder_for_key still matches Server A for its own org"
+    );
+
+    // Add Server B's project AFTER Server A's in the workspace list.
+    let proj_b = workspace::add_project(&core, AddProjectParams::at(dir_b))
+        .await
+        .unwrap();
+    let folder_b = proj_b.path.to_string_lossy().into_owned();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == proj_b.id) {
+                p.org_project = Some(make_link(&org_b, false));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        crate::server::peer::local_folder_for_key(&core, &org_b, &shared_key),
+        Some(folder_b.clone())
+    );
+
+    // Pause Server B as well so shared_folder skips both and ProjectBinding::RepoHash exercises
+    // the fallback loop where Server A appears first. It must evaluate Server B (paused), NOT
+    // falsely reject against Server A ("different organization")!
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == proj_b.id) {
+                p.org_project = Some(make_link(&org_b, true));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let ticket_b = PeerTicketV2 {
+        v: 2,
+        key_id: "k1".into(),
+        from_org: org_b.clone(),
+        to_org: org_b.clone(),
+        project_scope: Some(shared_key.clone()),
+        member: "mem-sender".into(),
+        member_name: "Ankit".into(),
+        from: "host-sender".into(),
+        to: "host-local".into(),
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 1,
+        issued_at: 1,
+        expires_at: i64::MAX,
+        signature: "00".repeat(64),
+    };
+    let err = crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &ticket_b,
+        &ProjectBinding::RepoHash(shared_key),
+    )
+    .expect_err("paused Server B project should reject as paused");
+    assert!(
+        err.contains("paused"),
+        "RepoHash fallback must skip Server A's colliding project and evaluate Server B; got: {err}"
+    );
+}

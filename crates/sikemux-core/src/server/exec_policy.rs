@@ -125,10 +125,12 @@ impl DeviceStanding {
             },
             ServerReach::SignedOut => {
                 // `effective_reach()` reports `SignedOut` when `remote.owner()` is `None`, even in
-                // tests that injected an active account via `account.stand_in(...)` without a
-                // backing `remote` owner. Otherwise both Cloud and EE org-bound workspaces fail
-                // closed on `SignedOut` (`OrgPolicyBinding::Solo` never calls `from_server`).
-                if server.account.shown().is_some() {
+                // unit tests that injected an active account via `account.stand_in(...)` without a
+                // backing `remote` owner. In production (`!cfg!(test)`), or whenever the account
+                // was not explicitly stood in for a test, both Cloud and EE org-bound workspaces
+                // always fail closed on `SignedOut` (`OrgPolicyBinding::Solo` never calls
+                // `from_server`).
+                if cfg!(test) && server.account.is_stood_in() {
                     Self::Approved
                 } else {
                     Self::SignedOut {
@@ -2591,6 +2593,104 @@ mod tests {
             solo_pol.evaluate_launch_mode(PermissionMode::Bypass, true),
             (PermissionMode::Bypass, None)
         );
+    }
+
+    #[tokio::test]
+    async fn signed_out_with_stale_shown_and_non_stood_in_fails_closed() {
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_calls::workspace::SpacesParams;
+        use sikemux_remote::server::registry::ServerEntry;
+        use sikemux_view::workspace::SpaceInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("ee-stale-shown-proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+
+        let ee_api = "https://api.stale-shown.example.com";
+        let oidc_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": ee_api,
+            "appOrigin": "https://app.stale-shown.example.com",
+            "serverName": "StaleShownEE",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "stale-shown-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .unwrap();
+        let ee_entry = ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let raw_org = RawOrgId::parse("org_stale_1").unwrap();
+        let canonical_org = ee.canonical_org(&raw_org);
+
+        // Populate `shown` via real `set_owner_on` + `show_on` (never calling `stand_in`, so
+        // `is_stood_in()` remains false), then drop owner without running `show_on` to simulate
+        // the window where `forget_on` fails or has not cleared `shown` yet.
+        crate::server::remote::set_owner_on(
+            &core,
+            &ee,
+            Some("user_2ee1test".to_owned()),
+            &crate::server::access::Peer::App,
+        )
+        .await
+        .unwrap();
+        account::show_on(&core, &ee).await;
+        assert!(ee.account.shown().is_some());
+        assert!(!ee.account.is_stood_in());
+
+        let proj = workspace::add_project(&core, workspace::AddProjectParams::at(proj_dir))
+            .await
+            .unwrap();
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-ee-stale".into(),
+                    name: "StaleShownEE".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some(canonical_org.as_str().into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+        workspace::update_project(
+            &core,
+            sikemux_calls::workspace::UpdateProjectParams::space(
+                proj.id.clone(),
+                Some("space-ee-stale".into()),
+            ),
+        )
+        .unwrap();
+
+        crate::server::remote::set_owner_on(&core, &ee, None, &crate::server::access::Peer::App)
+            .await
+            .unwrap();
+        assert_eq!(ee.effective_reach().0, ServerReach::SignedOut);
+        assert!(
+            ee.account.shown().is_some(),
+            "stale shown simulates an unfinished or failed forget_on"
+        );
+        assert!(!ee.account.is_stood_in());
+
+        assert!(
+            matches!(
+                DeviceStanding::from_server(&ee),
+                DeviceStanding::SignedOut { .. }
+            ),
+            "SignedOut with stale shown must never evaluate Approved"
+        );
+        let effective = resolve_for_project_or_cwd(&core, Some(&proj.id), &proj.path, None);
+        assert_eq!(effective.status, ExecutionPolicyStatus::FailClosed);
+        assert_eq!(effective.yolo_mode, YoloMode::Disabled);
+        assert!(!effective.ssh_allowed);
     }
 
     #[test]

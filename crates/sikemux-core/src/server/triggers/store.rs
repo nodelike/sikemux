@@ -159,23 +159,56 @@ impl Triggers {
         org_project_id: &str,
         preserve_local_triggers: bool,
     ) -> usize {
-        let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
-        let project_key = crate::server::shares::org_project_key_str(org_id, org_project_id);
+        let canonical_org = crate::server::shares::canonical_org_id(core, org_id);
+        let project_key =
+            crate::server::shares::org_project_key_str(&canonical_org, org_project_id);
         let folder_path = std::path::Path::new(folder);
         let removed = self.change(|saved| {
             let (removed, kept) = std::mem::take(&mut saved.triggers)
                 .into_iter()
                 .partition::<Vec<_>, _>(|trigger| {
-                    let matches_folder = !preserve_local_triggers
-                        && !folder.is_empty()
+                    let trigger_on_folder = !folder.is_empty()
                         && (trigger.board.as_deref() == Some(folder)
                             || trigger.work_project.as_deref() == Some(folder)
                             || trigger
                                 .paused
                                 .as_ref()
                                 .is_some_and(|paused| paused.project == folder_path));
+                    let matches_folder = !preserve_local_triggers && trigger_on_folder;
                     let matches_scope = trigger.scope_id.as_deref().is_some_and(|scope| {
-                        scope == org_project_id || scope == identity || scope == project_key
+                        if let Some(rest) = scope
+                            .strip_prefix("project:")
+                            .or_else(|| scope.strip_prefix("orgproj:"))
+                        {
+                            return rest
+                                .rsplit_once(':')
+                                .is_some_and(|(scope_org, scope_proj)| {
+                                    scope_proj == org_project_id
+                                        && crate::server::shares::orgs_equal(
+                                            core,
+                                            scope_org,
+                                            &canonical_org,
+                                        )
+                                });
+                        }
+                        if scope == org_project_id || scope == project_key {
+                            // Unscoped legacy scope_id: require same folder or matching folder org
+                            // so colliding project IDs/keys on another server are never purged.
+                            if trigger_on_folder {
+                                return true;
+                            }
+                            return trigger
+                                .project_folder()
+                                .and_then(|proj| crate::server::shares::boundary_org_id(core, proj))
+                                .is_some_and(|trigger_org| {
+                                    crate::server::shares::orgs_equal(
+                                        core,
+                                        &trigger_org,
+                                        &canonical_org,
+                                    )
+                                });
+                        }
+                        false
                     });
                     matches_folder || matches_scope
                 });

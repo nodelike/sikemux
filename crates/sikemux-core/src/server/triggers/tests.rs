@@ -2538,3 +2538,155 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
     assert!(!w_nested.label.contains("secret-key"));
     assert!(!w_nested.label.contains("session.example"));
 }
+
+#[tokio::test]
+async fn purge_org_project_isolates_colliding_multiserver_org_and_project_ids() {
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_accounts::auth_config::AuthConfig;
+    use sikemux_accounts::RawOrgId;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::org_catalog::OrgProjectLink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("ee-a-trig");
+    let dir_b = dir.path().join("ee-b-trig");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let add_ee = |api: &str, app: &str, name: &str| {
+        let cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": api,
+            "appOrigin": app,
+            "serverName": name,
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "trig-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .unwrap();
+        let entry = ServerEntry::from_origin(api, None, Some(&cfg), false).unwrap();
+        core.servers().add_or_update(entry, false).unwrap()
+    };
+    let ee_a = add_ee(
+        "https://api.trig-a.example.com",
+        "https://app.trig-a.example.com",
+        "TrigA",
+    );
+    let ee_b = add_ee(
+        "https://api.trig-b.example.com",
+        "https://app.trig-b.example.com",
+        "TrigB",
+    );
+    let raw_org = RawOrgId::parse("org_same").unwrap();
+    let org_a = ee_a.canonical_org(&raw_org).into_inner();
+    let org_b = ee_b.canonical_org(&raw_org).into_inner();
+    let proj_id = "op_same";
+    let shared_key = crate::server::shares::org_project_key_str(&org_a, proj_id);
+
+    let p_a = workspace::add_project(&core, AddProjectParams::at(dir_a))
+        .await
+        .unwrap();
+    let p_b = workspace::add_project(&core, AddProjectParams::at(dir_b))
+        .await
+        .unwrap();
+    let folder_a = p_a.path.to_string_lossy().into_owned();
+    let folder_b = p_b.path.to_string_lossy().into_owned();
+    let make_link = |org_id: &str| -> OrgProjectLink {
+        serde_json::from_value(serde_json::json!({
+            "orgId": org_id,
+            "orgProjectId": proj_id,
+            "slug": "same",
+            "role": "lead",
+            "canWrite": true,
+            "orgSyncState": "active"
+        }))
+        .unwrap()
+    };
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for (id, org_id) in [(&p_a.id, org_a.as_str()), (&p_b.id, org_b.as_str())] {
+                if let Some(p) = projects.iter_mut().find(|p| &p.id == id) {
+                    p.org_project = Some(make_link(org_id));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let make_trigger = |id: u64, board: Option<&str>, scope_id: &str| Trigger {
+        id,
+        agent_id: "chief".into(),
+        board: board.map(str::to_owned),
+        work_project: None,
+        work_id: None,
+        title: format!("t-{id}"),
+        prompt: "check".into(),
+        when: TriggerWhen::Webhook {
+            url: format!("https://hooks.example/t-{id}"),
+        },
+        next_at: None,
+        hook_id: None,
+        paused: None,
+        ci: None,
+        park: None,
+        rundeck: None,
+        check: None,
+        watch: None,
+        mail: None,
+        external_request: None,
+        webhook_filter: None,
+        stopped: None,
+        set: None,
+        held: Vec::new(),
+        held_prompts: Vec::new(),
+        dropped: 0,
+        from_github: false,
+        timezone: None,
+        cloud_id: None,
+        scope_id: Some(scope_id.to_owned()),
+        wait_chaser: false,
+        remaining_fires: None,
+    };
+
+    core.triggers().state.locked().triggers = vec![
+        // Server A triggers (must be purged)
+        make_trigger(1, None, &format!("project:{org_a}:{proj_id}")),
+        make_trigger(2, None, &format!("orgproj:{org_a}:{proj_id}")),
+        make_trigger(3, Some(&folder_a), &shared_key),
+        // Server B triggers with colliding org/project IDs & key (must survive!)
+        make_trigger(10, None, &format!("project:{org_b}:{proj_id}")),
+        make_trigger(11, None, &format!("orgproj:{org_b}:{proj_id}")),
+        make_trigger(12, Some(&folder_b), &shared_key),
+        make_trigger(13, Some(&folder_b), proj_id),
+        make_trigger(14, None, proj_id),
+    ];
+
+    let removed = core
+        .triggers()
+        .purge_org_project(&core, &folder_a, &org_a, proj_id, true);
+    assert_eq!(removed, 3, "only Server A's 3 triggers should be purged");
+
+    let remaining_ids: Vec<u64> = core
+        .triggers()
+        .state
+        .locked()
+        .triggers
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec![10, 11, 12, 13, 14],
+        "Server B and unscoped folderless triggers must survive Server A purge"
+    );
+}

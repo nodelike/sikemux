@@ -1779,7 +1779,10 @@ pub(crate) fn resolve_bound_folder(
                     continue;
                 }
                 let folder = known.path.to_string_lossy().into_owned();
-                if known.org_project.is_some()
+                if known
+                    .org_project
+                    .as_ref()
+                    .is_some_and(|link| orgs_match(core, &link.org_id, &ticket.to_org))
                     || shares::shared_with(core, &folder)
                         .as_deref()
                         .is_some_and(|shared| orgs_match(core, shared, &ticket.to_org))
