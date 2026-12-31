@@ -15,7 +15,8 @@ struct HostSignInScreen: View {
 
     @Environment(\.palette) private var palette
     @Environment(\.dismiss) private var dismiss
-    private let plane: ServerPlane
+    private let plane: ServerPlane?
+    private let unregisteredProblem: String?
     @State private var recent: RecentSignIn
     @State private var typed = ""
     @State private var step = Step.enter
@@ -26,15 +27,29 @@ struct HostSignInScreen: View {
         _ = code
         let resolved = ServerRegistry.shared.plane(forOrigin: serverOrigin)
         self.plane = resolved
-        _recent = State(initialValue: RecentSignIn(plane: resolved, elsewhere: Self.elsewhere(for: resolved)))
+        if let resolved {
+            self.unregisteredProblem = nil
+            _recent = State(initialValue: RecentSignIn(plane: resolved, elsewhere: Self.elsewhere(for: resolved)))
+            _problem = State(initialValue: nil)
+        } else {
+            let msg = HostSignInCopy.unregisteredServerProblem(for: serverOrigin)
+            let fallbackElsewhere = HostSignInCopy.elsewhere(
+                isCloud: false,
+                origin: serverOrigin ?? "https://app.sikemux.com",
+                appOrigin: nil
+            )
+            self.unregisteredProblem = msg
+            _recent = State(initialValue: RecentSignIn(plane: nil, elsewhere: fallbackElsewhere))
+            _problem = State(initialValue: msg)
+        }
     }
 
-    private static func elsewhere(for plane: ServerPlane) -> String {
-        let fallback = plane.isCloud ? "https://app.sikemux.com" : plane.origin.absoluteString
-        let raw = plane.authConfig?.appOrigin ?? fallback
-        let origin = ServerId.canonicalOrigin(raw) ?? raw
-        let host = ServerId.host(of: origin)
-        return String(localized: "Add it at \(host)/host.")
+    static func elsewhere(for plane: ServerPlane) -> String {
+        HostSignInCopy.elsewhere(
+            isCloud: plane.isCloud,
+            origin: plane.origin.absoluteString,
+            appOrigin: plane.authConfig?.appOrigin
+        )
     }
 
     var body: some View {
@@ -141,7 +156,8 @@ struct HostSignInScreen: View {
                         .disabled(busy != nil)
                     ActionButton("Not mine", kind: .danger, busy: busy == .refuse) {
                         run(.refuse) {
-                            try await plane.api.send("DELETE", "/v1/host-sign-ins/\(code)")
+                            let target = try requirePlane()
+                            try await target.api.send("DELETE", "/v1/host-sign-ins/\(code)")
                             return .done(name: host.name, added: false)
                         }
                     }
@@ -174,22 +190,35 @@ struct HostSignInScreen: View {
         return ago == Format.ago(Date()) ? String(localized: "Asked just now") : String(localized: "Asked \(ago)")
     }
 
+    private func requirePlane() throws -> ServerPlane {
+        guard let plane else {
+            throw ApiProblem(
+                status: nil,
+                code: nil,
+                message: unregisteredProblem ?? String(localized: "This server is not added on this phone.")
+            )
+        }
+        return plane
+    }
+
     private func look(_ code: String) {
         run(.look) {
-            let host = try await plane.api.send("GET", "/v1/host-sign-ins/\(code)", as: PendingHost.self)
+            let target = try requirePlane()
+            let host = try await target.api.send("GET", "/v1/host-sign-ins/\(code)", as: PendingHost.self)
             return .check(code: code, host: host)
         }
     }
 
     private func add(_ code: String, _ host: PendingHost) {
         run(.add) {
+            let target = try requirePlane()
             try await recent.run {
-                if plane.authMode != .oidc {
-                    _ = try await plane.token(fresh: true)
+                if target.authMode != .oidc {
+                    _ = try await target.token(fresh: true)
                 }
-                try await plane.api.send("POST", "/v1/host-sign-ins/\(code)/approve")
+                try await target.api.send("POST", "/v1/host-sign-ins/\(code)/approve")
             }
-            plane.readHosts()
+            target.readHosts()
             return .done(name: host.name, added: true)
         }
     }

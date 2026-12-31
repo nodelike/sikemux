@@ -41,6 +41,7 @@ import com.nodelike.sikemux.auth.HostSignInRequest
 import com.nodelike.sikemux.auth.HostSignInScreen
 import com.nodelike.sikemux.auth.ServerPlane
 import com.nodelike.sikemux.auth.ServerRegistry
+import com.nodelike.sikemux.auth.planeForOrigin
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.PairingScreen
@@ -214,49 +215,18 @@ internal fun OverlayRoute(
                         identityStore = container.identityStore,
                         hostJoins = container.hostJoins,
                         onBack = goBack,
-                        onHostSignInCode = { code ->
+                        onHostSignInCode = { code, pastedServerOrigin ->
                             val ownerOrigin =
-                                container.hub
-                                    .device(currentRoute.core)
-                                    ?.owningServerId
-                                    ?.let(container.serverRegistry::plane)
-                                    ?.takeUnless { it.serverId.isCloud }
-                                    ?.origin
+                                pastedServerOrigin
+                                    ?: container.hub
+                                        .device(currentRoute.core)
+                                        ?.owningServerId
+                                        ?.let(container.serverRegistry::plane)
+                                        ?.origin
                             container.router.push(Route.HostSignIn(code = code, serverOrigin = ownerOrigin))
                         },
                     )
-                is Route.HostSignIn -> {
-                    val plane =
-                        remember(currentRoute.serverOrigin, container) {
-                            resolveHostSignInPlane(container.serverRegistry, currentRoute.serverOrigin)
-                        }
-                    val elsewhere = remember(plane) { HostSignInRequest.elsewhereFor(plane) }
-                    val context = LocalContext.current
-                    val reverifyOidc: suspend () -> Unit =
-                        remember(container, plane, elsewhere, context) {
-                            {
-                                val activity =
-                                    container.foregroundActivity()
-                                        ?: context.findActivity()
-                                        ?: throw AccountProblem(
-                                            null,
-                                            null,
-                                            "This account can't confirm it's you in the app. $elsewhere",
-                                        )
-                                plane.accountStore.signInWithOidc(activity, prompt = "login")
-                            }
-                        }
-                    HostSignInScreen(
-                        store = plane.accountStore,
-                        onBack = goBack,
-                        onDone = {
-                            plane.accountStore.hosts.read()
-                            container.router.pop()
-                        },
-                        elsewhere = elsewhere,
-                        onReverifyOidc = reverifyOidc,
-                    )
-                }
+                is Route.HostSignIn -> HostSignInOverlayRoute(currentRoute, container, goBack)
                 Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
                 is Route.ShareChat -> ShareChatRoute(currentRoute, container)
                 is Route.SignIn -> SignInRoute(currentRoute, container, goBack)
@@ -265,6 +235,54 @@ internal fun OverlayRoute(
             }
         }
     }
+}
+
+@Composable
+private fun HostSignInOverlayRoute(
+    currentRoute: Route.HostSignIn,
+    container: AppContainer,
+    goBack: () -> Unit,
+) {
+    val plane =
+        remember(currentRoute.serverOrigin, container) {
+            resolveHostSignInPlane(container.serverRegistry, currentRoute.serverOrigin)
+        }
+    val elsewhere =
+        remember(plane) {
+            plane?.let(HostSignInRequest::elsewhereFor) ?: HostSignInRequest.ELSEWHERE
+        }
+    val unregisteredProblem =
+        remember(plane, currentRoute.serverOrigin) {
+            if (plane == null) unregisteredServerProblem(currentRoute.serverOrigin) else null
+        }
+    val context = LocalContext.current
+    val reverifyOidc: (suspend () -> Unit)? =
+        remember(container, plane, elsewhere, context) {
+            plane?.let { target ->
+                {
+                    val activity =
+                        container.foregroundActivity()
+                            ?: context.findActivity()
+                            ?: throw AccountProblem(
+                                null,
+                                null,
+                                "This account can't confirm it's you in the app. $elsewhere",
+                            )
+                    target.accountStore.signInWithOidc(activity, prompt = "login")
+                }
+            }
+        }
+    HostSignInScreen(
+        store = plane?.accountStore,
+        onBack = goBack,
+        onDone = {
+            plane?.accountStore?.hosts?.read()
+            container.router.pop()
+        },
+        elsewhere = elsewhere,
+        onReverifyOidc = reverifyOidc,
+        unregisteredProblem = unregisteredProblem,
+    )
 }
 
 private fun hostCoreOf(route: Route): String? =
@@ -280,7 +298,20 @@ private fun hostCoreOf(route: Route): String? =
 internal fun resolveHostSignInPlane(
     serverRegistry: ServerRegistry,
     serverOrigin: String?,
-): ServerPlane = serverRegistry.planeForOrigin(serverOrigin)
+): ServerPlane? = serverRegistry.planeForOrigin(serverOrigin)
+
+internal fun unregisteredServerProblem(serverOrigin: String?): String {
+    val label =
+        serverOrigin
+            ?.let { runCatching { java.net.URI(it) }.getOrNull() }
+            ?.let { uri ->
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return@let null
+                if (uri.port > 0) "$host:${uri.port}" else host
+            }
+            ?: serverOrigin
+            ?: "this server"
+    return "Server $label is not added on this phone. Add it in Servers first."
+}
 
 private tailrec fun Context.findActivity(): Activity? =
     when (this) {

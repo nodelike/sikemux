@@ -64,13 +64,13 @@ class PairingLinkTest {
     }
 
     @Test
-    fun `keeps null server origin for cloud web hosts unless explicit server param is given`() {
+    fun `preserves explicit cloud web origin and keeps null when custom link omits server`() {
         val cloudPair =
             assertInstanceOf(
                 PairingLink.HostPair::class.java,
                 PairingLink.parse("https://app.sikemux.com/pair/$validCore"),
             )
-        assertNull(cloudPair.serverOrigin)
+        assertEquals("https://app.sikemux.com", cloudPair.serverOrigin)
 
         val cloudHostSignIn =
             assertInstanceOf(
@@ -78,14 +78,30 @@ class PairingLinkTest {
                 PairingLink.parse("https://app.sikemux.com/host-sign-in?code=abcd-1234"),
             )
         assertEquals("ABCD-1234", cloudHostSignIn.code)
-        assertNull(cloudHostSignIn.serverOrigin)
+        assertEquals("https://app.sikemux.com", cloudHostSignIn.serverOrigin)
 
         val cloudShare =
             assertInstanceOf(
                 PairingLink.ShareChat::class.java,
                 PairingLink.parse("https://www.sikemux.com/share/shr_cloud#key123"),
             )
-        assertNull(cloudShare.serverOrigin)
+        assertEquals("https://www.sikemux.com", cloudShare.serverOrigin)
+
+        val customWithoutServer =
+            assertInstanceOf(
+                PairingLink.HostSignIn::class.java,
+                PairingLink.parse("sikemux://host-sign-in?code=abcd-1234"),
+            )
+        assertNull(customWithoutServer.serverOrigin)
+
+        val customWithCloudServer =
+            assertInstanceOf(
+                PairingLink.HostSignIn::class.java,
+                PairingLink.parse(
+                    "sikemux://host-sign-in?code=abcd-1234&server=https%3A%2F%2Fapp.sikemux.com",
+                ),
+            )
+        assertEquals("https://app.sikemux.com", customWithCloudServer.serverOrigin)
 
         val customWithServer =
             assertInstanceOf(
@@ -98,12 +114,16 @@ class PairingLinkTest {
     }
 
     @Test
-    fun `rejects http userinfo traversal invalid server param and malformed links`() {
+    fun `rejects http userinfo traversal port zero invalid server param and malformed links`() {
         assertNull(PairingLink.parse("http://sikemux.acme.example/pair/$validCore"))
         assertNull(PairingLink.parse("http://sikemux.acme.example/host-sign-in?code=ABCD"))
         assertNull(PairingLink.parse("https://user:pass@sikemux.acme.example/pair/$validCore"))
+        assertNull(PairingLink.parse("https://sikemux.acme.example:0/pair/$validCore"))
+        assertNull(PairingLink.parse("https://sikemux.acme.example:0/host-sign-in?code=ABCD-1234"))
         assertNull(PairingLink.parse("https://sikemux.acme.example//pair/$validCore"))
         assertNull(PairingLink.parse("https://sikemux.acme.example/pair/../$validCore"))
+        assertNull(PairingLink.parse("https://sikemux.acme.example/pair/%2e%2e/$validCore"))
+        assertNull(PairingLink.parse("https://sikemux.acme.example/s/%2e#key"))
         assertNull(PairingLink.parse("https://sikemux.acme.example/pair/$validCore/extra"))
         assertNull(PairingLink.parse("https://sikemux.acme.example/unknown/$validCore"))
         assertNull(PairingLink.parse("https://sikemux.acme.example/s/shr_ee1"))

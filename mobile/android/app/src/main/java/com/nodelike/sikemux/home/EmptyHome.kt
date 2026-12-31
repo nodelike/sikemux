@@ -141,7 +141,7 @@ fun EmptyHome(
                 AccountNote(problem = problem, onRetry = callbacks.onRetryAccountHosts)
             } else if (empty || adding) {
                 HostSlot(onDismiss = if (adding && unpaired.isNotEmpty()) ({ addingAt = null }) else null)
-                BringItIn(accountLabel = accountLabel, onCode = { callbacks.onOpenHostSignIn(null) })
+                BringItIn(accountLabel = accountLabel, onCode = { callbacks.onOpenHostSignIn(null, null) })
             }
             if (unpaired.isNotEmpty() && problem != null) {
                 AccountNote(problem = problem, onRetry = callbacks.onRetryAccountHosts)

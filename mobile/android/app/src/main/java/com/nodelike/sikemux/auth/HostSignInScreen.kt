@@ -43,13 +43,44 @@ private fun DevicePlatform.label(): String =
 // Adds the host that `sikemux login` is signing in, from the code it shows.
 @Composable
 fun HostSignInScreen(
-    store: AccountStore,
+    store: AccountStore?,
     onBack: () -> Unit,
     onDone: () -> Unit,
     elsewhere: String = HostSignInRequest.ELSEWHERE,
     onReverifyOidc: (suspend () -> Unit)? = null,
+    unregisteredProblem: String? = null,
 ) {
-    val request = remember(store, elsewhere, onReverifyOidc) { HostSignInRequest(store, elsewhere, onReverifyOidc) }
+    val request =
+        remember(store, elsewhere, onReverifyOidc) {
+            store?.let { HostSignInRequest(it, elsewhere, onReverifyOidc) }
+        }
+    if (request == null) {
+        UnregisteredHostSignInScreen(unregisteredProblem, onBack)
+        return
+    }
+    ActiveHostSignInScreen(request, onBack, onDone)
+}
+
+@Composable
+private fun UnregisteredHostSignInScreen(
+    unregisteredProblem: String?,
+    onBack: () -> Unit,
+) {
+    val haptics = LocalHaptics.current
+    var typed by remember { mutableStateOf("") }
+    var problem by remember(unregisteredProblem) { mutableStateOf(unregisteredProblem) }
+    EnterCode(typed, { typed = it }, false, problem, onBack) {
+        problem = unregisteredProblem ?: "This server is not added on this phone."
+        haptics.errorReject()
+    }
+}
+
+@Composable
+private fun ActiveHostSignInScreen(
+    request: HostSignInRequest,
+    onBack: () -> Unit,
+    onDone: () -> Unit,
+) {
     val verify by request.recent.verify.collectAsState()
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -82,10 +113,14 @@ fun HostSignInScreen(
     when {
         pending != null -> ConfirmItsYou(request.recent, pending, "Add host")
         current is HostSignInStep.Enter ->
-            EnterCode(typed, { typed = it }, busy != null, problem, onBack) { run("look") { request.look(typed) } }
+            EnterCode(typed, { typed = it }, busy != null, problem, onBack) {
+                run("look") { request.look(typed) }
+            }
         current is HostSignInStep.Check ->
             CheckHost(current, busy, problem, onBack = { step = HostSignInStep.Enter }) { add ->
-                run(if (add) "add" else "refuse") { if (add) request.add(current) else request.refuse(current) }
+                run(if (add) "add" else "refuse") {
+                    if (add) request.add(current) else request.refuse(current)
+                }
             }
         current is HostSignInStep.Done -> HostDone(current, onDone)
     }

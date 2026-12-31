@@ -5,6 +5,9 @@ struct MultiServerCheck {
     static func main() throws {
         try checkServerIdAndInvites()
         try checkOrgJoinLinks()
+        try checkHttpsDeepLinksAndRoute()
+        try checkServerOriginMatchingFailClosed()
+        try checkHostSignInCopyElsewhereFallback()
         try checkAuthConfigDecoding()
         try checkOidcPkceAndSessionDecoder()
         try checkTokenErrorClassification()
@@ -155,6 +158,245 @@ struct MultiServerCheck {
             "rejects trailing whitespace in query token"
         )
         expect(OrgJoinLink.parse("sikemux://servers") == nil, "ignores non-join links")
+    }
+
+    private static func checkHttpsDeepLinksAndRoute() throws {
+        let token = String(repeating: "B", count: 43)
+        let acmeOrigin = "https://sikemux.acme.example"
+        let acmePortOrigin = "https://sikemux.acme.example:8443"
+        let acmeId = ServerId.fromOrigin(acmeOrigin)!
+        let acmePortId = ServerId.fromOrigin(acmePortOrigin)!
+
+        // Cloud HTTPS preserves explicit Cloud origin instead of collapsing to nil.
+        expect(
+            Route(url: URL(string: "https://app.sikemux.com/host-sign-in?code=bcdf-ghjk")!)
+                == .hostSignIn(code: "BCDF-GHJK", serverOrigin: "https://app.sikemux.com"),
+            "cloud HTTPS host-sign-in preserves explicit cloud origin"
+        )
+        expect(
+            Route(url: URL(string: "https://app.sikemux.com/Host-Sign-In?code=bcdf-ghjk")!)
+                == .hostSignIn(code: "BCDF-GHJK", serverOrigin: "https://app.sikemux.com"),
+            "HTTPS route matching is case-insensitive"
+        )
+        expect(
+            Route(url: URL(string: "https://app.sikemux.com/s/shr_cloud1#fragKey")!)
+                == .share(id: "shr_cloud1", key: "fragKey", serverOrigin: "https://app.sikemux.com"),
+            "cloud HTTPS /s/ preserves explicit cloud origin and fragment key"
+        )
+        expect(
+            Route(url: URL(string: "https://app.sikemux.com/share/shr_cloud2#fragKey2")!)
+                == .share(id: "shr_cloud2", key: "fragKey2", serverOrigin: "https://app.sikemux.com"),
+            "cloud HTTPS /share/ preserves explicit cloud origin"
+        )
+
+        // EE HTTPS preserves EE origin, custom ports, and explicit ?server= overrides (including Cloud).
+        expect(
+            Route(url: URL(string: "\(acmeOrigin)/host-sign-in?code=wxyz-1234")!)
+                == .hostSignIn(code: "WXYZ-1234", serverOrigin: acmeOrigin),
+            "EE HTTPS host-sign-in extracts EE origin"
+        )
+        expect(
+            Route(
+                url: URL(
+                    string: "\(acmeOrigin)/host-sign-in?code=wxyz-1234&server=https%3A%2F%2Fapi.sikemux.com"
+                )!
+            ) == .hostSignIn(code: "WXYZ-1234", serverOrigin: "https://api.sikemux.com"),
+            "explicit ?server= cloud origin overrides EE page origin (no double-optional fallback)"
+        )
+        expect(
+            Route(url: URL(string: "\(acmePortOrigin)/s/shr_ee1#secretFrag")!)
+                == .share(id: "shr_ee1", key: "secretFrag", serverOrigin: acmePortOrigin),
+            "EE HTTPS share preserves custom port origin"
+        )
+        expect(
+            Route(url: URL(string: "\(acmeOrigin)/s/shr_ee2?key=queryLeak")!)
+                == .share(id: "shr_ee2", key: nil, serverOrigin: acmeOrigin),
+            "HTTPS share ignores query key and reads fragment strictly"
+        )
+
+        // Custom scheme allowlist and optional ?server=.
+        expect(
+            Route(url: URL(string: "sikemux://host-sign-in?code=bcdf-ghjk")!)
+                == .hostSignIn(code: "BCDF-GHJK", serverOrigin: nil),
+            "custom scheme without ?server= keeps nil serverOrigin"
+        )
+        expect(
+            Route(
+                url: URL(
+                    string: "sikemux://host-sign-in?code=bcdf-ghjk&server=https%3A%2F%2Fapp.sikemux.com"
+                )!
+            ) == .hostSignIn(code: "BCDF-GHJK", serverOrigin: "https://app.sikemux.com"),
+            "custom scheme with explicit cloud ?server= preserves cloud origin"
+        )
+        expect(
+            Route(
+                url: URL(
+                    string: "sikemux-dev://share/shr_9?server=https%3A%2F%2Fapi.acme.example#k123"
+                )!
+            ) == .share(id: "shr_9", key: "k123", serverOrigin: "https://api.acme.example"),
+            "sikemux-dev custom scheme share parses with explicit EE server"
+        )
+        expect(
+            Route(url: URL(string: "ftp://host-sign-in?code=BCDF-GHJK")!) == nil,
+            "rejects ftp scheme"
+        )
+        expect(
+            Route(url: URL(string: "evil://share/shr_1#key")!) == nil,
+            "rejects unknown custom scheme"
+        )
+        expect(
+            Route(url: URL(string: "file:///host-sign-in")!) == nil,
+            "rejects file scheme"
+        )
+        expect(
+            Route(url: URL(string: "http://sikemux.acme.example/host-sign-in?code=BCDF-GHJK")!) == nil,
+            "rejects http scheme"
+        )
+
+        // HTTPS /server and /join on EE and Cloud origins.
+        expect(
+            ServerInviteLink.parse("\(acmeOrigin)/server?name=Acme%20Eng")
+                == ServerInvite(origin: acmeOrigin, serverId: acmeId, suggestedName: "Acme Eng"),
+            "EE HTTPS /server parses invite"
+        )
+        expect(
+            ServerInviteLink.parse(
+                "https://app.sikemux.com/server?url=https%3A%2F%2Fsikemux.acme.example&name=Acme"
+            ) == ServerInvite(origin: acmeOrigin, serverId: acmeId, suggestedName: "Acme"),
+            "Cloud HTTPS /server?url= parses invite"
+        )
+        expect(
+            ServerInviteLink.parse("https://app.sikemux.com/server") == nil,
+            "Cloud HTTPS /server without ?url= is rejected"
+        )
+        expect(
+            OrgJoinLink.parse("\(acmePortOrigin)/Join#\(token)")
+                == .valid(OrgJoinInvite(token: token, serverOrigin: acmePortOrigin, serverId: acmePortId)),
+            "EE HTTPS /Join parses case-insensitively with port"
+        )
+        expect(
+            OrgJoinLink.parse("https://app.sikemux.com/join#\(token)")
+                == .valid(OrgJoinInvite(token: token, serverOrigin: nil, serverId: .cloud)),
+            "Cloud HTTPS /join resolves to .cloud"
+        )
+        expect(
+            OrgJoinLink.parse("\(acmeOrigin)/join?server=http%3A%2F%2Fevil.example#\(token)") == .invalidServer,
+            "EE HTTPS /join rejects insecure ?server="
+        )
+
+        // Security hardening: post-decode dot segments, port :0, control chars, code/shareId format.
+        expect(
+            ServerId.canonicalOrigin("https://sikemux.acme.example:0") == nil,
+            "canonicalOrigin rejects port :0"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example:0/host-sign-in?code=BCDF-GHJK")!) == nil,
+            "Route rejects port :0"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example/s/%2e%2e#key")!) == nil,
+            "Route rejects percent-encoded dot-dot segment"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example/s/%2e#key")!) == nil,
+            "Route rejects percent-encoded dot segment"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example/host-sign-in?code=bad%0Acode")!) == nil,
+            "Route rejects control chars in query"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example/s/shr_1#bad%0Akey")!) == nil,
+            "Route rejects control chars in fragment"
+        )
+        expect(
+            Route(url: URL(string: "sikemux://host-sign-in?code=NOT-A-VALID-CODE")!) == nil,
+            "Route rejects malformed host sign-in code"
+        )
+        expect(
+            Route(url: URL(string: "https://sikemux.acme.example/s/bad%20id#key")!) == nil,
+            "Route rejects malformed shareId"
+        )
+    }
+
+    private static func checkServerOriginMatchingFailClosed() throws {
+        let fernhillId = ServerId.fromOrigin("https://api.fernhill.example")!
+        let planes = [
+            ServerPlaneDescriptor(serverId: .cloud, appOrigin: "https://app.sikemux.com"),
+            ServerPlaneDescriptor(serverId: fernhillId, appOrigin: "https://app.fernhill.example"),
+        ]
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("https://api.fernhill.example", planes: planes) == fernhillId,
+            "matches EE plane by apiOrigin"
+        )
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("https://app.fernhill.example", planes: planes) == fernhillId,
+            "matches EE plane by appOrigin"
+        )
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("https://app.sikemux.com", planes: planes) == .cloud,
+            "matches Cloud plane by web origin"
+        )
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("https://api.sikemux.com", planes: planes) == .cloud,
+            "matches Cloud plane by api origin"
+        )
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("https://unknown.example", planes: planes) == nil,
+            "fails closed with nil for unregistered explicit origin"
+        )
+        expect(
+            ServerOriginMatcher.matchExplicitOrigin("http://evil.example", planes: planes) == nil,
+            "fails closed with nil for malformed explicit origin"
+        )
+    }
+
+    private static func checkHostSignInCopyElsewhereFallback() throws {
+        expect(
+            HostSignInCopy.elsewhere(
+                isCloud: true,
+                origin: "https://api.sikemux.com",
+                appOrigin: "https://app.sikemux.com"
+            ) == "Add it at app.sikemux.com/host.",
+            "Cloud uses app.sikemux.com/host"
+        )
+        expect(
+            HostSignInCopy.elsewhere(
+                isCloud: true,
+                origin: "https://api.sikemux.com",
+                appOrigin: ""
+            ) == "Add it at app.sikemux.com/host.",
+            "empty appOrigin falls back to app.sikemux.com/host"
+        )
+        expect(
+            HostSignInCopy.elsewhere(
+                isCloud: false,
+                origin: "https://api.fernhill.example",
+                appOrigin: "https://app.fernhill.example"
+            ) == "Add it at app.fernhill.example/host.",
+            "EE uses valid appOrigin"
+        )
+        expect(
+            HostSignInCopy.elsewhere(
+                isCloud: false,
+                origin: "https://sikemux.acme.example:8443",
+                appOrigin: "http://invalid-origin"
+            ) == "Add it at sikemux.acme.example:8443/host.",
+            "invalid appOrigin falls back to EE origin with port"
+        )
+        expect(
+            HostSignInCopy.elsewhere(
+                isCloud: false,
+                origin: "https://sikemux.acme.example:8443",
+                appOrigin: nil
+            ) == "Add it at sikemux.acme.example:8443/host.",
+            "nil appOrigin falls back to EE origin with port"
+        )
+        expect(
+            HostSignInCopy.unregisteredServerProblem(for: "https://unknown.example:8443")
+                .contains("unknown.example:8443"),
+            "unregisteredServerProblem includes host and port"
+        )
     }
 
     private static func checkAuthConfigDecoding() throws {

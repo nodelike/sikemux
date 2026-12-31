@@ -50,7 +50,7 @@ fun PairingScreen(
     identityStore: DeviceIdentityStore,
     hostJoins: HostJoins?,
     onBack: () -> Unit,
-    onHostSignInCode: (String) -> Unit,
+    onHostSignInCode: (code: String, serverOrigin: String?) -> Unit,
     modifier: Modifier = Modifier,
     onScanQr: (() -> Unit)? = null,
 ) {

@@ -75,7 +75,7 @@ data class HomeCallbacks(
     val onOpenArtifact: (core: String, pageId: String) -> Unit = { _, _ -> },
     val onOpenAccount: () -> Unit = {},
     val onOpenPairing: (core: String) -> Unit = {},
-    val onOpenHostSignIn: (code: String?) -> Unit = {},
+    val onOpenHostSignIn: (code: String?, serverOrigin: String?) -> Unit = { _, _ -> },
     val onRetryAccountHosts: () -> Unit = {},
     val onServerSignIn: suspend (ServerSummary) -> Unit = {},
     val onUpdateAction: () -> Unit = {},

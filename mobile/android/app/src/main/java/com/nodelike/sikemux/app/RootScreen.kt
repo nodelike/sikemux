@@ -22,6 +22,7 @@ import com.nodelike.sikemux.asks.CallsTab
 import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.WireDevice
 import com.nodelike.sikemux.auth.anySignedIn
+import com.nodelike.sikemux.auth.planeForOrigin
 import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -96,18 +97,23 @@ internal fun ShareChatRoute(
 ) {
     val context = LocalContext.current
     val plane = remember(route.serverOrigin) { container.serverRegistry.planeForOrigin(route.serverOrigin) }
+    val unregistered =
+        remember(plane, route.serverOrigin) {
+            if (plane == null) unregisteredServerProblem(route.serverOrigin) else null
+        }
     BackHandler { container.router.pop() }
     ShareChatScreen(
         shareId = route.shareId,
         key = route.key,
-        tokenProvider = plane.accountStore::token,
+        tokenProvider = { fresh -> plane?.accountStore?.token(fresh) },
         onBack = { container.router.pop() },
         onOpenUrl = { url -> openExternalUrl(context, url) },
         onSaveImage = { img, name -> saveImageToGallery(context, img, name) },
         onShareImage = { img, name -> shareImageBitmap(context, img, name) },
         httpClient = container.httpClient,
-        apiUrl = plane.accountStore.config.apiUrl,
+        apiUrl = plane?.accountStore?.config?.apiUrl.orEmpty(),
         chatDetail = container.chatDetailStore,
+        unregisteredProblem = unregistered,
     )
 }
 
@@ -300,7 +306,9 @@ private fun HomeRoute(
                 onOpenArtifact = { core, pageId -> container.router.push(Route.Artifact(core, pageId)) },
                 onOpenAccount = container.router::openAccountSheet,
                 onOpenPairing = { core -> container.router.push(Route.Pairing(core)) },
-                onOpenHostSignIn = { code -> container.router.push(Route.HostSignIn(code)) },
+                onOpenHostSignIn = { code, serverOrigin ->
+                    container.router.push(Route.HostSignIn(code, serverOrigin))
+                },
                 onRetryAccountHosts = container.serverRegistry::retryAllHosts,
                 onServerSignIn = { server -> serverSignIn.again(server, activity) },
                 onUpdateAction = { container.updateController.startDownloadOrInstall(activity) },

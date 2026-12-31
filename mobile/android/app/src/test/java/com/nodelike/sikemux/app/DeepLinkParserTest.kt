@@ -14,10 +14,26 @@ class DeepLinkParserTest {
     private val validCore = "a1b2c3d4".repeat(8)
 
     @Test
-    fun `parses cloud https deep links with null server origin`() {
+    fun `parses cloud https deep links preserving explicit cloud origin`() {
         assertEquals(
-            DeepLinkTarget.OpenRoute(Route.ShareChat(shareId = "shr_cloud1", key = "fragKey99", serverOrigin = null)),
+            DeepLinkTarget.OpenRoute(
+                Route.ShareChat(
+                    shareId = "shr_cloud1",
+                    key = "fragKey99",
+                    serverOrigin = "https://app.sikemux.com",
+                ),
+            ),
             DeepLinkParser.parse("https://app.sikemux.com/s/shr_cloud1#fragKey99"),
+        )
+        assertEquals(
+            DeepLinkTarget.OpenRoute(
+                Route.ShareChat(
+                    shareId = "shr_cloud2",
+                    key = "fragKey88",
+                    serverOrigin = "https://app.sikemux.com",
+                ),
+            ),
+            DeepLinkParser.parse("https://app.sikemux.com/share/shr_cloud2#fragKey88"),
         )
         assertEquals(
             DeepLinkTarget.JoinOrg(
@@ -28,7 +44,9 @@ class DeepLinkParserTest {
             DeepLinkParser.parse("https://app.sikemux.com/join#$validToken"),
         )
         assertEquals(
-            DeepLinkTarget.OpenRoute(Route.HostSignIn(code = "BCDF-GHJK", serverOrigin = null)),
+            DeepLinkTarget.OpenRoute(
+                Route.HostSignIn(code = "BCDF-GHJK", serverOrigin = "https://app.sikemux.com"),
+            ),
             DeepLinkParser.parse("https://app.sikemux.com/host-sign-in?code=BCDF-GHJK"),
         )
         val acmeOrigin = "https://sikemux.acme.example"
@@ -59,6 +77,16 @@ class DeepLinkParserTest {
                 ),
             ),
             DeepLinkParser.parse("$acmeOrigin/s/shr_ee42#secretKey"),
+        )
+        assertEquals(
+            DeepLinkTarget.OpenRoute(
+                Route.ShareChat(
+                    shareId = "shr_ee43",
+                    key = "secretKey2",
+                    serverOrigin = acmeOrigin,
+                ),
+            ),
+            DeepLinkParser.parse("$acmeOrigin/share/shr_ee43#secretKey2"),
         )
         assertEquals(
             DeepLinkTarget.JoinOrg(
@@ -125,6 +153,18 @@ class DeepLinkParserTest {
                 selectCore = validCore,
             ),
             DeepLinkParser.parse("sikemux://device/$validCore/chat/chief"),
+        )
+        assertEquals(
+            DeepLinkTarget.OpenRoute(Route.HostSignIn(code = "ABCD-EFGH", serverOrigin = null)),
+            DeepLinkParser.parse("sikemux://host-sign-in?code=ABCD-EFGH"),
+        )
+        assertEquals(
+            DeepLinkTarget.OpenRoute(
+                Route.HostSignIn(code = "ABCD-EFGH", serverOrigin = "https://app.sikemux.com"),
+            ),
+            DeepLinkParser.parse(
+                "sikemux://host-sign-in?code=ABCD-EFGH&server=https%3A%2F%2Fapp.sikemux.com",
+            ),
         )
         assertEquals(
             DeepLinkTarget.OpenRoute(Route.HostSignIn(code = "ABCD-EFGH", serverOrigin = apiOrigin)),
@@ -195,7 +235,18 @@ class DeepLinkParserTest {
         )
         assertNull(DeepLinkParser.parse("https://sikemux.acme.example/host-sign-in?code=bad%0Acode"))
         assertNull(DeepLinkParser.parse("https://sikemux.acme.example/s/shr%2F1#key"))
+        assertNull(DeepLinkParser.parse("https://sikemux.acme.example/s/%2e%2e#key"))
+        assertNull(DeepLinkParser.parse("https://sikemux.acme.example/%2e/host-sign-in"))
+        assertNull(DeepLinkParser.parse("https://sikemux.acme.example:0/host-sign-in?code=ABCD-EFGH"))
         assertNull(DeepLinkParser.parse("sikemux://host-sign-in?server=http%3A%2F%2Fevil.example"))
+        assertNull(
+            DeepLinkParser.parse(
+                "sikemux://host-sign-in?server=https%3A%2F%2Fsikemux.acme.example%3A0",
+            ),
+        )
+        assertNull(DeepLinkParser.parse("sikemux://host-sign-in?code=bad%0Acode"))
+        assertNull(DeepLinkParser.parse("sikemux://host-sign-in?code=NOT-A-VALID-CODE"))
+        assertNull(DeepLinkParser.parse("sikemux://share/shr_1#bad%0Akey"))
 
         val invalidServerJoin =
             assertInstanceOf(

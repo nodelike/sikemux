@@ -110,6 +110,10 @@ internal object DeepLinkParser {
         val origin: String?,
     )
 
+    private data class ParsedCode(
+        val code: String?,
+    )
+
     fun parse(uri: Uri): DeepLinkTarget? = parse(uri.toString())
 
     fun parse(raw: String): DeepLinkTarget? {
@@ -129,13 +133,12 @@ internal object DeepLinkParser {
         val httpsOrigin = extractHttpsOrigin(uri) ?: return null
         val segments = safePathSegments(uri.rawPath) ?: return null
         val params = parseQueryPairs(uri.rawQuery) ?: return null
-        val isCloudWeb = httpsOrigin in CLOUD_WEB_ORIGINS
-        val implicitOrigin = httpsOrigin.takeUnless { isCloudWeb }
+        val nonCloudOrigin = httpsOrigin.takeUnless { it in CLOUD_WEB_ORIGINS }
         return when (segments.firstOrNull()?.lowercase()) {
-            "s" -> parseHttpsShare(segments, params, uri.fragment, implicitOrigin)
-            "join" -> parseHttpsJoin(segments, params, uri.fragment, implicitOrigin)
-            "host-sign-in" -> parseHttpsHostSignIn(segments, params, implicitOrigin)
-            "server" -> parseHttpsServer(segments, params, implicitOrigin)
+            "s", "share" -> parseHttpsShare(segments, params, uri.fragment, httpsOrigin)
+            "join" -> parseHttpsJoin(segments, params, uri.fragment, nonCloudOrigin)
+            "host-sign-in" -> parseHttpsHostSignIn(segments, params, httpsOrigin)
+            "server" -> parseHttpsServer(segments, params, nonCloudOrigin)
             else -> null
         }
     }
@@ -173,7 +176,7 @@ internal object DeepLinkParser {
                 ?: return DeepLinkTarget.JoinOrg(OrgJoinParseResult.InvalidToken)
         val origin = serverOrigin.origin
         val serverId =
-            if (origin != null) {
+            if (origin != null && origin !in CLOUD_WEB_ORIGINS) {
                 ServerId.fromOrigin(origin) ?: return DeepLinkTarget.JoinOrg(OrgJoinParseResult.InvalidServer)
             } else {
                 ServerId.CLOUD
@@ -193,15 +196,9 @@ internal object DeepLinkParser {
     ): DeepLinkTarget? {
         if (segments.size != 1) return null
         val serverOrigin = resolveServerOrigin(params, implicitOrigin) ?: return null
-        val rawCode = firstParam(params, "code")
-        val normalizedCode =
-            if (rawCode != null) {
-                rawCode.trim().uppercase().takeIf { HOST_CODE_REGEX.matches(it) } ?: return null
-            } else {
-                null
-            }
+        val parsedCode = parseHostSignInCode(firstParam(params, "code")) ?: return null
         return DeepLinkTarget.OpenRoute(
-            Route.HostSignIn(code = normalizedCode, serverOrigin = serverOrigin.origin),
+            Route.HostSignIn(code = parsedCode.code, serverOrigin = serverOrigin.origin),
         )
     }
 
@@ -264,12 +261,20 @@ internal object DeepLinkParser {
 
     private fun parseCustomHostSignIn(params: List<Pair<String, String>>): DeepLinkTarget? {
         val serverOrigin = resolveServerOrigin(params, implicitOrigin = null) ?: return null
+        val parsedCode = parseHostSignInCode(firstParam(params, "code")) ?: return null
         return DeepLinkTarget.OpenRoute(
             Route.HostSignIn(
-                code = firstParam(params, "code"),
+                code = parsedCode.code,
                 serverOrigin = serverOrigin.origin,
             ),
         )
+    }
+
+    private fun parseHostSignInCode(rawCode: String?): ParsedCode? {
+        if (rawCode == null) return ParsedCode(null)
+        if (hasControlChars(rawCode)) return null
+        val normalized = rawCode.trim().uppercase().takeIf { HOST_CODE_REGEX.matches(it) } ?: return null
+        return ParsedCode(normalized)
     }
 
     private fun parseCustomShare(
@@ -278,7 +283,10 @@ internal object DeepLinkParser {
         fragment: String?,
     ): DeepLinkTarget? {
         val id = segments.firstOrNull()?.takeIf { SHARE_ID_REGEX.matches(it) } ?: return null
-        val key = fragment?.takeIf { it.isNotBlank() } ?: firstParam(params, "key")
+        if (fragment != null && hasControlChars(fragment)) return null
+        val queryKey = firstParam(params, "key")
+        if (queryKey != null && hasControlChars(queryKey)) return null
+        val key = fragment?.takeIf { it.isNotBlank() } ?: queryKey
         val serverOrigin = resolveServerOrigin(params, implicitOrigin = null) ?: return null
         return DeepLinkTarget.OpenRoute(Route.ShareChat(shareId = id, key = key, serverOrigin = serverOrigin.origin))
     }
@@ -310,6 +318,7 @@ internal object DeepLinkParser {
     }
 
     private fun extractHttpsOrigin(uri: URI): String? {
+        if (uri.port == 0) return null
         val rawHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
         val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
         val candidate = if (uri.port > 0) "https://$host:${uri.port}" else "https://$host"
@@ -331,6 +340,7 @@ internal object DeepLinkParser {
 
     private fun isUnsafeSegment(decoded: String): Boolean {
         if (decoded.isBlank() || hasControlChars(decoded)) return true
+        if (decoded == "." || decoded == "..") return true
         return decoded.contains('/') || decoded.contains('\\')
     }
 

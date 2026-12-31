@@ -69,7 +69,7 @@ fun HostsSheet(
     hostJoins: HostJoins?,
     onSelect: (core: String?) -> Unit,
     onOpenPairing: (core: String) -> Unit,
-    onOpenHostSignIn: (code: String?) -> Unit,
+    onOpenHostSignIn: (code: String?, serverOrigin: String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var mode by remember(initialManageCore) {
@@ -114,7 +114,7 @@ fun HostsSheet(
                         accountLabel = accountState.accountLabel,
                         onCode = {
                             onDismiss()
-                            onOpenHostSignIn(null)
+                            onOpenHostSignIn(null, null)
                         },
                     )
                 }

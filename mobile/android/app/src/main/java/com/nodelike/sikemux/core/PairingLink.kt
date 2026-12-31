@@ -57,20 +57,15 @@ sealed interface PairingLink {
             scheme: String,
             uri: URI,
         ): PairingLink? {
-            val implicitOrigin =
-                if (scheme == "https") {
-                    val httpsOrigin = extractHttpsOrigin(uri) ?: return null
-                    httpsOrigin.takeUnless { it in CLOUD_WEB_ORIGINS }
-                } else {
-                    null
-                }
+            val httpsOrigin = if (scheme == "https") extractHttpsOrigin(uri) ?: return null else null
             val segments = extractSegments(scheme, uri) ?: return null
             val params = parseQueryPairs(uri.rawQuery) ?: return null
-            val serverOrigin = resolveServerOrigin(params, implicitOrigin) ?: return null
+            val serverOrigin = resolveServerOrigin(params, httpsOrigin) ?: return null
             val query = params.toMap()
+            val nonCloudOrigin = httpsOrigin?.takeUnless { it in CLOUD_WEB_ORIGINS }
 
             return when (segments.firstOrNull()?.lowercase()) {
-                "server" -> parseServerInvite(trimmed, scheme, segments, query, serverOrigin.origin)
+                "server" -> parseServerInvite(trimmed, scheme, segments, query, nonCloudOrigin)
                 "pair", "join" -> parsePair(segments, query, serverOrigin.origin)
                 "device" -> parseDevicePairing(segments, query, serverOrigin.origin)
                 "host-sign-in" -> parseHostSignIn(segments, query, serverOrigin.origin)
@@ -85,6 +80,7 @@ sealed interface PairingLink {
         )
 
         private fun extractHttpsOrigin(uri: URI): String? {
+            if (uri.port == 0) return null
             val rawHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
             val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
             val candidate = if (uri.port > 0) "https://$host:${uri.port}" else "https://$host"
@@ -115,6 +111,7 @@ sealed interface PairingLink {
 
         private fun isUnsafeSegment(decoded: String): Boolean {
             if (decoded.isBlank() || hasControlChars(decoded)) return true
+            if (decoded == "." || decoded == "..") return true
             return decoded.contains('/') || decoded.contains('\\')
         }
 

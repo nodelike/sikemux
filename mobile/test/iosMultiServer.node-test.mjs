@@ -28,6 +28,7 @@ function runIosMultiServerCheck() {
         join(ios, "Sikemux", "Core", "AuthConfigDiscovery.swift"),
         join(ios, "Sikemux", "Account", "AccountTokenError.swift"),
         join(ios, "Sikemux", "Account", "OidcPkce.swift"),
+        join(ios, "Sikemux", "App", "Route.swift"),
         join(ios, "Tests", "MultiServerCheck", "main.swift"),
       ],
       { stdio: "pipe" },

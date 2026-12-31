@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.auth
 
 import com.nodelike.sikemux.app.resolveHostSignInPlane
+import com.nodelike.sikemux.app.unregisteredServerProblem
 import com.nodelike.sikemux.core.AuthMode
 import com.nodelike.sikemux.core.KeyValueVault
 import com.nodelike.sikemux.core.OidcAuthConfig
@@ -161,19 +162,27 @@ class HostSignInRoutingTest {
 
                 assertEquals(
                     fernhill.serverId,
-                    resolveHostSignInPlane(registry, "https://api.fernhill.example").serverId,
+                    resolveHostSignInPlane(registry, "https://api.fernhill.example")?.serverId,
                 )
                 assertEquals(
                     fernhill.serverId,
-                    resolveHostSignInPlane(registry, "https://app.fernhill.example").serverId,
+                    resolveHostSignInPlane(registry, "https://app.fernhill.example")?.serverId,
                 )
                 assertEquals(
                     ServerId.CLOUD,
-                    resolveHostSignInPlane(registry, "https://app.sikemux.com").serverId,
+                    resolveHostSignInPlane(registry, "https://app.sikemux.com")?.serverId,
                 )
                 assertEquals(
                     fernhill.serverId,
-                    resolveHostSignInPlane(registry, null).serverId,
+                    resolveHostSignInPlane(registry, null)?.serverId,
+                )
+                assertNull(resolveHostSignInPlane(registry, "https://unknown.example"))
+                assertNull(registry.planeForExplicitOrigin("https://unknown.example"))
+                assertNull(registry.planeForOrigin("https://unknown.example"))
+                assertNull(registry.planeForOrigin("http://evil.example"))
+                assertTrue(
+                    unregisteredServerProblem("https://unknown.example:8443")
+                        .contains("unknown.example:8443"),
                 )
 
                 assertEquals(

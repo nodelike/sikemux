@@ -52,7 +52,7 @@ private val HOST_CODE_PATTERN = Regex("""^[A-Z0-9]{4}-?[A-Z0-9]{4}$""")
 @Composable
 internal fun PairByCodeSection(
     hostJoins: HostJoins?,
-    onHostSignInCode: (String) -> Unit,
+    onHostSignInCode: (code: String, serverOrigin: String?) -> Unit,
     onScanQr: (() -> Unit)?,
 ) {
     val palette = SikemuxTheme.palette
@@ -68,14 +68,14 @@ internal fun PairByCodeSection(
             is PairingLink.HostPair -> {
                 hostJoins?.retry(AccountHostDescriptor(key = parsed.core, name = parsed.name ?: "Host"))
                 haptics.askApprove()
-                status = "Connecting to ${parsed.name ?: parsed.core.take(8)}…" to false
+                status = "Connecting to ${parsed.name ?: parsed.core.take(8)}..." to false
                 input = ""
             }
             is PairingLink.HostSignIn -> {
                 val code = parsed.code
                 if (code != null) {
                     haptics.askApprove()
-                    onHostSignInCode(code)
+                    onHostSignInCode(code, parsed.serverOrigin)
                     input = ""
                 } else {
                     haptics.errorReject()
@@ -86,7 +86,7 @@ internal fun PairByCodeSection(
                 val normalized = raw.uppercase()
                 if (HOST_CODE_PATTERN.matches(normalized)) {
                     haptics.askApprove()
-                    onHostSignInCode(normalized)
+                    onHostSignInCode(normalized, null)
                     input = ""
                 } else {
                     haptics.errorReject()
