@@ -617,7 +617,7 @@ fn share_menu(
                 })),
         )
         .item(
-            PopupMenuItem::new(t!("Send to a teammate"))
+            PopupMenuItem::new(t!("Send a read-only copy to a teammate"))
                 .icon(Icon::User)
                 .on_click(after(weak, move |bench, window, cx| {
                     bench.open_send_to_teammate(subject.clone(), window, cx)

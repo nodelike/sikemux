@@ -1,4 +1,4 @@
-//! Peer channel for sharing boards, active intents, batons, and bounded A2A across teammates.
+//! Peer channel for sharing boards, active intents, and bounded A2A across teammates.
 
 mod ask;
 mod directory;
@@ -33,7 +33,7 @@ pub(crate) use directory::{
     TeammateStatus,
 };
 pub(crate) use read::{
-    batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
+    connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
     is_member_online, local_folder_for_key, member_teammate, online_members, org_member,
     registry_online_members, registry_teammates, tasks, teammate_of_host,
 };
@@ -354,7 +354,6 @@ pub(crate) fn purge_org_project(
     if aborted || forgot_copies || purged_a2a {
         changed(core);
         core.changed(What::Read(Topic::Boards));
-        core.changed(What::Read(Topic::Batons));
     }
 }
 

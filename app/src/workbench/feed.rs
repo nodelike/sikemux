@@ -1001,7 +1001,6 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
-                crate::batons::watch(&target, path);
                 self.read_org_asks(cx);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
@@ -1026,7 +1025,6 @@ impl Workbench {
                 for read in [
                     Read::Tasks,
                     Read::TaskList,
-                    Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::GitProjectRepo,

@@ -1109,11 +1109,10 @@ fn pages_desk(
     let received_sender = shown
         .as_deref()
         .and_then(|page_id| bench.pages.page(page_id))
-        .and_then(|page| page.from_teammate.clone())
-        .map(|sender| (shown.clone().unwrap_or_default(), sender));
+        .and_then(|page| page.from_teammate.clone());
     let is_received_chat = received_sender
         .as_ref()
-        .is_some_and(|(_, sender)| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
+        .is_some_and(|sender| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
     let foot = shown
         .as_ref()
         .filter(|_| !is_received_chat)
@@ -1196,7 +1195,7 @@ fn pages_desk(
     } else if let Some((shown, standing, narrow)) = older {
         Some(versions::banner(shown, &standing, narrow, more, cx))
     } else {
-        received.map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
+        received.map(|sender| received_item_ribbon(bench, sender, cx))
     };
     let borrowed_view = match (
         opening.is_none() && !no_pages,
@@ -1326,7 +1325,6 @@ pub(super) fn more_notices(more: usize, cx: &App) -> Option<impl IntoElement> {
 /// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
 fn received_item_ribbon(
     bench: &Workbench,
-    page_id: &str,
     sender: &sikemux_calls::harness::PageSender,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
@@ -1341,18 +1339,6 @@ fn received_item_ribbon(
         None => t!("{who} sent this", who = sender.person.name),
     };
     let is_chat = sender.kind == sikemux_calls::harness::ReceivedKind::Chat;
-    let continue_btn = is_chat.then(|| {
-        let id = page_id.to_owned();
-        ui::Button::new(
-            "received-chat-continue",
-            t!("Continue here"),
-            ui::Variant::Primary,
-        )
-        .sized(24., 10., 11.5)
-        .on_click(cx.listener(move |bench, _, _, cx| {
-            bench.continue_received_chat(&id, cx);
-        }))
-    });
     let read_only = is_chat.then(|| {
         div()
             .flex_none()
@@ -1401,9 +1387,7 @@ fn received_item_ribbon(
                         .text_color(t.text_primary)
                         .child(heading),
                 )
-                .children(read_only)
-                .child(div().flex_1())
-                .children(continue_btn),
+                .children(read_only),
         )
         .children(sender.note.as_deref().map(|note| {
             div()

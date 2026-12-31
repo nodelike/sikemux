@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use iroh::endpoint::RecvStream;
 use serde::de::DeserializeOwned;
-use sikemux_accounts::peer::{PeerHear, PeerSay, SharedBaton, SharedBoard, PEER_ALPN};
+use sikemux_accounts::peer::{PeerHear, PeerSay, SharedBoard, PEER_ALPN};
 use sikemux_client::join;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -356,7 +356,6 @@ fn keep(core: &Core, open: &Reading, person: &Teammate, board: SharedBoard) {
     core.peer().kept.save_soon(&*copies);
     drop(copies);
     core.changed(What::Read(Topic::Boards));
-    core.changed(What::Read(Topic::Batons));
 }
 
 fn forget(core: &Core, gone: impl Fn(&Copy) -> bool) -> bool {
@@ -605,20 +604,6 @@ pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) ->
         }
     }
     None
-}
-
-pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for copy in copies_of(core, folder) {
-        for baton in copy.board.batons {
-            if seen.insert(baton.id.clone()) {
-                out.push((copy.person.clone(), baton));
-            }
-        }
-    }
-    sikemux_base::sort::by_key(&mut out, |(_, baton)| std::cmp::Reverse(baton.created_at));
-    out
 }
 
 pub(crate) struct FolderPeerSnapshot {

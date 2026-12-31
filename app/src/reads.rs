@@ -69,8 +69,6 @@ pub enum Read {
     Tasks,
     /// The project in front's one list of tasks.
     TaskList,
-    /// Resumable baton handoff packets for the project in front.
-    Batons,
     Runs,
     ProjectConfig,
     Ports,
@@ -138,12 +136,11 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 10] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 9] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
         Read::TaskList,
-        Read::Batons,
         Read::Runs,
         Read::ProjectConfig,
         Read::GitProjectRepo,
@@ -189,7 +186,6 @@ impl Read {
             Read::Mods => (call::Mods::METHOD, &[Topic::Mods]),
             Read::Tasks => (call::Tasks::METHOD, &[Topic::Tasks, Topic::Runs]),
             Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards, Topic::Account]),
-            Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs, Topic::Tailscale]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -843,12 +839,6 @@ impl Workbench {
                 self.desks
                     .update(cx, |desks, cx| desks.redraw_call_pages(cx));
                 self.parts.redraw_stage(cx);
-            }
-            Read::Batons => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).batons, value, "batons") {
-                    return;
-                }
-                self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {

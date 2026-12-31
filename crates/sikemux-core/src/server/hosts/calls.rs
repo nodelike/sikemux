@@ -84,7 +84,6 @@ host_asks! {
     BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
     PortForward "portForward" browser_mesh::PortForwardParams;
     VaultCall "vaultCall" vault_mesh::VaultCallParams;
-    TakeBaton "takeBaton" super::super::batons::TakeBatonParams;
     KeepPage "keepPage" pages::KeepPageParams;
     ListPages "listPages" pages::ListPagesParams;
     PullPage "pullPage" pages::PullPageParams;
@@ -320,10 +319,6 @@ async fn dispatch(
             Box::pin(vault_mesh::call_here(core, host, params))
         }
         HandOffChief::METHOD => return rehome::hand_off_here(core, read::<HandOffChief>(params)?),
-        TakeBaton::METHOD => {
-            let params = read::<TakeBaton>(params)?;
-            Box::pin(super::super::batons::take_baton_here(core, params))
-        }
         KeepPage::METHOD => {
             let params = read::<KeepPage>(params)?;
             Box::pin(pages::keep_here(core, host, params, body))

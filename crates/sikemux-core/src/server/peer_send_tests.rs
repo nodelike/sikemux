@@ -45,8 +45,6 @@ async fn handle_give_item_builds_screenshot_html_on_receiver() {
         html: String::new(),
         image_b64: Some(b64.clone()),
         image_name: Some("snap.png".into()),
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     let ack = handle_give_item(&core, &ticket, 1, payload).await;
     assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
@@ -158,8 +156,6 @@ async fn give_item_raises_immediate_ask_and_read_page_auto_settles_it() {
         html: "<html><body>hi</body></html>".into(),
         image_b64: None,
         image_name: None,
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     let ack = handle_give_item(&core, &test_ticket(), 1, payload).await;
     assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
@@ -236,8 +232,6 @@ async fn give_item_seen_dismissal_and_undo_close_ask_cleanly() {
         html: "<html><body>chat</body></html>".into(),
         image_b64: None,
         image_name: None,
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     let ack = handle_give_item(&core, &test_ticket(), 1, payload_seen).await;
     assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
@@ -271,8 +265,6 @@ async fn give_item_seen_dismissal_and_undo_close_ask_cleanly() {
         html: "<html><body>oops</body></html>".into(),
         image_b64: None,
         image_name: None,
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     let ack = handle_give_item(&core, &test_ticket(), 2, payload_undo).await;
     assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");

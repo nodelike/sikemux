@@ -197,7 +197,7 @@ async fn answer(
             return Some(refused("they are no longer in the org"));
         }
         if let Some(project) = &asked {
-            match shared_board_state(core, &ticket.org, &ticket.member, project) {
+            match shared_board_state(core, &ticket.org, project) {
                 SharedBoardState::Ready(board) => {
                     if sent.as_ref() != Some(&board) {
                         let frame = PeerHear::Board {
@@ -426,19 +426,14 @@ enum SharedBoardState {
 }
 
 #[cfg(test)]
-pub(super) fn shared_board_for_test(
-    core: &Core,
-    org: &str,
-    member: &str,
-    project: &str,
-) -> Option<SharedBoard> {
-    match shared_board_state(core, org, member, project) {
+pub(super) fn shared_board_for_test(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
+    match shared_board_state(core, org, project) {
         SharedBoardState::Ready(board) => Some(board),
         SharedBoardState::Paused | SharedBoardState::Gone => None,
     }
 }
 
-fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> SharedBoardState {
+fn shared_board_state(core: &Core, org: &str, project: &str) -> SharedBoardState {
     let Some((folder, child)) = shared_folder(core, org, project) else {
         return SharedBoardState::Gone;
     };
@@ -462,18 +457,10 @@ fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> Sh
         })
         .collect();
     let active = active_intents(core, &folder, child.as_ref(), &tasks);
-    let teammates = &core.harness().mailbox.asks.teammates;
-    let trusted = !teammates.is_project_paused(&folder) && teammates.is_trusted(org, member);
-    let batons = if trusted {
-        super::super::batons::shared_batons_for(core, &folder)
-    } else {
-        Vec::new()
-    };
     SharedBoardState::Ready(SharedBoard {
         tasks,
         decisions,
         active,
-        batons,
     })
 }
 

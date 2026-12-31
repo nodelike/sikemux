@@ -60,7 +60,6 @@ use recent_row::{older_when_seen, other_hosts_line, recent_row};
 
 const PINNED: &str = "pinned";
 const OPEN: &str = "open";
-const BATONS: &str = "batons";
 /// Recent starts folded, so its key is kept once the person opens it.
 pub(crate) const RECENT: &str = "recent-open";
 const SNOOZED: &str = "snoozed";
@@ -213,11 +212,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         (unseen, snoozed, copy, rows, pinned)
     };
     let tagged = bench.rails.tag.is_some();
-    let batons = if !tagged {
-        crate::batons::rail_rows(bench, cx)
-    } else {
-        Vec::new()
-    };
     let mut recent: Vec<_> = project
         .map(|project| bench.recent_of(&project.id))
         .unwrap_or_default()
@@ -235,7 +229,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let quiet = rows.is_empty() && snoozed.is_empty();
     let blocked = bench.no_chat_reason();
     let press = (blocked.is_none()).then(|| (actions::NewChat::ID, t!("to start one")));
-    let empty = (quiet && pinned.is_empty() && batons.is_empty() && recent.is_empty()).then(|| {
+    let empty = (quiet && pinned.is_empty() && recent.is_empty()).then(|| {
         let shown = (project.zip(other_host(bench)))
             .filter(|_| bench.filter_text().is_empty())
             .map(|(project, host)| match bench.rails.all_projects {
@@ -312,24 +306,10 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let tail_first = !all
         .iter()
         .any(|section| section.open && section.key != RECENT);
-    let batons_first = tail_first && snoozed.is_empty();
-    let tail = (!snoozed.is_empty() || !batons.is_empty()).then(|| {
-        div()
-            .flex_none()
-            .when(!snoozed.is_empty(), |tail| {
-                tail.child(
-                    folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
-                        .when(tail_first, Group::first)
-                        .children(snoozed),
-                )
-            })
-            .when(!batons.is_empty(), |tail| {
-                tail.child(
-                    folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
-                        .when(batons_first, Group::first)
-                        .children(batons),
-                )
-            })
+    let tail = (!snoozed.is_empty()).then(|| {
+        folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
+            .when(tail_first, Group::first)
+            .children(snoozed)
             .into_any_element()
     });
     page_body()

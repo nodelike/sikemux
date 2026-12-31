@@ -42,7 +42,6 @@ pub(super) fn prepare(
             let left = (seats.stand_down.iter()).find(|(_, project)| project.id == source.id);
             let mut moving = SourceMove {
                 docs: Docs::between(docs::place(core, &from.folder), docs_into.clone()),
-                identity: source.identity.clone(),
                 moving: ProjectMove {
                     from,
                     into: into.clone(),
@@ -54,7 +53,7 @@ pub(super) fn prepare(
                 ..SourceMove::default()
             };
             let mut found = StoreItems::look();
-            found.shift(core, &moving.moving, None)?;
+            found.shift(core, &moving.moving)?;
             moving.items.add(found);
             Ok(moving)
         })
@@ -78,7 +77,6 @@ impl StoreItems {
             triggers: Items::look(),
             questions: Items::look(),
             calls: Items::look(),
-            batons: Items::look(),
             pins: Items::look(),
             now: Items::look(),
             mods: Items::look(),
@@ -86,20 +84,13 @@ impl StoreItems {
         }
     }
 
-    fn shift(
-        &mut self,
-        core: &Core,
-        moving: &ProjectMove,
-        identity: Option<&str>,
-    ) -> CoreResult<()> {
+    fn shift(&mut self, core: &Core, moving: &ProjectMove) -> CoreResult<()> {
         let name_of = |agent: &str| core.names().name(agent);
         core.layouts().move_project(moving, &mut self.layouts);
         board::chat_goal::move_project(core, moving, &mut self.goals);
         core.triggers().move_project(moving, &mut self.triggers);
         (core.harness().questions).move_project(moving, &mut self.questions, name_of);
         core.person_calls().move_project(moving, &mut self.calls);
-        core.batons()
-            .move_project(moving, &mut self.batons, identity);
         now::move_project(core, moving, &mut self.now);
         core.mods().move_project(moving, &mut self.mods);
         core.hosts().team.move_project(moving, &mut self.team);
@@ -114,7 +105,6 @@ impl StoreItems {
             (&mut self.triggers, other.triggers),
             (&mut self.questions, other.questions),
             (&mut self.calls, other.calls),
-            (&mut self.batons, other.batons),
             (&mut self.pins, other.pins),
             (&mut self.now, other.now),
             (&mut self.mods, other.mods),
@@ -141,7 +131,6 @@ pub(super) fn forward(core: &Core, journal: &mut Journal) -> CoreResult<()> {
         core.workspaces().agent_ids(),
     );
     let took_seat = journal.added.chief.clone().map(|(chief, _)| chief);
-    let identity = target.identity.clone();
     for (at, mut source) in journal.sources.clone().into_iter().enumerate() {
         // Written ahead of each step, so what it moves is known however far it gets.
         let (from, into) = (&source.moving.from, &source.moving.into);
@@ -162,7 +151,7 @@ pub(super) fn forward(core: &Core, journal: &mut Journal) -> CoreResult<()> {
         })?;
         source.docs.write(core)?;
         let mut moved = StoreItems::default();
-        moved.shift(core, &moving, identity.as_deref())?;
+        moved.shift(core, &moving)?;
         source.items.add(moved);
         core.harness().page_index.move_project(&moving)?;
         core.activity_log().move_project(&moving)?;
@@ -190,7 +179,7 @@ pub(super) fn back(core: &Core, journal: &mut Journal) -> CoreResult<()> {
             memory::merging::part(core, &source.moving, before)?;
         }
         source.docs.take_back(core)?;
-        (source.items).shift(core, &back, source.identity.as_deref())?;
+        (source.items).shift(core, &back)?;
         core.harness().page_index.move_project(&back)?;
         core.activity_log().move_project(&back)?;
         let left = (journal.before.sources.iter())

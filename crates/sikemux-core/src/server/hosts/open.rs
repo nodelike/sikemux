@@ -16,7 +16,7 @@ use super::super::connection::blocking;
 use super::super::workspace::{self, AddProjectParams};
 use super::super::{Core, CoreResult};
 use super::calls::{self as asks, params_of, HostAsk};
-use super::code::{self, Code, CodeMode, Opened};
+use super::code::{self, Code, Opened};
 use super::link::{Answer, Received};
 use super::transfer::call_once;
 use super::workspace_sync;
@@ -76,85 +76,6 @@ pub(crate) async fn open_there(
     })
     .await?;
     open_packed_there(core, link, packed.repo, packed.code, how, there).await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn open_baton_there(
-    core: &Arc<Core>,
-    link: &StoredLink,
-    repo: PathBuf,
-    base_commit: String,
-    snapshot_commit: String,
-    branch: Option<String>,
-    inside: String,
-    worktree: bool,
-) -> CoreResult<Value> {
-    let repo_clone = repo.clone();
-    let code = blocking(move || {
-        let main = crate::git::main_checkout(&repo_clone);
-        let named_from = main.as_deref().unwrap_or(&repo_clone);
-        let project = named_from
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "project".to_owned());
-        let repo_str = repo_clone.to_string_lossy().into_owned();
-        let patch =
-            sikemux_git::baton::diff_patch_from_shadow(&repo_clone, &base_commit, &snapshot_commit)
-                .map_err(crate::server::CoreError::from)?;
-        let origin = crate::git::Git::quick(&repo_clone)
-            .trimmed(&["remote", "get-url", "origin"])
-            .ok()
-            .filter(|url| !url.is_empty());
-        Ok(Code {
-            mode: CodeMode::GitBundle,
-            project,
-            remote: crate::git::remote::identity_url(&repo_str),
-            identity: crate::git::remote::project_identity(&repo_str),
-            workspace_id: None,
-            zero_commit_git: false,
-            root_commit: crate::git::remote::root_commit(&repo_str),
-            origin,
-            commit: base_commit,
-            branch,
-            inside,
-            patch,
-            shallow_roots: Vec::new(),
-            repo_alias: None,
-            remote_only: false,
-            read_only: false,
-        })
-    })
-    .await?;
-    let how = if worktree {
-        OpenAs::Worktree
-    } else {
-        OpenAs::Checkout
-    };
-    open_packed_there(core, link, repo, code, how, None).await
-}
-
-pub(crate) async fn send_baton(
-    core: &Arc<Core>,
-    link: &StoredLink,
-    params: &super::super::batons::TakeBatonParams,
-) -> CoreResult<Value> {
-    let req = params_of::<asks::TakeBaton>(params);
-    call_once(
-        core,
-        &link.id,
-        asks::TakeBaton::METHOD,
-        req,
-        None,
-        Duration::from_secs(45),
-    )
-    .await
-    .map_err(|error| match error {
-        super::Failed::Unknown(why) => crate::server::CoreError::from(format!(
-            "{} did not say whether it resumed the baton ({why})",
-            link.name
-        )),
-        other => crate::server::CoreError::from(other.to_string()),
-    })
 }
 
 async fn open_packed_there(

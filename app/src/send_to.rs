@@ -21,9 +21,8 @@ use sikemux_calls::harness::{
     PageParams, ShareDeliverableParams, SharePageParams, ShareSource, StopDeliverableShareParams,
 };
 use sikemux_calls::send_teammate::{
-    CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendHtmlParams, SendScreenshotParams,
-    SendTargetsParams, SendTeammateTarget,
+    CancelSendParams, ForwardAskParams, ReclaimAskParams, SendArtifactParams, SendBackAskParams,
+    SendChatParams, SendHtmlParams, SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
 };
 use sikemux_view::chat::TERMINAL_FENCE;
 use sikemux_view::teammates::Teammate;
@@ -726,31 +725,6 @@ impl Workbench {
         .detach();
     }
 
-    pub(crate) fn continue_received_chat(&mut self, page_id: &str, cx: &mut Context<Self>) {
-        let project = self
-            .project()
-            .map(|p| p.path.to_string_lossy().into_owned());
-        let asked =
-            self.target()
-                .request_typed::<call::ContinueReceivedChat>(ContinueReceivedChatParams {
-                    page_id: page_id.to_owned(),
-                    project,
-                });
-        cx.spawn(async move |bench, cx| {
-            let reply = asked.await;
-            let _ = bench.update(cx, |bench, cx| match reply {
-                Ok(resumed) => {
-                    bench.open_agent(&resumed.agent_id, cx);
-                    bench.notify(toast::success(t!("Your own chat, on your host")), cx);
-                }
-                Err(error) => {
-                    bench.notify(toast::error(error), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     /// Starts the chat a [`Recipient::NewChat`] names, bringing its host forward, and gives the
     /// agent's id once it is there.
     pub(crate) fn start_chat_for(
@@ -875,7 +849,7 @@ fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str
         SendSubject::Deck { title, .. } => (Icon::Presentation, t!("Send deck"), title.clone()),
         SendSubject::Chat { agent_id, .. } => (
             Icon::Message,
-            t!("Send chat"),
+            t!("Send read-only chat"),
             bench
                 .agent_by_id(agent_id)
                 .map(|row| row.title)

@@ -17,13 +17,13 @@ use sikemux_accounts::peer::{
     ForwardedPageBlob, ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
     PeerHear, PeerSay, PeerTicketV2, CAP_A2A, MAX_DEAD_DROP_TTL_SECS, PEER_ALPN,
 };
-use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
 use sikemux_calls::send_teammate::{
-    CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult, SendHtmlParams,
-    SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
+    CancelSendParams, ForwardAskParams, ReclaimAskParams, SendArtifactParams, SendBackAskParams,
+    SendChatParams, SendDeliveryResult, SendHtmlParams, SendScreenshotParams, SendTargetsParams,
+    SendTeammateTarget,
 };
+use sikemux_chat::server::chat::handoff;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallForwarded, CallResult, PersonCall};
@@ -36,7 +36,6 @@ use crate::server::account::a2a::{
     self, A2AHttpError, DeadDropPostOutcome, DeadDropPostRequest, PeerTicketV2Request,
 };
 use crate::server::account::shares as registry;
-use crate::server::batons;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::harness::page_index;
@@ -2227,8 +2226,6 @@ async fn send_artifact_inner(
         html,
         image_b64: None,
         image_name: None,
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
 }
@@ -2285,13 +2282,11 @@ pub(crate) async fn send_html(
         html,
         image_b64: None,
         image_name: None,
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
 }
 
-/// Sends a secret-scrubbed read-only chat snapshot + Baton digest to a teammate over E2EE peer QUIC.
+/// Sends a secret-scrubbed read-only copy of a chat to a teammate over E2EE peer QUIC.
 pub(crate) async fn send_chat(
     core: &Arc<Core>,
     access_peer: &AccessPeer,
@@ -2299,7 +2294,7 @@ pub(crate) async fn send_chat(
 ) -> CoreResult<SendDeliveryResult> {
     person_calls::check_reclaim_client(access_peer)?;
     let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
-    let bundle = batons::snapshot_chat_for_teammate(core, &params.agent_id)?;
+    let bundle = snapshot_chat(core, &params.agent_id)?;
     let (project_key, _) = project_key_and_name(core, &bundle.project_folder);
     let html = render_chat_snapshot_html(&bundle);
     let item_id = uuid::Uuid::new_v4().simple().to_string();
@@ -2313,8 +2308,6 @@ pub(crate) async fn send_chat(
         html,
         image_b64: None,
         image_name: None,
-        chat_baton: Some(bundle.baton),
-        chat_transcript_tail: bundle.transcript_tail,
     };
     deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
 }
@@ -2371,8 +2364,6 @@ pub(crate) async fn send_screenshot(
         html: String::new(),
         image_b64: Some(image_b64),
         image_name: Some(name),
-        chat_baton: None,
-        chat_transcript_tail: None,
     };
     deliver_given_item(core, params.org, params.member, teammate, hosts, payload).await
 }
@@ -2480,43 +2471,6 @@ pub(crate) async fn cancel_send(
         }
         SendOutcome::Refused(_) => Ok(false),
     }
-}
-
-/// Forks a received Chat snapshot into a new local agent chat via Decision #392 Baton Handoffs.
-pub(crate) async fn continue_received_chat(
-    core: &Arc<Core>,
-    params: ContinueReceivedChatParams,
-) -> CoreResult<BatonResumed> {
-    let index = core.harness().page_index.clone();
-    let page_id = params.page_id.clone();
-    let sender = blocking(move || Ok(index.sender_of(&page_id)))
-        .await?
-        .ok_or_else(|| CoreError::from("that item was not sent by a teammate"))?;
-    if sender.kind != ReceivedKind::Chat {
-        return Err("only received chat snapshots can be continued".into());
-    }
-    let baton_id = sender
-        .baton_id
-        .ok_or_else(|| CoreError::from("this chat snapshot has no handoff context"))?;
-    batons::resume_baton(
-        core,
-        ResumeBatonParams {
-            baton_id,
-            project: params.project,
-            provider: None,
-            profile_id: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            read_only: None,
-            model_provider: None,
-            host: None,
-            fresh_worktree: false,
-            prompt: None,
-            auto_start: false,
-        },
-    )
-    .await
 }
 
 // ---------- RepoAbove hooks ----------
@@ -2891,18 +2845,6 @@ pub(crate) async fn handle_give_item(
         GiveItemKind::Chat => ReceivedKind::Chat,
         GiveItemKind::Screenshot => ReceivedKind::Screenshot,
     };
-    let baton_id = item.chat_baton.map(|shared_baton| {
-        let proj = local_folder.as_deref().unwrap_or(trust_project.as_str());
-        batons::store_received_chat_baton(
-            core,
-            shared_baton,
-            item.chat_transcript_tail,
-            sender.clone(),
-            proj,
-            &item.project_name,
-        )
-    });
-
     let pages_dir = data_dir.join(crate::pages::FOLDER);
     let images_dir = data_dir.join(RECEIVED_IMAGES_DIR);
     let index = core.harness().page_index.clone();
@@ -2958,7 +2900,7 @@ pub(crate) async fn handle_give_item(
             note,
             kind: received_kind,
             received_at: epoch_ms(),
-            baton_id,
+            baton_id: None,
             image_path,
             project_name,
             unread: true,
@@ -3067,6 +3009,113 @@ pub(crate) async fn handle_cancel_given_item(
     }
 }
 
+// ---------- Chat snapshots ----------
+
+/// What a teammate is shown of a chat, with secrets and email addresses taken out.
+struct ChatSnapshot {
+    project_folder: String,
+    project_name: String,
+    title: String,
+    agent_name: String,
+    model: Option<String>,
+    exchanges: Vec<(String, String)>,
+}
+
+fn snapshot_chat(core: &Core, agent_id: &str) -> CoreResult<ChatSnapshot> {
+    let agent = core.workspaces().agent_or_gone(agent_id)?;
+    let project = core.workspaces().project_info(&agent.project).or_else(|| {
+        (core.workspaces().projects().into_iter())
+            .find(|project| agent.cwd.starts_with(&project.path))
+    });
+    let (folder, name) = match project {
+        Some(project) => (project.path, Some(project.name)),
+        None => {
+            let name = agent.cwd.file_name();
+            let name = name.map(|name| name.to_string_lossy().into_owned());
+            (agent.cwd.clone(), name)
+        }
+    };
+    let (exchanges, model) = handoff::said_with_model(core, &agent);
+    let title = scrub_one_line(&agent.title, 120)
+        .or_else(|| scrub_one_line(&exchanges.first()?.asked, 120))
+        .unwrap_or_else(|| "Shared chat".to_owned());
+    Ok(ChatSnapshot {
+        project_folder: folder.to_string_lossy().into_owned(),
+        project_name: name.unwrap_or_else(|| "Workspace".to_owned()),
+        title,
+        agent_name: (agent.name.clone())
+            .or_else(|| core.names().name(&agent.id))
+            .unwrap_or_else(|| agent.provider.clone()),
+        model: model.or(agent.model),
+        exchanges: (exchanges.iter())
+            .map(|exchange| {
+                let asked = scrub_text(&exchange.asked, 2_400).unwrap_or_default();
+                let answered = scrub_text(&exchange.answered, 4_800).unwrap_or_default();
+                (asked, answered)
+            })
+            .filter(|(asked, answered)| !asked.is_empty() || !answered.is_empty())
+            .collect(),
+    })
+}
+
+fn looks_like_email(token: &str) -> bool {
+    let trimmed = token.trim_matches(|ch: char| {
+        !ch.is_ascii_alphanumeric() && !matches!(ch, '@' | '.' | '_' | '-' | '+')
+    });
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !local.contains('@')
+        && !domain.contains('@')
+}
+
+fn scrub_text(input: &str, max_chars: usize) -> Option<String> {
+    let mut cleaned_lines = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if may_hold_secret(trimmed) {
+            continue;
+        }
+        let redacted_words: Vec<&str> = trimmed
+            .split_whitespace()
+            .map(|word| {
+                if looks_like_email(word) {
+                    "[redacted]"
+                } else {
+                    word
+                }
+            })
+            .collect();
+        let rebuilt = redacted_words.join(" ");
+        if !rebuilt.is_empty() && !may_hold_secret(&rebuilt) {
+            cleaned_lines.push(rebuilt);
+        }
+    }
+    if cleaned_lines.is_empty() {
+        return None;
+    }
+    let joined = cleaned_lines.join("\n");
+    let clipped: String = joined.chars().take(max_chars).collect();
+    if clipped.len() < joined.len() {
+        Some(format!("{}...", clipped.trim_end()))
+    } else {
+        Some(clipped)
+    }
+}
+
+fn scrub_one_line(input: &str, max_chars: usize) -> Option<String> {
+    let single = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    scrub_text(&single, max_chars)
+}
+
 // ---------- Standalone HTML renderers ----------
 
 fn escape_html(text: &str) -> String {
@@ -3076,7 +3125,7 @@ fn escape_html(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn render_chat_snapshot_html(bundle: &batons::ChatSnapshotBundle) -> String {
+fn render_chat_snapshot_html(bundle: &ChatSnapshot) -> String {
     let mut blocks = String::new();
     for (asked, answered) in &bundle.exchanges {
         if !asked.is_empty() {
@@ -3097,9 +3146,8 @@ fn render_chat_snapshot_html(bundle: &batons::ChatSnapshotBundle) -> String {
     }
     if blocks.is_empty() {
         blocks.push_str(&format!(
-            "<div class=\"msg agent\"><div class=\"who\">@{}</div><div class=\"body\">{}</div></div>",
-            escape_html(&bundle.agent_name),
-            escape_html(&bundle.baton.summary).replace('\n', "<br>")
+            "<div class=\"msg agent\"><div class=\"who\">@{}</div><div class=\"body\">Nothing has been said in this chat yet.</div></div>",
+            escape_html(&bundle.agent_name)
         ));
     }
     let meta = match &bundle.model {

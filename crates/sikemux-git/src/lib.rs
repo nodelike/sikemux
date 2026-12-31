@@ -1,4 +1,3 @@
-pub mod baton;
 pub mod blame;
 pub mod changes;
 pub mod commit;

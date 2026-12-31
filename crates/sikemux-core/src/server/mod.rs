@@ -27,7 +27,6 @@ pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
 mod base;
-pub mod batons;
 pub use sikemux_board::server::board;
 pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
@@ -689,7 +688,6 @@ impl ServerCore for Core {
                     agent_vault: agent_vault::AgentVault::new(data_dir),
                     bug_reports: bug_reports::BugReports::new(),
                     space: space::SharedSpace::new(data_dir),
-                    batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
                     auto_classifier: auto_classifier::AutoClassifier::default(),

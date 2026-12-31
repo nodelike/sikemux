@@ -129,10 +129,6 @@ crate::calls! {
     "reopenAgent" ReopenAgent (crate::params::AgentParams) -> crate::launching::SessionTaken;
     "handOff" HandOff (crate::chat::HandOffParams) -> crate::chat::ChatHandedOff;
     "dropHandoff" DropHandoff (crate::chat::DropHandoffParams) -> ();
-    "createBaton" CreateBaton (crate::baton::CreateBatonParams) -> crate::baton::BatonPacket;
-    "listBatons" ListBatons (crate::baton::ListBatonsParams) -> Vec<crate::baton::BatonPacket>;
-    "resumeBaton" ResumeBaton (crate::baton::ResumeBatonParams) -> crate::baton::BatonResumed;
-    "deleteBaton" DeleteBaton (crate::baton::DeleteBatonParams) -> ();
     "keepHistory" KeepHistory (crate::chat::KeepHistoryParams) -> ();
     "rotationBrief" RotationBrief (crate::chat::RotationBriefParams) -> crate::chat::RotationBriefRead;
     "agentSessions" AgentSessions (crate::saved::SessionSearchParams) -> Vec<sikemux_view::sessions::SessionMatch>;
@@ -336,7 +332,6 @@ crate::calls! {
     "sendChatToTeammate" SendChatToTeammate (crate::send_teammate::SendChatParams) -> crate::send_teammate::SendDeliveryResult;
     "sendScreenshotToTeammate" SendScreenshotToTeammate (crate::send_teammate::SendScreenshotParams) -> crate::send_teammate::SendDeliveryResult;
     "cancelTeammateSend" CancelTeammateSend (crate::send_teammate::CancelSendParams) -> bool;
-    "continueReceivedChat" ContinueReceivedChat (crate::send_teammate::ContinueReceivedChatParams) -> crate::baton::BatonResumed;
     "attentionState" AttentionState (crate::params::NoParams) -> sikemux_view::attention::AttentionStateView;
     "setAttentionPolicy" SetAttentionPolicy (sikemux_view::attention::AttentionPolicy) -> sikemux_view::attention::AttentionStateView;
     "flushDecisionDeck" FlushDecisionDeck (crate::attention::FlushDeckParams) -> crate::attention::FlushDeckResult;

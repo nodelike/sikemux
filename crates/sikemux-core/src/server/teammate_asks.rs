@@ -524,10 +524,6 @@ impl Teammates {
         self.posture(scope_id, member)
     }
 
-    pub(crate) fn is_trusted(&self, org: &str, member: &str) -> bool {
-        matches!(self.posture(org, member), A2ATrustPosture::Allowed { .. })
-    }
-
     pub(crate) fn is_revoked(&self, org: Option<&str>, member: &str) -> bool {
         if let Some(org) = org {
             return matches!(self.posture(org, member), A2ATrustPosture::Revoked);

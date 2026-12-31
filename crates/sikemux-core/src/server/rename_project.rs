@@ -578,8 +578,6 @@ async fn rename_now(
         .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);
     pins::project_renamed(core, &old_path, &new_path, &old_worktrees, &new_worktrees);
     core.project_cards().rename_project(&old_path, &new_path);
-    core.batons()
-        .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);
     shares::project_renamed(core, &old_path, &new_path);
 
     let old_str = old_path.to_string_lossy().into_owned();

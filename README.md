@@ -70,7 +70,7 @@ scoop bucket add sikemux https://github.com/nodelike/scoop-bucket; scoop install
 <tr>
 <td width="44%" valign="middle">
 <h3>Cross-Harness Context Handoff</h3>
-<p>Hit a rate limit mid-fix or want another model to verify a patch? Hand a live thread between Claude Code, Gemini (Antigravity), Codex, and OpenCode inside the same chat with full context intact, or resume work via Git-backed Baton Handoffs.</p>
+<p>Hit a rate limit mid-fix or want another model to verify a patch? Hand a live thread between Claude Code, Gemini (Antigravity), Codex, and OpenCode inside the same chat with full context intact.</p>
 <p><a href="https://docs.sikemux.com/agents/chats#handing-a-chat-to-another-agent">Docs →</a></p>
 </td>
 <td width="56%" valign="middle">

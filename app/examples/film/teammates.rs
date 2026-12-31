@@ -568,8 +568,6 @@ impl Teammates {
             html: shared.html.clone(),
             image_b64: None,
             image_name: None,
-            chat_baton: None,
-            chat_transcript_tail: None,
         });
         link.taken(PeerSay::GiveItem { id: 1, item }).await
     }

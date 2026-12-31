@@ -763,7 +763,6 @@ pub(crate) struct RevokedOrgProject {
 pub(crate) struct AbsorbedRepo {
     pub source_id: String,
     pub target_id: String,
-    pub target_identity: String,
     pub matched_path: PathBuf,
 }
 
@@ -2116,7 +2115,6 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 outcome.absorbed_repos.push(AbsorbedRepo {
                     source_id,
                     target_id: existing_id.clone(),
-                    target_identity: stable_identity.clone(),
                     matched_path: source_path,
                 });
                 outcome.repos_absorbed += 1;
@@ -3454,7 +3452,7 @@ fn project_at(project: &ProjectInfo) -> ProjectAt {
 }
 
 /// Folds a standalone local repo project absorbed in Step 1.5 into its owning catalog project,
-/// moving chats, agents, tasks, decisions, memory, triggers, layouts, questions, batons, and pins.
+/// moving chats, agents, tasks, decisions, memory, triggers, layouts, questions, and pins.
 fn absorb_repo_into_project(core: &Core, absorbed: &AbsorbedRepo) -> CoreResult<()> {
     let Some(target) = core.workspaces().project_info(&absorbed.target_id) else {
         return Ok(());
@@ -3521,11 +3519,6 @@ fn absorb_repo_into_project(core: &Core, absorbed: &AbsorbedRepo) -> CoreResult<
         .move_project(&moving, &mut Items::default(), name_of);
     core.person_calls()
         .move_project(&moving, &mut Items::default());
-    core.batons().move_project(
-        &moving,
-        &mut Items::default(),
-        Some(absorbed.target_identity.as_str()),
-    );
     now::move_project(core, &moving, &mut Items::default());
     core.mods().move_project(&moving, &mut Items::default());
     core.hosts()

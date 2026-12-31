@@ -18,13 +18,13 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    action_mandate, agent_vault, auto_classifier, batons, bug_reports, chief, device_view,
-    egress_proxy, evidence_gate, finished, git, goal_summary, goals, harness, headless_browser,
-    hooks, host_mode, host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail,
-    mcp_discovery, mcp_export, memory, mods, notch, now, org_catalog, org_ops, outside, pictures,
-    pins, project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space,
-    spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice,
-    work_graph, Core,
+    action_mandate, agent_vault, auto_classifier, bug_reports, chief, device_view, egress_proxy,
+    evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
+    host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail, mcp_discovery,
+    mcp_export, memory, mods, notch, now, org_catalog, org_ops, outside, pictures, pins,
+    project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space, spare,
+    stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice, work_graph,
+    Core,
 };
 
 pub(crate) struct Fields {
@@ -78,7 +78,6 @@ pub(crate) struct Fields {
     pub(super) agent_vault: agent_vault::AgentVault,
     pub(super) bug_reports: bug_reports::BugReports,
     pub(super) space: space::SharedSpace,
-    pub(super) batons: batons::Batons,
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
     pub(super) auto_classifier: auto_classifier::AutoClassifier,
@@ -145,7 +144,6 @@ pub(crate) trait Parts {
     fn agent_vault(&self) -> &agent_vault::AgentVault;
     fn bug_reports(&self) -> &bug_reports::BugReports;
     fn space(&self) -> &space::SharedSpace;
-    fn batons(&self) -> &batons::Batons;
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
@@ -344,10 +342,6 @@ impl Parts for Core {
         &self.kept::<Fields>().space
     }
 
-    fn batons(&self) -> &batons::Batons {
-        &self.kept::<Fields>().batons
-    }
-
     fn project_cards(&self) -> &project_cards::ProjectCards {
         &self.kept::<Fields>().project_cards
     }
@@ -427,7 +421,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 63];
+    fn parts(&self) -> [&dyn Part; 62];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -443,7 +437,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 63] {
+    fn parts(&self) -> [&dyn Part; 62] {
         [
             self.harness(),
             self.action_mandates(),
@@ -460,7 +454,6 @@ impl PartCore for Core {
             self.agent_vault(),
             self.bug_reports(),
             self.space(),
-            self.batons(),
             self.project_cards(),
             self.swarm_safety(),
             self.voice(),

@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, canvas, div, img, px, uniform_list, Anchor, AnyElement, App, AppContext, Context,
     Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyBinding, ObjectFit,
-    ParentElement, Render, SharedString, Styled, StyledImage, Subscription, WeakEntity, Window,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{ListedPage, PageParams};
@@ -32,6 +33,9 @@ const CARD_MIN: f32 = 236.;
 const GAP: f32 = 16.;
 const SIDE: f32 = 22.;
 const BAR: f32 = 52.;
+/// Narrower than these, the bar shows only the chosen tab's name, then no names but `All`.
+const NAMES_ALL: f32 = 760.;
+const NAMES_CHOSEN: f32 = 440.;
 
 pub fn install(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Leave, Some(CONTEXT))]);
@@ -43,6 +47,7 @@ enum Scope {
     All,
     Starred,
     Shared,
+    FromTeammates,
 }
 
 impl Scope {
@@ -51,6 +56,7 @@ impl Scope {
             Scope::All => true,
             Scope::Starred => page.pinned,
             Scope::Shared => page.shared.is_some(),
+            Scope::FromTeammates => page.from_teammate.is_some(),
         }
     }
 }
@@ -456,6 +462,26 @@ fn bar(cx: &App) -> gpui_kit::Div {
         .border_color(t.line)
 }
 
+/// Keeps the gallery's width, which the bar and the grid lay themselves out by.
+fn measure(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let width = bench.library.width.clone();
+    let this = cx.weak_entity();
+    canvas(
+        move |bounds, _, cx| {
+            let wide: f32 = bounds.size.width.into();
+            if (width.replace(wide) - wide).abs() > 0.5 {
+                let this = this.clone();
+                cx.defer(move |cx| {
+                    let _ = this.update(cx, |bench, cx| bench.parts.redraw_stage(cx));
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 fn vsep(cx: &App) -> gpui_kit::Div {
     let t = Tokens::get(cx);
     div()
@@ -477,6 +503,10 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         false => t!("{shown} of {all}", shown = shown, all = all),
     };
     let lib = &bench.library;
+    let wide = match lib.width.get() {
+        0. => f32::MAX,
+        wide => wide,
+    };
     let scopes = [
         (Scope::All, None, t!("All")),
         (
@@ -485,10 +515,16 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
             t!("Starred"),
         ),
         (Scope::Shared, Some(Icon::Share), t!("Shared")),
+        (
+            Scope::FromTeammates,
+            Some(Icon::Users),
+            t!("From teammates"),
+        ),
     ]
     .into_iter()
     .map(|(scope, glyph, label)| {
         let on = lib.scope == scope;
+        let named = glyph.is_none() || wide >= if on { NAMES_CHOSEN } else { NAMES_ALL };
         let tint = match (on, scope) {
             (true, Scope::Starred) => t.warn,
             (true, _) => t.text_primary,
@@ -496,6 +532,8 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         };
         div()
             .id(SharedString::from(format!("library-scope-{label}")))
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
             .h(px(26.))
             .px(theme::SPACE_2H)
             .flex()
@@ -506,7 +544,10 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
             .when(on, |tab| tab.bg(t.surface_chosen))
             .when(!on, |tab| tab.hover(|tab| tab.bg(t.surface_hover)))
             .children(glyph.map(|glyph| ui::icon(glyph, 13.).text_color(tint)))
-            .child(ui::text(label, TEXT_XS_H, FontWeight::MEDIUM))
+            .map(|tab| match named {
+                true => tab.child(ui::text(label, TEXT_XS_H, FontWeight::MEDIUM)),
+                false => tab.tooltip(ui::tooltip(label)),
+            })
             .clicks(cx.listener(move |bench, _, _, cx| bench.narrow_library(Some(scope), None, cx)))
     });
     let head = bar(cx)
@@ -515,6 +556,7 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         .child(
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .gap(theme::SPACE_0)
                 .ml(theme::SPACE_3)
@@ -523,7 +565,7 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         .child(div().flex_1())
         .child(search(bench, window, cx))
         .child(vsep(cx))
-        .child(type_menu(bench, cx));
+        .child(type_menu(bench, wide < NAMES_CHOSEN, cx));
     let content = match found {
         None => div().flex_1().into_any_element(),
         Some(found) if found.is_empty() => empty(bench, all == 0, cx),
@@ -531,8 +573,10 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
     };
     div()
         .size_full()
+        .relative()
         .flex()
         .flex_col()
+        .child(measure(bench, cx))
         .child(head)
         .child(content)
         .into_any_element()
@@ -553,6 +597,7 @@ fn search(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> An
     });
     div()
         .w(px(216.))
+        .min_w(px(40.))
         .h(px(28.))
         .flex()
         .items_center()
@@ -574,7 +619,7 @@ fn search(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> An
         .into_any_element()
 }
 
-fn type_menu(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+fn type_menu(bench: &Workbench, icon_only: bool, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let kind = bench.library.kind;
     let counts = (bench.project())
@@ -594,6 +639,7 @@ fn type_menu(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let trigger = ui::Button::new("library-type", label, ui::Variant::Ghost)
         .icon(glyph)
         .trail(ui::icon(Icon::ChevronDown, 12.).text_color(t.text_tertiary))
+        .icon_only(icon_only)
         .sized(28., 10., TEXT_XS_H)
         .pressed(kind.is_some());
     let bench_handle = cx.weak_entity();
@@ -666,6 +712,9 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
         _ if !query.trim().is_empty() => t!("No item matches \"{query}\".", query = query.trim()),
         _ if lib.scope == Scope::Starred => t!("Star an item to keep it here.").to_owned(),
         _ if lib.scope == Scope::Shared => t!("Items you share by link show up here.").to_owned(),
+        _ if lib.scope == Scope::FromTeammates => {
+            t!("Chats and items teammates send you show up here.").to_owned()
+        }
         _ => t!("Nothing of this type yet.").to_owned(),
     };
     let reset = (!nothing_yet).then(|| {
@@ -734,28 +783,7 @@ fn grid(bench: &Workbench, found: usize, cx: &mut Context<Workbench>) -> AnyElem
         .px(px(SIDE))
         .pb(px(32. - GAP))
     });
-    let this = cx.weak_entity();
-    let measure = canvas(
-        move |bounds, _, cx| {
-            let wide: f32 = bounds.size.width.into();
-            if (width.replace(wide) - wide).abs() > 0.5 {
-                let this = this.clone();
-                cx.defer(move |cx| {
-                    let _ = this.update(cx, |bench, cx| bench.parts.redraw_stage(cx));
-                });
-            }
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .inset_0();
-    div()
-        .flex_1()
-        .min_h_0()
-        .relative()
-        .child(measure)
-        .children(rows)
-        .into_any_element()
+    div().flex_1().min_h_0().children(rows).into_any_element()
 }
 
 fn card(

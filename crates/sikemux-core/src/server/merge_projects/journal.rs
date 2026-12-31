@@ -50,7 +50,6 @@ pub(super) struct Journal {
 #[serde(rename_all = "camelCase")]
 pub(super) struct SourceMove {
     pub moving: ProjectMove,
-    pub identity: Option<String>,
     pub memory: Option<MemoryBefore>,
     pub docs: Docs,
     pub items: StoreItems,
@@ -65,7 +64,6 @@ pub(super) struct StoreItems {
     pub triggers: Items,
     pub questions: Items,
     pub calls: Items,
-    pub batons: Items,
     pub pins: Items,
     pub now: Items,
     pub mods: Items,

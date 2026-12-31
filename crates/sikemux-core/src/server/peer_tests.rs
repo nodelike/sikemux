@@ -238,7 +238,6 @@ async fn polyrepo_teammates_with_zero_tasks_surface_in_agent_list_and_task_list(
                 paths: vec!["src/ads/editor.tsx".into()],
                 repo: Some("acme-web".into()),
             }],
-            batons: vec![],
         },
     );
 
@@ -315,7 +314,6 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
                 paths: vec![],
                 repo: Some("acme-web".into()),
             }],
-            batons: vec![],
         },
     );
 
@@ -499,8 +497,6 @@ async fn receive_frame_accepts_large_post_auth_payloads() {
             html: big_html.clone(),
             image_b64: None,
             image_name: None,
-            chat_baton: None,
-            chat_transcript_tail: None,
         }),
     };
     let mut wire = Vec::new();
@@ -867,7 +863,6 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
                 paths: vec![],
                 repo: Some("sales-academy-web".into()),
             }],
-            batons: vec![],
         },
     );
     core.peer().keep_board_for_test(
@@ -886,7 +881,6 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
                 paths: vec![],
                 repo: Some("ai-service".into()),
             }],
-            batons: vec![],
         },
     );
     core.peer().keep_board_for_test(
@@ -905,7 +899,6 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
                 paths: vec![],
                 repo: Some("marketingiq-web".into()),
             }],
-            batons: vec![],
         },
     );
 
@@ -1000,8 +993,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
 
     // While @Shizuru is OPEN: SharedBoard (agent_list) and told_to_teammate (agent_read)
     // must BOTH report @Shizuru as holding both tasks.
-    let shared_open =
-        serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
+    let shared_open = serve::shared_board_for_test(&core, &org_id, &proj_key).unwrap();
     for task_id in [asked_task_id, regular_task_id] {
         let row = shared_open
             .tasks
@@ -1040,8 +1032,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
             },
         )
     };
-    let shared_closed =
-        serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
+    let shared_closed = serve::shared_board_for_test(&core, &org_id, &proj_key).unwrap();
     core.peer().keep_board_for_test(
         None,
         org_id.clone(),
@@ -1141,7 +1132,7 @@ async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
         },
     );
 
-    let shared = serve::shared_board_for_test(&core, &org_id, "member-kishore", &proj_key).unwrap();
+    let shared = serve::shared_board_for_test(&core, &org_id, &proj_key).unwrap();
     let safe_row = shared
         .tasks
         .iter()
@@ -1200,7 +1191,6 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
                 paths: vec![],
                 repo: Some("sales-academy-web".into()),
             }],
-            batons: vec![],
         },
     );
     core.peer().keep_board_for_test(
@@ -1219,7 +1209,6 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
                 paths: vec![],
                 repo: Some("marketingiq-web".into()),
             }],
-            batons: vec![],
         },
     );
 
