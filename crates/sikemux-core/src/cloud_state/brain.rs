@@ -1169,7 +1169,6 @@ pub(crate) fn merge_workspace_json(local: Option<&Value>, remote: &Value) -> Val
             "orgProject",
             "orgMatchHint",
             "orgAffinity",
-            "permissionPolicy",
             "keptSeparate",
             "codeHosts",
             "browserProfile",

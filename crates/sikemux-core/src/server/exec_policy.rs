@@ -295,13 +295,14 @@ fn apply_sandbox_env(
     raw_override: Option<&str>,
     device_blocked: bool,
     external_chat_tainted: bool,
+    egress_mode: EgressMode,
 ) -> Option<SandboxMode> {
     let Some(raw) = raw_override.map(str::trim).filter(|s| !s.is_empty()) else {
         return current;
     };
     match raw.to_ascii_lowercase().as_str() {
         "0" | "off" | "false" => {
-            if !device_blocked && !external_chat_tainted {
+            if !device_blocked && !external_chat_tainted && egress_mode == EgressMode::Standard {
                 None
             } else {
                 current
@@ -518,6 +519,7 @@ impl EffectiveExecutionPolicy {
             host.sandbox_env_override.as_deref(),
             device_blocked,
             taint_external,
+            egress_mode,
         );
 
         let uncontained_denied_reason = if taint_external {
@@ -562,6 +564,20 @@ impl EffectiveExecutionPolicy {
         };
         let a2a_max_hops = org_policy.as_ref().and_then(|p| p.a2a_max_hops);
         let a2a_max_turns = org_policy.as_ref().and_then(|p| p.a2a_max_turns);
+
+        if device_blocked {
+            let blocked = org_policy.get_or_insert_with(|| OrgAutonomyPolicy {
+                org_name: org_name.clone(),
+                allowed_cli_providers: allowed_cli_providers.clone(),
+                egress_mode,
+                allowed_egress_domains: allowed_egress_domains.clone(),
+                ..OrgAutonomyPolicy::default()
+            });
+            blocked.a2a_enabled = false;
+            blocked.a2a_max_trust = Some(A2ATrustCeiling::PullOnly);
+            blocked.a2a_max_wakes_per_hour = Some(0);
+            blocked.insight_sharing_level = Some(InsightSharingLevel::Off);
+        }
 
         // SSH execution gate: respects device standing and offline egress mode, never killed by
         // missing/stale policy cache.
@@ -1196,7 +1212,10 @@ mod tests {
                 device_standing: DeviceStanding::Approved,
                 remote_policy: None,
             },
-            host: HostExecutionPrefs::default(),
+            host: HostExecutionPrefs {
+                sandbox_env_override: Some("0".into()),
+                ..HostExecutionPrefs::default()
+            },
             workspace: WorkspaceExecutionContext::default(),
         });
         assert_eq!(online.status, ExecutionPolicyStatus::Enforced);
@@ -1286,32 +1305,54 @@ mod tests {
                 reason: "signed out".into(),
             },
         ] {
-            let policy = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
-                binding: OrgPolicyBinding::OrgBound {
-                    org_id: org_id.clone(),
-                    org_name: Some("Acme".into()),
-                    state: OrgPolicyState::Synced {
-                        record: Box::new(sample_record("org-acme", "Acme")),
+            for state in [
+                OrgPolicyState::Synced {
+                    record: Box::new(sample_record("org-acme", "Acme")),
+                },
+                OrgPolicyState::NoPolicy,
+            ] {
+                let policy = EffectiveExecutionPolicy::evaluate(ExecutionPolicyInput {
+                    binding: OrgPolicyBinding::OrgBound {
+                        org_id: org_id.clone(),
+                        org_name: Some("Acme".into()),
+                        state,
+                        offline: false,
+                        device_standing: standing.clone(),
+                        remote_policy: None,
                     },
-                    offline: false,
-                    device_standing: standing,
-                    remote_policy: None,
-                },
-                host: HostExecutionPrefs {
-                    sandbox_env_override: Some("0".into()),
-                    ..HostExecutionPrefs::default()
-                },
-                workspace: WorkspaceExecutionContext::default(),
-            });
-            assert_eq!(policy.status, ExecutionPolicyStatus::DeviceBlocked);
-            assert!(policy.device_blocked_reason.is_some());
-            assert!(!policy.ssh_allowed);
-            assert!(policy.blocks_uncontained().is_some());
-            assert!(!policy.a2a_enabled);
-            assert_eq!(policy.a2a_max_trust, A2ATrustCeiling::PullOnly);
-            assert_eq!(policy.a2a_max_wakes_per_hour, Some(0));
-            assert_eq!(policy.insight_sharing_level, InsightSharingLevel::Off);
-            assert_eq!(policy.desired_sandbox_mode(), Some(SandboxMode::ReadOnly));
+                    host: HostExecutionPrefs {
+                        sandbox_env_override: Some("0".into()),
+                        ..HostExecutionPrefs::default()
+                    },
+                    workspace: WorkspaceExecutionContext::default(),
+                });
+                assert_eq!(policy.status, ExecutionPolicyStatus::DeviceBlocked);
+                assert!(policy.device_blocked_reason.is_some());
+                assert!(!policy.ssh_allowed);
+                assert!(policy.blocks_uncontained().is_some());
+                assert!(!policy.a2a_enabled);
+                assert_eq!(policy.a2a_max_trust, A2ATrustCeiling::PullOnly);
+                assert_eq!(policy.a2a_max_wakes_per_hour, Some(0));
+                assert_eq!(policy.insight_sharing_level, InsightSharingLevel::Off);
+                assert_eq!(policy.desired_sandbox_mode(), Some(SandboxMode::ReadOnly));
+
+                let projected = policy
+                    .org_policy
+                    .as_ref()
+                    .expect("blocked device standing must project clamped org_policy");
+                assert!(!projected.a2a_enabled);
+                assert!(!projected.effective_a2a_enabled());
+                assert_eq!(projected.a2a_max_trust, Some(A2ATrustCeiling::PullOnly));
+                assert_eq!(
+                    projected.effective_a2a_max_trust(),
+                    A2ATrustCeiling::PullOnly
+                );
+                assert_eq!(projected.a2a_max_wakes_per_hour, Some(0));
+                assert_eq!(
+                    projected.insight_sharing_level,
+                    Some(InsightSharingLevel::Off)
+                );
+            }
         }
     }
 
@@ -1331,12 +1372,19 @@ mod tests {
                 device_standing: DeviceStanding::Approved,
                 remote_policy: None,
             },
-            host: HostExecutionPrefs::default(),
+            host: HostExecutionPrefs {
+                sandbox_env_override: Some("0".into()),
+                ..HostExecutionPrefs::default()
+            },
             workspace: WorkspaceExecutionContext::default(),
         });
         assert!(!policy.ssh_allowed);
         assert!(policy.evaluate_ssh_execution().denied_reason().is_some());
         assert!(policy.blocks_uncontained().is_some());
+        assert_eq!(
+            policy.desired_sandbox_mode(),
+            Some(SandboxMode::WorkspaceWrite)
+        );
     }
 
     #[test]
@@ -1516,5 +1564,29 @@ mod tests {
         assert!(eff_a_after.ssh_allowed);
         assert_eq!(eff_b_after.status, ExecutionPolicyStatus::DeviceBlocked);
         assert!(!eff_b_after.ssh_allowed);
+
+        // resolve_org_policy must reflect DeviceBlocked for both Synced and NoPolicy orgs.
+        let resolved_b = resolve_org_policy(&core, &canon_b)
+            .expect("pending approval org must project clamped org_policy");
+        assert!(!resolved_b.a2a_enabled);
+        assert_eq!(resolved_b.a2a_max_trust, Some(A2ATrustCeiling::PullOnly));
+        assert_eq!(resolved_b.a2a_max_wakes_per_hour, Some(0));
+        assert_eq!(
+            resolved_b.insight_sharing_level,
+            Some(InsightSharingLevel::Off)
+        );
+
+        let resolved_disconnected = resolve_org_policy(&core, "srv_deadbeef12345678/org_removed")
+            .expect("disconnected non-Cloud org must project clamped org_policy");
+        assert!(!resolved_disconnected.a2a_enabled);
+        assert_eq!(
+            resolved_disconnected.a2a_max_trust,
+            Some(A2ATrustCeiling::PullOnly)
+        );
+        assert_eq!(resolved_disconnected.a2a_max_wakes_per_hour, Some(0));
+        assert_eq!(
+            resolved_disconnected.insight_sharing_level,
+            Some(InsightSharingLevel::Off)
+        );
     }
 }
