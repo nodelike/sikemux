@@ -296,7 +296,7 @@ pub fn dock(
         half(requests, true, !more, &chat.card_room, cx).min_h(PEEK)
     });
     let rest = more.then(|| {
-        let rest = div().children(ruled(parts, asking, &t));
+        let rest = div().px(SPACE_1H).children(ruled(parts, asking, &t));
         half(rest, !asking, true, &chat.card_room, cx)
     });
     requests.into_iter().chain(rest).collect()
@@ -321,7 +321,6 @@ fn half(parts: Div, first: bool, last: bool, room: &Rc<CardRoom>, cx: &App) -> D
     let room = Rc::clone(room);
     let sheet = parts
         .w_full()
-        .px(SPACE_1H)
         .border_l(theme::border())
         .border_r(theme::border())
         .border_color(t.line)
