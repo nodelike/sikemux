@@ -42,7 +42,8 @@
                 <data android:scheme="${appScheme}" />
             </intent-filter>
 
-            <intent-filter>
+            <!-- Cloud App Links stay scoped to app.sikemux.com; self-hosted servers enter via ${appScheme} or pasted/scanned HTTPS links. -->
+            <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />

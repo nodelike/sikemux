@@ -128,8 +128,11 @@ class ServerRegistry(
 
     fun planeForOrigin(origin: String?): ServerPlane {
         val canonical = origin?.let(ServerId::canonicalOrigin) ?: return activePlane
-        val id = ServerId.fromOrigin(canonical, cloudOrigin) ?: return activePlane
-        return plane(id) ?: activePlane
+        val id = ServerId.fromOrigin(canonical, cloudOrigin)
+        id?.let(::plane)?.let { return it }
+        planes.firstOrNull { it.authConfig.appOrigin?.let(ServerId::canonicalOrigin) == canonical }?.let { return it }
+        if (canonical in CLOUD_WEB_ORIGINS) return cloudPlane
+        return activePlane
     }
 
     val planes: List<ServerPlane>
@@ -280,6 +283,15 @@ class ServerRegistry(
             now = now,
             oidcClientFactory = oidcClientFactory,
         )
+
+    private companion object {
+        val CLOUD_WEB_ORIGINS =
+            setOf(
+                "https://app.sikemux.com",
+                "https://sikemux.com",
+                "https://www.sikemux.com",
+            )
+    }
 }
 
 private fun subscribePlane(

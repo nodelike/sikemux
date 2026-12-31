@@ -1,5 +1,9 @@
 package com.nodelike.sikemux.auth
 
+import com.nodelike.sikemux.core.AuthMode
+import com.nodelike.sikemux.core.ServerId
+import java.net.URI
+
 sealed interface HostSignInStep {
     data object Enter : HostSignInStep
 
@@ -18,8 +22,10 @@ sealed interface HostSignInStep {
 // the host asked from, then adds it after proving it is them.
 class HostSignInRequest(
     private val store: AccountStore,
+    elsewhere: String = ELSEWHERE,
+    reverifyOidc: (suspend () -> Unit)? = null,
 ) {
-    val recent = RecentSignIn(store, ELSEWHERE)
+    val recent = RecentSignIn(store, elsewhere, reverifyOidc)
 
     suspend fun look(typed: String): HostSignInStep {
         val code = codeOf(typed)
@@ -29,7 +35,9 @@ class HostSignInRequest(
 
     suspend fun add(check: HostSignInStep.Check): HostSignInStep {
         recent.run {
-            store.token(fresh = true)
+            if (store.config.authMode != AuthMode.Oidc) {
+                store.token(fresh = true)
+            }
             store.api.approveHost(check.code)
         }
         store.hosts.read()
@@ -43,6 +51,24 @@ class HostSignInRequest(
 
     companion object {
         const val ELSEWHERE = "Add it at app.sikemux.com/host."
+
+        fun elsewhereFor(plane: ServerPlane): String {
+            val baseOrigin =
+                if (plane.serverId.isCloud) {
+                    plane.authConfig.appOrigin?.let(ServerId::canonicalOrigin) ?: CLOUD_APP_ORIGIN
+                } else {
+                    plane.authConfig.appOrigin?.let(ServerId::canonicalOrigin) ?: plane.origin
+                }
+            return "Add it at ${hostLabel(baseOrigin)}/host."
+        }
+
+        private fun hostLabel(origin: String): String {
+            val uri = runCatching { URI(origin) }.getOrNull()
+            val host = uri?.host?.takeIf { it.isNotBlank() } ?: return origin
+            return if (uri.port > 0) "$host:${uri.port}" else host
+        }
+
+        private const val CLOUD_APP_ORIGIN = "https://app.sikemux.com"
 
         fun codeOf(typed: String): String = typed.uppercase().filter { it in 'A'..'Z' || it in '0'..'9' || it == '-' }
     }

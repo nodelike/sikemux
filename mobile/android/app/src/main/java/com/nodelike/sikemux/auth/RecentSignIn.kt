@@ -2,6 +2,7 @@ package com.nodelike.sikemux.auth
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
+import com.nodelike.sikemux.core.AuthMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +33,7 @@ data class Reverify(
 class RecentSignIn(
     private val store: AccountStore,
     private val elsewhere: String,
+    private val reverifyOidc: (suspend () -> Unit)? = null,
 ) {
     private val mutableVerify = MutableStateFlow<Reverify?>(null)
     val verify: StateFlow<Reverify?> = mutableVerify.asStateFlow()
@@ -42,10 +44,25 @@ class RecentSignIn(
             work()
         } catch (problem: AccountProblem) {
             if (problem.reverifyWithinMinutes == null) throw problem
-            ask()
-            store.token(fresh = true)
+            if (store.config.authMode == AuthMode.Oidc) {
+                reverifyWithOidc()
+            } else {
+                ask()
+                store.token(fresh = true)
+            }
             work()
         }
+
+    private suspend fun reverifyWithOidc() {
+        val action =
+            reverifyOidc
+                ?: throw AccountProblem(null, null, "This account can't confirm it's you in the app. $elsewhere")
+        try {
+            action()
+        } catch (cancelled: SignInCancelled) {
+            throw ReverifyCancelled().apply { initCause(cancelled) }
+        }
+    }
 
     fun enter(entry: String) {
         mutableVerify.update { if (it == null || it.checking) it else it.copy(entry = entry, problem = null) }

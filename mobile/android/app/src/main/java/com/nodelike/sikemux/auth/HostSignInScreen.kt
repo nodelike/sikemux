@@ -46,8 +46,10 @@ fun HostSignInScreen(
     store: AccountStore,
     onBack: () -> Unit,
     onDone: () -> Unit,
+    elsewhere: String = HostSignInRequest.ELSEWHERE,
+    onReverifyOidc: (suspend () -> Unit)? = null,
 ) {
-    val request = remember(store) { HostSignInRequest(store) }
+    val request = remember(store, elsewhere, onReverifyOidc) { HostSignInRequest(store, elsewhere, onReverifyOidc) }
     val verify by request.recent.verify.collectAsState()
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()

@@ -242,12 +242,30 @@ final class ServerRegistry: ServerDeviceResolver {
         plane(forServerId: serverId(forHost: core))
     }
 
+    private static let cloudWebOrigins: Set<String> = [
+        "https://app.sikemux.com",
+        "https://sikemux.com",
+        "https://www.sikemux.com",
+    ]
+
     func plane(forOrigin origin: String?) -> ServerPlane {
-        guard let origin,
-            let serverId = ServerId.fromOrigin(origin, defaultCloudOrigin: defaultCloudOrigin),
+        guard let origin, let canonical = ServerId.canonicalOrigin(origin) else {
+            return activePlane
+        }
+        if let serverId = ServerId.fromOrigin(canonical, defaultCloudOrigin: defaultCloudOrigin),
             let found = planesById[serverId]
-        else { return activePlane }
-        return found
+        {
+            return found
+        }
+        if let matchedAppOrigin = planes.first(where: { plane in
+            plane.authConfig?.appOrigin.flatMap(ServerId.canonicalOrigin) == canonical
+        }) {
+            return matchedAppOrigin
+        }
+        if Self.cloudWebOrigins.contains(canonical) {
+            return cloudPlane
+        }
+        return activePlane
     }
 
     /// Recomputes `servers`, `allHosts`, `hasSignedInServer`, and feeds non-Cloud hosts to `AccountHosts`.

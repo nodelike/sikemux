@@ -108,9 +108,7 @@ internal class AppContainer(
             signerFactory = { store -> CoreDeviceSigner(store) },
             cleanupForServer = { serverId ->
                 object : SignedOutCleanup {
-                    override suspend fun forgetAccountData() {
-                        onServerSignOutCleanup?.invoke(serverId)
-                    }
+                    override suspend fun forgetAccountData() = onServerSignOutCleanup?.invoke(serverId) ?: Unit
 
                     override suspend fun forgetServerData() = forgetServer(serverId)
                 }
@@ -297,6 +295,8 @@ internal class AppContainer(
         updatesStarted = true
         updateController.onColdStart()
     }
+
+    fun foregroundActivity(): Activity? = foregroundActivityRef.get()
 
     fun setForegroundActivity(activity: Activity) {
         foregroundActivityRef = WeakReference(activity)

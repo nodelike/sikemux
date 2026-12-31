@@ -15,11 +15,27 @@ struct HostSignInScreen: View {
 
     @Environment(\.palette) private var palette
     @Environment(\.dismiss) private var dismiss
-    @State private var recent = RecentSignIn(elsewhere: String(localized: "Add it at app.sikemux.com/host."))
+    private let plane: ServerPlane
+    @State private var recent: RecentSignIn
     @State private var typed = ""
     @State private var step = Step.enter
     @State private var busy: Busy?
     @State private var problem: String?
+
+    init(code: String? = nil, serverOrigin: String? = nil) {
+        _ = code
+        let resolved = ServerRegistry.shared.plane(forOrigin: serverOrigin)
+        self.plane = resolved
+        _recent = State(initialValue: RecentSignIn(plane: resolved, elsewhere: Self.elsewhere(for: resolved)))
+    }
+
+    private static func elsewhere(for plane: ServerPlane) -> String {
+        let fallback = plane.isCloud ? "https://app.sikemux.com" : plane.origin.absoluteString
+        let raw = plane.authConfig?.appOrigin ?? fallback
+        let origin = ServerId.canonicalOrigin(raw) ?? raw
+        let host = ServerId.host(of: origin)
+        return String(localized: "Add it at \(host)/host.")
+    }
 
     var body: some View {
         if let verify = recent.verify {
@@ -125,7 +141,7 @@ struct HostSignInScreen: View {
                         .disabled(busy != nil)
                     ActionButton("Not mine", kind: .danger, busy: busy == .refuse) {
                         run(.refuse) {
-                            try await AccountAPI.send("DELETE", "/v1/host-sign-ins/\(code)")
+                            try await plane.api.send("DELETE", "/v1/host-sign-ins/\(code)")
                             return .done(name: host.name, added: false)
                         }
                     }
@@ -160,7 +176,7 @@ struct HostSignInScreen: View {
 
     private func look(_ code: String) {
         run(.look) {
-            let host = try await AccountAPI.send("GET", "/v1/host-sign-ins/\(code)", as: PendingHost.self)
+            let host = try await plane.api.send("GET", "/v1/host-sign-ins/\(code)", as: PendingHost.self)
             return .check(code: code, host: host)
         }
     }
@@ -168,10 +184,12 @@ struct HostSignInScreen: View {
     private func add(_ code: String, _ host: PendingHost) {
         run(.add) {
             try await recent.run {
-                _ = try await Account.shared.token(fresh: true)
-                try await AccountAPI.send("POST", "/v1/host-sign-ins/\(code)/approve")
+                if plane.authMode != .oidc {
+                    _ = try await plane.token(fresh: true)
+                }
+                try await plane.api.send("POST", "/v1/host-sign-ins/\(code)/approve")
             }
-            AccountHosts.shared.read()
+            plane.readHosts()
             return .done(name: host.name, added: true)
         }
     }
