@@ -716,6 +716,11 @@ impl Remote {
         self.inner.locked().stored.owner.clone()
     }
 
+    /// Keys recently revoked on this server's account.
+    pub fn revoked_keys(&self) -> HashSet<String> {
+        self.inner.locked().stored.revoked.keys().cloned().collect()
+    }
+
     /// The host's remote file and key loaded, so a missing owner means signed out rather than
     /// not known.
     pub fn loaded(&self) -> bool {

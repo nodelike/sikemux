@@ -331,6 +331,11 @@ impl live::Account for HostAccount {
                     &reconciling,
                     server.server_id.clone(),
                 );
+                (reconciling.remote_above().ask_inbox_changed)(
+                    &reconciling,
+                    server.server_id.clone(),
+                    Vec::new(),
+                );
             });
             if self.server.is_primary() {
                 (core.remote_above().hosts_relink)(&core);
@@ -476,6 +481,8 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
     let mut shares_changed = false;
     let mut catalog_changed = false;
     let mut dead_drop_ready = false;
+    let mut ask_inbox_receipts = Vec::new();
+    let mut added_device_keys = Vec::new();
     let mut completed_fold: Option<String> = None;
     for event in events {
         match event.r#type {
@@ -489,6 +496,13 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
             AccountEventType::SharesChanged => shares_changed = true,
             AccountEventType::CatalogChanged => catalog_changed = true,
             AccountEventType::DeadDropReady => dead_drop_ready = true,
+            AccountEventType::AskInboxChanged => {
+                if let Some(receipt) =
+                    crate::accounts::ask_inbox::parse_ask_inbox_sync_receipt(event)
+                {
+                    ask_inbox_receipts.push(receipt);
+                }
+            }
             AccountEventType::DeviceRevoked => match event.key.as_deref() {
                 Some(key) if Some(key) == own.as_deref() => released = Some(event.reason),
                 Some(key) => revoked.push((
@@ -513,6 +527,11 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
                         (core.remote_above().hosts_relink)(core);
                     }
                     core.vault().wake();
+                }
+                if let Some(key) = &event.key {
+                    if Some(key) != own.as_ref() {
+                        added_device_keys.push(key.clone());
+                    }
                 }
                 // Events a host missed while offline come all at once; only a
                 // device that joined lately is news.
@@ -555,6 +574,18 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
     }
     if let (true, Some(core)) = (dead_drop_ready, core.arc()) {
         (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
+    }
+    if let (false, Some(core)) = (ask_inbox_receipts.is_empty(), core.arc()) {
+        (core.remote_above().ask_inbox_changed)(
+            &core,
+            server.server_id.clone(),
+            ask_inbox_receipts,
+        );
+    }
+    if let (false, Some(core)) = (added_device_keys.is_empty(), core.arc()) {
+        for key in added_device_keys {
+            (core.remote_above().ask_inbox_device_added)(&core, server.server_id.clone(), key);
+        }
     }
     let last = events.iter().map(|event| event.id).max().unwrap_or(0);
     let mut unlinked = Vec::new();

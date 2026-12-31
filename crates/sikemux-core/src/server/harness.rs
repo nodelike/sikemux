@@ -197,6 +197,8 @@ pub(crate) struct Harness {
     pub(crate) mailbox: Mailbox,
     /// Questions agents asked that wait on an answer.
     pub(crate) questions: Questions,
+    /// E2EE person-scoped asks sync state across connected servers.
+    pub(crate) ask_inbox: super::ask_inbox::AskInboxSync,
     pub(crate) spawning: spawn::Spawning,
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
@@ -222,6 +224,7 @@ impl Harness {
             plugins: watch::channel(0).0,
             mailbox: Mailbox::new(data_dir, &known),
             questions: Questions::new(data_dir, &known),
+            ask_inbox: super::ask_inbox::AskInboxSync::default(),
             spawning: spawn::Spawning::default(),
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),

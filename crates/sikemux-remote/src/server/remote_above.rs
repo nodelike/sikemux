@@ -102,6 +102,14 @@ pub struct RemoteAbove {
     pub autonomy_policies_changed: fn(&Core),
     /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
     pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
+    /// Person-scoped E2EE ask inbox changed (or reconnected when receipts is empty) on `server_id`.
+    pub ask_inbox_changed: fn(
+        &Arc<Core>,
+        crate::accounts::ServerId,
+        Vec<crate::accounts::ask_inbox::AskInboxSyncReceipt>,
+    ),
+    /// A new device joined `server_id`, so open person-scoped asks can top up its wrapped DEK slot.
+    pub ask_inbox_device_added: fn(&Arc<Core>, crate::accounts::ServerId, String),
     /// An org teammate's live host presence changed on `/v1/live`.
     pub presence_heard: fn(&Core, String, String, bool),
     /// The live connection is up again: the stash and the mods read what the account kept while

@@ -755,7 +755,9 @@ calls! { core, client, method, params;
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "answerCallsBatch" = AnswerCallsBatch: Full, counted => super::approvals::answer_batch(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
+        let call_id = params.id.clone();
         person_calls::snooze(&core, &client.peer, params)?;
+        super::ask_inbox::on_call_snoozed(&core, &call_id);
         core.settling().notify();
         core.harness().questions.wake.now();
     },

@@ -563,6 +563,8 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::memory::shares_changed(core);
         },
         dead_drop_ready: super::peer_a2a::dead_drop_ready,
+        ask_inbox_changed: super::ask_inbox::on_live_receipts,
+        ask_inbox_device_added: super::ask_inbox::on_device_added,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);

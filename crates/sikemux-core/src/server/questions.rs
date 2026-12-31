@@ -67,7 +67,7 @@ pub(crate) use escalation::{
 pub(crate) use relay::{
     answer_relayed, answer_turned_away, closed_elsewhere, relay_arrived, relayed_here,
 };
-pub(crate) use store::Questions;
+pub(crate) use store::{PersonAskSnapshot, Questions};
 
 use answers::*;
 use pictures::*;
@@ -1020,6 +1020,7 @@ async fn edit(
         Ok(question) => question,
         Err((question, held_withdrawn)) => {
             super::board::on_ask_withdrawn(core, &question.project, question.task_id, &question.id);
+            super::ask_inbox::on_local_withdrawn(core, question.id.clone());
             if let Some(lead) = question.lead_id() {
                 messages::withdraw(core, lead, &question.id);
             }
@@ -1028,6 +1029,7 @@ async fn edit(
             }
             for held in &held_withdrawn {
                 super::board::on_ask_withdrawn(core, &held.project, held.task_id, &held.id);
+                super::ask_inbox::on_local_withdrawn(core, held.id.clone());
                 if let Some(lead) = held.lead_id() {
                     messages::withdraw(core, lead, &held.id);
                 }
@@ -1040,6 +1042,7 @@ async fn edit(
         }
     };
     link_pages(core, &question).await;
+    super::ask_inbox::sync_open_questions(core);
     Ok(json!({ "edited": question.id }))
 }
 

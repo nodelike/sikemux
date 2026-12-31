@@ -517,6 +517,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     for (project, task_id, ask_id) in gone_questions {
         crate::server::board::on_ask_withdrawn(core, &project, task_id, &ask_id);
+        crate::server::ask_inbox::on_local_withdrawn(core, ask_id);
     }
     relay(core);
     if let Some(next) = next {
@@ -617,6 +618,7 @@ pub(super) fn tell_phones(core: &Core) {
     for (id, agent_id) in cleared {
         core.notify().send(Signal::QuestionCleared { id, agent_id });
     }
+    crate::server::ask_inbox::sync_open_questions(core);
 }
 
 /// The questions put to the person, as calls. A call nobody is left to hear the answer of

@@ -77,6 +77,7 @@ mod entry;
 pub(crate) use sikemux_repo::server::fast_forward;
 pub use sikemux_workspace::server::faces;
 mod ask_aside;
+pub(crate) mod ask_inbox;
 pub(crate) mod exec_policy;
 mod finished;
 mod follow;
@@ -1047,6 +1048,7 @@ async fn sweep(core: Arc<Core>) {
                 activity.checkpoint();
             })
             .await;
+            ask_inbox::sweep_due(&core).await;
         }
     }
 }
