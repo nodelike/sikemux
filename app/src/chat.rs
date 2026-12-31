@@ -23,7 +23,7 @@ use gpui_transcript::{
     AwayChanged, CodeColours, EmptyChanged, FoundChanged, Pen, RowsChanged, Style, Transcript,
 };
 use looks::*;
-use pane::{column, pressed};
+use pane::pressed;
 use questions::*;
 use reading::{Footer, Reading, RowIndex};
 use row_state::{letter_doc, question_doc, request_doc, text_of};
@@ -32,7 +32,7 @@ use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatFailure, ChatHead, ChatPart, ChatRole,
     FailureKind, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PermissionAsk,
-    SubagentCard, TeamLine, WorkFold, WorkStretch,
+    PermissionKind, SubagentCard, TeamLine, WorkFold, WorkStretch,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};

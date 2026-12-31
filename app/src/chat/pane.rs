@@ -178,9 +178,10 @@ pub fn pane(
     let room = &chat.card_room;
     let mut permissions: Vec<AnyElement> = permissions
         .iter()
-        .map(|ask| {
+        .enumerate()
+        .map(|(at, ask)| {
             let busy = chat.replying.is_some();
-            let card = permission(&agent.id, ask, busy, room, cx).into_any_element();
+            let card = permission(&agent.id, ask, busy, at == 0, room, cx).into_any_element();
             comes_in(&format!("permission:{}", ask.request_id), card)
         })
         .collect();
@@ -190,7 +191,7 @@ pub fn pane(
     for gone in left {
         let card = match &gone.item {
             Waiting::Permission(ask) => {
-                permission(&agent.id, ask, true, room, cx).into_any_element()
+                permission(&agent.id, ask, true, gone.at == 0, room, cx).into_any_element()
             }
             Waiting::Questions(asked) => {
                 let asked: Vec<&Question> = asked.iter().collect();
@@ -218,7 +219,7 @@ pub fn pane(
     }
     drop(seen);
     let asks: Vec<AnyElement> = asking.into_iter().chain(sending).collect();
-    let dock = live::dock(bench, agent, chat, asks, cx);
+    let dock = live::dock(bench, agent, chat, permissions, asks, cx);
     let notice = composing::notice(bench, &agent.id, cx).map(|notice| {
         div()
             .w_full()
@@ -263,7 +264,6 @@ pub fn pane(
         .children(file_menu)
         .children(status::plan(agent, chat, cx))
         .children(status::trouble(bench, agent, chat, cx))
-        .children(room.holds(permissions))
         .children(notice)
         .children(dock)
         .children(chat.composer.as_ref().map(|composing| {
@@ -361,8 +361,4 @@ pub(super) fn pressed<A: gpui::Action, F: Fn(&A) -> Press + 'static>(
             cx.propagate();
         }
     }
-}
-
-pub(super) fn column() -> gpui_kit::Div {
-    div().w_full().px(px(22.)).flex().justify_center()
 }
