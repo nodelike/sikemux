@@ -1323,7 +1323,7 @@ pub(super) fn more_notices(more: usize, cx: &App) -> Option<impl IntoElement> {
 }
 
 /// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
-fn received_item_ribbon(
+pub(crate) fn received_item_ribbon(
     bench: &Workbench,
     sender: &sikemux_calls::harness::PageSender,
     cx: &mut Context<Workbench>,

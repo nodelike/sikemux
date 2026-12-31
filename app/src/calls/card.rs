@@ -413,15 +413,18 @@ pub(super) fn linked_page(
     (!rows.is_empty()).then(|| crate::chat::page::tab_frame(id, rows, cx))
 }
 
-/// Whether `call` only tells what a teammate did with a request, which takes no option and no words.
-fn is_notice(call: &PersonCall) -> bool {
-    call.work.is_some() && !call.is_work_request()
+/// What the button that puts a notice away says.
+pub(super) fn notice_words(call: &PersonCall) -> &'static str {
+    match call.work.is_some() {
+        true => t!("Got it"),
+        false => t!("Seen"),
+    }
 }
 
 /// The options the card of `call` draws. An org request is answered from the buttons, so its card
 /// holds only the note.
 pub(super) fn drawn_options(call: &PersonCall) -> &[sikemux_view::calls::CallOption] {
-    match call.org_project_request.is_some() || is_notice(call) {
+    match call.org_project_request.is_some() || call.is_notice() {
         true => &[],
         false => &call.options,
     }
@@ -466,7 +469,7 @@ pub(super) fn card(
     let typed = field
         .as_ref()
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
-    let notice = is_notice(call);
+    let notice = call.is_notice();
     let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
@@ -634,7 +637,7 @@ pub(super) fn card(
     let go = go_button(
         call,
         match notice {
-            true => t!("Got it").into(),
+            true => notice_words(call).into(),
             false => t!("Go with this").into(),
         },
         ready,

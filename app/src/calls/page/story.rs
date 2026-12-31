@@ -95,7 +95,7 @@ pub(super) fn story_card(
         window,
         cx,
     );
-    let tiles = has_tiles.then(|| {
+    let tiles = (has_tiles && !call.is_notice()).then(|| {
         div()
             .mt(px(12.))
             .child(tiles(call, &chosen, sending, in_pick, through, &t, cx))

@@ -631,6 +631,9 @@ impl Page {
         }
         if let Some(id) = &item.call {
             let (_, call) = bench.call_at(id)?;
+            if call.is_notice() {
+                return None;
+            }
             let hint = match call.is_work_request() || call.is_org_project_request() {
                 true => crate::calls::reply_hint(call).into(),
                 false => t!("Answer @{name}…", name = call.asker.name),

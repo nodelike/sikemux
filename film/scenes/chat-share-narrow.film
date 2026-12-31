@@ -20,6 +20,8 @@ chat-share Maya "Gift card refunds fail" pages/shared-chat.html "Found the cause
 settle 4
 click 95,278
 settle 4
+click 430,73
+settle 2
 move 450,600
 settle 1
 snap chat-share-narrow-library

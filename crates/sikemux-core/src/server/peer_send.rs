@@ -2140,7 +2140,7 @@ async fn send_artifact_inner(
     let pages_dir = data_dir.join(crate::pages::FOLDER);
     let index = core.harness().page_index.clone();
     let page_id = params.page_id.clone();
-    let (mut title, project_folder, html) = blocking(move || {
+    let (mut title, project_folder, html, kind) = blocking(move || {
         let raw = crate::pages::read_html(&pages_dir, &page_id)
             .map_err(|_| CoreError::from("that artifact is gone"))?;
         let inlined = crate::pages::for_share(&pages_dir, &page_id, &raw, MAX_ARTIFACT_BYTES)
@@ -2154,7 +2154,12 @@ async fn send_artifact_inner(
             .shown_by(&page_id)
             .map(|(_, folder)| folder)
             .unwrap_or_default();
-        Ok((title, project_folder, closed))
+        // A teammate's chat passed on to someone else stays a chat.
+        let kind = match index.sender_of(&page_id).map(|sender| sender.kind) {
+            Some(ReceivedKind::Chat) => GiveItemKind::Chat,
+            _ => GiveItemKind::Artifact,
+        };
+        Ok((title, project_folder, closed, kind))
     })
     .await?;
 
@@ -2220,7 +2225,7 @@ async fn send_artifact_inner(
         item_id: item_id.clone(),
         project_key,
         project_name,
-        kind: GiveItemKind::Artifact,
+        kind,
         title,
         note,
         html,

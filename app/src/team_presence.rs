@@ -347,10 +347,7 @@ fn row(
     let hover_strong = t.surface_active;
     let send = front_chat(read).map(|(agent_id, project)| {
         let (bench, dismiss, member) = (bench.clone(), dismiss.clone(), member.clone());
-        let words = t!(
-            "Share this chat (read-only) with {name}",
-            name = teammate.person.name
-        );
+        let words = t!("Send {name} a read-only copy", name = teammate.person.name);
         BaseButton::new(SharedString::from(format!("team-send-{member}")))
             .accessibility_label(words.clone())
             .size(px(24.))

@@ -5,10 +5,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::{
-    canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    canvas, div, px, AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled,
 };
-use sikemux_calls::harness::{ListedPage, ReceivedKind};
+use sikemux_calls::harness::{ListedPage, PageSender, ReceivedKind};
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
@@ -210,6 +210,27 @@ fn key(page: &ListedPage) -> u64 {
     hasher.finish()
 }
 
+fn received_icon(kind: ReceivedKind) -> Icon {
+    match kind {
+        ReceivedKind::Artifact => Icon::Presentation,
+        ReceivedKind::Chat => Icon::Message,
+        ReceivedKind::Screenshot => Icon::Image,
+    }
+}
+
+pub(super) fn sender_face(sender: &PageSender, bench: &Workbench, cx: &App) -> Div {
+    div()
+        .size(px(16.))
+        .rounded_full()
+        .overflow_hidden()
+        .flex_none()
+        .child(crate::task_list::face(&sender.person, 16., &bench.asks, cx))
+}
+
+pub(super) fn unread_dot(sender: &PageSender, t: &Tokens) -> Option<Div> {
+    (sender.unread).then(|| div().size(px(6.)).rounded_full().bg(t.accent).flex_none())
+}
+
 fn row(
     bench: &Workbench,
     page: &ListedPage,
@@ -229,27 +250,12 @@ fn row(
         (false, false) => t.text_tertiary,
     };
     let mark = match &page.from_teammate {
-        Some(sender) if !page.pinned => match sender.kind {
-            ReceivedKind::Artifact => Icon::Presentation,
-            ReceivedKind::Chat => Icon::Message,
-            ReceivedKind::Screenshot => Icon::Image,
-        },
+        Some(sender) if !page.pinned => received_icon(sender.kind),
         _ if page.pinned => Icon::StarFill,
         _ => Icon::Presentation,
     };
-    let sender_avatar = page.from_teammate.as_ref().map(|sender| {
-        div()
-            .size(px(16.))
-            .rounded_full()
-            .overflow_hidden()
-            .flex_none()
-            .child(crate::task_list::face(&sender.person, 16., &bench.asks, cx))
-    });
-    let unread_dot = page
-        .from_teammate
-        .as_ref()
-        .filter(|sender| sender.unread)
-        .map(|_| div().size(px(6.)).rounded_full().bg(t.accent).flex_none());
+    let sender_avatar = (page.from_teammate.as_ref()).map(|sender| sender_face(sender, bench, cx));
+    let unread_dot = (page.from_teammate.as_ref()).and_then(|sender| unread_dot(sender, &t));
     let (id, open_on) = (page.id.clone(), open_on.map(str::to_owned));
     let page_for_click = page.clone();
     let (menu_id, pinned, bench_menu) = (page.id.clone(), page.pinned, cx.weak_entity());

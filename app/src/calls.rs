@@ -536,9 +536,9 @@ impl Cards {
         let id = call.id.clone();
         let chosen = self.chosen(call);
         // A notice has one answer; a request must be given one, as words alone read as a yes.
-        let only = (call.work.as_ref())
-            .filter(|_| !call.is_work_request())
-            .and_then(|_| call.options.first().map(|option| &option.id));
+        let only = (call.options.first())
+            .filter(|_| call.is_notice())
+            .map(|option| &option.id);
         match chosen.first().or(only) {
             None if call.settles_on_a_pick() => None,
             None => typed.map(|words| AnswerCallParams {

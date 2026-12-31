@@ -22,6 +22,14 @@ chat-share Maya "Gift card refunds fail" pages/shared-chat.html "Found the cause
 settle 4
 move 720,150
 snap chat-share-light-rail
+click 95,278
+settle 4
+click 687,73
+move 720,700
+settle 2
+snap chat-share-light-library
+key cmd-alt-4
+settle 2
 click "Asks"
 move 640,560
 settle 3
@@ -36,10 +44,10 @@ move 720,850
 snap chat-share-light-desk
 click 95,278
 settle 4
-click 687,73
-move 720,700
-settle 2
-snap chat-share-light-library
+click 455,195
+settle 4
+move 720,850
+snap chat-share-light-reader
 key cmd-alt-4
 trust Maya active
 settle 3

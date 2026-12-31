@@ -451,7 +451,7 @@ impl Render for Page {
         let held = self.focus.contains_focused(window, cx)
             || bench.read(cx).typing_reply(&open.id, window, cx);
         // A notice has no composer, so the keys the last call's composer held come to the page.
-        let notice = open.work.is_some() && !open.is_work_request();
+        let notice = open.is_notice();
         if changed && notice && self.keys && !held {
             self.focus.focus(window, cx);
         }
@@ -650,9 +650,7 @@ impl Answering {
         cx: &mut App,
     ) -> Self {
         let hint = reply_hint(open);
-        // What a teammate did with a request is only read, so it takes no words back.
-        let read_only = open.work.is_some() && !open.is_work_request();
-        let reply = (!read_only)
+        let reply = (!open.is_notice())
             .then(|| {
                 (through.bench)
                     .update(cx, |bench, cx| {

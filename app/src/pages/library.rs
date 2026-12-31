@@ -16,7 +16,7 @@ use gpui_kit::{
     Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
-use sikemux_calls::harness::{ListedPage, PageParams};
+use sikemux_calls::harness::{ListedPage, PageParams, ReceivedKind};
 
 use super::folder_of;
 use crate::icons::Icon;
@@ -31,11 +31,17 @@ actions!(library, [Leave]);
 const CONTEXT: &str = "Library";
 const CARD_MIN: f32 = 236.;
 const GAP: f32 = 16.;
+const SEARCH_MIN: f32 = 64.;
 const SIDE: f32 = 22.;
 const BAR: f32 = 52.;
-/// Narrower than these, the bar shows only the chosen tab's name, then no names but `All`.
-const NAMES_ALL: f32 = 760.;
-const NAMES_CHOSEN: f32 = 440.;
+/// Narrower than these, the bar names only the chosen tab, then drops the type menu's name, the
+/// count and its title in turn. The chosen tab always keeps its name.
+const TAB_NAMES: f32 = 760.;
+const TYPE_NAME: f32 = 660.;
+const COUNT: f32 = 580.;
+const TITLE: f32 = 540.;
+/// Narrower than this, the search and the type menu take a row of their own under the tabs.
+const ONE_ROW: f32 = 480.;
 
 pub fn install(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", Leave, Some(CONTEXT))]);
@@ -67,12 +73,24 @@ pub(super) enum Kind {
     Visuals,
     Interactive,
     Slides,
+    Chats,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Docs, Kind::Visuals, Kind::Interactive, Kind::Slides];
+    const ALL: [Kind; 5] = [
+        Kind::Docs,
+        Kind::Visuals,
+        Kind::Interactive,
+        Kind::Slides,
+        Kind::Chats,
+    ];
 
     pub(super) fn of(page: &ListedPage) -> Self {
+        match page.from_teammate.as_ref().map(|sender| sender.kind) {
+            Some(ReceivedKind::Chat) => return Kind::Chats,
+            Some(ReceivedKind::Screenshot) => return Kind::Visuals,
+            Some(ReceivedKind::Artifact) | None => {}
+        }
         match page.kind.as_str() {
             "markdown" | "document" | "pdf" => Kind::Docs,
             "image" | "screenshot" | "video" | "recording" => Kind::Visuals,
@@ -87,6 +105,7 @@ impl Kind {
             Kind::Visuals => Icon::Image,
             Kind::Interactive => Icon::Globe,
             Kind::Slides => Icon::Presentation,
+            Kind::Chats => Icon::Message,
         }
     }
 
@@ -96,6 +115,7 @@ impl Kind {
             Kind::Visuals => t!("Visuals"),
             Kind::Interactive => t!("Interactive"),
             Kind::Slides => t!("Slides"),
+            Kind::Chats => t!("Chats"),
         }
     }
 
@@ -105,6 +125,7 @@ impl Kind {
             Kind::Visuals => t!("Visual"),
             Kind::Interactive => t!("Interactive"),
             Kind::Slides => t!("Slides"),
+            Kind::Chats => t!("Chat"),
         }
     }
 }
@@ -507,6 +528,11 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         0. => f32::MAX,
         wide => wide,
     };
+    let one_row = wide >= ONE_ROW;
+    let tab_pad = match one_row {
+        true => theme::SPACE_2H,
+        false => theme::SPACE_2,
+    };
     let scopes = [
         (Scope::All, None, t!("All")),
         (
@@ -524,7 +550,9 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
     .into_iter()
     .map(|(scope, glyph, label)| {
         let on = lib.scope == scope;
-        let named = glyph.is_none() || wide >= if on { NAMES_CHOSEN } else { NAMES_ALL };
+        // Two rows have no room for the chosen tab's icon beside its name.
+        let glyph = glyph.filter(|_| one_row || !on);
+        let named = on || glyph.is_none() || wide >= TAB_NAMES;
         let tint = match (on, scope) {
             (true, Scope::Starred) => t.warn,
             (true, _) => t.text_primary,
@@ -534,8 +562,12 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
             .id(SharedString::from(format!("library-scope-{label}")))
             .role(gpui_kit::Role::Button)
             .aria_label(label)
+            .map(|tab| match on {
+                true => tab.min_w_0(),
+                false => tab.flex_none(),
+            })
             .h(px(26.))
-            .px(theme::SPACE_2H)
+            .px(tab_pad)
             .flex()
             .items_center()
             .gap(theme::SPACE_1H)
@@ -545,27 +577,58 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
             .when(!on, |tab| tab.hover(|tab| tab.bg(t.surface_hover)))
             .children(glyph.map(|glyph| ui::icon(glyph, 13.).text_color(tint)))
             .map(|tab| match named {
-                true => tab.child(ui::text(label, TEXT_XS_H, FontWeight::MEDIUM)),
+                true => tab.child(ui::text(label, TEXT_XS_H, FontWeight::MEDIUM).truncate()),
                 false => tab.tooltip(ui::tooltip(label)),
             })
             .clicks(cx.listener(move |bench, _, _, cx| bench.narrow_library(Some(scope), None, cx)))
     });
-    let head = bar(cx)
-        .child(ui::text(t!("Library"), 15., FontWeight::SEMIBOLD).text_color(t.text_primary))
-        .child(ui::text(count, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(theme::SPACE_0)
-                .ml(theme::SPACE_3)
-                .children(scopes),
-        )
-        .child(div().flex_1())
-        .child(search(bench, window, cx))
-        .child(vsep(cx))
-        .child(type_menu(bench, wide < NAMES_CHOSEN, cx));
+    let tabs = div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(theme::SPACE_0)
+        .children(scopes);
+    let search = div()
+        .flex_1()
+        .min_w(px(SEARCH_MIN))
+        .flex()
+        .justify_end()
+        .child(search(bench, one_row, window, cx));
+    let types = div()
+        .flex_none()
+        .child(type_menu(bench, wide < TYPE_NAME, cx));
+    let head = match one_row {
+        true => bar(cx)
+            .children((wide >= TITLE).then(|| {
+                ui::text(t!("Library"), 15., FontWeight::SEMIBOLD)
+                    .flex_none()
+                    .text_color(t.text_primary)
+            }))
+            .children((wide >= COUNT).then(|| {
+                ui::text(count, TEXT_XS, FontWeight::NORMAL)
+                    .flex_none()
+                    .text_color(t.text_tertiary)
+            }))
+            .child(tabs.when(wide >= TITLE, |tabs| tabs.ml(theme::SPACE_3)))
+            .child(search)
+            .child(vsep(cx).flex_none())
+            .child(types),
+        false => bar(cx)
+            .h_auto()
+            .flex_col()
+            .items_stretch()
+            .py(theme::SPACE_2H)
+            // The first tab's words line up with the cards below, not its padding.
+            .child(tabs.ml(-tab_pad))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(theme::SPACE_2)
+                    .child(search)
+                    .child(types),
+            ),
+    };
     let content = match found {
         None => div().flex_1().into_any_element(),
         Some(found) if found.is_empty() => empty(bench, all == 0, cx),
@@ -582,7 +645,12 @@ fn gallery(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> A
         .into_any_element()
 }
 
-fn search(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> AnyElement {
+fn search(
+    bench: &Workbench,
+    capped: bool,
+    window: &Window,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let state = &bench.library.search;
     let focused = gpui_kit::Focusable::focus_handle(state.read(cx), cx).is_focused(window);
@@ -596,8 +664,8 @@ fn search(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> An
             }))
     });
     div()
-        .w(px(216.))
-        .min_w(px(40.))
+        .w_full()
+        .when(capped, |field| field.max_w(px(216.)))
         .h(px(28.))
         .flex()
         .items_center()
@@ -706,15 +774,15 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
     let lib = &bench.library;
     let query = lib.search.read(cx).value().to_string();
     let reason = match () {
+        _ if query.trim().is_empty() && lib.scope == Scope::FromTeammates => {
+            t!("Chats, artifacts and screenshots teammates send you show up here.").to_owned()
+        }
         _ if nothing_yet => {
             t!("Artifacts your agents make for this project show up here.").to_owned()
         }
         _ if !query.trim().is_empty() => t!("No item matches \"{query}\".", query = query.trim()),
         _ if lib.scope == Scope::Starred => t!("Star an item to keep it here.").to_owned(),
         _ if lib.scope == Scope::Shared => t!("Items you share by link show up here.").to_owned(),
-        _ if lib.scope == Scope::FromTeammates => {
-            t!("Chats and items teammates send you show up here.").to_owned()
-        }
         _ => t!("Nothing of this type yet.").to_owned(),
     };
     let reset = (!nothing_yet).then(|| {
@@ -819,7 +887,22 @@ fn card(
         }
         None => glyph().into_any_element(),
     };
+    let (when, face, unread) = match &page.from_teammate {
+        Some(sender) => (
+            format!(
+                "{} \u{b7} {}",
+                sender.person.name,
+                ui::time::age(sender.received_at)
+            ),
+            Some(super::list::sender_face(sender, bench, cx)),
+            super::list::unread_dot(sender, Tokens::get(cx)),
+        ),
+        None => (ui::time::age(page.shown_at), None, None),
+    };
     let id = page.id.clone();
+    let screenshot = (page.from_teammate.as_ref())
+        .filter(|sender| sender.kind == ReceivedKind::Screenshot)
+        .map(|_| page.clone());
     let share = {
         let id = id.clone();
         ui::IconButton::new(
@@ -921,15 +1004,20 @@ fn card(
                         .items_center()
                         .gap(theme::SPACE_1)
                         .text_color(t.text_tertiary)
-                        .child(ui::text(
-                            ui::time::age(page.shown_at),
-                            TEXT_2XS_H,
-                            FontWeight::NORMAL,
-                        ))
-                        .children(shared),
+                        .children(face)
+                        .child(
+                            ui::text(when, TEXT_2XS_H, FontWeight::NORMAL)
+                                .min_w_0()
+                                .truncate(),
+                        )
+                        .children(shared)
+                        .children(unread.map(|dot| dot.ml_auto())),
                 ),
         )
-        .clicks(cx.listener(move |bench, _, window, cx| bench.read_in_library(&id, window, cx)))
+        .clicks(cx.listener(move |bench, _, window, cx| match &screenshot {
+            Some(page) => bench.open_received_item(page.clone(), window, cx),
+            None => bench.read_in_library(&id, window, cx),
+        }))
         .into_any_element()
 }
 
@@ -973,7 +1061,8 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
         if page.versions > 1 {
             words.push(format!("v{}", page.versions));
         }
-        words.push(ui::time::age(page.shown_at));
+        let came = (page.from_teammate.as_ref()).map_or(page.shown_at, |it| it.received_at);
+        words.push(ui::time::age(came));
         if page.shared.is_some() {
             words.push(t!("Shared").to_owned());
         }
@@ -1037,6 +1126,8 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
                     bench.share_from_library(&share_id, window, cx)
                 })),
         );
+    let sender = (page.and_then(|page| page.from_teammate.as_ref()))
+        .map(|sender| crate::desk::received_item_ribbon(bench, sender, cx));
     let shown: AnyElement = match (&lib.view, &lib.failed) {
         (_, Some(error)) => note(
             t!("This artifact can't be shown: {error}", error = error),
@@ -1070,6 +1161,7 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
         .flex()
         .flex_col()
         .child(head)
+        .children(sender)
         .child(body)
         .into_any_element()
 }

@@ -8,6 +8,7 @@ use gpui_kit::{canvas, StatefulInteractiveElement};
 use sikemux_view::calls::{CallOption, CallWork, WorkStage};
 use sikemux_view::teammates::Teammate;
 
+use super::super::card::notice_words;
 use super::super::prose::{self, Prose};
 use super::super::*;
 use super::actions::{accent_deck_button, later_button};
@@ -485,8 +486,9 @@ pub(super) fn actions(
     let org_request = call.org_project_request.as_ref();
     let request = match (org_request, &call.work) {
         (Some(_), _) | (_, Some(CallWork::Request { .. })) => true,
-        (_, Some(CallWork::Status { .. })) => false,
-        (_, None | Some(CallWork::Unknown)) => return None,
+        (_, Some(CallWork::Unknown)) => return None,
+        _ if call.is_notice() => false,
+        _ => return None,
     };
     let crowded = request && tight.get();
     let later = later_button(call, page, sending, t).filter(|_| !crowded);
@@ -508,7 +510,7 @@ pub(super) fn actions(
         let (bench, id) = (through.bench.clone(), call.id.clone());
         vec![accent_deck_button(
             SharedString::from(format!("call-work-seen-{}", call.id)),
-            t!("Got it").to_owned(),
+            notice_words(call).to_owned(),
             sending,
             t,
         )

@@ -654,9 +654,18 @@ impl PersonCall {
         self.org_project_request.is_some()
     }
 
+    /// Whether this only tells the person something a teammate did or shared. It is marked seen,
+    /// and nobody would hear words written back.
+    pub fn is_notice(&self) -> bool {
+        let share = self.from_person.is_some()
+            && self.asker.agent_id.is_empty()
+            && matches!(self.options.as_slice(), [only] if only.id == "seen");
+        share || (self.work.is_some() && !self.is_work_request())
+    }
+
     /// Whether an option settles this at once, so words alone are never its answer.
     pub fn settles_on_a_pick(&self) -> bool {
-        self.work.is_some() || self.org_project_request.is_some()
+        self.work.is_some() || self.org_project_request.is_some() || self.is_notice()
     }
 
     pub fn can_forward(&self) -> bool {

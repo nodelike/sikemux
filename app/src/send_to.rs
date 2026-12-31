@@ -18,7 +18,8 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{
-    PageParams, ShareDeliverableParams, SharePageParams, ShareSource, StopDeliverableShareParams,
+    PageParams, ReceivedKind, ShareDeliverableParams, SharePageParams, ShareSource,
+    StopDeliverableShareParams,
 };
 use sikemux_calls::send_teammate::{
     CancelSendParams, ForwardAskParams, ReclaimAskParams, SendArtifactParams, SendBackAskParams,
@@ -845,7 +846,13 @@ fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str
             t!("Send ask"),
             t!("Ask from @{asker}", asker = asker_name),
         ),
-        SendSubject::Artifact { title, .. } => (Icon::File, t!("Send artifact"), title.clone()),
+        SendSubject::Artifact { page_id, title, .. } => {
+            let received = (bench.pages.page(page_id)).and_then(|page| page.from_teammate.as_ref());
+            match received.is_some_and(|sender| sender.kind == ReceivedKind::Chat) {
+                true => (Icon::Message, t!("Send read-only chat"), title.clone()),
+                false => (Icon::File, t!("Send artifact"), title.clone()),
+            }
+        }
         SendSubject::Deck { title, .. } => (Icon::Presentation, t!("Send deck"), title.clone()),
         SendSubject::Chat { agent_id, .. } => (
             Icon::Message,
