@@ -29,12 +29,21 @@ fn main() {
     if !sikemux_gpui::second_start::take_over(handed.clone()) {
         return;
     }
+    #[cfg(target_os = "linux")]
+    let display_session = match linux_display_session() {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("sikemux: could not connect to a Linux display server ({error})");
+            crash_reports::stop();
+            std::process::exit(1);
+        }
+    };
     let linking = std::time::SystemTime::now();
     let link = core::start(core::Home::of(sikemux_buildinfo::identity()));
     let linked = std::time::SystemTime::now();
     let app = gpui_kit::application();
     #[cfg(target_os = "linux")]
-    let app = app.with_windowing(gpui_kit::WindowingRequest::Windowed(x11_session()));
+    let app = app.with_windowing(gpui_kit::WindowingRequest::Windowed(display_session));
     let app = app.with_assets(icons::Icons);
     app.on_open_urls(move |urls| {
         let _ = handed.send(urls);
@@ -83,14 +92,105 @@ fn main() {
 }
 
 /// Browser pages are X11 windows inside the app's, so in a Wayland session the app takes
-/// XWayland's display when there is one.
+/// XWayland's display when that server actually accepts a connection. When X11 is unreachable,
+/// it falls back to Wayland if reachable, or returns an error so startup exits cleanly.
 #[cfg(target_os = "linux")]
-fn x11_session() -> gpui_kit::GraphicalEnvironment {
-    let mut session = gpui_kit::GraphicalEnvironment::detect();
-    if session.x11_display.is_some() {
-        session.wayland_display = None;
+fn linux_display_session() -> Result<gpui_kit::GraphicalEnvironment, String> {
+    resolve_linux_session(
+        gpui_kit::GraphicalEnvironment::detect(),
+        sikemux_gpui::xwayland_scale::probe_x11,
+        probe_wayland,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_session(
+    mut session: gpui_kit::GraphicalEnvironment,
+    probe_x11: impl FnOnce(&std::ffi::OsStr) -> Result<(), String>,
+    probe_wayland: impl FnOnce(&gpui_kit::GraphicalEnvironment) -> Result<(), String>,
+) -> Result<gpui_kit::GraphicalEnvironment, String> {
+    let x11_display = session
+        .x11_display
+        .as_ref()
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let wayland_display = session
+        .wayland_display
+        .as_ref()
+        .filter(|value| !value.is_empty())
+        .cloned();
+
+    let mut x11_error = None;
+    if let Some(display) = x11_display.as_deref() {
+        match probe_x11(display) {
+            Ok(()) => {
+                session.wayland_display = None;
+                return Ok(session);
+            }
+            Err(error) => {
+                x11_error = Some(format!("X11 {:?}: {error}", display.to_string_lossy()));
+            }
+        }
     }
-    session
+
+    let mut wayland_error = None;
+    if let Some(display) = wayland_display.as_deref() {
+        match probe_wayland(&session) {
+            Ok(()) => {
+                session.x11_display = None;
+                return Ok(session);
+            }
+            Err(error) => {
+                wayland_error = Some(format!("Wayland {:?}: {error}", display.to_string_lossy()));
+            }
+        }
+    }
+
+    match (x11_error, wayland_error) {
+        (Some(x11), Some(wayland)) => Err(format!("{x11}; {wayland}")),
+        (Some(x11), None) => Err(x11),
+        (None, Some(wayland)) => Err(wayland),
+        (None, None) => Err("neither DISPLAY nor WAYLAND_DISPLAY is set".to_owned()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_socket_path(
+    session: &gpui_kit::GraphicalEnvironment,
+) -> Result<std::path::PathBuf, String> {
+    let Some(display) = session
+        .wayland_display
+        .as_ref()
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("WAYLAND_DISPLAY is not set".to_owned());
+    };
+    let path = std::path::PathBuf::from(display);
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let Some(runtime_dir) = session
+        .xdg_runtime_dir
+        .as_ref()
+        .filter(|value| !value.is_empty())
+    else {
+        return Err("XDG_RUNTIME_DIR is not set".to_owned());
+    };
+    Ok(std::path::PathBuf::from(runtime_dir).join(path))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland(session: &gpui_kit::GraphicalEnvironment) -> Result<(), String> {
+    if std::env::var_os("WAYLAND_SOCKET")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<i32>().ok()))
+        .is_some_and(|fd| fd >= 0)
+    {
+        return Ok(());
+    }
+    let socket_path = wayland_socket_path(session)?;
+    std::os::unix::net::UnixStream::connect(&socket_path)
+        .map(|_| ())
+        .map_err(|error| format!("{} ({error})", socket_path.display()))
 }
 
 /// Windows' Run entry starts the app, not the core, so a console window does not open at
@@ -161,5 +261,154 @@ fn forget_stale_appimage_runtime() {
     }
     for name in sikemux_process::vars::APPIMAGE_RUNTIME {
         std::env::remove_var(name);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{resolve_linux_session, wayland_socket_path};
+
+    fn env(
+        x11: Option<&str>,
+        wayland: Option<&str>,
+        xdg_runtime_dir: Option<&str>,
+    ) -> gpui_kit::GraphicalEnvironment {
+        gpui_kit::GraphicalEnvironment {
+            wayland_display: wayland.map(OsString::from),
+            x11_display: x11.map(OsString::from),
+            xdg_runtime_dir: xdg_runtime_dir.map(OsString::from),
+            activation_token: None,
+        }
+    }
+
+    #[test]
+    fn picks_x11_when_x11_is_reachable_even_with_wayland_set() {
+        let mut probed_x11 = Vec::new();
+        let mut probed_wayland = false;
+        let result = resolve_linux_session(
+            env(Some(":0"), Some("wayland-0"), Some("/run/user/1000")),
+            |display| {
+                probed_x11.push(display.to_os_string());
+                Ok(())
+            },
+            |_| {
+                probed_wayland = true;
+                Ok(())
+            },
+        );
+        assert_eq!(probed_x11, vec![OsString::from(":0")]);
+        assert!(!probed_wayland);
+        let Ok(selected) = result else {
+            assert!(result.is_ok(), "expected X11 session: {result:?}");
+            return;
+        };
+        assert_eq!(selected.x11_display, Some(OsString::from(":0")));
+        assert_eq!(selected.wayland_display, None);
+    }
+
+    #[test]
+    fn falls_back_to_wayland_when_x11_is_unreachable() {
+        let mut probed_wayland = false;
+        let result = resolve_linux_session(
+            env(Some(":0"), Some("wayland-0"), Some("/run/user/1000")),
+            |_| Err("Unknown connection error".to_owned()),
+            |session| {
+                probed_wayland = true;
+                assert_eq!(session.wayland_display, Some(OsString::from("wayland-0")));
+                Ok(())
+            },
+        );
+        assert!(probed_wayland);
+        let Ok(selected) = result else {
+            assert!(result.is_ok(), "expected Wayland fallback: {result:?}");
+            return;
+        };
+        assert_eq!(selected.x11_display, None);
+        assert_eq!(selected.wayland_display, Some(OsString::from("wayland-0")));
+        assert_eq!(selected.guess_compositor(), "Wayland");
+    }
+
+    #[test]
+    fn returns_error_when_x11_is_unreachable_and_no_wayland_is_set() {
+        let result = resolve_linux_session(
+            env(Some(":0"), None, None),
+            |_| Err("Unknown connection error".to_owned()),
+            |_| Ok(()),
+        );
+        let Err(error) = result else {
+            assert!(result.is_err(), "expected error: {result:?}");
+            return;
+        };
+        assert!(error.contains(":0"), "unexpected error: {error}");
+        assert!(
+            error.contains("Unknown connection error"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn returns_error_when_both_x11_and_wayland_are_unreachable() {
+        let result = resolve_linux_session(
+            env(Some(":0"), Some("wayland-0"), Some("/run/user/1000")),
+            |_| Err("Connection refused".to_owned()),
+            |_| Err("/run/user/1000/wayland-0 (No such file or directory)".to_owned()),
+        );
+        let Err(error) = result else {
+            assert!(result.is_err(), "expected error: {result:?}");
+            return;
+        };
+        assert!(error.contains("X11"), "unexpected error: {error}");
+        assert!(error.contains("Wayland"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn keeps_wayland_when_display_is_unset_or_empty() {
+        for x11 in [None, Some("")] {
+            let mut probed_x11 = false;
+            let result = resolve_linux_session(
+                env(x11, Some("wayland-0"), Some("/run/user/1000")),
+                |_| {
+                    probed_x11 = true;
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            assert!(!probed_x11);
+            let Ok(selected) = result else {
+                assert!(result.is_ok(), "expected Wayland session: {result:?}");
+                return;
+            };
+            assert_eq!(selected.x11_display, None);
+            assert_eq!(selected.wayland_display, Some(OsString::from("wayland-0")));
+        }
+    }
+
+    #[test]
+    fn returns_error_when_no_display_variables_are_set() {
+        let result = resolve_linux_session(env(None, None, None), |_| Ok(()), |_| Ok(()));
+        let Err(error) = result else {
+            assert!(result.is_err(), "expected error: {result:?}");
+            return;
+        };
+        assert!(
+            error.contains("neither DISPLAY nor WAYLAND_DISPLAY is set"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn resolves_wayland_socket_paths() {
+        assert_eq!(
+            wayland_socket_path(&env(None, Some("wayland-0"), Some("/run/user/1000"))),
+            Ok(PathBuf::from("/run/user/1000/wayland-0"))
+        );
+        assert_eq!(
+            wayland_socket_path(&env(None, Some("/tmp/custom-wayland"), None)),
+            Ok(PathBuf::from("/tmp/custom-wayland"))
+        );
+        assert!(wayland_socket_path(&env(None, Some("wayland-0"), None)).is_err());
     }
 }
