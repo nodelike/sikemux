@@ -187,6 +187,17 @@ async fn give_item_raises_immediate_ask_and_read_page_auto_settles_it() {
 
     crate::server::harness::pages::read_page(
         &core,
+        sikemux_calls::harness::PageParams::new(&item_id).without_html(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        person_calls::open_call(&core, &call.id).is_some(),
+        "the ask's own picture of the page must not close the ask"
+    );
+
+    crate::server::harness::pages::read_page(
+        &core,
         sikemux_calls::harness::PageParams::new(&item_id),
     )
     .await

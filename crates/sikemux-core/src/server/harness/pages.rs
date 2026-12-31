@@ -3649,10 +3649,12 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     }
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
+    // An ask's card reads only the picture, which leaves the page unread.
+    let opened = !params.skip_html || params.skip_picture;
     let id = params.id.clone();
     let (shown, mut page, marked_read, share_servers) = blocking(move || {
         let shown = index.shown_by(&id);
-        let marked_read = index.mark_received_read(&id).unwrap_or(false);
+        let marked_read = opened && index.mark_received_read(&id).unwrap_or(false);
         let page = index.get(&id, &open_calls).ok().flatten();
         let share_ids = page
             .as_ref()
@@ -3670,11 +3672,13 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     if marked_read {
         core.changed(What::Read(Topic::Pages));
     }
-    crate::server::person_calls::settle_teammate_share(
-        core,
-        &params.id,
-        sikemux_view::calls::CallResult::Heard,
-    );
+    if opened {
+        crate::server::person_calls::settle_teammate_share(
+            core,
+            &params.id,
+            sikemux_view::calls::CallResult::Heard,
+        );
+    }
     let desk = desk_for(core, params.agent, shown);
     let has_offline_host = core
         .servers()
