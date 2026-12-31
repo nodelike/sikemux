@@ -2610,6 +2610,12 @@ pub(crate) fn check_resolved_draft_for_secrets(
     draft: &ResolvedMailDraft,
     vault_secrets: &[String],
 ) -> Result<(), String> {
+    let attachments: Vec<&str> = draft
+        .attachments
+        .iter()
+        .map(|att| att.filename.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .collect();
     let payload = json!({
         "subject": draft.subject,
         "body": draft.body,
@@ -2618,6 +2624,7 @@ pub(crate) fn check_resolved_draft_for_secrets(
         "bcc": draft.bcc,
         "inReplyTo": draft.in_reply_to,
         "references": draft.references,
+        "attachments": attachments,
     });
     crate::server::space::taint::check_mail_payload_for_secrets(&payload, vault_secrets)
 }

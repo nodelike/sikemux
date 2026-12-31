@@ -1369,6 +1369,29 @@ pub(crate) fn check_mail_payload_for_secrets(
             _ => {}
         }
     }
+    match params.get("attachments") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => fields.push(s),
+        Some(serde_json::Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => fields.push(s),
+                    serde_json::Value::Object(map) => {
+                        for k in ["filename", "name", "path"] {
+                            if let Some(s) = map
+                                .get(k)
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                fields.push(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 
     for text in fields {
         if contains_vault_blind_fill_ref(text) {

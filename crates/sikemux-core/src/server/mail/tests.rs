@@ -2451,6 +2451,42 @@ fn resolved_draft_secret_scan_blocks_vault_secrets_and_blind_fill_refs() {
         ..Default::default()
     };
     assert!(super::check_resolved_draft_for_secrets(&secret_in_bcc, &vault_secrets).is_err());
+
+    let secret_in_attachment_filename = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        subject: "Hi".to_owned(),
+        body: "Clean body".to_owned(),
+        attachments: vec![super::mime::AttachmentMeta {
+            id: "att-1".to_owned(),
+            filename: "backup-ResolvedDraftSecret88!.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            size: 128,
+        }],
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(
+        &secret_in_attachment_filename,
+        &vault_secrets
+    )
+    .is_err());
+
+    let blind_fill_in_attachment_filename = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        subject: "Hi".to_owned(),
+        body: "Clean body".to_owned(),
+        attachments: vec![super::mime::AttachmentMeta {
+            id: "att-2".to_owned(),
+            filename: "vault:vlt_draft_1.password".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size: 64,
+        }],
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(
+        &blind_fill_in_attachment_filename,
+        &vault_secrets
+    )
+    .is_err());
 }
 
 #[tokio::test]
