@@ -202,11 +202,6 @@ pub enum ChatCommand {
         mode: PermissionMode,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Policy-driven clamp synced to the live backend immediately when idle, or right after the
-    /// active turn finishes before the next prompt starts.
-    ClampPermissionMode {
-        mode: PermissionMode,
-    },
     SetConfig {
         config_id: String,
         value: String,

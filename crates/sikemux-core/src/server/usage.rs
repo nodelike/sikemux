@@ -391,7 +391,7 @@ fn sharing(core: &Core, install: Install) -> Sharing {
         Install::Host => core.preferences().explicit_share_usage_data(),
     };
     let org_shed = core.host_mode().is_org_shed();
-    let org_allows_outbound = super::yolo_policy::host_org_insight_sharing(core)
+    let org_allows_outbound = super::exec_policy::host_org_insight_sharing(core)
         .map(|level| level.allows_outbound_telemetry());
     Sharing::of_with_policy(
         install,

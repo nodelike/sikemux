@@ -42,7 +42,7 @@ use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::plugins::Provided;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::{shares, swarm_safety, yolo_policy, Core};
+use crate::server::{exec_policy, shares, swarm_safety, Core};
 
 /// Context supplied alongside an `ActionCandidate` for evaluation.
 #[derive(Clone, Debug, Default)]
@@ -223,17 +223,13 @@ impl AutoClassifier {
         }
 
         // Tier 1 & Tier 2: reasoning-blind LLM evaluation.
-        let fail_closed_block = context
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.enforce_fail_closed);
         let input = ReasoningBlindInput {
             org_policy_rules: ReasoningBlindInput::format_org_policy(context.policy.as_ref()),
             work_prompt: context.work_prompt,
             human_messages: context.human_messages,
             candidate: candidate.clone(),
         };
-        let llm_eval = evaluate_llm(&input, fail_closed_block, backend).await;
+        let llm_eval = evaluate_llm(&input, false, backend).await;
 
         let mut tier = llm_eval.tier;
         let mut decision = llm_eval.decision;
@@ -301,7 +297,6 @@ pub(crate) fn capture_auth_snapshot(
         taint_epoch: core.space().taint().epoch(),
         permission_mode: mode,
         freeze_all: swarm_safety::is_frozen(core),
-        org_fail_closed: policy.is_some_and(|p| p.fail_closed_reason().is_some()),
     }
 }
 
@@ -371,12 +366,11 @@ pub(crate) fn evaluate_driver_permission(
     let core = core.clone();
     let agent_id = agent_id.to_owned();
     handle.spawn(async move {
-        yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
         let mode = chat.feed.permission_mode();
         if mode != PermissionMode::Auto {
             let has_ext_chat = core.space().taint().external_chat(&agent_id).is_some();
             let has_mandates = core.action_mandates().has_any_rules();
-            let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
+            let policy = exec_policy::resolve_policy_for_agent(&core, &agent_id);
             let taint = core.space().taint().state(&agent_id);
             let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
             let workspace_root = Some(chat.launch.cwd.clone());
@@ -558,7 +552,7 @@ pub(crate) fn evaluate_driver_permission(
             return;
         }
 
-        let policy = yolo_policy::resolve_for_agent(&core, &agent_id);
+        let policy = exec_policy::resolve_policy_for_agent(&core, &agent_id);
         let taint = core.space().taint().state(&agent_id);
         let auth_snapshot = capture_auth_snapshot(&core, &agent_id, mode, policy.as_ref());
         let workspace_root = Some(chat.launch.cwd.clone());
@@ -628,7 +622,7 @@ pub(crate) fn evaluate_driver_permission(
                     let latest_mode = active_permission_mode(&core_for_auth, &agent_for_auth)
                         .unwrap_or(PermissionMode::WorkspaceWrite);
                     let latest_policy =
-                        yolo_policy::resolve_for_agent(&core_for_auth, &agent_for_auth);
+                        exec_policy::resolve_policy_for_agent(&core_for_auth, &agent_for_auth);
                     capture_auth_snapshot(
                         &core_for_auth,
                         &agent_for_auth,
@@ -737,8 +731,7 @@ pub(crate) async fn gate_harness_call(
         return Ok(Gate::Open);
     }
 
-    yolo_policy::refresh_if_expired_for_agent(core, agent_id).await;
-    let policy = yolo_policy::resolve_for_agent(core, agent_id);
+    let policy = exec_policy::resolve_policy_for_agent(core, agent_id);
     let taint = core.space().taint().state(agent_id);
     let read_only_plugin = if request.method == "plugins.call" {
         let tool = request
@@ -834,7 +827,8 @@ pub(crate) async fn gate_harness_call(
             move || {
                 let latest_mode = active_permission_mode(&core_for_auth, &agent_for_auth)
                     .unwrap_or(PermissionMode::WorkspaceWrite);
-                let latest_policy = yolo_policy::resolve_for_agent(&core_for_auth, &agent_for_auth);
+                let latest_policy =
+                    exec_policy::resolve_policy_for_agent(&core_for_auth, &agent_for_auth);
                 capture_auth_snapshot(
                     &core_for_auth,
                     &agent_for_auth,
@@ -894,18 +888,7 @@ pub(crate) fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) 
         {
             if let Some(Provided(plugins)) = core.config().plugins {
                 if let Some(gated) = plugins.gated(tool) {
-                    let args = request
-                        .params
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let scope = if super::plugins::is_external_publish_tool(core, tool, &args) {
-                        sikemux_drivers::policy::ActionScope::ExternalOrProduction
-                    } else {
-                        sikemux_drivers::policy::ActionScope::Internal
-                    };
-                    let yolo =
-                        super::plugins::agent_bypasses(core, request.agent_id.as_deref(), scope);
+                    let yolo = super::plugins::agent_bypasses(core, request.agent_id.as_deref());
                     // Only treat as a built-in human approval gate if YOLO will NOT bypass it.
                     return !(gated.bypass_in_yolo && yolo);
                 }

@@ -307,7 +307,6 @@ async fn start_worker(
             let mut unclaimed = Unclaimed(Some(checkout.clone()));
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
-                Some(&worker.project),
                 worker.launcher.as_deref(),
                 &cwd,
                 worker.provider.as_deref(),

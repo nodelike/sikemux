@@ -247,7 +247,7 @@ async fn taken_up(
     gone: &str,
     live_standing: Option<(Vec<ChatContext>, u64)>,
 ) -> CoreResult<String> {
-    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, &project.path) {
+    if let Some(why) = crate::server::exec_policy::kept_elsewhere(core, &project.path) {
         return Err(why.into());
     }
     core.workspaces().set_chief(&project.id, lead, count + 1)?;

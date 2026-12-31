@@ -240,8 +240,6 @@ pub struct ChatHead {
     pub running: bool,
     pub turned: bool,
     pub permission_mode: sikemux_wire::protocol::PermissionMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_policy: Option<crate::org_catalog::PermissionPolicyLock>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changing_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -558,6 +558,16 @@ pub(crate) fn pending_server_move_for_link(
     summarize_pending_server_moves(&moves)
 }
 
+/// Populates transient `pending_server_move` hints on `Revoked` org project links for view
+/// snapshots without mutating persisted workspace state.
+pub(crate) fn apply_pending_server_moves(core: &Core, projects: &mut [ProjectInfo]) {
+    for project in projects.iter_mut() {
+        if let Some(link) = project.org_project.as_mut() {
+            link.pending_server_move = pending_server_move_for_link(core, link);
+        }
+    }
+}
+
 /// Returns a Space's display name only when it is a dedicated org Space (`space-org-*`) and not
 /// the generic default `"Work"` Space that `org_spaces::link` binds for single-org users.
 fn usable_org_space_name(space: &sikemux_view::workspace::SpaceInfo) -> Option<&str> {
@@ -573,8 +583,8 @@ fn usable_org_space_name(space: &sikemux_view::workspace::SpaceInfo) -> Option<&
 
 /// Decides whether `sync_all` should refresh org membership on `server` before taking `run_lock`.
 /// Skips unsigned or disconnected (`Removed` / `AuthExpired`) servers, and on background wakes
-/// (`use_etag == true`) skips personal empty-org Sikemux Cloud accounts whose policy is already
-/// reachable so unrelated background wakes do not repeatedly poll Cloud.
+/// (`use_etag == true`) skips personal empty-org Sikemux Cloud accounts so unrelated background
+/// wakes do not repeatedly poll Cloud.
 fn should_refresh_server_orgs_on_sync(
     server: &crate::server::registry::ServerContext,
     use_etag: bool,
@@ -585,12 +595,6 @@ fn should_refresh_server_orgs_on_sync(
     let (reach, _) = server.effective_reach();
     if matches!(reach, ServerReach::Removed | ServerReach::AuthExpired) {
         return false;
-    }
-    if !server.account.orgs_policy_reachable() {
-        return true;
-    }
-    if server.account.has_policy_due_for_renewal() {
-        return true;
     }
     if use_etag && server.is_cloud() {
         return false;
@@ -4056,10 +4060,6 @@ pub(crate) async fn reconcile_cached_local(
     )
     .await;
 
-    if any_changed {
-        super::super::yolo_policy::reconcile_live_chats(core);
-    }
-
     Ok(summary)
 }
 
@@ -4085,10 +4085,8 @@ pub(crate) async fn sync_all(
         if !targets.is_empty() {
             let unread_flags =
                 futures_util::future::join_all(targets.into_iter().map(|server| async move {
-                    let _ =
-                        super::super::account::refresh_orgs_single_flight_on(core, &server, None)
-                            .await;
-                    usize::from(!server.account.orgs_policy_reachable())
+                    let ok = super::super::account::refresh_orgs_on(core, &server).await;
+                    usize::from(!ok)
                 }))
                 .await;
             pre_refresh_unread = unread_flags.into_iter().sum();
@@ -4318,10 +4316,6 @@ pub(crate) async fn sync_all(
         any_changed,
     )
     .await;
-
-    if any_changed {
-        super::super::yolo_policy::reconcile_live_chats(core);
-    }
 
     for (canonical_org, catalog) in synced_catalogs {
         super::requests::sync_org_project_request_asks(core, &canonical_org, &catalog).await;
@@ -8182,17 +8176,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_org_server_move_clamps_with_actionable_reason_and_auto_rebinds_when_added() {
+    async fn delayed_org_server_move_surfaces_pending_move_and_auto_rebinds_when_added() {
         use crate::server::device_view::DeviceViewCore;
         use crate::server::registry::ServerEntry;
         use crate::server::workspace::{
-            add_project, new_agent, set_spaces, AddProjectParams, AddProjectParamsExt,
+            add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
         };
-        use crate::server::yolo_policy;
-        use sikemux_drivers::policy::ActionScope;
         use sikemux_view::device::{AccountInfo, AccountOrg};
         use sikemux_view::workspace::SpaceInfo;
-        use sikemux_wire::protocol::PermissionMode;
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -8311,40 +8302,6 @@ mod tests {
             })
             .unwrap();
 
-        core.workspaces()
-            .put_agent(new_agent(
-                "ag-columbus".into(),
-                "claude".into(),
-                columbus.id.clone(),
-                columbus.path.clone(),
-                PermissionMode::WorkspaceWrite,
-            ))
-            .unwrap();
-        core.workspaces()
-            .put_agent(new_agent(
-                "ag-ops".into(),
-                "claude".into(),
-                ops.id.clone(),
-                ops.path.clone(),
-                PermissionMode::WorkspaceWrite,
-            ))
-            .unwrap();
-
-        // Phase 1: Active on Cloud -> autonomous modes allowed.
-        let (mode, reason) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&columbus.id),
-            &columbus.path,
-            PermissionMode::Bypass,
-            "claude",
-        );
-        assert_eq!(mode, PermissionMode::Bypass);
-        assert!(reason.is_none());
-        assert!(
-            yolo_policy::enforce_mode_switch(&core, "ag-columbus", PermissionMode::Bypass)
-                .is_allowed()
-        );
-
         // Phase 2: Org moves to self-hosted server "SwishX". Member signs into the new server
         // BEFORE an admin adds them to the org there (`orgs: []`), while Cloud removes the org.
         let mut ee_entry =
@@ -8380,13 +8337,10 @@ mod tests {
         assert_eq!(revoked_summary.projects_revoked, 2);
         assert!(has_pending_server_move(&core));
 
-        // Verify both projects are Revoked, fail-closed Safe, preserve org_name, and carry clear
-        // migration-pending status + actionable clamp reason.
+        // Verify both projects are Revoked, preserve org_name, and carry clear migration-pending
+        // status without forcing local YOLO mode clamping.
         let view_projects = core.workspace_view().projects;
-        for (proj_id, proj_path, proj_name, agent_id) in [
-            (&columbus.id, &columbus.path, "Columbus", "ag-columbus"),
-            (&ops.id, &ops.path, "Ops Playbook", "ag-ops"),
-        ] {
+        for proj_id in [&columbus.id, &ops.id] {
             let vp = view_projects
                 .iter()
                 .find(|p| p.id == *proj_id)
@@ -8403,62 +8357,11 @@ mod tests {
                     pending_approval: false,
                 })
             );
-
-            let lock = vp
-                .permission_policy
-                .as_ref()
-                .expect("permission policy lock while migration is pending");
-            assert_eq!(lock.max_mode, PermissionMode::WorkspaceWrite);
-            assert!(
-                lock.reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("SwishX") && r.contains("reconnect automatically")),
-                "permission_policy lock reason should surface migration-pending guidance: {:?}",
-                lock.reason
-            );
-
-            for requested in [PermissionMode::Bypass, PermissionMode::Auto] {
-                let (clamped, reason) = yolo_policy::enforce_launch_for_project(
-                    &core,
-                    Some(proj_id),
-                    proj_path,
-                    requested,
-                    "claude",
-                );
-                assert_eq!(clamped, PermissionMode::WorkspaceWrite);
-                let msg = reason.expect("clamp reason");
-                assert!(msg.contains(proj_name), "reason should name project: {msg}");
-                assert!(msg.contains("Safe"), "reason should mention Safe: {msg}");
-                assert!(
-                    msg.contains("SwishX"),
-                    "reason should name destination server: {msg}"
-                );
-                assert!(
-                    msg.contains("admin") && msg.contains("reconnect automatically"),
-                    "reason should explain next step & auto-rebind: {msg}"
-                );
-
-                let switch = yolo_policy::enforce_mode_switch(&core, agent_id, requested);
-                assert!(!switch.is_allowed());
-                assert!(switch.denied_reason().unwrap().contains("SwishX"));
-            }
-            assert!(
-                !yolo_policy::check_agent_bypass(&core, agent_id, ActionScope::Internal)
-                    .is_allowed()
-            );
         }
 
-        // Repeated sync while still not added to the org on SwishX must keep fail-closed Safe.
+        // Repeated sync while still not added to the org on SwishX keeps pending-move state.
         sync_all(&core, None, false).await.unwrap();
         assert!(has_pending_server_move(&core));
-        let (still_clamped, _) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&columbus.id),
-            &columbus.path,
-            PermissionMode::Bypass,
-            "claude",
-        );
-        assert_eq!(still_clamped, PermissionMode::WorkspaceWrite);
 
         // Phase 3: Admin adds member to the org on the self-hosted server -> next sync
         // automatically rebinds both projects & the Space in place and restores access.
@@ -8524,15 +8427,8 @@ mod tests {
             "delayed rebind must update both projects in place without creating duplicates"
         );
 
-        for (proj_id, proj_path, expected_op_id, agent_id) in [
-            (
-                &columbus.id,
-                &columbus.path,
-                "op-ee-columbus",
-                "ag-columbus",
-            ),
-            (&ops.id, &ops.path, "op-ee-ops", "ag-ops"),
-        ] {
+        for (proj_id, expected_op_id) in [(&columbus.id, "op-ee-columbus"), (&ops.id, "op-ee-ops")]
+        {
             let p = non_home
                 .iter()
                 .find(|p| p.id == *proj_id)
@@ -8545,29 +8441,7 @@ mod tests {
             assert_eq!(link.git_permission, GitPermission::Write);
             assert_eq!(link.org_name.as_deref(), Some("SwishX"));
             assert!(link.pending_server_move.is_none());
-            assert!(p.permission_policy.is_none());
             assert_eq!(p.space.as_deref(), Some(swishx_space_id.as_str()));
-
-            assert!(
-                yolo_policy::org_project_clamp_reason(&core, Some(proj_id), proj_path).is_none()
-            );
-            let (mode, reason) = yolo_policy::enforce_launch_for_project(
-                &core,
-                Some(proj_id),
-                proj_path,
-                PermissionMode::Bypass,
-                "claude",
-            );
-            assert_eq!(mode, PermissionMode::Bypass);
-            assert!(reason.is_none());
-            assert!(
-                yolo_policy::enforce_mode_switch(&core, agent_id, PermissionMode::Bypass)
-                    .is_allowed()
-            );
-            assert!(
-                yolo_policy::check_agent_bypass(&core, agent_id, ActionScope::Internal)
-                    .is_allowed()
-            );
         }
 
         let spaces = core.workspaces().spaces();
@@ -8580,16 +8454,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn genuinely_revoked_user_stays_locked_to_safe_and_never_auto_rebinds() {
+    async fn genuinely_revoked_user_stays_revoked_and_never_auto_rebinds() {
         use crate::server::device_view::DeviceViewCore;
         use crate::server::registry::ServerEntry;
-        use crate::server::workspace::{
-            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
-        };
-        use crate::server::yolo_policy;
-        use sikemux_drivers::policy::ActionScope;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
         use sikemux_view::device::{AccountInfo, AccountOrg};
-        use sikemux_wire::protocol::PermissionMode;
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -8644,18 +8513,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        core.workspaces()
-            .put_agent(new_agent(
-                "ag-secret".into(),
-                "claude".into(),
-                secret_proj.id.clone(),
-                secret_proj.path.clone(),
-                PermissionMode::WorkspaceWrite,
-            ))
-            .unwrap();
 
-        // Case A: Genuinely revoked with no dedicated server -> stays locked to Safe with genuine
-        // revocation message (never claims a pending server move or auto-reconnect).
+        // Case A: Genuinely revoked with no dedicated server -> stays Revoked with no pending move.
         assert!(!has_pending_server_move(&core));
         let vp = core
             .workspace_view()
@@ -8669,32 +8528,9 @@ mod tests {
             .unwrap()
             .pending_server_move
             .is_none());
-        let (mode, reason) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&secret_proj.id),
-            &secret_proj.path,
-            PermissionMode::Bypass,
-            "claude",
-        );
-        assert_eq!(mode, PermissionMode::WorkspaceWrite);
-        let msg = reason.expect("revoked reason");
-        assert!(msg.contains("revoked"), "unexpected reason: {msg}");
-        assert!(
-            !msg.contains("reconnect automatically"),
-            "genuinely revoked user must not get migration-pending copy: {msg}"
-        );
-        assert!(
-            !yolo_policy::enforce_mode_switch(&core, "ag-secret", PermissionMode::Bypass)
-                .is_allowed()
-        );
-        assert!(
-            !yolo_policy::check_agent_bypass(&core, "ag-secret", ActionScope::Internal)
-                .is_allowed()
-        );
 
         // Case B: Member IS in an org on a dedicated server whose catalog does NOT grant access to
-        // `secret-proj` -> stays Revoked, locked to Safe, does NOT auto-rebind, and has no
-        // pending-move hint.
+        // `secret-proj` -> stays Revoked, does NOT auto-rebind, and has no pending-move hint.
         let mut ee_entry =
             ServerEntry::from_origin("https://sikemux.acme.example", None, None, false).unwrap();
         ee_entry.server_name = "Acme Server".into();
@@ -8748,15 +8584,6 @@ mod tests {
         assert_eq!(secret_link.org_id, "org-cloud-acme");
         assert_eq!(secret_link.org_sync_state, OrgSyncState::Revoked);
         assert!(!secret_link.can_write);
-        let (mode_after, reason_after) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&secret_proj.id),
-            &secret_proj.path,
-            PermissionMode::Auto,
-            "claude",
-        );
-        assert_eq!(mode_after, PermissionMode::WorkspaceWrite);
-        assert!(!reason_after.unwrap().contains("reconnect automatically"));
 
         // Case C: Genuinely revoked on the dedicated server while personal Sikemux Cloud account
         // has `orgs: []` MUST NOT false-trigger migration-pending for Cloud!
@@ -8792,15 +8619,6 @@ mod tests {
                 .is_none(),
             "empty personal Sikemux Cloud account must never trigger migration-pending"
         );
-        let (ee_mode, ee_reason) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&ee_proj.id),
-            &ee_proj.path,
-            PermissionMode::Bypass,
-            "claude",
-        );
-        assert_eq!(ee_mode, PermissionMode::WorkspaceWrite);
-        assert!(!ee_reason.unwrap().contains("Sikemux Cloud"));
     }
 
     #[tokio::test]
@@ -8808,9 +8626,7 @@ mod tests {
         use crate::server::device_view::DeviceViewCore;
         use crate::server::registry::ServerEntry;
         use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
-        use crate::server::yolo_policy;
         use sikemux_view::device::AccountInfo;
-        use sikemux_wire::protocol::PermissionMode;
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -8877,20 +8693,6 @@ mod tests {
                 pending_approval: true,
             })
         );
-
-        let (mode, reason) = yolo_policy::enforce_launch_for_project(
-            &core,
-            Some(&proj.id),
-            &proj.path,
-            PermissionMode::Bypass,
-            "claude",
-        );
-        assert_eq!(mode, PermissionMode::WorkspaceWrite);
-        let msg = reason.expect("approval clamp reason");
-        assert!(
-            msg.contains("approve your host") && msg.contains("SwishX"),
-            "unexpected approval reason: {msg}"
-        );
     }
 
     #[tokio::test]
@@ -8899,10 +8701,8 @@ mod tests {
         use crate::server::workspace::{
             add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
         };
-        use crate::server::yolo_policy;
         use sikemux_view::device::{AccountInfo, AccountOrg};
         use sikemux_view::workspace::SpaceInfo;
-        use sikemux_wire::protocol::PermissionMode;
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -9164,22 +8964,14 @@ mod tests {
 
         reconcile_cached_local(&core, None).await.unwrap();
 
-        for (proj_id, proj_path, expected_old_org) in [
-            (&work_proj.id, &work_proj.path, removed_work_org),
-            (&custom_proj.id, &custom_proj.path, removed_custom_org),
+        for (proj_id, expected_old_org) in [
+            (&work_proj.id, removed_work_org),
+            (&custom_proj.id, removed_custom_org),
         ] {
             let p = core.workspaces().project_by_path_or_id(proj_id).unwrap();
             let link = p.org_project.as_ref().unwrap();
             assert_eq!(link.org_id, expected_old_org);
             assert_eq!(link.org_sync_state, OrgSyncState::Revoked);
-            let (mode, _) = yolo_policy::enforce_launch_for_project(
-                &core,
-                Some(proj_id),
-                proj_path,
-                PermissionMode::Bypass,
-                "claude",
-            );
-            assert_eq!(mode, PermissionMode::WorkspaceWrite);
         }
     }
 
@@ -9218,14 +9010,9 @@ mod tests {
             pending_approval_reason: None,
             orgs: Vec::new(),
         });
-        cloud.account.set_orgs_policy_reachable(true);
-        // Background wakes skip reachable empty-org Cloud; explicit foreground wakes refresh it.
+        // Background wakes skip empty-org Cloud; explicit foreground wakes refresh it.
         assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
         assert!(should_refresh_server_orgs_on_sync(&cloud, false));
-        // Unreachable Cloud is refreshed even on background wakes.
-        cloud.account.set_orgs_policy_reachable(false);
-        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
-        cloud.account.set_orgs_policy_reachable(true);
 
         // Mock HTTP server for the empty-org dedicated server (parks request on a barrier so we
         // can prove `run_lock` is NOT held while `refresh_orgs_on` is awaiting HTTP).
@@ -9396,165 +9183,14 @@ mod tests {
             "reachable Cloud, Removed, and AuthExpired servers must not be polled on background wake"
         );
         assert_eq!(summary.unread, 1);
-        assert!(!ee.account.orgs_policy_reachable());
-    }
-
-    #[test]
-    fn should_refresh_server_orgs_on_sync_refreshes_expiring_signed_policies() {
-        use crate::server::registry::{ServerEntry, ServerRegistry};
-        use sikemux_remote::server::account::OrgAutonomyPolicyRecord;
-        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole, ServerReach};
-
-        let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let registry = ServerRegistry::new(Some(&data), None);
-
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        let fresh_policy = OrgAutonomyPolicyRecord {
-            org_id: "org-swishx".into(),
-            org_name: "SwishX".into(),
-            yolo_mode: Some("allowed".into()),
-            enforce_fail_closed: true,
-            issued_at: Some(now_secs - 60),
-            expires_at: Some(now_secs + 3540),
-            ..Default::default()
-        };
-        let approaching_policy = OrgAutonomyPolicyRecord {
-            issued_at: Some(now_secs - 3000),
-            expires_at: Some(now_secs + 600),
-            ..fresh_policy.clone()
-        };
-        let expired_policy = OrgAutonomyPolicyRecord {
-            issued_at: Some(now_secs - 4200),
-            expires_at: Some(now_secs - 600),
-            ..fresh_policy.clone()
-        };
-
-        let mut swishx_entry =
-            ServerEntry::from_origin("https://swishx.example", None, None, false).unwrap();
-        swishx_entry.server_name = "SwishX".into();
-        let swishx = registry.add_or_update(swishx_entry, false).unwrap();
-        swishx.remote.stand_in(
-            iroh::SecretKey::from_bytes(&[5u8; 32]),
-            Some("user-1"),
-            Vec::new(),
-        );
-        swishx.account.stand_in(AccountInfo {
-            name: Some("Member".into()),
-            email: None,
-            picture_hash: None,
-            staff: false,
-            flags: Vec::new(),
-            features: None,
-            last_fold_id: None,
-            pending_approval: false,
-            pending_approval_reason: None,
-            orgs: vec![AccountOrg {
-                id: "org-swishx".into(),
-                name: "SwishX".into(),
-                role: OrgRole::Member,
-                active: true,
-                preview: false,
-                hidden: false,
-                logo: None,
-            }],
-        });
-        swishx.account.set_orgs_policy_reachable(true);
-
-        // Well within TTL: stays quiet.
-        swishx
-            .account
-            .set_autonomy_policies(HashMap::from([("org-swishx".into(), fresh_policy.clone())]));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
-
-        // Inside pre-expiry renewal window: triggers refresh even with non-empty orgs & reachable.
-        swishx.account.set_autonomy_policies(HashMap::from([(
-            "org-swishx".into(),
-            approaching_policy.clone(),
-        )]));
-        assert!(should_refresh_server_orgs_on_sync(&swishx, true));
-        assert!(should_refresh_server_orgs_on_sync(&swishx, false));
-
-        // Already expired: triggers refresh.
-        swishx.account.set_autonomy_policies(HashMap::from([(
-            "org-swishx".into(),
-            expired_policy.clone(),
-        )]));
-        assert!(should_refresh_server_orgs_on_sync(&swishx, true));
-        assert!(should_refresh_server_orgs_on_sync(&swishx, false));
-
-        // Removed / AuthExpired stay skipped even when policy is expired.
-        swishx.set_reach(ServerReach::Removed, Some("removed".into()));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
-        swishx.set_reach(ServerReach::AuthExpired, Some("expired".into()));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
-        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
-
-        // Cloud server with non-empty orgs + expiring signed policy also refreshes on both
-        // background (`use_etag == true`) and foreground (`use_etag == false`) wakes.
-        let cloud = registry.primary();
-        cloud.remote.stand_in(
-            iroh::SecretKey::from_bytes(&[6u8; 32]),
-            Some("user-1"),
-            Vec::new(),
-        );
-        cloud.account.stand_in(AccountInfo {
-            name: Some("Member".into()),
-            email: None,
-            picture_hash: None,
-            staff: false,
-            flags: Vec::new(),
-            features: None,
-            last_fold_id: None,
-            pending_approval: false,
-            pending_approval_reason: None,
-            orgs: vec![AccountOrg {
-                id: "org-cloud".into(),
-                name: "CloudOrg".into(),
-                role: OrgRole::Member,
-                active: true,
-                preview: false,
-                hidden: false,
-                logo: None,
-            }],
-        });
-        cloud.account.set_orgs_policy_reachable(true);
-        cloud
-            .account
-            .set_autonomy_policies(HashMap::from([("org-cloud".into(), fresh_policy)]));
-        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
-        assert!(!should_refresh_server_orgs_on_sync(&cloud, false));
-
-        cloud
-            .account
-            .set_autonomy_policies(HashMap::from([("org-cloud".into(), approaching_policy)]));
-        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
-        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
-
-        cloud
-            .account
-            .set_autonomy_policies(HashMap::from([("org-cloud".into(), expired_policy)]));
-        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
-        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
     }
 
     #[tokio::test]
     async fn viewer_downgrade_on_delayed_rebind_and_disconnected_servers_excluded() {
         use crate::server::device_view::DeviceViewCore;
         use crate::server::registry::ServerEntry;
-        use crate::server::workspace::{
-            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
-        };
-        use crate::server::yolo_policy;
-        use sikemux_drivers::policy::ActionScope;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
         use sikemux_view::device::{AccountInfo, AccountOrg};
-        use sikemux_wire::protocol::PermissionMode;
 
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -9611,18 +9247,9 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        core.workspaces()
-            .put_agent(new_agent(
-                "ag-columbus".into(),
-                "claude".into(),
-                proj.id.clone(),
-                proj.path.clone(),
-                PermissionMode::WorkspaceWrite,
-            ))
-            .unwrap();
 
         // Part 1: Dedicated empty-org servers in `Removed` or `AuthExpired` MUST be excluded from
-        // `pending_server_moves_for_org`, `has_pending_server_move`, view hints, and clamp copy.
+        // `pending_server_moves_for_org`, `has_pending_server_move`, and view hints.
         let mut removed_entry =
             ServerEntry::from_origin("https://removed.swishx.example", None, None, false).unwrap();
         removed_entry.server_name = "Removed SwishX".into();
@@ -9673,17 +9300,10 @@ mod tests {
             .unwrap()
             .pending_server_move
             .is_none());
-        let disconnected_reason = vp_disconnected
-            .permission_policy
-            .as_ref()
-            .and_then(|lock| lock.reason.as_deref())
-            .expect("revoked lock reason");
-        assert!(disconnected_reason.contains("revoked"));
-        assert!(!disconnected_reason.contains("reconnect automatically"));
 
         // Part 2: Member is later added to the new server, but downgraded to Viewer on the project.
-        // Rebind clears `pending_server_move` and transitions to Active, while keeping fail-closed
-        // Safe clamping with the read-only Viewer reason.
+        // Rebind clears `pending_server_move`, transitions to Active, and preserves read-only
+        // Viewer metadata without clamping local chat mode.
         let mut ee_entry =
             ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
         ee_entry.server_name = "SwishX".into();
@@ -9744,36 +9364,6 @@ mod tests {
         assert_eq!(link.role, ProjectRole::Viewer);
         assert!(!link.can_write);
         assert!(link.pending_server_move.is_none());
-
-        let viewer_lock = vp_viewer
-            .permission_policy
-            .as_ref()
-            .expect("Viewer project must remain clamped in workspace view");
-        assert_eq!(viewer_lock.max_mode, PermissionMode::WorkspaceWrite);
-        let lock_reason = viewer_lock.reason.as_deref().unwrap();
-        assert!(
-            lock_reason.contains("Viewer") && !lock_reason.contains("reconnect automatically"),
-            "unexpected Viewer lock reason: {lock_reason}"
-        );
-
-        for requested in [PermissionMode::Bypass, PermissionMode::Auto] {
-            let (mode, reason) = yolo_policy::enforce_launch_for_project(
-                &core,
-                Some(&proj.id),
-                &proj.path,
-                requested,
-                "claude",
-            );
-            assert_eq!(mode, PermissionMode::WorkspaceWrite);
-            assert!(reason.unwrap().contains("Viewer"));
-            assert!(
-                !yolo_policy::enforce_mode_switch(&core, "ag-columbus", requested).is_allowed()
-            );
-        }
-        assert!(
-            !yolo_policy::check_agent_bypass(&core, "ag-columbus", ActionScope::Internal)
-                .is_allowed()
-        );
     }
 
     #[tokio::test]
@@ -11048,7 +10638,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn connect_and_keep_local_refresh_live_chat_permission_policy() {
+    async fn connect_to_viewer_org_project_preserves_live_chat_permission_mode() {
         use crate::server::workspace::{
             add_project, new_agent, set_spaces, AddProjectParams, AddProjectParamsExt, SpacesParams,
         };
@@ -11113,10 +10703,10 @@ mod tests {
             .unwrap();
 
         let chat = core.chats().get(&agent_id).expect("live chat");
-        assert!(chat.feed.snapshot_view().head.permission_policy.is_none());
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
 
-        // Connecting to a Viewer org project immediately clamps the live chat and broadcasts
-        // `ChatHead.permissionPolicy`.
+        // Connecting to a Viewer org project records Viewer role/read-only badge metadata
+        // without clamping the user's local chat permission mode.
         let viewer_proj = catalog_project(
             "op-payments",
             "payments",
@@ -11142,29 +10732,30 @@ mod tests {
         .await
         .expect("connect to viewer org project");
 
-        assert_eq!(chat.feed.permission_mode(), PermissionMode::WorkspaceWrite);
-        let lock = chat
-            .feed
-            .snapshot_view()
-            .head
-            .permission_policy
-            .expect("viewer policy lock broadcast on connect");
-        assert_eq!(lock.max_mode, PermissionMode::WorkspaceWrite);
-        assert!(lock
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("Viewer")));
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+        let linked = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .expect("linked project");
+        assert!(linked
+            .org_project
+            .as_ref()
+            .is_some_and(|link| link.is_viewer() && !link.can_write));
 
-        // Disconnecting back to Personal via `keep_local_inner` immediately clears
-        // `ChatHead.permissionPolicy`.
         crate::server::org_catalog::keep_local_inner(&core, &proj.id, true)
             .await
             .expect("disconnect back to personal");
 
-        assert!(
-            chat.feed.snapshot_view().head.permission_policy.is_none(),
-            "disconnecting to Personal must immediately clear ChatHead.permissionPolicy"
-        );
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+        let unlinked = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .expect("unlinked project");
+        assert!(unlinked.org_project.is_none());
     }
 
     #[test]

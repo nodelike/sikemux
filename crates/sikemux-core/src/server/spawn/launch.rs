@@ -248,7 +248,7 @@ pub(crate) struct ForHost {
 }
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
-    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider)
+    if let Some(reason) = crate::server::exec_policy::refuses_agent(core, &plan.cwd, &plan.provider)
     {
         return Err(reason);
     }
@@ -308,15 +308,6 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         launch.resume_id = Some(saved.session_id.clone());
     }
     let project = core.workspaces().project_of(&launch.cwd);
-    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&project),
-        &launch.cwd,
-        launch.permission_mode,
-        &launch.provider,
-    );
-    launch.permission_mode = clamped_mode;
-    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     let named = core.names().adopt(
         Adopted {
             agent_id: &plan.agent_id,
@@ -331,12 +322,11 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     );
     launch.agent_id = plan.agent_id.clone();
     let model = launch.model.clone();
-    let chat = chat::begin_worker(core, launch, &plan.lead_id, launcher, clamp_notice).map_err(
-        |error| {
+    let chat =
+        chat::begin_worker(core, launch, &plan.lead_id, launcher, None).map_err(|error| {
             core.names().forget(&plan.agent_id);
             error.to_string()
-        },
-    )?;
+        })?;
     drop(one_at_a_time);
     if let Some(title) = plan.title {
         chat.feed.set_title(&title);
@@ -495,7 +485,7 @@ pub(super) fn start(
         .or_else(|| helper.as_ref().map(|helper| helper.agent.clone()))
         .or_else(|| lead.cli().map(str::to_owned))
         .ok_or("cli must name the agent to start, such as claude or codex")?;
-    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &cwd, &provider) {
+    if let Some(reason) = crate::server::exec_policy::refuses_agent(core, &cwd, &provider) {
         return Err(reason);
     }
     if let (Some(model), None) = (&model, &named_provider) {
@@ -552,15 +542,6 @@ pub(super) fn start(
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
     }
-    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&target_project),
-        &launch.cwd,
-        launch.permission_mode,
-        &launch.provider,
-    );
-    launch.permission_mode = clamped_mode;
-    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -617,11 +598,10 @@ pub(super) fn start(
     launch.agent_id = agent_id.clone();
     let model = launch.model.clone();
     let paid_by = launch.model_provider.clone();
-    let chat =
-        chat::begin_worker(core, launch, &lead_id, launcher, clamp_notice).map_err(|error| {
-            core.names().forget(&agent_id);
-            error.to_string()
-        })?;
+    let chat = chat::begin_worker(core, launch, &lead_id, launcher, None).map_err(|error| {
+        core.names().forget(&agent_id);
+        error.to_string()
+    })?;
     drop(one_at_a_time);
     drop(_resume_guard);
     if let Some(tree) = &checkout.0 {
@@ -767,41 +747,6 @@ pub(crate) fn target_project_cwd(
             Err("Only a Space @Chief can pass project to spawn a worker in another project.".into())
         }
     }
-}
-
-fn clamp_notice(clamped_mode: PermissionMode, reason: Option<&str>) -> Option<Value> {
-    let reason = reason?;
-    let subtitle = match clamped_mode {
-        PermissionMode::Auto => "Running in Auto approval mode.",
-        _ => "Running in standard approval mode.",
-    };
-    Some(sikemux_fold::update::notice(
-        "warning",
-        reason,
-        Some(subtitle),
-    ))
-}
-
-/// Clamps viewer or inactive org-project spawns to `WorkspaceWrite` whether looked up by path or id.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn clamp_org_project_permission(
-    core: &Core,
-    project_key: &str,
-    cwd: &Path,
-    permission_mode: &mut PermissionMode,
-) -> Option<String> {
-    if *permission_mode <= PermissionMode::WorkspaceWrite {
-        return None;
-    }
-    let reason =
-        crate::server::yolo_policy::org_project_clamp_reason(core, Some(project_key), cwd)?;
-    eprintln!(
-        "sikemux core: clamped worker permission mode from {} to {} ({reason})",
-        permission_mode.as_str(),
-        PermissionMode::WorkspaceWrite.as_str()
-    );
-    *permission_mode = PermissionMode::WorkspaceWrite;
-    Some(reason)
 }
 
 /// Moves a new worker off its lead's account when smart accounts place it elsewhere or that

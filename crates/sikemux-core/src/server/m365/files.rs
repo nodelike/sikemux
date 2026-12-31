@@ -437,7 +437,7 @@ async fn download_bounded_pinned(
         .map(|id| core.space().taint().state(id))
         .unwrap_or_default();
     let org_policy = agent_id
-        .and_then(|id| crate::server::yolo_policy::resolve_for_agent(core, id))
+        .and_then(|id| crate::server::exec_policy::resolve_policy_for_agent(core, id))
         .unwrap_or_default();
     let approved_hosts = HashSet::new();
     let empty_headers = hyper::HeaderMap::new();

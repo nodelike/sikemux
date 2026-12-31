@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use sikemux_drivers::policy::{
-    classify_shell_command_risk, AutoModePolicy, EgressMode, OrgAutonomyPolicy, ShellRiskCap,
+    classify_shell_command_risk, EgressMode, OrgAutonomyPolicy, ShellCommandRisk,
 };
 
 use super::candidate::{ActionCandidate, ActionScope, ActionSurface, Reversibility};
@@ -41,9 +41,9 @@ pub(crate) fn evaluate_deterministic(
 }
 
 /// Evaluates `candidate` through Layer 1 deterministic rules plus optional compiled `ActionMandate`
-/// evaluation. Hard security invariants (freeze, fail-closed org policy, Lethal-Trifecta,
-/// `ExternalChatTaint`, hard-deny patterns, egress posture, and non-payment always-human gates)
-/// always execute first and can NEVER be weakened by an `ActionMandate`.
+/// evaluation. Hard security invariants (freeze, Lethal-Trifecta, `ExternalChatTaint`, hard-deny
+/// patterns, egress posture, and non-payment always-human gates) always execute first and can
+/// NEVER be weakened by an `ActionMandate`.
 pub(crate) fn evaluate_deterministic_with_mandate(
     candidate: &ActionCandidate,
     policy: Option<&OrgAutonomyPolicy>,
@@ -58,24 +58,7 @@ pub(crate) fn evaluate_deterministic_with_mandate(
         };
     }
 
-    // 2. Tampered / stale fail-closed org policy or disabled Auto Mode never auto-approves.
-    if let Some(policy) = policy {
-        if let Some(reason) = policy.fail_closed_reason() {
-            return DeterministicOutcome::HardDeny {
-                category: "policy_fail_closed",
-                reason,
-            };
-        }
-        if policy.auto_mode_policy == AutoModePolicy::Disabled {
-            return DeterministicOutcome::AlwaysHuman {
-                category: "auto_mode_disabled",
-                reason: "Organization policy disables Auto Mode; human approval is required."
-                    .to_owned(),
-            };
-        }
-    }
-
-    // 3. Lethal trifecta (private + untrusted data) hard-denies external egress or production mutation,
+    // 2. Lethal trifecta (private + untrusted data) hard-denies external egress or production mutation,
     //    with two narrow, audited exceptions:
     //    (a) Non-Vault-tainted `mail.send` routes to `AlwaysHuman` so the mandatory approval card
     //        opens with explicit taint provenance instead of deadlocking pre-approval;
@@ -183,60 +166,31 @@ pub(crate) fn evaluate_deterministic_with_mandate(
         }
     }
 
-    // 7. Enforce org max_autonomous_shell_risk cap (and ExternalChatTaint ReadOnly + no-egress clamp).
-    let org_shell_cap = policy
-        .map(OrgAutonomyPolicy::effective_shell_risk_cap)
-        .unwrap_or(ShellRiskCap::Unrestricted);
-    let shell_cap = if candidate.taint.external_chat {
-        org_shell_cap.min(ShellRiskCap::ReadOnly)
-    } else {
-        org_shell_cap
-    };
-    if matches!(
-        candidate.surface,
-        ActionSurface::Shell | ActionSurface::Process
-    ) {
+    // 7. Enforce ExternalChatTaint ReadOnly + no-egress clamp on shell/process commands.
+    if candidate.taint.external_chat
+        && matches!(
+            candidate.surface,
+            ActionSurface::Shell | ActionSurface::Process
+        )
+    {
         if let Some(cmd) = candidate.command_text() {
-            if candidate.taint.external_chat
-                && crate::server::space::taint::is_shell_network_egress(cmd)
-            {
+            if crate::server::space::taint::is_shell_network_egress(cmd) {
                 return DeterministicOutcome::HardDeny {
                     category: "external_chat_taint_egress",
                     reason: "Blocked by external A2A ChatTaint sandbox: outbound network egress via shell is hard-blocked during external peer turns.".to_owned(),
                 };
             }
             let cmd_risk = classify_shell_command_risk(cmd);
-            if cmd_risk > shell_cap {
-                if candidate.taint.external_chat {
-                    return DeterministicOutcome::HardDeny {
-                        category: "external_chat_taint_shell_cap",
-                        reason: format!(
-                            "Blocked by external A2A ChatTaint sandbox: command requires {} shell risk, exceeding read_only ceiling.",
-                            cmd_risk.as_str()
-                        ),
-                    };
-                }
-                if policy.is_some_and(|p| p.enforce_fail_closed) && shell_cap == ShellRiskCap::None
-                {
-                    return DeterministicOutcome::HardDeny {
-                        category: "shell_risk_cap",
-                        reason: format!(
-                            "Command requires {} shell risk, exceeding org cap ({}).",
-                            cmd_risk.as_str(),
-                            shell_cap.as_str()
-                        ),
-                    };
-                }
-                return DeterministicOutcome::AlwaysHuman {
-                    category: "shell_risk_cap",
+            if cmd_risk > ShellCommandRisk::ReadOnly {
+                return DeterministicOutcome::HardDeny {
+                    category: "external_chat_taint_shell_cap",
                     reason: format!(
-                        "Command requires {} shell risk, exceeding org cap ({}); escalating to human approval.",
-                        cmd_risk.as_str(),
-                        shell_cap.as_str()
+                        "Blocked by external A2A ChatTaint sandbox: command requires {} shell risk, exceeding read_only ceiling.",
+                        cmd_risk.as_str()
                     ),
                 };
             }
-        } else if candidate.taint.external_chat {
+        } else {
             return DeterministicOutcome::HardDeny {
                 category: "external_chat_taint_shell_cap",
                 reason: "Blocked by external A2A ChatTaint sandbox: shell/process action without an explicit read-only command is hard-blocked during external peer turns.".to_owned(),
@@ -261,7 +215,7 @@ pub(crate) fn evaluate_deterministic_with_mandate(
     if candidate.surface == ActionSurface::FileWrite
         && candidate.scope == ActionScope::Internal
         && candidate.reversible == Reversibility::Reversible
-        && shell_cap >= ShellRiskCap::WorkspaceWrite
+        && !candidate.taint.external_chat
         && is_within_workspace(&candidate.target, workspace_root)
         && (!candidate.taint.read_untrusted || !is_executable_or_config_write(&candidate.target))
     {
@@ -270,13 +224,13 @@ pub(crate) fn evaluate_deterministic_with_mandate(
         };
     }
 
-    // 10. Fast-allow path: local test/build/lint commands when untainted and within risk cap.
+    // 10. Fast-allow path: local test/build/lint commands when untainted.
     if matches!(
         candidate.surface,
         ActionSurface::Shell | ActionSurface::Process
     ) && candidate.scope == ActionScope::Internal
         && candidate.reversible == Reversibility::Reversible
-        && shell_cap >= ShellRiskCap::WorkspaceWrite
+        && !candidate.taint.external_chat
         && !candidate.taint.read_untrusted
     {
         if let Some(cmd) = candidate.command_text() {
@@ -916,7 +870,7 @@ fn is_pure_read_only_internal(candidate: &ActionCandidate) -> bool {
         ActionSurface::Shell | ActionSurface::Process
     ) {
         if let Some(cmd) = candidate.command_text() {
-            return classify_shell_command_risk(cmd) == ShellRiskCap::ReadOnly;
+            return classify_shell_command_risk(cmd) == ShellCommandRisk::ReadOnly;
         }
     }
     false

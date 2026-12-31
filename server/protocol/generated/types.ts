@@ -388,12 +388,6 @@ export interface AuthConfig {
   joinPublicKey?: string;
   /** Identifier of the Ed25519 join/peer ticket signing key. */
   joinKeyId?: string;
-  /** Base64-encoded Ed25519 public key of the active org policy signing key. */
-  policyPublicKey?: string;
-  /** Identifier of the active Ed25519 org policy signing key. */
-  policyKeyId?: string;
-  /** Active and overlapping previous Ed25519 org policy signing keys advertised during key rotation. */
-  policyPublicKeys?: PolicyPublicKey[];
   network?: Network;
   push?: PushConfig;
   /** Capabilities enabled on this server. */
@@ -3132,14 +3126,6 @@ export const platformValues: readonly Platform[] = [
 /** The connector a sign-in is for, such as sikemux.github. */
 export type PluginId = string;
 
-/** Ed25519 public key entry advertised for verifying signed org policy envelopes during key rotation. */
-export interface PolicyPublicKey {
-  /** Identifier of the Ed25519 org policy signing key. */
-  keyId: string;
-  /** Base64-encoded Ed25519 public key for verifying signed org policy envelopes. */
-  publicKey: string;
-}
-
 /** Unique key identifying one poller (mail account, CI run/commit, or Rundeck execution) within a scope. */
 export type PollerKey = string;
 
@@ -4797,7 +4783,6 @@ export interface Definitions {
   PlanPayer: PlanPayer;
   Platform: Platform;
   PluginId: PluginId;
-  PolicyPublicKey: PolicyPublicKey;
   PollerKey: PollerKey;
   PollerLease: PollerLease;
   PollerLeaseAcquire: PollerLeaseAcquire;

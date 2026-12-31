@@ -2369,7 +2369,6 @@ mod tests {
             taint_epoch: 0,
             permission_mode: PermissionMode::Auto,
             freeze_all: false,
-            org_fail_closed: false,
         };
         let clean_cand = ActionCandidate::from_harness_request(
             "agent-chief",

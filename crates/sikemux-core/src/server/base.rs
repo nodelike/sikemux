@@ -160,13 +160,6 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             core.work_graph()
                 .record_draft_abandoned(core, key, dwell_ms);
         },
-        enforce_permission_mode_switch: |core, agent_id, mode| {
-            match super::yolo_policy::enforce_mode_switch(core, agent_id, mode) {
-                sikemux_drivers::policy::YoloDecision::Allowed => Ok(()),
-                sikemux_drivers::policy::YoloDecision::Denied { reason } => Err(reason),
-            }
-        },
-        enforce_launch_permission_mode: super::yolo_policy::enforce_launch_for_project,
     }
 }
 
@@ -383,19 +376,6 @@ pub(super) fn chat_above() -> ChatAbove {
                 to_model,
             );
         },
-        permission_policy_lock: super::yolo_policy::permission_policy_lock,
-        enforce_permission_mode_switch: |core, agent_id, mode| {
-            match super::yolo_policy::enforce_mode_switch(core, agent_id, mode) {
-                sikemux_drivers::policy::YoloDecision::Allowed => Ok(()),
-                sikemux_drivers::policy::YoloDecision::Denied { reason } => Err(reason),
-            }
-        },
-        enforce_config_mode_switch: |core, agent_id, config_id, value| {
-            match super::yolo_policy::enforce_config_mode_switch(core, agent_id, config_id, value) {
-                sikemux_drivers::policy::YoloDecision::Allowed => Ok(()),
-                sikemux_drivers::policy::YoloDecision::Denied { reason } => Err(reason),
-            }
-        },
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {
@@ -542,7 +522,6 @@ pub(super) fn remote_above() -> RemoteAbove {
             core.changed(What::View);
         },
         catalog_changed: |core| super::org_catalog::sync::wake(core),
-        autonomy_policies_changed: super::yolo_policy::reconcile_live_chats,
         check_updates_soon: |core| core.updates().check_soon(),
         vault_books: |core| {
             (core.config().plugins)
@@ -934,25 +913,6 @@ pub(super) fn board_above() -> BoardAbove {
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))
-        },
-        enforce_launch_mode: |core, project_key, cwd, mode, provider| {
-            let (clamped, reason) = super::yolo_policy::enforce_launch_for_project(
-                core,
-                project_key,
-                cwd,
-                mode,
-                provider,
-            );
-            let notice = reason.as_deref().map(|reason| {
-                let subtitle = match clamped {
-                    sikemux_wire::protocol::PermissionMode::Auto => {
-                        "Running in Auto approval mode."
-                    }
-                    _ => "Running in standard approval mode.",
-                };
-                sikemux_fold::update::notice("warning", reason, Some(subtitle))
-            });
-            (clamped, notice)
         },
         hosts_started_by: |core, agent| core.hosts().team.get(agent)?.parent,
         hosts_rows_moved: hosts::route::rows_moved,

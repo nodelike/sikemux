@@ -90,25 +90,13 @@ pub(crate) async fn reopen(
     let target_project = (!closed.project.is_empty())
         .then_some(closed.project.as_str())
         .or((!request.project.is_empty()).then_some(request.project.as_str()));
-    crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
-        core,
-        target_project,
-        &lead_cwd,
-    )
-    .await;
     let (org_id, org_policy) =
-        crate::server::yolo_policy::resolve_org_and_policy_for_project_or_cwd(
+        crate::server::exec_policy::resolve_org_and_policy_for_project_or_cwd(
             core,
             target_project,
             &lead_cwd,
         );
-    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        target_project,
-        &lead_cwd,
-        wanted_mode,
-        &closed.cli,
-    );
+    let clamped_mode = wanted_mode;
     core.hosts().team.set_worker_spec(
         &closed.agent_id,
         WorkerSpec {
@@ -386,10 +374,6 @@ pub(super) async fn reopen_here(
         resume: Some(saved),
         dynamic_tail: params.dynamic_tail,
     };
-    if let Some(org_id) = params.org_id.as_deref() {
-        crate::server::yolo_policy::refresh_if_expired_for_org(core, org_id).await;
-    }
-    crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let agent_id_for_ro = params.agent_id.clone();
     let core_for_cleanup = core.clone();
     let core = core.clone();
@@ -421,12 +405,13 @@ pub(super) async fn reopen_here(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sikemux_drivers::policy::{OrgAutonomyPolicy, YoloMode};
+    use sikemux_drivers::policy::{EgressMode, OrgAutonomyPolicy};
 
     #[test]
     fn reopen_params_preserve_yolo_read_only_model_effort_and_org_policy() {
         let policy = OrgAutonomyPolicy {
-            yolo_mode: YoloMode::Disabled,
+            egress_mode: EgressMode::AllowlistOnly,
+            allowed_egress_domains: vec!["api.acme.internal".into()],
             org_name: Some("Acme".into()),
             ..Default::default()
         };
@@ -461,8 +446,8 @@ mod tests {
         assert_eq!(roundtrip.read_only, Some(true));
         assert_eq!(roundtrip.org_id.as_deref(), Some("org-acme"));
         assert_eq!(
-            roundtrip.org_policy.as_ref().map(|p| p.yolo_mode),
-            Some(YoloMode::Disabled)
+            roundtrip.org_policy.as_ref().map(|p| p.egress_mode),
+            Some(EgressMode::AllowlistOnly)
         );
     }
 }

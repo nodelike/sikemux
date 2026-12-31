@@ -83,7 +83,6 @@ pub async fn set_owner_on(
     }
     server.remote.refresh.notify_one();
     ensure_live_on(core, server);
-    crate::server::account::wake_policy_renewal(core, true);
     core.vault().wake();
     if server.remote.owner().is_some() && server.is_primary() {
         (core.remote_above().page_shares_signed_in)(core);
@@ -322,7 +321,6 @@ impl live::Account for HostAccount {
                 crate::server::account::devices::keep_name_current_on(&reconciling, &server).await;
                 crate::server::account::refresh_allowance_on(&reconciling, &server).await;
                 crate::server::account::refresh_orgs_on(&reconciling, &server).await;
-                crate::server::account::wake_policy_renewal(&reconciling, true);
                 let _ = crate::server::account::shares::refresh_on(&reconciling, &server).await;
                 let registry = crate::server::account::shares::read_all(&reconciling).await;
                 (reconciling.remote_above().shares_heard)(&reconciling, registry);

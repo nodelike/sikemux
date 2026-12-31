@@ -77,7 +77,6 @@ fn base_candidate(surface: ActionSurface, action: &str, target: &str) -> ActionC
             taint_epoch: 1,
             permission_mode: PermissionMode::Auto,
             freeze_all: false,
-            org_fail_closed: false,
         },
     }
 }

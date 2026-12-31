@@ -20,7 +20,7 @@ use sikemux_view::work::BatonHopKind;
 use uuid::Uuid;
 
 use super::part::Part;
-use super::{yolo_policy, Core};
+use super::{exec_policy, Core};
 
 pub use sink::{LocalSqliteWorkGraphSink, NoopWorkGraphSink, WorkGraphSink};
 pub use store::{WorkGraphStore, DEFAULT_MAX_EVENTS, DEFAULT_RETENTION_DAYS, WORK_GRAPH_DB_FILE};
@@ -94,7 +94,7 @@ impl WorkGraph {
     /// Emits `event` only when the effective `InsightSharingLevel` allows the
     /// local Work Graph (`>= LocalOnly`). Zero-cost no-op when `Off`.
     pub fn emit_for_core(&self, core: &Core, event: WorkGraphEvent) {
-        if !yolo_policy::effective_insight_sharing(core).allows_local_graph() {
+        if !exec_policy::effective_insight_sharing(core).allows_local_graph() {
             return;
         }
         if let Ok(guard) = self.sink.read() {

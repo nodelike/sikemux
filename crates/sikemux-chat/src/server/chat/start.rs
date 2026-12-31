@@ -300,16 +300,6 @@ pub fn start(
         chat.origin.started_by.as_deref(),
         chat.origin.launcher.as_deref(),
     );
-    let project_key = core
-        .workspaces()
-        .agent(chat.agent_id())
-        .map(|agent| agent.project);
-    chat.feed
-        .set_permission_policy((core.chat_above().permission_policy_lock)(
-            core,
-            project_key.as_deref(),
-            &chat.launch.cwd,
-        ));
     crate::server::model_providers::chat_begun(core, &chat.launch);
     let naming = (
         core.clone(),
@@ -723,13 +713,6 @@ pub fn adopt(
     // Known before the tool endpoint is taken up, so the agent's next call is not refused.
     sikemux_agents::callers::started(live.agent.pid, &live.launch.agent_id);
     let feed = Feed::restored(live.launch.agent_id.clone(), live.feed);
-    let project_key = core
-        .workspaces()
-        .agent(&live.launch.agent_id)
-        .map(|agent| agent.project);
-    let lock =
-        (core.chat_above().permission_policy_lock)(core, project_key.as_deref(), &live.launch.cwd);
-    feed.set_permission_policy(lock);
     let registry::Inserted {
         chat,
         queue,

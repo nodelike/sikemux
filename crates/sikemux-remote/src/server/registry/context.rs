@@ -38,10 +38,6 @@ pub struct ServerEntry {
     #[serde(default)]
     pub primary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_public_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_key_id: Option<String>,
@@ -68,8 +64,6 @@ impl ServerEntry {
             provider_label: None,
             added_at: epoch_ms(),
             primary: true,
-            policy_public_key: None,
-            policy_key_id: None,
             join_public_key: None,
             join_key_id: None,
             allowed_domains: Vec::new(),
@@ -105,8 +99,6 @@ impl ServerEntry {
             provider_label: None,
             added_at: epoch_ms(),
             primary,
-            policy_public_key: None,
-            policy_key_id: None,
             join_public_key: None,
             join_key_id: None,
             allowed_domains: Vec::new(),
@@ -132,10 +124,6 @@ impl ServerEntry {
         }
         if let Some(icon) = config.icon_url() {
             self.icon_url = Some(icon.to_owned());
-        }
-        if let Some(key) = config.policy_public_key() {
-            self.policy_public_key = Some(key.to_owned());
-            self.policy_key_id = config.policy_key_id().map(str::to_owned);
         }
         if self.is_cloud() {
             self.join_public_key = None;
@@ -292,14 +280,6 @@ impl ServerContext {
 
     pub fn provider_label(&self) -> Option<String> {
         self.entry.locked().provider_label.clone()
-    }
-
-    pub fn policy_signing_key(&self) -> Option<(Option<String>, String)> {
-        let entry = self.entry.locked();
-        entry
-            .policy_public_key
-            .clone()
-            .map(|key| (entry.policy_key_id.clone(), key))
     }
 
     /// Returns validated `(join_key_id, key_bytes)` for a non-Cloud server, or `None` if Cloud,

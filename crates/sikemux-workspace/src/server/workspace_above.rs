@@ -17,17 +17,6 @@ use super::workspace::Held;
 
 use super::{Core, CoreResult};
 
-/// Evaluates and clamps `mode` for an agent being created or persisted in `project_key` /
-/// `cwd` under `provider`, returning `(clamped_mode, optional_denial_reason)`.
-pub type EnforceLaunchPermissionMode =
-    fn(
-        &Core,
-        Option<&str>,
-        &Path,
-        sikemux_wire::protocol::PermissionMode,
-        &str,
-    ) -> (sikemux_wire::protocol::PermissionMode, Option<String>);
-
 pub struct WorkspaceAbove {
     /// The projects the workspace offers changed.
     pub projects_changed: fn(&Core),
@@ -85,11 +74,4 @@ pub struct WorkspaceAbove {
     pub org_keys_changed: fn(&Arc<Core>),
     /// A non-empty draft was cleared without sending or evicted after `dwell_ms`.
     pub draft_abandoned: fn(&Core, &str, u64),
-    /// Checks whether `agent_id` may switch to `mode` under its active org autonomy policy
-    /// and org-project Viewer/inactive role guard.
-    pub enforce_permission_mode_switch:
-        fn(&Core, &str, sikemux_wire::protocol::PermissionMode) -> Result<(), String>,
-    /// Evaluates and clamps `mode` for an agent being created or persisted in `project_key` /
-    /// `cwd` under `provider`, returning `(clamped_mode, optional_denial_reason)`.
-    pub enforce_launch_permission_mode: EnforceLaunchPermissionMode,
 }

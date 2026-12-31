@@ -113,8 +113,6 @@ pub(crate) struct AuthSnapshot {
     pub(crate) taint_epoch: u64,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) freeze_all: bool,
-    #[serde(default)]
-    pub(crate) org_fail_closed: bool,
 }
 
 impl AuthSnapshot {
@@ -124,7 +122,6 @@ impl AuthSnapshot {
             && self.taint_epoch == current.taint_epoch
             && self.permission_mode == current.permission_mode
             && self.freeze_all == current.freeze_all
-            && self.org_fail_closed == current.org_fail_closed
     }
 }
 

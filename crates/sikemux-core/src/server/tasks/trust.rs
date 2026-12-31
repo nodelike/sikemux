@@ -178,18 +178,12 @@ fn mode_of(core: &Core, agent_id: &str) -> Option<PermissionMode> {
     }
 }
 
-/// The person let this agent run anything, so its tasks skip the trust question, unless an
-/// org autonomy policy disallows bypass mode.
+/// The person let this agent run anything, so its tasks skip the trust question.
 pub(super) fn bypasses(core: &Core, agent_id: Option<&str>) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
     mode_of(core, agent_id) == Some(PermissionMode::Bypass)
-        && crate::server::yolo_policy::allows_bypass_for_agent(
-            core,
-            agent_id,
-            sikemux_drivers::policy::ActionScope::Internal,
-        )
 }
 
 /// The agent when its chat asks before commands but its CLI lets Sikemux's tools run one unasked.
@@ -200,8 +194,8 @@ fn unasked<'a>(core: &Core, agent_id: Option<&'a str>) -> Option<&'a str> {
     (!driver.asks_before_tools() && !bypasses(core, Some(agent_id))).then_some(agent_id)
 }
 
-/// Whether `agent_id` may have the core run `command` in `dir`, enforcing org
-/// `maxAutonomousShellRisk` first (one-shot escalation) and otherwise asking the person when
+/// Whether `agent_id` may have the core run `command` in `dir`, enforcing external A2A
+/// `ChatTaint` shell risk caps first (one-shot escalation) and otherwise asking the person when
 /// its own CLI would not.
 pub(crate) async fn command_allowed(
     core: &Arc<Core>,
@@ -210,13 +204,7 @@ pub(crate) async fn command_allowed(
     dir: &str,
     command: &str,
 ) -> bool {
-    crate::server::yolo_policy::refresh_if_expired_for_cwd_or_agent(
-        core,
-        Path::new(dir),
-        Some(agent_id),
-    )
-    .await;
-    let decision = crate::server::yolo_policy::check_shell_command_for_agent(
+    let decision = crate::server::exec_policy::check_shell_command_for_agent(
         core,
         Some(agent_id),
         Path::new(dir),
@@ -233,8 +221,8 @@ pub(crate) async fn command_allowed(
     core.tasks().trusts(&ask.grant) || ask_person(core, project, ask, None).await
 }
 
-/// Returns a one-shot approval ask and refusal reason when an autonomous agent tries to launch
-/// a task whose command exceeds the org's `maxAutonomousShellRisk` cap.
+/// Returns a one-shot approval ask and refusal reason when a tainted agent tries to launch
+/// a task whose command exceeds the external A2A read-only shell cap.
 pub(super) fn policy_trust_for(
     core: &Core,
     project: &Path,
@@ -242,7 +230,7 @@ pub(super) fn policy_trust_for(
     agent_id: Option<&str>,
 ) -> Option<(TrustAsk, String)> {
     let agent_id = agent_id?;
-    let decision = crate::server::yolo_policy::check_shell_command_for_agent(
+    let decision = crate::server::exec_policy::check_shell_command_for_agent(
         core,
         Some(agent_id),
         &task.cwd,
@@ -403,18 +391,13 @@ pub(crate) fn answer_trust(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
-    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
-    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_calls::workspace::AddProjectParams;
 
     use super::*;
-    use crate::server::account::OrgAutonomyPolicyRecord;
     use crate::server::workspace::AddProjectParamsExt;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn org_shell_risk_escalation_is_one_shot_and_never_persisted() {
+    async fn external_taint_shell_risk_escalation_is_one_shot_and_never_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let project_dir = dir.path().join("acme-repo");
@@ -422,67 +405,25 @@ mod tests {
         std::fs::create_dir_all(&project_dir).unwrap();
 
         let core = Core::new(Default::default(), Some(&data)).unwrap();
-        core.servers().primary().account.stand_in(AccountInfo {
-            name: Some("Tester".into()),
-            email: None,
-            picture_hash: None,
-            staff: false,
-            flags: Vec::new(),
-            features: None,
-            last_fold_id: None,
-            pending_approval: false,
-            pending_approval_reason: None,
-            orgs: vec![AccountOrg {
-                id: "org-acme".into(),
-                name: "Acme".into(),
-                role: OrgRole::Member,
-                active: true,
-                preview: false,
-                hidden: false,
-                logo: None,
-            }],
-        });
-        let mut map = HashMap::new();
-        map.insert(
-            "org-acme".to_owned(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("allowed".into()),
-                max_autonomous_shell_risk: Some("read_only".into()),
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        );
-        core.servers().primary().account.set_autonomy_policies(map);
-        core.servers()
-            .primary()
-            .account
-            .set_orgs_policy_reachable(true);
-
         let project =
             crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))
                 .await
                 .unwrap();
-        crate::server::workspace::set_spaces(
-            &core,
-            SpacesParams {
-                spaces: vec![SpaceInfo {
-                    id: "space-acme".into(),
-                    name: "Acme".into(),
-                    icon: String::new(),
-                    browser_profile: None,
-                    org_id: Some("org-acme".into()),
-                    chief: None,
-                    overlap_spaces: Vec::new(),
-                }],
+
+        core.space().taint().mark_external_chat(
+            "agent-1",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-acme".into(),
+                project_scope: project.id.clone(),
+                bound_folder: project.path.to_string_lossy().into_owned(),
+                thread_id: "thr-1".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
             },
-        )
-        .unwrap();
-        crate::server::workspace::update_project(
-            &core,
-            UpdateProjectParams::space(project.id, Some("space-acme".into())),
-        )
-        .unwrap();
+        );
 
         let task = Definition {
             id: "build".into(),
@@ -495,10 +436,10 @@ mod tests {
             needs: Vec::new(),
         };
 
-        // Human-initiated task (agent_id == None) is not blocked by autonomous shell cap.
+        // Human-initiated task (agent_id == None) is not blocked by external chat taint.
         assert!(policy_trust_for(&core, &project.path, &task, None).is_none());
 
-        // Agent-initiated task exceeding read_only produces a one-shot TrustAsk even on Source::Project.
+        // Tainted agent task exceeding read_only produces a one-shot TrustAsk even on Source::Project.
         let (ask, reason) = policy_trust_for(&core, &project.path, &task, Some("agent-1"))
             .expect("over-cap command must require one-shot approval");
         assert!(ask.one_shot);

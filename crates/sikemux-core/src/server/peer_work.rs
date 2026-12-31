@@ -20,6 +20,7 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chief;
 use crate::server::connection::blocking;
+use crate::server::exec_policy;
 use crate::server::harness::page_index;
 use crate::server::mail::sanitize::wrap_untrusted_teammate_request;
 use crate::server::messages;
@@ -38,7 +39,6 @@ use crate::server::shares;
 use crate::server::swarm_safety;
 use crate::server::teammate_asks::{self, Asker};
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::yolo_policy;
 use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions::asked::may_hold_secret;
 
@@ -559,7 +559,7 @@ fn try_reserve_auto_triage_slot(
     if !core.peer().a2a.try_reserve_external_turn(&slot_key, now) {
         return None;
     }
-    let hourly_limit = yolo_policy::resolve_for_org(core, org)
+    let hourly_limit = exec_policy::resolve_org_policy(core, org)
         .map_or(SAME_ORG_WAKES_PER_HOUR, |policy| {
             policy.effective_a2a_max_wakes_per_hour(SAME_ORG_WAKES_PER_HOUR)
         });

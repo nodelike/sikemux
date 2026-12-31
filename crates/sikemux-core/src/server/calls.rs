@@ -350,19 +350,6 @@ calls! { core, client, method, params;
     "createAgent": Owner, counted => answer(workspace::create_agent(&core, parse(params)?)?),
     "updateAgent" = UpdateAgent: Owner => {
         let mode_changed = params.patch.permission_mode;
-        if let Some(mode) = mode_changed {
-            let mut decision =
-                super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode);
-            if !decision.is_allowed()
-                && super::yolo_policy::needs_on_demand_refresh_for_agent(&core, &params.agent_id)
-            {
-                super::yolo_policy::refresh_if_expired_for_agent(&core, &params.agent_id).await;
-                decision = super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode);
-            }
-            if let sikemux_drivers::policy::YoloDecision::Denied { reason } = decision {
-                return Err(CoreError::from(reason));
-            }
-        }
         let updated = workspace::update_agent(&core, params)?;
         if mode_changed.is_some() {
             core.changed(What::ViewNow);

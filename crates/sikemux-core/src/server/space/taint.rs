@@ -675,7 +675,7 @@ impl TaintRegistry {
                 ));
             }
             let risk = sikemux_drivers::policy::classify_shell_command_risk(cmd);
-            if risk > sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+            if risk > sikemux_drivers::policy::ShellCommandRisk::ReadOnly {
                 return Err(format!(
                     "Blocked by external A2A ChatTaint sandbox: `{method}` shell risk is clamped to read_only (command requires {}).",
                     risk.as_str()

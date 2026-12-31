@@ -124,7 +124,7 @@ pub(crate) async fn seat_project(core: &Arc<Core>, project: &ProjectInfo) -> Cor
 }
 
 async fn seat(core: &Arc<Core>, project: &ProjectInfo) -> CoreResult<String> {
-    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, &project.path) {
+    if let Some(why) = crate::server::exec_policy::kept_elsewhere(core, &project.path) {
         return Err(why.into());
     }
     match &project.chief {
@@ -156,7 +156,6 @@ async fn make(core: &Arc<Core>, project: &ProjectInfo, chief: String) -> CoreRes
         .name_chief(&chief, &core.workspaces().project_of(&project.path));
     let chosen = Launch {
         agent_id: chief,
-        project: Some(project.id.clone()),
         launcher,
         cwd: project.path.clone(),
         permission_mode: None,

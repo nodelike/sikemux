@@ -155,13 +155,6 @@ pub(crate) async fn terminal_agent(
     };
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
-    let project_key = (!context.session_id.is_empty()).then_some(context.session_id.as_str());
-    super::yolo_policy::enforce_terminal_args_for_project(
-        core,
-        project_key,
-        &cwd,
-        &mut command.args,
-    );
     let mirror_dirs = super::memory::mirror::ensure_permitted_scope_dirs_for_project(
         core,
         &cwd.to_string_lossy(),
@@ -265,25 +258,12 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
-    super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-        core,
-        Some(&agent.project),
-        &agent.cwd,
-    )
-    .await;
-    if let Some(reason) = super::yolo_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
+    if let Some(reason) = super::exec_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
         return Err(CoreError::from(reason));
     }
-    let (permission_mode, _) = super::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&agent.project),
-        &agent.cwd,
-        agent.permission_mode,
-        &agent.provider,
-    );
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
-        permission_mode,
+        permission_mode: agent.permission_mode,
         model: agent.model.as_deref(),
         effort: agent.effort.as_deref(),
     };
@@ -304,13 +284,7 @@ async fn launch_terminal(
     )
     .await;
     let replace_stale = continues.is_none();
-    let mut args = terminal::args(&agent.provider, &run);
-    super::yolo_policy::enforce_terminal_args_for_project(
-        core,
-        Some(&agent.project),
-        &agent.cwd,
-        &mut args,
-    );
+    let args = terminal::args(&agent.provider, &run);
     let spawn = TerminalSpawn {
         cols,
         rows,
@@ -558,7 +532,6 @@ pub(crate) async fn own_home(core: &Core, launch: &mut ChatLaunch) -> bool {
 
 pub(crate) struct Launch {
     pub agent_id: String,
-    pub project: Option<String>,
     pub launcher: String,
     pub cwd: PathBuf,
     pub permission_mode: Option<PermissionMode>,
@@ -583,14 +556,8 @@ pub(crate) async fn start(
     by: Option<&Arc<ClientConn>>,
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
-    super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-        core,
-        chosen.project.as_deref(),
-        &chosen.cwd,
-    )
-    .await;
     let provider_kind = LauncherId::parse(&chosen.launcher).kind;
-    if let Some(reason) = super::yolo_policy::refuses_agent(core, &chosen.cwd, provider_kind) {
+    if let Some(reason) = super::exec_policy::refuses_agent(core, &chosen.cwd, provider_kind) {
         return Err(CoreError::from(reason));
     }
     let notice = place(core, &mut chosen).await;
@@ -631,29 +598,6 @@ pub(crate) async fn start(
     if let Some(mode) = chosen.permission_mode {
         launch.permission_mode = mode;
     }
-    let agent_project = core
-        .workspaces()
-        .agent(&launch.agent_id)
-        .map(|agent| agent.project);
-    let project_key = chosen.project.as_deref().or(agent_project.as_deref());
-    let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
-        core,
-        project_key,
-        &launch.cwd,
-        launch.permission_mode,
-        &launch.provider,
-    );
-    launch.permission_mode = clamped_mode;
-    let notice = yolo_denied
-        .as_deref()
-        .map(|reason| {
-            let subtitle = match clamped_mode {
-                PermissionMode::Auto => "Running in Auto approval mode.",
-                _ => "Running in standard approval mode.",
-            };
-            sikemux_fold::update::notice("warning", reason, Some(subtitle))
-        })
-        .or(notice);
     launch.effort = chosen.effort;
     launch.fallbacks = chosen.fallbacks;
     // The launcher set the folder the agent runs in; the account chosen for it moves it there.
@@ -685,7 +629,6 @@ pub(crate) async fn smart_pick(
     let kind = LauncherId::parse(&params.launcher).kind.to_owned();
     let mut chosen = Launch {
         agent_id: String::new(),
-        project: Some(params.project.clone()),
         launcher: params.launcher,
         cwd: core.workspaces().project_path(&params.project)?,
         permission_mode: None,
@@ -815,33 +758,17 @@ pub(crate) async fn start_agent(
     let Some(kept) = core.workspaces().kept_launch(agent_id) else {
         // Untracked remote `host-projects` workers rest with their saved launch and session id;
         // resume them in place without inserting a workspace record.
-        let (mut launch, origin, _) = core
+        let (launch, origin, _) = core
             .chats()
             .resting_snapshot(agent_id)
             .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
-        if let Some(why) = super::yolo_policy::kept_elsewhere(core, &launch.cwd) {
+        if let Some(why) = super::exec_policy::kept_elsewhere(core, &launch.cwd) {
             return Err(why.into());
         }
-        super::yolo_policy::refresh_if_expired_for_cwd(core, &launch.cwd).await;
-        let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
-            core,
-            None,
-            &launch.cwd,
-            launch.permission_mode,
-            &launch.provider,
-        );
-        launch.permission_mode = clamped_mode;
-        let notice = yolo_denied.as_deref().map(|reason| {
-            let subtitle = match clamped_mode {
-                PermissionMode::Auto => "Running in Auto approval mode.",
-                _ => "Running in standard approval mode.",
-            };
-            sikemux_fold::update::notice("warning", reason, Some(subtitle))
-        });
         let starting = chat::Starting {
             waits_for_person,
             briefed: true,
-            notice,
+            notice: None,
         };
         let started = chat::start(core, launch, origin, None, starting)?;
         core.changed(What::Event(&Event::ChatBegun {
@@ -854,7 +781,6 @@ pub(crate) async fn start_agent(
     let agent = kept.agent;
     let chosen = Launch {
         agent_id: agent.id.clone(),
-        project: Some(agent.project.clone()),
         launcher: launcher_of(&agent),
         cwd: agent.cwd,
         permission_mode: Some(agent.permission_mode),
@@ -893,9 +819,7 @@ pub(crate) async fn restart_untracked(
     core: &Arc<Core>,
     plan: crate::server::chat_above::RestartChat,
 ) -> CoreResult<()> {
-    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(core, &plan.cwd, Some(&plan.agent_id))
-        .await;
-    if let Some(reason) = super::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider) {
+    if let Some(reason) = super::exec_policy::refuses_agent(core, &plan.cwd, &plan.provider) {
         return Err(CoreError::from(reason));
     }
     let same_kind_launcher = plan
@@ -938,25 +862,7 @@ pub(crate) async fn restart_untracked(
     launch.resume_id = plan
         .resume_id
         .filter(|id| crate::sessions::is_session_id(kind, id));
-    let project_key = core
-        .workspaces()
-        .agent(&plan.agent_id)
-        .map(|agent| agent.project);
-    let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
-        core,
-        project_key.as_deref(),
-        &launch.cwd,
-        launch.permission_mode,
-        &launch.provider,
-    );
-    launch.permission_mode = clamped_mode;
-    let notice = yolo_denied.as_deref().map(|reason| {
-        let subtitle = match clamped_mode {
-            PermissionMode::Auto => "Running in Auto approval mode.",
-            _ => "Running in standard approval mode.",
-        };
-        sikemux_fold::update::notice("warning", reason, Some(subtitle))
-    });
+    let notice = None;
     core.chats().resets.cancel(&plan.agent_id);
     core.chats().stop_and_wait(&plan.agent_id).await;
     let origin = chat::Origin {
@@ -1230,9 +1136,7 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
-    super::yolo_policy::refresh_if_expired_for_project_or_cwd(core, Some(&choice.project), &cwd)
-        .await;
-    if let Some(reason) = super::yolo_policy::refuses_agent(core, &cwd, &kind) {
+    if let Some(reason) = super::exec_policy::refuses_agent(core, &cwd, &kind) {
         return Err(CoreError::from(reason));
     }
     let terminal = (core.workspaces().terminal_launcher(&choice.launcher)).or_else(|| {
@@ -1241,13 +1145,7 @@ pub(crate) async fn start_new(
             .flatten()
     });
     if let Some(launcher) = terminal {
-        let (terminal_mode, _) = super::yolo_policy::enforce_launch_for_project(
-            core,
-            Some(&choice.project),
-            &cwd,
-            choice.permission_mode.unwrap_or(launcher.permission_mode),
-            &launcher.agent.provider,
-        );
+        let terminal_mode = choice.permission_mode.unwrap_or(launcher.permission_mode);
         core.workspaces().put_agent(WorkspaceAgent {
             profile_id: LauncherId::parse(&launcher.id).account.map(str::to_owned),
             resume_id: choice.resume_id,
@@ -1283,7 +1181,6 @@ pub(crate) async fn start_new(
     };
     let chosen = Launch {
         agent_id: agent_id.clone(),
-        project: Some(choice.project.clone()),
         launcher: choice.launcher,
         cwd,
         permission_mode: choice.permission_mode,
@@ -1446,7 +1343,7 @@ pub(crate) async fn spawn(
             .or_else(|| spawn.cwd.clone()),
     };
     if let Some(why) =
-        folder.and_then(|folder| super::yolo_policy::kept_elsewhere(&core, Path::new(&folder)))
+        folder.and_then(|folder| super::exec_policy::kept_elsewhere(&core, Path::new(&folder)))
     {
         return Err(why.into());
     }
@@ -1582,7 +1479,6 @@ async fn prepare_containment(
         return Ok(ContainmentPlan::default());
     };
 
-    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(core, &cwd, Some(&agent_id)).await;
     let project_key =
         (!project_dir.as_os_str().is_empty()).then(|| project_dir.to_string_lossy().into_owned());
     let exec_policy = super::exec_policy::resolve_for_project_or_cwd(
@@ -1608,7 +1504,6 @@ async fn prepare_containment(
 
     let workspace_loopback_allowed = mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
         && !exec_policy.taint_external_chat
-        && exec_policy.max_autonomous_shell_risk != sikemux_drivers::policy::ShellRiskCap::ReadOnly
         && !project_dir.as_os_str().is_empty();
     let network_enforced = sikemux_sandbox::probe_capability().network_enforced;
     let macos_per_port_loopback = cfg!(target_os = "macos") && network_enforced;
@@ -1736,7 +1631,7 @@ async fn prepare_containment(
     policy = policy
         .with_allow_scoped_pty(allow_scoped_pty)
         .with_network(network)
-        .with_require_enforced(exec_policy.enforce_fail_closed)
+        .with_require_enforced(exec_policy.blocks_uncontained().is_some())
         .with_isolated_readable_parent(super::memory::mirror::mirrors_root());
     for mirror_dir in
         super::memory::mirror::ensure_permitted_scope_dirs_for_project(core, &workspace_root_str)

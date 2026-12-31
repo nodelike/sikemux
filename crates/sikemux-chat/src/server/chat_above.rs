@@ -247,14 +247,6 @@ pub struct ChatAbove {
     pub chat_opened_or_messaged: fn(&Core, &str, Option<&str>),
     /// The person switched an agent's model, account, or harness (`kind`: "model" | "account" | "harness").
     pub executor_switched: ExecutorSwitched,
-    /// Computes the org/project autonomy policy lock state for a chat in `project_key` / `cwd`.
-    pub permission_policy_lock:
-        fn(&Core, Option<&str>, &Path) -> Option<sikemux_view::org_catalog::PermissionPolicyLock>,
-    /// Gates `set_permission_mode` switches through `yolo_policy` (including TOCTOU re-checks).
-    pub enforce_permission_mode_switch:
-        fn(&Core, &str, sikemux_wire::protocol::PermissionMode) -> Result<(), String>,
-    /// Gates `set_config` updates that switch permission/approval modes through `yolo_policy`.
-    pub enforce_config_mode_switch: fn(&Core, &str, &str, &str) -> Result<(), String>,
 }
 
 pub type ExecutorSwitched =

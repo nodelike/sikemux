@@ -27,15 +27,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::{refresh as refresh_allowance, refresh_on as refresh_allowance_on};
 pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
-    autonomy_policy, autonomy_policy_verified, autonomy_policy_verified_on,
-    canonical_policy_payload, fetch_logos_on as fetch_org_logos_on, policy as org_policy,
-    policy_cached as org_policy_cached, policy_is_expired, policy_needs_renewal,
-    policy_renew_at_secs, policy_retry_backoff_secs, read_on as read_orgs_on,
-    refresh as refresh_orgs, refresh_on as refresh_orgs_on, refresh_org_policy_if_expired,
-    refresh_orgs_single_flight_on, server_eligible_for_policy_refresh, server_renewal_schedule,
-    stale_expired_server_for_org, start_policy_renewal, verify_policy_record, wake_policy_renewal,
-    OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys, PolicyVerification, RenewalSchedule,
-    DEFAULT_OFFLINE_GRACE_SECS, ON_DEMAND_POLICY_REFRESH_TIMEOUT,
+    autonomy_policy, autonomy_policy_on, fetch_logos_on as fetch_org_logos_on,
+    policy as org_policy, policy_cached as org_policy_cached, read_on as read_orgs_on,
+    refresh as refresh_orgs, refresh_on as refresh_orgs_on, OrgAutonomyPolicyRecord, OrgPolicy,
 };
 pub use server_config::load_and_apply as load_server_config;
 pub use sikemux_calls::account::AccountPictureParams;
@@ -43,7 +37,7 @@ pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,7 +47,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sikemux_loopback::{challenge, Callback, Finish, LoopbackError};
 use sikemux_process::sync::Locked;
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{oneshot, watch};
 
 use crate::accounts::protocol::{
     AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
@@ -109,30 +103,6 @@ struct Flight {
     done: watch::Receiver<Option<Result<AccountInfo, String>>>,
 }
 
-/// Cached Ed25519 signature verification result for an org's autonomy policy record.
-#[derive(Clone)]
-pub(crate) struct CachedSigVerification {
-    pub(crate) generation: u64,
-    pub(crate) keys: Option<PolicySigningKeys>,
-    pub(crate) outcome: orgs::SigVerification,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PolicyCacheSource {
-    #[default]
-    Unloaded,
-    MissingOnDisk,
-    LoadedFromDisk,
-    FetchedFromServer,
-}
-
-#[derive(Default)]
-struct AutonomyPolicyCache {
-    policies: Option<HashMap<String, OrgAutonomyPolicyRecord>>,
-    corrupt: bool,
-    source: PolicyCacheSource,
-}
-
 pub struct Account {
     /// Who signed in, as the keychain keeps it, once read; the core is the
     /// only one that writes it.
@@ -143,32 +113,15 @@ pub struct Account {
     /// host has not heard.
     orgs_heard: AtomicBool,
     stood_in: AtomicBool,
-    /// Whether the most recent org policy sync reached the server.
-    orgs_policy_reachable: AtomicBool,
     /// Cached org collaboration policies indexed by org ID (`None` until first load).
     org_policies: Mutex<Option<HashMap<String, OrgPolicy>>>,
-    /// Cached org autonomy policies and disk-corruption flag guarded by one mutex so readers
-    /// never observe a torn `(policies, corrupt)` snapshot.
-    autonomy_policies: Mutex<AutonomyPolicyCache>,
-    /// Generation bumped whenever autonomy policies, signing keys, or corrupt state mutate.
-    policy_cache_gen: AtomicU64,
-    /// Cached Ed25519 signature verification outcomes per org ID to avoid re-verifying on every view.
-    verified_signatures: Mutex<HashMap<String, CachedSigVerification>>,
-    /// Highest verified `policy_version` observed per org to prevent rollback attacks.
-    max_policy_versions: Mutex<HashMap<String, u64>>,
-    /// Optional runtime/test Ed25519 signing keys for verifying signed org policy envelopes.
-    policy_signing_keys: Mutex<Option<PolicySigningKeys>>,
+    /// Cached org guardrail policies indexed by org ID (`None` until first load from `orgs.json`).
+    autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
     /// Non-empty when the server rejected host registration/requests with `device_pending_approval`.
     pending_approval: Mutex<Option<String>>,
     last_fold_id: Mutex<Option<String>>,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
-    /// Active single-flight `/v1/account/orgs` refresh coalescing concurrent callers per server.
-    pub(crate) orgs_refresh_flight: Mutex<Option<watch::Receiver<bool>>>,
-    /// Last time a sync policy check kicked a debounced background refresh for an expired cache.
-    pub(crate) stale_refresh_kicked_at: Mutex<Option<Instant>>,
-    /// Shared wake signal into the core-wide proactive policy renewal loop.
-    policy_renewal_wake: Mutex<Option<Arc<Notify>>>,
 }
 
 impl Default for Account {
@@ -178,20 +131,12 @@ impl Default for Account {
             shown: Mutex::new(None),
             orgs_heard: AtomicBool::new(false),
             stood_in: AtomicBool::new(false),
-            orgs_policy_reachable: AtomicBool::new(true),
             org_policies: Mutex::new(None),
-            autonomy_policies: Mutex::new(AutonomyPolicyCache::default()),
-            policy_cache_gen: AtomicU64::new(0),
-            verified_signatures: Mutex::new(HashMap::new()),
-            max_policy_versions: Mutex::new(HashMap::new()),
-            policy_signing_keys: Mutex::new(None),
+            autonomy_policies: Mutex::new(None),
             pending_approval: Mutex::new(None),
             last_fold_id: Mutex::new(None),
             flight: Mutex::new(None),
             profile_tried: Mutex::new(None),
-            orgs_refresh_flight: Mutex::new(None),
-            stale_refresh_kicked_at: Mutex::new(None),
-            policy_renewal_wake: Mutex::new(None),
         }
     }
 }
@@ -225,28 +170,6 @@ impl Account {
         *self.pending_approval.locked() = None;
     }
 
-    pub fn orgs_policy_reachable(&self) -> bool {
-        self.orgs_policy_reachable.load(Ordering::Acquire)
-    }
-
-    pub fn set_orgs_policy_reachable(&self, reachable: bool) {
-        self.orgs_policy_reachable
-            .store(reachable, Ordering::Release);
-    }
-
-    pub fn orgs_policy_corrupt(&self) -> bool {
-        self.autonomy_policies.locked().corrupt
-    }
-
-    pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
-        {
-            let mut guard = self.autonomy_policies.locked();
-            guard.corrupt = corrupt;
-            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
-        }
-        self.verified_signatures.locked().clear();
-    }
-
     pub fn set_org_policies(&self, policies: HashMap<String, OrgPolicy>) {
         *self.org_policies.locked() = Some(policies);
     }
@@ -258,257 +181,33 @@ impl Account {
             .map(|map| map.get(org_id).copied().unwrap_or_default())
     }
 
-    pub(crate) fn attach_policy_renewal_wake(&self, wake: Arc<Notify>) {
-        *self.policy_renewal_wake.locked() = Some(wake);
-    }
-
-    fn notify_policy_renewal(&self) {
-        if let Some(wake) = self.policy_renewal_wake.locked().as_ref() {
-            wake.notify_one();
-        }
-    }
-
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
-        let _ = self.set_autonomy_policies_with_gen(policies);
-    }
-
-    pub(crate) fn set_autonomy_policies_with_gen(
-        &self,
-        policies: HashMap<String, OrgAutonomyPolicyRecord>,
-    ) -> u64 {
-        let generation = {
-            let mut guard = self.autonomy_policies.locked();
-            guard.policies = Some(policies);
-            guard.source = PolicyCacheSource::FetchedFromServer;
-            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
-        };
-        self.verified_signatures.locked().clear();
-        self.notify_policy_renewal();
-        generation
-    }
-
-    pub(crate) fn set_autonomy_policies_with_corrupt(
-        &self,
-        policies: HashMap<String, OrgAutonomyPolicyRecord>,
-        corrupt: bool,
-    ) -> u64 {
-        let generation = {
-            let mut guard = self.autonomy_policies.locked();
-            guard.corrupt = corrupt;
-            guard.policies = Some(policies);
-            guard.source = PolicyCacheSource::FetchedFromServer;
-            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
-        };
-        self.verified_signatures.locked().clear();
-        self.notify_policy_renewal();
-        generation
+        *self.autonomy_policies.locked() = Some(policies);
     }
 
     pub(crate) fn clear_autonomy_policies(&self) {
-        {
-            let mut guard = self.autonomy_policies.locked();
-            guard.corrupt = false;
-            guard.policies = None;
-            guard.source = PolicyCacheSource::Unloaded;
-            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
-        }
-        self.verified_signatures.locked().clear();
-        self.notify_policy_renewal();
+        *self.autonomy_policies.locked() = None;
     }
 
-    pub(crate) fn autonomy_policies_unloaded(&self) -> bool {
-        self.autonomy_policies.locked().policies.is_none()
-    }
-
-    pub(crate) fn set_autonomy_policies_if_unloaded(
+    pub(crate) fn cached_autonomy_policy(
         &self,
-        policies: HashMap<String, OrgAutonomyPolicyRecord>,
-        corrupt: bool,
-        source: PolicyCacheSource,
-    ) -> bool {
-        let installed = {
-            let mut guard = self.autonomy_policies.locked();
-            if guard.policies.is_some() {
-                false
-            } else {
-                guard.corrupt = corrupt;
-                guard.policies = Some(policies);
-                guard.source = source;
-                self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
-                true
-            }
-        };
-        if installed {
-            self.verified_signatures.locked().clear();
-            self.notify_policy_renewal();
-        }
-        installed
+        org_id: &str,
+    ) -> Option<Option<OrgAutonomyPolicyRecord>> {
+        let guard = self.autonomy_policies.locked();
+        guard.as_ref().map(|map| map.get(org_id).cloned())
     }
 
-    /// Installs `(policies, corrupt, source)` only if the autonomy policy cache is still unloaded,
-    /// and returns the winning `(record, corrupt, source, generation)` snapshot for `org_id` under
-    /// the same mutex critical section so cold-start disk loads never clobber concurrent network
-    /// refreshes.
+    /// Installs `policies` only if the cache is still unloaded, returning the winning entry for
+    /// `org_id` under the same mutex critical section so cold-start disk loads never clobber a
+    /// concurrent network refresh.
     pub(crate) fn install_autonomy_policies_if_unloaded_and_get(
         &self,
         org_id: &str,
         policies: HashMap<String, OrgAutonomyPolicyRecord>,
-        corrupt: bool,
-        source: PolicyCacheSource,
-    ) -> (
-        Option<OrgAutonomyPolicyRecord>,
-        bool,
-        PolicyCacheSource,
-        u64,
-    ) {
-        let (installed, snapshot) = {
-            let mut guard = self.autonomy_policies.locked();
-            let (installed, generation) = if guard.policies.is_some() {
-                (false, self.policy_cache_gen.load(Ordering::Acquire))
-            } else {
-                guard.corrupt = corrupt;
-                guard.policies = Some(policies);
-                guard.source = source;
-                (
-                    true,
-                    self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1,
-                )
-            };
-            let record = guard
-                .policies
-                .as_ref()
-                .and_then(|map| map.get(org_id).cloned());
-            (installed, (record, guard.corrupt, guard.source, generation))
-        };
-        if installed {
-            self.verified_signatures.locked().clear();
-            self.notify_policy_renewal();
-        }
-        snapshot
-    }
-
-    /// Earliest proactive renewal timestamp (Unix seconds) across cached autonomy policies that
-    /// carry an `expires_at`, or `None` when no cached policy expires.
-    pub fn earliest_policy_renew_at_secs(&self) -> Option<i64> {
-        let guard = self.autonomy_policies.locked();
-        guard
-            .policies
-            .as_ref()?
-            .values()
-            .filter_map(orgs::policy_renew_at_secs)
-            .min()
-    }
-
-    /// Whether any cached autonomy policy on this account is expired or inside its pre-expiry
-    /// renewal window at `now_secs`.
-    pub fn has_policy_due_for_renewal_at(&self, now_secs: i64) -> bool {
-        self.earliest_policy_renew_at_secs()
-            .is_some_and(|renew_at| now_secs >= renew_at)
-    }
-
-    /// Whether any cached autonomy policy on this account is expired or inside its pre-expiry
-    /// renewal window right now.
-    pub fn has_policy_due_for_renewal(&self) -> bool {
-        self.has_policy_due_for_renewal_at(orgs::now_unix_secs())
-    }
-
-    pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
-        {
-            let mut guard = self.policy_signing_keys.locked();
-            *guard = keys;
-            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
-        }
-        self.verified_signatures.locked().clear();
-    }
-
-    pub fn policy_signing_keys(&self) -> Option<PolicySigningKeys> {
-        self.policy_signing_keys.locked().clone()
-    }
-
-    pub(crate) fn autonomy_policy_state_and_gen(&self) -> (bool, PolicyCacheSource, u64) {
-        let guard = self.autonomy_policies.locked();
-        (
-            guard.corrupt,
-            guard.source,
-            self.policy_cache_gen.load(Ordering::Acquire),
-        )
-    }
-
-    pub(crate) fn cached_sig_verification(
-        &self,
-        org_id: &str,
-        generation: u64,
-        keys: &Option<PolicySigningKeys>,
-    ) -> Option<orgs::SigVerification> {
-        let guard = self.verified_signatures.locked();
-        let entry = guard.get(org_id)?;
-        (entry.generation == generation && entry.keys == *keys).then(|| entry.outcome.clone())
-    }
-
-    pub(crate) fn store_sig_verification(
-        &self,
-        org_id: &str,
-        generation: u64,
-        keys: Option<PolicySigningKeys>,
-        outcome: orgs::SigVerification,
-    ) {
-        let mut guard = self.verified_signatures.locked();
-        if self.policy_cache_gen.load(Ordering::Acquire) != generation {
-            return;
-        }
-        guard.insert(
-            org_id.to_owned(),
-            CachedSigVerification {
-                generation,
-                keys,
-                outcome,
-            },
-        );
-    }
-
-    pub(crate) fn check_and_record_policy_version(
-        &self,
-        org_id: &str,
-        version: Option<u64>,
-    ) -> Result<(), u64> {
-        let mut versions = self.max_policy_versions.locked();
-        match version {
-            Some(ver) => {
-                if let Some(&previous) = versions.get(org_id) {
-                    if ver < previous {
-                        return Err(previous);
-                    }
-                }
-                versions.insert(org_id.to_owned(), ver);
-                Ok(())
-            }
-            None => {
-                if let Some(&previous) = versions.get(org_id) {
-                    return Err(previous);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    pub(crate) fn cached_autonomy_policy_with_gen(
-        &self,
-        org_id: &str,
-    ) -> Option<(
-        Option<OrgAutonomyPolicyRecord>,
-        bool,
-        PolicyCacheSource,
-        u64,
-    )> {
-        let guard = self.autonomy_policies.locked();
-        guard.policies.as_ref().map(|map| {
-            (
-                map.get(org_id).cloned(),
-                guard.corrupt,
-                guard.source,
-                self.policy_cache_gen.load(Ordering::Acquire),
-            )
-        })
+    ) -> Option<OrgAutonomyPolicyRecord> {
+        let mut guard = self.autonomy_policies.locked();
+        let map = guard.get_or_insert(policies);
+        map.get(org_id).cloned()
     }
 
     /// Sets the account view directly for in-process tests without contacting the accounts server.
@@ -696,7 +395,6 @@ pub async fn show_on(core: &Core, server: &ServerContext) {
 pub fn start(core: &Arc<Core>) {
     let core = Arc::downgrade(core);
     follow_renames(core.clone());
-    orgs::start_policy_renewal(core.clone());
     sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(alive) = core.upgrade() else {
@@ -1140,13 +838,10 @@ pub async fn sign_out_on(
     remote::set_owner_on(core, server, None, peer).await?;
     *server.account.last_fold_id.locked() = None;
     server.account.clear_pending_approval();
-    server.account.set_orgs_policy_reachable(true);
     server.account.clear_autonomy_policies();
-    server.account.max_policy_versions.locked().clear();
     server.account.stood_in.store(false, Ordering::Release);
     let forget_result = forget_on(core, server).await;
     show_on(core, server).await;
-    (core.remote_above().autonomy_policies_changed)(core);
     forget_result
 }
 

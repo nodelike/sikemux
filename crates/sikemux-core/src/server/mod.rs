@@ -98,7 +98,6 @@ pub(crate) mod peer_work;
 mod servers_calls;
 mod team_presence;
 mod teammate_asks;
-pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
 pub mod host_doctor;
 pub mod host_mode;

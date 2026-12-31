@@ -34,6 +34,7 @@ use crate::launch::PermissionMode;
 use crate::server::account::a2a;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chat_state::ChatParts;
+use crate::server::exec_policy;
 use crate::server::kept::Kept;
 use crate::server::messages::log::MessageEntry;
 use crate::server::messages::{self, wrap_external_agent_message, ExternalMessageFrame};
@@ -47,7 +48,6 @@ use crate::server::spawn::Ending;
 use crate::server::swarm_safety;
 use crate::server::teammate_asks;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::yolo_policy;
 use crate::server::{board, chat, memory, Core};
 use crate::sessions::asked::may_hold_secret;
 
@@ -599,7 +599,7 @@ pub(crate) fn is_verified_same_org_a2a_consult(core: &Core, taint: &ExternalChat
     if super::swarm_safety::is_a2a_blocked(core) {
         return false;
     }
-    let org_policy = yolo_policy::resolve_for_org(core, &taint.org_id);
+    let org_policy = exec_policy::resolve_org_policy(core, &taint.org_id);
     if org_policy
         .as_ref()
         .is_some_and(|policy| !policy.effective_a2a_enabled())
@@ -1355,7 +1355,7 @@ pub(crate) async fn drain_next_pull_message(
             return Ok(false);
         };
         // Re-check org policy, trust status, project RBAC, and spend caps before delivery.
-        if yolo_policy::resolve_for_org(core, &item.org_id)
+        if exec_policy::resolve_org_policy(core, &item.org_id)
             .is_some_and(|policy| !policy.effective_a2a_enabled())
         {
             continue;
@@ -1885,7 +1885,7 @@ pub(crate) async fn handle_agent_message(
         };
         return ack(id, message_id, status, Some(reason), None);
     }
-    let org_policy = yolo_policy::resolve_for_org(core, &ticket.to_org);
+    let org_policy = exec_policy::resolve_org_policy(core, &ticket.to_org);
     if org_policy
         .as_ref()
         .is_some_and(|policy| !policy.effective_a2a_enabled())
@@ -2505,7 +2505,7 @@ fn steer_trust(
             return Err("This teammate is waiting for access. Allow them to steer.".into());
         }
     };
-    if yolo_policy::resolve_for_org(core, &record.org_id)
+    if exec_policy::resolve_org_policy(core, &record.org_id)
         .is_some_and(|policy| !policy.effective_a2a_enabled())
     {
         return Err("Your org has turned off teammates' agents.".into());
@@ -6140,17 +6140,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn self_hosted_join_key_rotation_dead_drop_and_policy_auto_refresh_end_to_end() {
-        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-        use base64::Engine as _;
+    async fn self_hosted_join_key_rotation_dead_drop_and_plain_tls_policy_sync_end_to_end() {
         use sikemux_accounts::peer::{check_v2, ExpectedV2};
         use sikemux_corekit::join::Refusal;
-        use sikemux_drivers::policy::PolicyIntegrityFailure;
-        use sikemux_remote::server::account::{
-            autonomy_policy_verified, refresh_auth_config_on, refresh_org_policy_if_expired,
-            refresh_orgs_single_flight_on, PolicyVerification,
-        };
+        use sikemux_drivers::policy::{A2ATrustCeiling, EgressMode, InsightSharingLevel};
+        use sikemux_remote::server::account::{refresh_auth_config_on, refresh_orgs_on};
         use sikemux_remote::server::registry::ServerEntry;
         use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -6163,54 +6157,46 @@ mod tests {
         let recipient_secret = SecretKey::from_bytes(&[0x62u8; 32]);
         let join_signer_k1 = SecretKey::from_bytes(&[0x63u8; 32]);
         let join_signer_k2 = SecretKey::from_bytes(&[0x64u8; 32]);
-        let policy_kp = Ed25519KeyPair::from_seed_unchecked(&[0x65u8; 32]).unwrap();
 
         let from_host = sender_secret.public().to_string();
         let to_host = recipient_secret.public().to_string();
         let join_k1_pub_hex = to_hex(join_signer_k1.public().as_bytes());
         let join_k2_pub_hex = to_hex(join_signer_k2.public().as_bytes());
-        let policy_pub_hex = to_hex(policy_kp.public_key().as_ref());
 
         let raw_org_id = "org-selfhost-e2e";
         let project_uid = "proj:01SELFHOSTE2E";
         let now_ms = epoch_ms();
         let now_secs = (now_ms / 1000) as i64;
 
-        let sign_policy_json =
-            |version: u64, issued_at: i64, expires_at: i64| -> serde_json::Value {
-                let canonical_obj = serde_json::json!({
-                    "a2aEnabled": true,
-                    "a2aMaxHops": 2,
-                    "a2aMaxTrust": "pull_only",
-                    "a2aMaxTurns": 6,
-                    "a2aMaxWakesPerHour": 12,
-                    "allowedCliProviders": ["claude"],
-                    "allowedEgressDomains": ["api.selfhost.internal"],
-                    "autoModePolicy": "allow_with_caps",
-                    "egressMode": "allowlist",
-                    "enforceFailClosed": true,
-                    "expiresAt": expires_at,
-                    "insightSharingLevel": "org_private",
-                    "issuedAt": issued_at,
-                    "keyId": "selfhost-pol-k1",
-                    "maxAutonomousShellRisk": "workspace_write",
-                    "offlineGraceSecs": 86_400,
-                    "orgId": raw_org_id,
-                    "policyVersion": version,
-                    "updatedAt": "2026-12-30T12:00:00Z",
-                    "yoloMode": "approval_required"
-                });
-                let canonical_payload = format!("sikemux-org-policy|v1|{canonical_obj}");
-                let sig_b64 =
-                    BASE64_STANDARD.encode(policy_kp.sign(canonical_payload.as_bytes()).as_ref());
-                let mut obj = canonical_obj;
-                obj["policyKeyId"] = serde_json::json!("selfhost-pol-k1");
-                obj["policySignature"] = serde_json::json!(sig_b64);
-                obj["ruleAdding"] = serde_json::json!("every_member");
-                obj["asking"] = serde_json::json!(true);
-                obj["dailyQuestions"] = serde_json::json!(30);
-                obj
-            };
+        // Legacy self-hosted payload including retired YOLO/signing/expiry fields to verify
+        // rolling-upgrade tolerance alongside kept guardrails.
+        let legacy_policy_json = serde_json::json!({
+            "a2aEnabled": true,
+            "a2aMaxHops": 2,
+            "a2aMaxTrust": "pull_only",
+            "a2aMaxTurns": 6,
+            "a2aMaxWakesPerHour": 12,
+            "allowedCliProviders": ["claude"],
+            "allowedEgressDomains": ["api.selfhost.internal"],
+            "autoModePolicy": "allow_with_caps",
+            "egressMode": "allowlist",
+            "enforceFailClosed": true,
+            "expiresAt": now_secs - 300,
+            "insightSharingLevel": "structural_ocel",
+            "issuedAt": now_secs - 3600,
+            "keyId": "selfhost-pol-k1",
+            "maxAutonomousShellRisk": "workspace_write",
+            "offlineGraceSecs": 86_400,
+            "orgId": raw_org_id,
+            "policyKeyId": "selfhost-pol-k1",
+            "policySignature": "legacy-ignored-sig",
+            "policyVersion": 1,
+            "ruleAdding": "every_member",
+            "asking": true,
+            "dailyQuestions": 30,
+            "updatedAt": "2026-12-30T12:00:00Z",
+            "yoloMode": "approval_required"
+        });
 
         // Two dead-drops queued on the self-hosted server:
         // 1. `msg-k2-rotated`: valid ticket signed by rotated `selfhost-k2` (unknown before rotation)
@@ -6295,12 +6281,6 @@ mod tests {
             Arc::new(StdMutex::new(vec![env_k2, env_bad_sig]));
         let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
 
-        let policy_v1_expired = sign_policy_json(1, now_secs - 3600, now_secs - 300);
-        // Valid right now (`expires_at > now_secs`), yet inside the 60s proactive renewal window
-        // so `start_policy_renewal` fetches v3 BEFORE `expires_at` without ever becoming `Stale`.
-        let policy_v2_near_expiry = sign_policy_json(2, now_secs - 45, now_secs + 15);
-        let policy_v3_fresh = sign_policy_json(3, now_secs - 5, now_secs + 3600);
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let origin = format!("http://127.0.0.1:{}", addr.port());
@@ -6314,7 +6294,6 @@ mod tests {
         let srv_acked = acked_ids.clone();
         let srv_k1_hex = join_k1_pub_hex.clone();
         let srv_k2_hex = join_k2_pub_hex.clone();
-        let srv_pol_hex = policy_pub_hex.clone();
 
         let mock_server = tokio::spawn(async move {
             loop {
@@ -6330,10 +6309,7 @@ mod tests {
                 let acked = srv_acked.clone();
                 let k1_hex = srv_k1_hex.clone();
                 let k2_hex = srv_k2_hex.clone();
-                let pol_hex = srv_pol_hex.clone();
-                let pol_v1 = policy_v1_expired.clone();
-                let pol_v2 = policy_v2_near_expiry.clone();
-                let pol_v3 = policy_v3_fresh.clone();
+                let policy = legacy_policy_json.clone();
 
                 tokio::spawn(async move {
                     let mut req_bytes = Vec::with_capacity(1024);
@@ -6376,7 +6352,7 @@ mod tests {
                                 "joinKeyId": kid,
                                 "joinPublicKey": pub_hex,
                                 "policyKeyId": "selfhost-pol-k1",
-                                "policyPublicKey": pol_hex,
+                                "policyPublicKey": "00".repeat(32),
                                 "oidc": {
                                     "providerKind": "microsoft",
                                     "label": "Selfhost SSO",
@@ -6411,12 +6387,7 @@ mod tests {
                             .to_string(),
                         )
                     } else if method == "GET" && path == "/v1/account/orgs" {
-                        let fetch_num = orgs_fetches.fetch_add(1, Ordering::SeqCst);
-                        let policy = match fetch_num {
-                            0 => pol_v1,
-                            1 => pol_v2,
-                            _ => pol_v3,
-                        };
+                        orgs_fetches.fetch_add(1, Ordering::SeqCst);
                         (
                             "200 OK",
                             serde_json::json!({
@@ -6491,7 +6462,8 @@ mod tests {
             now_ms,
         );
 
-        // (a) Self-hosted joinPublicKey + joinKeyId bootstrap without Cloud fallback.
+        // (a) Self-hosted joinPublicKey + joinKeyId bootstrap without Cloud fallback, cleanly
+        // ignoring retired `policyPublicKey` / `policyKeyId` fields from older EE servers.
         assert_eq!(ee.join_signing_key(), None);
         assert!(
             ee.remote.join_keys().get("prod-1").is_none(),
@@ -6525,79 +6497,32 @@ mod tests {
             Err(Refusal::UnknownKey)
         );
 
-        // (b) Online org policy auto-refresh recovers expired TTL without fail-closed lockout.
-        assert_eq!(
-            ee.policy_signing_key(),
-            Some((Some("selfhost-pol-k1".to_owned()), policy_pub_hex))
-        );
-        assert!(refresh_orgs_single_flight_on(&core, &ee, None).await);
+        // (b) Plain TLS org policy sync ignores retired signing/YOLO/expiry fields and enforces
+        // kept guardrails without any stale/tamper lockout.
+        assert!(refresh_orgs_on(&core, &ee).await);
         assert_eq!(orgs_fetches.load(Ordering::SeqCst), 1);
 
-        let qualified_org_typed =
-            sikemux_accounts::CanonicalOrgId::parse(&qualified_org_id).expect("canonical org");
-        let (pol1, reachable1, ver1) = autonomy_policy_verified(&core, &qualified_org_typed);
-        assert!(reachable1);
-        assert_eq!(pol1.as_ref().and_then(|p| p.policy_version), Some(1));
-        assert!(
-            matches!(ver1, PolicyVerification::Stale { .. }),
-            "initial expired signed policy should verify signature and report Stale, got {ver1:?}"
-        );
-        let resolved_before =
-            yolo_policy::resolve_for_org(&core, &qualified_org_id).expect("resolved org policy");
-        assert!(matches!(
-            resolved_before.integrity_failure,
-            Some(PolicyIntegrityFailure::Stale { .. })
-        ));
-        assert!(
-            !resolved_before.effective_a2a_enabled(),
-            "expired signed org policy must fail closed on A2A until refreshed"
-        );
-
-        // On-demand recovery fetches policyVersion 2 (valid now, inside proactive renewal window).
-        assert!(refresh_org_policy_if_expired(&core, &qualified_org_typed).await);
-        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 2);
-
-        let (pol2, reachable2, ver2) = autonomy_policy_verified(&core, &qualified_org_typed);
-        assert!(reachable2);
-        assert_eq!(pol2.as_ref().and_then(|p| p.policy_version), Some(2));
+        let resolved =
+            exec_policy::resolve_org_policy(&core, &qualified_org_id).expect("resolved org policy");
+        assert_eq!(resolved.policy_version, Some(1));
+        assert_eq!(resolved.allowed_cli_providers, Some(vec!["claude".into()]));
+        assert_eq!(resolved.egress_mode, EgressMode::AllowlistOnly);
         assert_eq!(
-            ver2,
-            PolicyVerification::Valid,
-            "recovered near-expiry policy must verify as Valid before proactive renewal"
+            resolved.allowed_egress_domains,
+            vec!["api.selfhost.internal".to_owned()]
         );
-        let resolved_v2 =
-            yolo_policy::resolve_for_org(&core, &qualified_org_id).expect("resolved v2 org policy");
-        assert_eq!(resolved_v2.integrity_failure, None);
-        assert_eq!(resolved_v2.policy_version, Some(2));
-        assert!(resolved_v2.effective_a2a_enabled());
-
-        // Proactive pre-TTL auto-refresh via `start_policy_renewal` renews v2 -> v3 BEFORE
-        // `expires_at` while `PolicyVerification::Valid` never drops to `Stale`.
-        sikemux_remote::server::account::start_policy_renewal(Arc::downgrade(&core));
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let (pol, reachable, ver) = autonomy_policy_verified(&core, &qualified_org_typed);
-                assert!(reachable);
-                assert_eq!(
-                    ver,
-                    PolicyVerification::Valid,
-                    "policy must remain Valid throughout proactive pre-TTL renewal"
-                );
-                if pol.as_ref().and_then(|p| p.policy_version) == Some(3) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("start_policy_renewal should proactively renew policy v2 -> v3 before TTL expiry");
-        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 3);
-
-        let resolved_after = yolo_policy::resolve_for_org(&core, &qualified_org_id)
-            .expect("resolved refreshed org policy");
-        assert_eq!(resolved_after.integrity_failure, None);
-        assert_eq!(resolved_after.policy_version, Some(3));
-        assert!(resolved_after.effective_a2a_enabled());
+        assert_eq!(
+            resolved.insight_sharing_level,
+            Some(InsightSharingLevel::StructuralOcel)
+        );
+        assert!(resolved.effective_a2a_enabled());
+        assert_eq!(
+            resolved.effective_a2a_max_trust(),
+            A2ATrustCeiling::PullOnly
+        );
+        assert_eq!(resolved.a2a_max_hops, Some(2));
+        assert_eq!(resolved.a2a_max_turns, Some(6));
+        assert_eq!(resolved.a2a_max_wakes_per_hour, Some(12));
 
         // (c) Offline dead-drop pull before key rotation preserves both `unknown_key` and `bad_signature`.
         assert_eq!(auth_config_fetches.load(Ordering::SeqCst), 1);

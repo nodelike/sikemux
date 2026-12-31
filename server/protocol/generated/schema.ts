@@ -801,27 +801,6 @@ export const schema = {
           minLength: 1,
           maxLength: 64,
         },
-        policyPublicKey: {
-          description:
-            "Base64-encoded Ed25519 public key of the active org policy signing key.",
-          type: "string",
-          minLength: 1,
-          maxLength: 128,
-        },
-        policyKeyId: {
-          description:
-            "Identifier of the active Ed25519 org policy signing key.",
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-        },
-        policyPublicKeys: {
-          description:
-            "Active and overlapping previous Ed25519 org policy signing keys advertised during key rotation.",
-          type: "array",
-          items: { $ref: "#/$defs/PolicyPublicKey" },
-          maxItems: 8,
-        },
         network: { $ref: "#/$defs/Network" },
         push: { $ref: "#/$defs/PushConfig" },
         features: {
@@ -5921,28 +5900,6 @@ export const schema = {
       description: "The connector a sign-in is for, such as sikemux.github.",
       type: "string",
       pattern: "^sikemux\\.[a-z0-9-]{1,48}$",
-    },
-    PolicyPublicKey: {
-      description:
-        "Ed25519 public key entry advertised for verifying signed org policy envelopes during key rotation.",
-      type: "object",
-      properties: {
-        keyId: {
-          description: "Identifier of the Ed25519 org policy signing key.",
-          type: "string",
-          minLength: 1,
-          maxLength: 64,
-        },
-        publicKey: {
-          description:
-            "Base64-encoded Ed25519 public key for verifying signed org policy envelopes.",
-          type: "string",
-          minLength: 1,
-          maxLength: 128,
-        },
-      },
-      required: ["keyId", "publicKey"],
-      additionalProperties: false,
     },
     PollerKey: {
       description:

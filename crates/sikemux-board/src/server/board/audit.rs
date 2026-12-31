@@ -198,7 +198,6 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
             let settings = settings.unwrap_or_default();
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
-                Some(&project),
                 settings.launcher.as_deref(),
                 folder,
                 settings.provider.as_deref(),

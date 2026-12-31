@@ -1869,7 +1869,6 @@ pub(crate) async fn connect_project_with_catalog(
         catalog.revocation_epoch,
         cproj.vault_epoch,
     );
-    super::yolo_policy::reconcile_live_chats(core);
     Ok(updated)
 }
 
@@ -2483,7 +2482,6 @@ pub(crate) async fn keep_local_inner(
         super::board::clear_legacy_share(core, project.path.to_string_lossy().into_owned()).await;
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
-    super::yolo_policy::reconcile_live_chats(core);
     Ok(project)
 }
 

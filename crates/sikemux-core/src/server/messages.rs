@@ -886,7 +886,7 @@ pub(crate) async fn try_send_peer_a2a(
             "ask is only supported for local or linked-host agents, not peer A2A messages".into(),
         ));
     }
-    let org_policy = super::yolo_policy::resolve_for_org(core, &resolved.scope_id);
+    let org_policy = super::exec_policy::resolve_org_policy(core, &resolved.scope_id);
     if org_policy
         .as_ref()
         .is_some_and(|p| !p.effective_a2a_enabled())

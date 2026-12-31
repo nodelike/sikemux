@@ -511,11 +511,6 @@ pub(crate) async fn call_agent_tool_with_mandate(
                 | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
             }
         }
-        let scope = if is_external_publish_tool(core, name, &arguments) {
-            sikemux_drivers::policy::ActionScope::ExternalOrProduction
-        } else {
-            sikemux_drivers::policy::ActionScope::Internal
-        };
         let mandate_requires_approval = if let Some(eval) = pre_evaluated_mandate {
             eval.effect == Some(super::action_mandate::MandateEffect::RequireApproval)
         } else if core.action_mandates().has_any_rules() {
@@ -534,8 +529,8 @@ pub(crate) async fn call_agent_tool_with_mandate(
         } else {
             false
         };
-        let yolo = !mandate_requires_approval
-            && agent_bypasses(core, request.agent_id.as_deref(), scope);
+        let yolo =
+            !mandate_requires_approval && agent_bypasses(core, request.agent_id.as_deref());
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -636,11 +631,7 @@ pub(crate) async fn call_agent_tool_with_mandate(
     .await
 }
 
-pub(crate) fn agent_bypasses(
-    core: &Core,
-    agent_id: Option<&str>,
-    scope: sikemux_drivers::policy::ActionScope,
-) -> bool {
+pub(crate) fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
@@ -652,7 +643,6 @@ pub(crate) fn agent_bypasses(
             .map(|run| run.permission_mode),
     };
     mode == Some(PermissionMode::Bypass)
-        && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
 }
 
 fn collect_json_strings_bounded(

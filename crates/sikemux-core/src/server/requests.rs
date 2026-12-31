@@ -1015,7 +1015,7 @@ impl Dispatcher<'_> {
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });
             }
-            Request::AcpStart(ask::AcpStart { mut launch }) => {
+            Request::AcpStart(ask::AcpStart { launch }) => {
                 let agent_id = launch.agent_id.clone();
                 let cancel = self.cancel.clone();
                 self.lanes
@@ -1025,37 +1025,13 @@ impl Dispatcher<'_> {
                             return;
                         }
                         let started_at = Instant::now();
-                        let project_key = core
-                            .workspaces()
-                            .agent(&launch.agent_id)
-                            .map(|agent| agent.project);
-                        if super::yolo_policy::needs_on_demand_refresh_for_project_or_cwd(
-                            &core,
-                            project_key.as_deref(),
-                            &launch.cwd,
-                        ) {
-                            super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-                                &core,
-                                project_key.as_deref(),
-                                &launch.cwd,
-                            )
-                            .await;
-                        }
                         let provider = launch.model_provider.as_deref();
                         let model = launch.model.as_deref();
                         let cli_refused =
-                            super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
+                            super::exec_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
                         let refused = cli_refused.or_else(|| {
                             super::org_routes::refused(&core, &launch.cwd, provider, model)
                         });
-                        let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
-                            &core,
-                            project_key.as_deref(),
-                            &launch.cwd,
-                            launch.permission_mode,
-                            &launch.provider,
-                        );
-                        launch.permission_mode = clamped_mode;
                         let result = match refused.map_or_else(
                             || chat::begin(&core, *launch, Some(&client), None, false, false),
                             |why| Err(why.into()),
@@ -1369,46 +1345,12 @@ impl Dispatcher<'_> {
                     .enqueue(LaneKey::ChatConfig(agent_id.clone()), permit, async move {
                         let started_at = Instant::now();
                         let result =
-                            match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
-                                sikemux_drivers::policy::YoloDecision::Allowed => {
-                                    match chat::start_permission_mode_switch(&core, &agent_id, mode)
-                                    {
-                                        Ok(chat::PendingPermissionMode::Done(result)) => result,
-                                        Ok(
-                                            pending @ chat::PendingPermissionMode::Waiting {
-                                                ..
-                                            },
-                                        ) => pending.finish().await,
-                                        Err(error) => Err(error),
-                                    }
+                            match chat::start_permission_mode_switch(&core, &agent_id, mode) {
+                                Ok(chat::PendingPermissionMode::Done(result)) => result,
+                                Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
+                                    pending.finish().await
                                 }
-                                sikemux_drivers::policy::YoloDecision::Denied { reason } => {
-                                    if super::yolo_policy::needs_on_demand_refresh_for_agent(
-                                        &core, &agent_id,
-                                    ) {
-                                        super::yolo_policy::refresh_if_expired_for_agent(
-                                            &core, &agent_id,
-                                        )
-                                        .await;
-                                        match super::yolo_policy::enforce_mode_switch(
-                                            &core, &agent_id, mode,
-                                        ) {
-                                            sikemux_drivers::policy::YoloDecision::Allowed => {
-                                                match chat::start_permission_mode_switch(
-                                                    &core, &agent_id, mode,
-                                                ) {
-                                                    Ok(pending) => pending.finish().await,
-                                                    Err(error) => Err(error),
-                                                }
-                                            }
-                                            sikemux_drivers::policy::YoloDecision::Denied {
-                                                reason,
-                                            } => Err(CoreError::from(reason)),
-                                        }
-                                    } else {
-                                        Err(CoreError::from(reason))
-                                    }
-                                }
+                                Err(error) => Err(error),
                             };
                         client.answer::<ask::AcpSetPermissionMode>(request_id, result);
                         log_slow_request(kind, client.id, request_id, received_at, started_at);
@@ -1734,7 +1676,6 @@ impl Dispatcher<'_> {
                 self.lanes
                     .enqueue(LaneKey::ChatConfig(agent_id.clone()), permit, async move {
                         let started_at = Instant::now();
-                        super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
                         let result = chat::set_config(&core, &agent_id, config_id, value).await;
                         client.answer::<ask::AcpSetConfig>(request_id, result);
                         log_slow_request(kind, client.id, request_id, received_at, started_at);

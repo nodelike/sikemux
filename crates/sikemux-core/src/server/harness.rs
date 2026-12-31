@@ -1736,7 +1736,8 @@ pub(crate) fn build_browser_nav_policy(
     agent_id: &str,
     raw_url: &str,
 ) -> Option<Value> {
-    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let org_policy =
+        super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
     if taint.is_lethal_trifecta() || taint.external_chat.is_some() {
         let parsed = url::Url::parse(raw_url.trim()).ok();
@@ -1783,7 +1784,8 @@ pub(crate) fn build_browser_drive_nav_policy(
     agent_id: &str,
     project_hint: Option<&str>,
 ) -> Option<Value> {
-    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let org_policy =
+        super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
     if taint.external_chat.is_some() || (taint.read_personal_vault && taint.read_untrusted) {
         return Some(json!({
@@ -1875,8 +1877,8 @@ fn check_egress_taint_in_project(
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
-                let org_policy =
-                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
+                    .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 let (vault_domains, vault_secret_tokens) =
                     resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
@@ -1948,8 +1950,8 @@ fn check_egress_taint_in_project(
         }
         "browser.evaluate" | "browser.drive" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
-                let org_policy =
-                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
+                    .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
                 let tab_id = params.get("tabId").and_then(Value::as_str);

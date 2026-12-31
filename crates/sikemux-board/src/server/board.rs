@@ -43,7 +43,6 @@ use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
 #[allow(clippy::too_many_arguments)]
 fn launch_own(
     core: &Core,
-    project_key: Option<&str>,
     launcher: Option<&str>,
     cwd: &Path,
     provider: Option<&str>,
@@ -61,15 +60,7 @@ fn launch_own(
     if let Some(mode) = permission_mode {
         launch.permission_mode = mode;
     }
-    let (clamped_mode, clamp_notice) = (core.board_above().enforce_launch_mode)(
-        core,
-        project_key,
-        cwd,
-        launch.permission_mode,
-        &launch.provider,
-    );
-    launch.permission_mode = clamped_mode;
-    Ok((launch, launcher, clamp_notice.or(moved)))
+    Ok((launch, launcher, moved))
 }
 
 mod archive;

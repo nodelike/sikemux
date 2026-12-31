@@ -65,7 +65,6 @@ impl ReasoningBlindInput {
                 .to_owned();
         };
         let org = policy.org_name.as_deref().unwrap_or("organization");
-        let shell_cap = policy.effective_shell_risk_cap().as_str();
         let domains = if policy.allowed_egress_domains.is_empty() {
             "none".to_owned()
         } else {
@@ -77,12 +76,14 @@ impl ReasoningBlindInput {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let providers = match policy.allowed_cli_providers.as_ref() {
+            Some(list) if !list.is_empty() => list.join(", "),
+            Some(_) => "none".to_owned(),
+            None => "all".to_owned(),
+        };
         format!(
-            "Organization policy ({org}): yolo={:?}, auto_mode={:?}, max_shell_risk={shell_cap}, egress={:?} (allowed_domains={domains}), fail_closed={}.",
-            policy.yolo_mode,
-            policy.auto_mode_policy,
+            "Organization policy ({org}): egress={:?} (allowed_domains={domains}), allowed_cli_providers={providers}.",
             policy.egress_mode,
-            policy.enforce_fail_closed,
         )
     }
 }

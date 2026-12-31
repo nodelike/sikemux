@@ -4,12 +4,6 @@ import { describe, expect, it } from "vitest";
 
 import { hexToBytes } from "../src/cloud-state-crypto.ts";
 import {
-  canonicalOrgPolicyPayload,
-  type OrgPolicyRecord,
-  signOrgPolicy,
-  verifyOrgPolicy,
-} from "../src/org-policy.ts";
-import {
   deadDropContext,
   openBoundAesGcm,
   openFromX25519,
@@ -56,13 +50,12 @@ function readVector<T>(name: string): T {
 }
 
 describe("shared golden vectors package exports", () => {
-  it("exports all 5 cross-repo golden vector files for EE consumption", () => {
+  it("exports all 4 cross-repo golden vector files for EE consumption", () => {
     const pkg = JSON.parse(
       readFileSync(join(import.meta.dirname, "../package.json"), "utf8"),
     ) as { exports: Record<string, string> };
     for (const file of [
       "peer-ticket-v2.json",
-      "org-policy-v1.json",
       "cloud-state.json",
       "shed-ticket-v1.json",
       "org-share-keys.json",
@@ -171,90 +164,6 @@ describe("golden vector: peer-ticket-v2.json", () => {
         vec.signingKey.testFixtureSeedHex,
       ),
     ).toThrow();
-  });
-});
-
-describe("golden vector: org-policy-v1.json", () => {
-  interface OrgPolicyVector {
-    signingKey: {
-      keyId: string;
-      testFixtureSeedHex: string;
-      publicKeyHex: string;
-      publicKeyBase64: string;
-    };
-    fullEnvelope20Keys: {
-      record: OrgPolicyRecord;
-      canonicalPayload: string;
-      canonicalPayloadHex: string;
-      validOnlineNowSecs: number;
-      validOfflineGraceNowSecs: number;
-    };
-    baseEnvelope14Keys: {
-      record: OrgPolicyRecord;
-      canonicalPayload: string;
-      canonicalPayloadHex: string;
-      validOnlineNowSecs: number;
-    };
-    negativeCases: {
-      name: string;
-      record: OrgPolicyRecord;
-      reachable: boolean;
-      nowSecs: number;
-      requireSigned: boolean;
-      minPolicyVersion?: number;
-      expectedStatus: "tampered" | "stale";
-    }[];
-  }
-
-  const vec = readVector<OrgPolicyVector>("org-policy-v1.json");
-  const keys = new Map([
-    [vec.signingKey.keyId, hexToBytes(vec.signingKey.publicKeyHex)],
-  ]);
-
-  it("matches exact 20-key and 14-key canonical JSON payloads and Ed25519 signatures", () => {
-    expect(ed25519PublicKeyHexFromSeed(vec.signingKey.testFixtureSeedHex)).toBe(
-      vec.signingKey.publicKeyHex,
-    );
-
-    for (const entry of [vec.fullEnvelope20Keys, vec.baseEnvelope14Keys]) {
-      const payload = canonicalOrgPolicyPayload(entry.record);
-      expect(payload).toBe(entry.canonicalPayload);
-      expect(Buffer.from(payload, "utf8").toString("hex")).toBe(
-        entry.canonicalPayloadHex,
-      );
-      expect(
-        signOrgPolicy(entry.record, vec.signingKey.testFixtureSeedHex),
-      ).toBe(entry.record.signature);
-      expect(
-        verifyOrgPolicy(entry.record, keys, {
-          reachable: true,
-          nowSecs: entry.validOnlineNowSecs,
-          requireSigned: true,
-        }),
-      ).toEqual({ status: "valid" });
-    }
-
-    expect(
-      verifyOrgPolicy(vec.fullEnvelope20Keys.record, keys, {
-        reachable: false,
-        nowSecs: vec.fullEnvelope20Keys.validOfflineGraceNowSecs,
-        requireSigned: true,
-      }),
-    ).toEqual({ status: "valid" });
-  });
-
-  it("fails closed on every negative tamper, staleness, grace-exceeded, and rollback case", () => {
-    for (const tc of vec.negativeCases) {
-      const res = verifyOrgPolicy(tc.record, keys, {
-        reachable: tc.reachable,
-        nowSecs: tc.nowSecs,
-        requireSigned: tc.requireSigned,
-        ...(tc.minPolicyVersion !== undefined
-          ? { minPolicyVersion: tc.minPolicyVersion }
-          : {}),
-      });
-      expect(res.status, tc.name).toBe(tc.expectedStatus);
-    }
   });
 });
 

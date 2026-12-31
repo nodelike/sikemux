@@ -2830,7 +2830,6 @@ mod tests {
             taint_epoch: 0,
             permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
             freeze_all: false,
-            org_fail_closed: false,
         };
         let candidate =
             super::super::auto_classifier::candidate::ActionCandidate::from_harness_request(
@@ -3296,7 +3295,6 @@ mod tests {
             taint_epoch: 0,
             permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
             freeze_all: false,
-            org_fail_closed: false,
         };
         for method in ["request.reply", "request.status"] {
             let req = make_req(agent_id, &project, method, json!({ "id": root_id }));

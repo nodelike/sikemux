@@ -733,12 +733,6 @@ pub(crate) async fn launch(
         execution_id: execution_id.to_owned(),
     };
     let (mut task, config) = resolved;
-    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(
-        core,
-        &task.cwd,
-        run.agent_id.as_deref(),
-    )
-    .await;
     // Validate uncontained before any trust prompt so hard-blocked requests fail
     // immediately without creating even a command trust ask.
     validate_containment_request(core, &task.cwd, run.agent_id.as_deref(), run.uncontained)?;
@@ -937,7 +931,7 @@ fn install_dependencies(cwd: &Path, install: &str) -> Result<(), String> {
 
 pub(crate) async fn start(core: &Arc<Core>, params: TaskStartParams) -> CoreResult<TaskStarted> {
     let project = PathBuf::from(&params.project);
-    if let Some(why) = super::yolo_policy::kept_elsewhere(core, &project) {
+    if let Some(why) = super::exec_policy::kept_elsewhere(core, &project) {
         return Err(why.into());
     }
     if !params.force {
@@ -973,7 +967,7 @@ pub(crate) async fn rerun_failed(
         .harness()
         .run_of(&params.execution_id)
         .ok_or("That run is gone")?;
-    if let Some(why) = super::yolo_policy::kept_elsewhere(core, Path::new(&run.project)) {
+    if let Some(why) = super::exec_policy::kept_elsewhere(core, Path::new(&run.project)) {
         return Err(why.into());
     }
     let failures = core

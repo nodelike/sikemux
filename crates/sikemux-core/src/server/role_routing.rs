@@ -161,7 +161,7 @@ fn provider_candidate(
         .agents
         .iter()
         .find(|agent| {
-            super::yolo_policy::allows_cli_provider(core, cwd, agent)
+            super::exec_policy::allows_cli_provider(core, cwd, agent)
                 && launchers
                     .iter()
                     .any(|launcher| launcher.agent.provider == agent.as_str())
@@ -442,7 +442,7 @@ fn candidate_unusable_reason(
     candidate: &RoleCandidate,
 ) -> Option<&'static str> {
     let cli = candidate.cli.as_str();
-    if !super::yolo_policy::allows_cli_provider(core, cwd, cli) {
+    if !super::exec_policy::allows_cli_provider(core, cwd, cli) {
         return Some("blocked by org policy");
     }
     let cli_launchers: Vec<&Launcher> = launchers
@@ -526,7 +526,7 @@ pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole,
 
     if let Some(cli) = req.explicit_cli {
         if let Some(reason) =
-            super::yolo_policy::check_cli_provider(core, req.cwd, cli).denied_reason()
+            super::exec_policy::check_cli_provider(core, req.cwd, cli).denied_reason()
         {
             return Err(reason.to_owned());
         }
@@ -635,7 +635,7 @@ pub(crate) fn candidates_for_placement(
 
     if let Some(cli) = req.explicit_cli {
         if let Some(reason) =
-            super::yolo_policy::check_cli_provider(core, req.cwd, cli).denied_reason()
+            super::exec_policy::check_cli_provider(core, req.cwd, cli).denied_reason()
         {
             return Err(reason.to_owned());
         }
@@ -682,7 +682,7 @@ pub(crate) fn candidates_for_placement(
     let mut candidates: Vec<RoleCandidate> = route
         .chain
         .iter()
-        .filter(|item| super::yolo_policy::allows_cli_provider(core, req.cwd, &item.cli))
+        .filter(|item| super::exec_policy::allows_cli_provider(core, req.cwd, &item.cli))
         .map(|item| {
             let mut effective = item.clone();
             if let Some(model) = req.explicit_model {
@@ -973,7 +973,7 @@ fn candidate_advertisable(
     candidate: &RoleCandidate,
 ) -> bool {
     let cli = candidate.cli.as_str();
-    if !super::yolo_policy::allows_cli_provider(core, cwd, cli) {
+    if !super::exec_policy::allows_cli_provider(core, cwd, cli) {
         return false;
     }
     if let Some(provider_id) = candidate.provider.as_deref() {

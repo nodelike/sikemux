@@ -548,22 +548,9 @@ pub(super) async fn take_here(core: &Arc<Core>, params: Take, body: Option<Recei
             agents.insert(chat.id, held.id);
             continue;
         }
-        let wanted_mode = workspace::clamp_for_provider(
+        let mode = workspace::clamp_for_provider(
             &chat.provider,
             chat.permission_mode.unwrap_or(default_mode),
-        );
-        super::super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-            core,
-            Some(&project.id),
-            std::path::Path::new(&to),
-        )
-        .await;
-        let (mode, _) = super::super::yolo_policy::enforce_launch_for_project(
-            core,
-            Some(&project.id),
-            std::path::Path::new(&to),
-            wanted_mode,
-            &chat.provider,
         );
         let mut draft = Map::new();
         draft.insert("provider".into(), chat.provider.into());

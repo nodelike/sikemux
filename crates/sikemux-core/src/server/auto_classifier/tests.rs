@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use sikemux_drivers::policy::{AutoModePolicy, EgressMode, OrgAutonomyPolicy, ShellRiskCap};
+use sikemux_drivers::policy::{EgressMode, OrgAutonomyPolicy};
 use sikemux_fold::ChatEventKind;
 use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
 
@@ -40,7 +40,6 @@ fn clean_auth() -> AuthSnapshot {
         taint_epoch: 1,
         permission_mode: PermissionMode::Auto,
         freeze_all: false,
-        org_fail_closed: false,
     }
 }
 
@@ -382,20 +381,15 @@ fn layer1_non_software_always_human_gates_and_fast_allow_boundaries() {
         DeterministicOutcome::EscalateToLlm { .. }
     ));
 
-    // Org policy ReadOnly cap escalates `cargo test` instead of fast-allowing.
-    let ro_policy = OrgAutonomyPolicy {
-        max_autonomous_shell_risk: Some(ShellRiskCap::ReadOnly),
-        auto_mode_policy: AutoModePolicy::OrgDefault,
+    // Standard org policy allows local `cargo test` fast-allow without org shell-risk clamping.
+    let standard_policy = OrgAutonomyPolicy {
         egress_mode: EgressMode::Standard,
         ..OrgAutonomyPolicy::default()
     };
     let test_cmd = shell_candidate("cargo test", &clean, clean_auth());
     assert!(matches!(
-        evaluate_deterministic(&test_cmd, Some(&ro_policy), Some(ws)),
-        DeterministicOutcome::AlwaysHuman {
-            category: "shell_risk_cap",
-            ..
-        }
+        evaluate_deterministic(&test_cmd, Some(&standard_policy), Some(ws)),
+        DeterministicOutcome::FastAllow { .. }
     ));
 }
 

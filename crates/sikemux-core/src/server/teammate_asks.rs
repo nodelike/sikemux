@@ -1053,7 +1053,7 @@ fn sort_teammates(teammates: &mut [TeammateTrust]) {
 
 /// Whether org autonomy policy permits opting a trusted teammate into `AutoTriageChief`.
 pub(crate) fn org_allows_auto_triage(core: &Core, org: &str) -> bool {
-    super::yolo_policy::resolve_for_org(core, org).is_none_or(|policy| {
+    super::exec_policy::resolve_org_policy(core, org).is_none_or(|policy| {
         policy.effective_a2a_enabled()
             && matches!(
                 policy.effective_a2a_max_trust(),
@@ -1076,7 +1076,7 @@ pub(crate) fn effective_work_intake(core: &Core, org: &str, member: &str) -> Wor
     let A2ATrustPosture::Allowed { level } = teammates.a2a_trust(org, member) else {
         return WorkIntakeMode::AskFirst;
     };
-    let effective_level = match super::yolo_policy::resolve_for_org(core, org) {
+    let effective_level = match super::exec_policy::resolve_org_policy(core, org) {
         Some(policy) => level.min(ceiling_to_level(policy.effective_a2a_max_trust())),
         None => level,
     };
@@ -1245,7 +1245,7 @@ pub(crate) fn ensure_a2a_trust_call(
     if !person_calls::open_keyed_all(core, &key).is_empty() {
         return;
     }
-    let org_policy = super::yolo_policy::resolve_for_org(core, scope_id);
+    let org_policy = super::exec_policy::resolve_org_policy(core, scope_id);
     let max_level = org_policy
         .as_ref()
         .map(|policy| ceiling_to_level(policy.effective_a2a_max_trust()));
@@ -1440,7 +1440,7 @@ pub(crate) fn clamp_posture_for_org(
     let A2ATrustPosture::Allowed { level } = posture else {
         return posture;
     };
-    match super::yolo_policy::resolve_for_org(core, org_id) {
+    match super::exec_policy::resolve_org_policy(core, org_id) {
         Some(policy) => A2ATrustPosture::Allowed {
             level: level.min(ceiling_to_level(policy.effective_a2a_max_trust())),
         },
@@ -1449,7 +1449,7 @@ pub(crate) fn clamp_posture_for_org(
 }
 
 fn hydrate_a2a_trust_entry(core: &Core, record: A2ATrustRecord) -> A2ATrustEntry {
-    let org_policy = super::yolo_policy::resolve_for_org(core, &record.org);
+    let org_policy = super::exec_policy::resolve_org_policy(core, &record.org);
     let org_a2a_enabled = org_policy
         .as_ref()
         .is_none_or(sikemux_drivers::policy::OrgAutonomyPolicy::effective_a2a_enabled);

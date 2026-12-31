@@ -337,19 +337,6 @@ pub(crate) async fn spawn_on(
         Ready(Box<ReadySetup<L, N>>),
         AuthExpired(String),
     }
-    if let Some(info) = (!request.project.is_empty())
-        .then(|| core.workspaces().project_info(&request.project))
-        .flatten()
-    {
-        crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
-            core,
-            Some(&info.id),
-            &info.path,
-        )
-        .await;
-    } else {
-        crate::server::yolo_policy::refresh_if_expired_for_agent(core, &lead_id).await;
-    }
     let setup = {
         let (core, request, agent_id, lead_id) = (
             core.clone(),
@@ -410,7 +397,7 @@ pub(crate) async fn spawn_on(
                         .and_then(|status| {
                             plan.candidates.iter().find(|candidate| {
                                 candidate.provider.is_none()
-                                    && crate::server::yolo_policy::allows_cli_provider(
+                                    && crate::server::exec_policy::allows_cli_provider(
                                         &core,
                                         &cwd,
                                         &candidate.cli,
@@ -421,7 +408,7 @@ pub(crate) async fn spawn_on(
                         .or_else(|| {
                             plan.candidates.iter().find(|candidate| {
                                 candidate.provider.is_none()
-                                    && crate::server::yolo_policy::allows_cli_provider(
+                                    && crate::server::exec_policy::allows_cli_provider(
                                         &core,
                                         &cwd,
                                         &candidate.cli,
@@ -448,7 +435,7 @@ pub(crate) async fn spawn_on(
                 }
             };
             if let Some(reason) =
-                crate::server::yolo_policy::check_cli_provider(&core, &cwd, &provider)
+                crate::server::exec_policy::check_cli_provider(&core, &cwd, &provider)
                     .denied_reason()
             {
                 return Err(reason.to_owned().into());
@@ -653,15 +640,9 @@ pub(crate) async fn spawn_on(
     } else {
         named.project.as_str()
     };
-    crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
-        core,
-        Some(project_key),
-        &cwd,
-    )
-    .await;
-    let clamped_mode = remote_worker_permission_mode(core, &lead, project_key, &cwd, &provider);
+    let clamped_mode = remote_worker_permission_mode(core, &lead, &provider);
     let (org_id, org_policy) =
-        crate::server::yolo_policy::resolve_org_and_policy_for_project_or_cwd(
+        crate::server::exec_policy::resolve_org_and_policy_for_project_or_cwd(
             core,
             Some(project_key),
             &cwd,
@@ -1371,10 +1352,6 @@ pub(super) async fn start_here(
         resume: None,
         dynamic_tail: params.dynamic_tail.clone(),
     };
-    if let Some(org_id) = params.org_id.as_deref() {
-        crate::server::yolo_policy::refresh_if_expired_for_org(core, org_id).await;
-    }
-    crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let started = {
         let core = core.clone();
         blocking(move || local::start_for_host(&core, plan).map_err(Into::into)).await
@@ -2128,24 +2105,13 @@ pub(crate) async fn hire_elsewhere(
 }
 
 /// Resolves the permission mode for a worker spawned on a linked host, inheriting the lead's
-/// mode (including YOLO for read-only workers, which stay isolated via detached worktrees and
-/// zero commit return) while still enforcing provider caps and org autonomy policy.
+/// mode while enforcing provider caps.
 fn remote_worker_permission_mode(
     core: &Core,
     lead: &crate::server::workspace::Lead,
-    project_key: &str,
-    cwd: &std::path::Path,
     provider: &str,
 ) -> sikemux_wire::protocol::PermissionMode {
-    let wanted_mode = core.workspaces().worker_permission_mode(lead, provider);
-    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(project_key),
-        cwd,
-        wanted_mode,
-        provider,
-    );
-    clamped_mode
+    core.workspaces().worker_permission_mode(lead, provider)
 }
 
 /// A worker named for a spawn that never started, which frees its name.
@@ -2347,8 +2313,7 @@ mod remote_only_tests {
             launcher: Some("claude".into()),
             permission_mode: Some(PermissionMode::Bypass),
         };
-        let sender_mode =
-            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity");
+        let sender_mode = remote_worker_permission_mode(&core, &yolo_lead, "antigravity");
         assert_eq!(sender_mode, PermissionMode::Bypass);
 
         // Receiver side: start_here with code.read_only=true and lead.mode=Some("bypass")
@@ -2409,279 +2374,5 @@ mod remote_only_tests {
         crate::server::chat_state::ChatParts::chats(&*core)
             .stop_and_wait(&agent_id)
             .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn remote_readonly_worker_still_clamps_under_org_yolo_policy() {
-        use std::collections::HashMap;
-
-        use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
-        use sikemux_drivers::policy::ActionScope;
-        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
-        use sikemux_view::workspace::SpaceInfo;
-        use sikemux_wire::protocol::PermissionMode;
-
-        use crate::server::account::OrgAutonomyPolicyRecord;
-        use crate::server::remote_state::RemoteParts;
-        use crate::server::workspace::{
-            add_project, set_spaces, update_project, AddProjectParamsExt, Lead,
-        };
-        use crate::server::yolo_policy;
-
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let data = tmp.path().join("data");
-        let repo = tmp.path().join("acme-repo");
-        std::fs::create_dir_all(&data).expect("data dir");
-        init_git_repo(&repo);
-
-        let core = Core::new(Default::default(), Some(&data)).expect("core");
-        enable_test_launchers(&core, tmp.path());
-        core.servers().primary().account.stand_in(AccountInfo {
-            name: Some("Tester".into()),
-            email: None,
-            picture_hash: None,
-            staff: false,
-            flags: Vec::new(),
-            features: None,
-            last_fold_id: None,
-            pending_approval: false,
-            pending_approval_reason: None,
-            orgs: vec![AccountOrg {
-                id: "org-acme".into(),
-                name: "Acme".into(),
-                role: OrgRole::Member,
-                active: true,
-                preview: false,
-                hidden: false,
-                logo: None,
-            }],
-        });
-        core.servers()
-            .primary()
-            .account
-            .set_orgs_policy_reachable(true);
-
-        let project = add_project(&core, AddProjectParams::at(repo.clone()))
-            .await
-            .expect("add project");
-        set_spaces(
-            &core,
-            SpacesParams {
-                spaces: vec![SpaceInfo {
-                    id: "space-acme".into(),
-                    name: "Acme".into(),
-                    icon: String::new(),
-                    browser_profile: None,
-                    org_id: Some("org-acme".into()),
-                    chief: None,
-                    overlap_spaces: Vec::new(),
-                }],
-            },
-        )
-        .expect("set spaces");
-        update_project(
-            &core,
-            UpdateProjectParams::space(project.id.clone(), Some("space-acme".into())),
-        )
-        .expect("attach project to org space");
-
-        let yolo_lead = Lead {
-            provider: "claude".into(),
-            launch: None,
-            launcher: Some("claude".into()),
-            permission_mode: Some(PermissionMode::Bypass),
-        };
-        let packed = code::package_for_read_only(&repo, project.identity.clone()).expect("pack");
-
-        // 1. Org policy `yolo_mode: "disabled"` clamps both sender and receiver.
-        let mut disabled_map = HashMap::new();
-        disabled_map.insert(
-            "org-acme".to_owned(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("disabled".into()),
-                enforce_fail_closed: false,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        );
-        core.servers()
-            .primary()
-            .account
-            .set_autonomy_policies(disabled_map);
-
-        assert_eq!(
-            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
-            PermissionMode::WorkspaceWrite
-        );
-        assert_eq!(
-            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "claude"),
-            PermissionMode::Auto
-        );
-
-        let disabled_agent = "agent-ro-org-disabled".to_owned();
-        start_here(
-            &core,
-            "host-lead",
-            SpawnParams {
-                agent_id: disabled_agent.clone(),
-                name: "Veldora".into(),
-                lead: LeadParams {
-                    agent_id: "agent-chief-lead".into(),
-                    name: "Chief".into(),
-                    cli: "claude".into(),
-                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
-                },
-                cli: "antigravity".into(),
-                model: None,
-                effort: None,
-                title: Some("Disabled org check".into()),
-                reports: true,
-                prompt: "Inspect repo".into(),
-                branch: None,
-                code: packed.code.clone(),
-                dynamic_tail: None,
-                research_delta: None,
-                lead_lineage: Vec::new(),
-                org_id: None,
-                org_policy: None,
-            },
-            None,
-        )
-        .await
-        .expect("start_here with org disabled policy");
-        assert_eq!(
-            launched_permission_mode(&core, &disabled_agent),
-            PermissionMode::WorkspaceWrite
-        );
-
-        // 2. Org policy `yolo_mode: "internal_only"` allows internal launch in Bypass while
-        //    blocking ExternalOrProduction actions; adding a `read_only` shell risk cap clamps
-        //    even read_only remote workers down to Safe on both sender and receiver.
-        let mut internal_map = HashMap::new();
-        internal_map.insert(
-            "org-acme".to_owned(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("internal_only".into()),
-                enforce_fail_closed: false,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        );
-        core.servers()
-            .primary()
-            .account
-            .set_autonomy_policies(internal_map);
-        assert_eq!(
-            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
-            PermissionMode::Bypass
-        );
-        let internal_agent = "agent-ro-org-internal".to_owned();
-        start_here(
-            &core,
-            "host-lead",
-            SpawnParams {
-                agent_id: internal_agent.clone(),
-                name: "Rimuru".into(),
-                lead: LeadParams {
-                    agent_id: "agent-chief-lead".into(),
-                    name: "Chief".into(),
-                    cli: "claude".into(),
-                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
-                },
-                cli: "antigravity".into(),
-                model: None,
-                effort: None,
-                title: Some("Internal-only org check".into()),
-                reports: true,
-                prompt: "Inspect repo".into(),
-                branch: None,
-                code: packed.code.clone(),
-                dynamic_tail: None,
-                research_delta: None,
-                lead_lineage: Vec::new(),
-                org_id: None,
-                org_policy: None,
-            },
-            None,
-        )
-        .await
-        .expect("start_here with internal_only policy");
-        assert_eq!(
-            launched_permission_mode(&core, &internal_agent),
-            PermissionMode::Bypass
-        );
-        assert!(
-            yolo_policy::check_agent_bypass(&core, &internal_agent, ActionScope::Internal)
-                .is_allowed()
-        );
-        assert!(!yolo_policy::check_agent_bypass(
-            &core,
-            &internal_agent,
-            ActionScope::ExternalOrProduction,
-        )
-        .is_allowed());
-
-        let mut capped_map = HashMap::new();
-        capped_map.insert(
-            "org-acme".to_owned(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("internal_only".into()),
-                max_autonomous_shell_risk: Some("read_only".into()),
-                enforce_fail_closed: false,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        );
-        core.servers()
-            .primary()
-            .account
-            .set_autonomy_policies(capped_map);
-        assert_eq!(
-            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
-            PermissionMode::WorkspaceWrite
-        );
-        let capped_agent = "agent-ro-org-capped".to_owned();
-        start_here(
-            &core,
-            "host-lead",
-            SpawnParams {
-                agent_id: capped_agent.clone(),
-                name: "Benimaru".into(),
-                lead: LeadParams {
-                    agent_id: "agent-chief-lead".into(),
-                    name: "Chief".into(),
-                    cli: "claude".into(),
-                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
-                },
-                cli: "antigravity".into(),
-                model: None,
-                effort: None,
-                title: Some("Shell-capped org check".into()),
-                reports: true,
-                prompt: "Inspect repo".into(),
-                branch: None,
-                code: packed.code,
-                dynamic_tail: None,
-                research_delta: None,
-                lead_lineage: Vec::new(),
-                org_id: None,
-                org_policy: None,
-            },
-            None,
-        )
-        .await
-        .expect("start_here with shell-capped policy");
-        assert_eq!(
-            launched_permission_mode(&core, &capped_agent),
-            PermissionMode::WorkspaceWrite
-        );
-        for id in [&disabled_agent, &internal_agent, &capped_agent] {
-            crate::server::chat_state::ChatParts::chats(&*core)
-                .stop_and_wait(id)
-                .await;
-        }
     }
 }

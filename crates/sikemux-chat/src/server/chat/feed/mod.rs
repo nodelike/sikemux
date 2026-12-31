@@ -78,7 +78,6 @@ pub struct Inner {
     config_options: Option<Value>,
     status: Option<Value>,
     permission_mode: PermissionMode,
-    permission_policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
     title: Option<String>,
     /// The session ended, so nobody new is let in to wait for events that
     /// will not come.
@@ -137,8 +136,6 @@ pub struct FeedState {
     history: Option<HistoryState>,
     start: Option<ChatStart>,
     permission_mode: PermissionMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    permission_policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
     title: Option<String>,
     reach: Option<(String, Reach)>,
     #[serde(default)]
@@ -352,7 +349,6 @@ impl Feed {
                 config_options: None,
                 status: None,
                 permission_mode,
-                permission_policy: None,
                 title: None,
                 cost_usd: None,
                 closed: false,
@@ -476,7 +472,6 @@ impl Feed {
                 config_options,
                 status: None,
                 permission_mode: state.permission_mode,
-                permission_policy: state.permission_policy,
                 title: state.title,
                 cost_usd: None,
                 closed: false,
@@ -533,7 +528,6 @@ impl Feed {
             history,
             start: inner.start.clone(),
             permission_mode: inner.permission_mode,
-            permission_policy: inner.permission_policy.clone(),
             title: inner.title.clone(),
             reach: inner.reach.clone(),
             queued: std::mem::take(&mut inner.queued),
@@ -594,7 +588,6 @@ impl Feed {
                     fold.set_cut_start();
                 }
                 // The events kept may no longer reach back to where a long turn started.
-                fold.set_permission_policy(inner.permission_policy.clone());
                 fold.set_running(inner.replay.in_turn);
                 fold.set_queued(queued_view(&inner.queued));
                 fold.set_guests(inner.guests.clone());
@@ -1344,21 +1337,6 @@ impl Feed {
         inner.permission_mode = mode;
         if let Some(fold) = inner.fold.as_mut() {
             fold.set_permission_mode(mode);
-        }
-        self.flush_locked(&mut inner);
-    }
-
-    pub fn set_permission_policy(
-        &self,
-        policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
-    ) {
-        let mut inner = self.inner.locked();
-        if inner.permission_policy == policy {
-            return;
-        }
-        inner.permission_policy = policy.clone();
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_permission_policy(policy);
         }
         self.flush_locked(&mut inner);
     }

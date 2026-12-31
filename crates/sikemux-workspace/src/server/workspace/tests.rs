@@ -74,7 +74,6 @@ fn project() -> ProjectInfo {
         org_project: None,
         org_match_hint: None,
         org_affinity: None,
-        permission_policy: None,
         kept_separate: Vec::new(),
     }
 }

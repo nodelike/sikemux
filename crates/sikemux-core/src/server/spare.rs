@@ -95,7 +95,7 @@ impl Spares {
 }
 
 fn take(core: &Core, target: &ShellTarget, cwd: &str) -> Option<SessionId> {
-    if super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
+    if super::exec_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
         return None;
     }
     let mut held = core.spares().held.locked();
@@ -154,7 +154,7 @@ struct ShellTarget {
 fn front_project(core: &Core) -> Option<ShellTarget> {
     let id = super::layout::front_project(core)?;
     project_target(core, &id).filter(|target| {
-        super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
+        super::exec_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
     })
 }
 
@@ -534,12 +534,6 @@ pub(crate) async fn open_ssh_terminal(core: &Arc<Core>, params: SshParams) -> Co
     if !at.terminals {
         if let Some(target) = project_target(core, &at.project) {
             let project_path = PathBuf::from(&target.project_path);
-            super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-                core,
-                Some(&at.project),
-                &project_path,
-            )
-            .await;
             let policy = super::exec_policy::resolve_for_project_or_cwd(
                 core,
                 Some(&at.project),

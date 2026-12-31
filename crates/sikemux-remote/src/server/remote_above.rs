@@ -98,8 +98,6 @@ pub struct RemoteAbove {
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
     /// An org project catalog changed (or orgs refreshed); sync catalog state in-memory.
     pub catalog_changed: fn(&Arc<Core>),
-    /// Org autonomy policies or policy reachability changed; reconcile live chats and views.
-    pub autonomy_policies_changed: fn(&Core),
     /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
     pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
     /// Person-scoped E2EE ask inbox changed (or reconnected when receipts is empty) on `server_id`.

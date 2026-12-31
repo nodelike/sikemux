@@ -226,15 +226,6 @@ pub struct AuthConfig {
     /// Identifier of the Ed25519 join/peer ticket signing key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_key_id: Option<String>,
-    /// Base64-encoded Ed25519 public key of the active org policy signing key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_public_key: Option<String>,
-    /// Identifier of the active Ed25519 org policy signing key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_key_id: Option<String>,
-    /// Active and overlapping previous Ed25519 org policy signing keys advertised during key rotation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub policy_public_keys: Option<Vec<PolicyPublicKey>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3086,16 +3077,6 @@ pub enum Platform {
     Unknown,
 }
 
-/// Ed25519 public key entry advertised for verifying signed org policy envelopes during key rotation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PolicyPublicKey {
-    /// Identifier of the Ed25519 org policy signing key.
-    pub key_id: String,
-    /// Base64-encoded Ed25519 public key for verifying signed org policy envelopes.
-    pub public_key: String,
-}
-
 /// A project as the server knows it: the SHA-256, in lowercase hex, of its repository's normalised address. The server never learns the address; a teammate's host matches the hash against its own projects.
 pub type ProjectKey = String;
 
@@ -3907,7 +3888,6 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "PlanId" => through::<PlanId>(json),
         "PlanPayer" => through::<PlanPayer>(json),
         "Platform" => through::<Platform>(json),
-        "PolicyPublicKey" => through::<PolicyPublicKey>(json),
         "ProjectKey" => through::<ProjectKey>(json),
         "PushApp" => through::<PushApp>(json),
         "PushConfig" => through::<PushConfig>(json),

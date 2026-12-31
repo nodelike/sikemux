@@ -145,8 +145,6 @@ fn migrate_legacy_account(
     }
     entry.provider_kind = stored.provider_kind;
     entry.provider_label = stored.provider_label;
-    entry.policy_public_key = stored.policy_public_key;
-    entry.policy_key_id = stored.policy_key_id;
     if !entry.is_cloud() {
         entry.join_public_key = stored.join_public_key;
         entry.join_key_id = stored.join_key_id;

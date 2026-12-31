@@ -281,7 +281,6 @@ fn sample_device_view() -> DeviceView {
             org_project: Some(org_link("sikemux", OrgSyncState::Active)),
             org_match_hint: None,
             org_affinity: None,
-            permission_policy: None,
             kept_separate: Vec::new(),
         },
         ProjectInfo {
@@ -328,7 +327,6 @@ fn sample_device_view() -> DeviceView {
             org_project: None,
             org_match_hint: None,
             org_affinity: None,
-            permission_policy: None,
             kept_separate: Vec::new(),
         },
         ProjectInfo {
@@ -375,7 +373,6 @@ fn sample_device_view() -> DeviceView {
             org_project: Some(org_link("benchnode", OrgSyncState::Archived)),
             org_match_hint: None,
             org_affinity: None,
-            permission_policy: None,
             kept_separate: Vec::new(),
         },
     ];
@@ -1100,7 +1097,6 @@ fn sample_chat_store() -> ChatStore {
             running: true,
             turned: true,
             permission_mode: PermissionMode::WorkspaceWrite,
-            permission_policy: None,
             activity: Some(ChatActivity::Call {
                 row: Box::new(ToolRow {
                     action: ToolAction::Execute,

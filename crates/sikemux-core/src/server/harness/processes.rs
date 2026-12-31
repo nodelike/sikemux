@@ -307,7 +307,7 @@ pub(super) fn begin_start(
     key: &str,
     restart: bool,
 ) -> Result<Begun, String> {
-    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, Path::new(project)) {
+    if let Some(why) = crate::server::exec_policy::kept_elsewhere(core, Path::new(project)) {
         return Err(why);
     }
     let sibling = sibling_checkout(core, project, params);
@@ -512,12 +512,6 @@ pub(super) async fn process_start(
         }
         (key, text(&request.params, "readyWhen")?.map(str::to_owned))
     };
-    crate::server::yolo_policy::refresh_if_expired_for_cwd_or_agent(
-        core,
-        Path::new(&request.project),
-        request.agent_id.as_deref(),
-    )
-    .await;
     let begun = begin_start(
         core,
         &request.project,
@@ -2384,10 +2378,6 @@ while True:
         let mut map = HashMap::new();
         map.insert(org_id.to_owned(), policy);
         core.servers().primary().account.set_autonomy_policies(map);
-        core.servers()
-            .primary()
-            .account
-            .set_orgs_policy_reachable(true);
         let space_id = format!("space-{org_id}");
         crate::server::workspace::set_spaces(
             core,
@@ -2718,26 +2708,15 @@ print('STRICT_PG_EPERM_OK', flush=True)
         }
         let _ = stop_run(&core, &ext_exec_id).await;
 
-        for (label, policy) in [
-            (
-                "offline",
-                crate::server::account::OrgAutonomyPolicyRecord {
-                    org_id: "org-lb".into(),
-                    org_name: "Org".into(),
-                    egress_mode: Some("offline".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "read_only",
-                crate::server::account::OrgAutonomyPolicyRecord {
-                    org_id: "org-lb".into(),
-                    org_name: "Org".into(),
-                    max_autonomous_shell_risk: Some("read_only".into()),
-                    ..Default::default()
-                },
-            ),
-        ] {
+        for (label, policy) in [(
+            "offline",
+            crate::server::account::OrgAutonomyPolicyRecord {
+                org_id: "org-lb".into(),
+                org_name: "Org".into(),
+                egress_mode: Some("offline".into()),
+                ..Default::default()
+            },
+        )] {
             set_project_org_policy(&core, &proj_b, "org-lb", policy).await;
             let res = process_start(
                 &core,
@@ -2836,7 +2815,7 @@ print('STRICT_PG_EPERM_OK', flush=True)
 
     /// Verifies `uncontained: true` still provides a one-time, non-persisted escape hatch for
     /// genuinely Seatbelt-restricted targets (such as reading `<data_dir>/vault.json`), while
-    /// refusing `ExternalChatTaint`, `Offline`, `ReadOnly`, and `enforce_fail_closed` immediately.
+    /// refusing `ExternalChatTaint` and `Offline` immediately.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
     async fn sandboxed_process_start_uncontained_once_unblocks_seatbelt_restricted_target_without_persisting(
@@ -3089,8 +3068,8 @@ except OSError as e:
         assert!(crate::server::tasks::asks(&core).is_empty());
         let _ = stop_run(&core, clean_start["executionId"].as_str().unwrap()).await;
 
-        // 5. ExternalChatTaint, Offline, ReadOnly, and enforce_fail_closed all reject
-        //    `uncontained: true` immediately with ZERO trust asks created.
+        // 5. ExternalChatTaint and Offline reject `uncontained: true` immediately with ZERO
+        //    trust asks created.
         let ext_agent = "agent-uncontained-external-chat";
         core.space().taint().mark_external_chat(
             ext_agent,
@@ -3124,35 +3103,15 @@ except OSError as e:
         );
         assert!(crate::server::tasks::asks(&core).is_empty());
 
-        for (label, policy) in [
-            (
-                "offline",
-                crate::server::account::OrgAutonomyPolicyRecord {
-                    org_id: "org-uc".into(),
-                    org_name: "Org".into(),
-                    egress_mode: Some("offline".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "read_only",
-                crate::server::account::OrgAutonomyPolicyRecord {
-                    org_id: "org-uc".into(),
-                    org_name: "Org".into(),
-                    max_autonomous_shell_risk: Some("read_only".into()),
-                    ..Default::default()
-                },
-            ),
-            (
-                "enforce_fail_closed",
-                crate::server::account::OrgAutonomyPolicyRecord {
-                    org_id: "org-uc".into(),
-                    org_name: "Org".into(),
-                    enforce_fail_closed: true,
-                    ..Default::default()
-                },
-            ),
-        ] {
+        for (label, policy) in [(
+            "offline",
+            crate::server::account::OrgAutonomyPolicyRecord {
+                org_id: "org-uc".into(),
+                org_name: "Org".into(),
+                egress_mode: Some("offline".into()),
+                ..Default::default()
+            },
+        )] {
             set_project_org_policy(&core, &proj, "org-uc", policy).await;
             assert!(
                 process_start(

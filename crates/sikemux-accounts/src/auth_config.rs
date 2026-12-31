@@ -133,10 +133,6 @@ struct AuthConfigWire {
     #[serde(default)]
     oidc: Option<OidcAuthConfig>,
     #[serde(default)]
-    policy_public_key: Option<String>,
-    #[serde(default)]
-    policy_key_id: Option<String>,
-    #[serde(default)]
     join_public_key: Option<String>,
     #[serde(default)]
     join_key_id: Option<String>,
@@ -158,18 +154,6 @@ pub enum AuthConfig {
         clerk: ClerkAuthConfig,
         #[serde(
             default,
-            rename = "policyPublicKey",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_public_key: Option<String>,
-        #[serde(
-            default,
-            rename = "policyKeyId",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_key_id: Option<String>,
-        #[serde(
-            default,
             rename = "joinPublicKey",
             skip_serializing_if = "Option::is_none"
         )]
@@ -185,18 +169,6 @@ pub enum AuthConfig {
         #[serde(rename = "appOrigin")]
         app_origin: String,
         oidc: OidcAuthConfig,
-        #[serde(
-            default,
-            rename = "policyPublicKey",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_public_key: Option<String>,
-        #[serde(
-            default,
-            rename = "policyKeyId",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_key_id: Option<String>,
         #[serde(
             default,
             rename = "joinPublicKey",
@@ -223,8 +195,6 @@ impl<'de> Deserialize<'de> for AuthConfig {
                 api_origin: wire.api_origin,
                 app_origin: wire.app_origin,
                 clerk: wire.clerk.unwrap_or_default(),
-                policy_public_key: wire.policy_public_key,
-                policy_key_id: wire.policy_key_id,
                 join_public_key: wire.join_public_key,
                 join_key_id: wire.join_key_id,
                 meta: wire.meta,
@@ -237,8 +207,6 @@ impl<'de> Deserialize<'de> for AuthConfig {
                     api_origin: wire.api_origin,
                     app_origin: wire.app_origin,
                     oidc,
-                    policy_public_key: wire.policy_public_key,
-                    policy_key_id: wire.policy_key_id,
                     join_public_key: wire.join_public_key,
                     join_key_id: wire.join_key_id,
                     meta: wire.meta,
@@ -325,29 +293,6 @@ impl AuthConfig {
         match self {
             Self::Clerk { .. } => None,
             Self::Oidc { oidc, .. } => Some(oidc.label.as_str()),
-        }
-    }
-
-    pub fn policy_public_key(&self) -> Option<&str> {
-        match self {
-            Self::Clerk {
-                policy_public_key, ..
-            }
-            | Self::Oidc {
-                policy_public_key, ..
-            } => policy_public_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty()),
-        }
-    }
-
-    pub fn policy_key_id(&self) -> Option<&str> {
-        match self {
-            Self::Clerk { policy_key_id, .. } | Self::Oidc { policy_key_id, .. } => policy_key_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty()),
         }
     }
 
@@ -735,6 +680,28 @@ mod tests {
         let clerk: AuthConfig = serde_json::from_str(&clerk_json).expect("clerk config");
         assert_eq!(clerk.join_public_key(), Some(pub_hex.as_str()));
         assert_eq!(clerk.join_key_id(), Some("prod-1"));
+    }
+
+    #[test]
+    fn ignores_legacy_policy_signing_key_fields_in_auth_config() {
+        let json = r#"{
+            "provider": "oidc",
+            "apiOrigin": "https://sikemux.swishx.example",
+            "appOrigin": "https://sikemux.swishx.example",
+            "policyPublicKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "policyKeyId": "org-policy-v1",
+            "policyPublicKeys": [
+                {"keyId": "org-policy-v1", "publicKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            ],
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Entra ID",
+                "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+            }
+        }"#;
+        let parsed: AuthConfig = serde_json::from_str(json).expect("legacy auth config");
+        assert_eq!(parsed.provider_name(), "oidc");
+        assert_eq!(parsed.api_origin(), "https://sikemux.swishx.example");
     }
 
     #[tokio::test]

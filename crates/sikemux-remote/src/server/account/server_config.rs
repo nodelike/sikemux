@@ -26,10 +26,6 @@ pub struct StoredServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_public_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_key_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_key_id: Option<String>,
@@ -105,10 +101,6 @@ pub async fn record_discovery(core: &Core, config: &AuthConfig) {
     stored.provider = Some(config.provider_name().to_owned());
     stored.provider_kind = config.oidc_provider_kind().map(str::to_owned);
     stored.provider_label = config.provider_label().map(str::to_owned);
-    if let Some(key) = config.policy_public_key() {
-        stored.policy_public_key = Some(key.to_owned());
-        stored.policy_key_id = config.policy_key_id().map(str::to_owned);
-    }
     let is_cloud =
         sikemux_accounts::ServerId::from_origin(config.api_origin()).is_ok_and(|id| id.is_cloud());
     if is_cloud {

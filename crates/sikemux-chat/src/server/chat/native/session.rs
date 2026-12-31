@@ -1168,10 +1168,6 @@ async fn run_dyn<'b>(
 
     let (stalled_tx, mut stalled_rx) = mpsc::unbounded_channel::<u64>();
     let telling = sink(false);
-    let initial_pending_mode = {
-        let feed_mode = chat.feed.permission_mode();
-        (feed_mode < launch.permission_mode).then_some(feed_mode)
-    };
     let mut running = Running {
         chat,
         launch: &launch,
@@ -1182,7 +1178,6 @@ async fn run_dyn<'b>(
         stalled: stalled_tx,
         broken: broken_rx,
         sink: telling,
-        pending_permission_mode: initial_pending_mode,
     };
     rotation::runs_on(&running.chat, running.footing());
     let mut deferred = VecDeque::new();
@@ -1190,11 +1185,6 @@ async fn run_dyn<'b>(
     let end = match running.opened(replay).await {
         ControlFlow::Break(end) => end,
         ControlFlow::Continue(()) => loop {
-            if !running.chat.prompted() {
-                if let ControlFlow::Break(end) = running.apply_pending_permission_mode(None).await {
-                    break end;
-                }
-            }
             if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
                 running.ready_rotation(commands).await;
                 if !running.chat.working()
@@ -1218,9 +1208,7 @@ async fn run_dyn<'b>(
                     .as_ref()
                     .map(|wait| wait.next_at);
                 let sync_at = pending_permission_sync.filter(|_| {
-                    !running.chat.prompted()
-                        && running.pending_permission_mode.is_none()
-                        && running.backend.needs_permission_sync()
+                    !running.chat.prompted() && running.backend.needs_permission_sync()
                 });
                 tokio::select! {
                     biased;
@@ -1288,32 +1276,22 @@ async fn run_dyn<'b>(
                     flow
                 }
                 Woke::SyncPermissionMode => {
-                    if !running.chat.prompted()
-                        && running.pending_permission_mode.is_none()
-                        && deferred.is_empty()
-                        && commands.is_empty()
-                    {
+                    if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
                         pending_permission_sync = None;
-                        if running.current_mode_denied_by_policy() {
-                            running
-                                .enforce_clamped_mode(PermissionMode::WorkspaceWrite, None)
-                                .await
-                        } else {
-                            if running.backend.needs_permission_sync() {
-                                match running.backend.sync_permission_mode().await {
-                                    Ok(()) => running.chat.note_agent(
-                                        running.backend.pid(),
-                                        running.backend.exit_watch(),
-                                    ),
-                                    Err(error) => {
-                                        eprintln!(
-                                            "sikemux core: deferred permission sync failed: {error}"
-                                        );
-                                    }
+                        if running.backend.needs_permission_sync() {
+                            match running.backend.sync_permission_mode().await {
+                                Ok(()) => running.chat.note_agent(
+                                    running.backend.pid(),
+                                    running.backend.exit_watch(),
+                                ),
+                                Err(error) => {
+                                    eprintln!(
+                                        "sikemux core: deferred permission sync failed: {error}"
+                                    );
                                 }
                             }
-                            ControlFlow::Continue(())
                         }
+                        ControlFlow::Continue(())
                     } else {
                         ControlFlow::Continue(())
                     }
@@ -1397,7 +1375,6 @@ struct Running<'a, 'b> {
     broken: mpsc::UnboundedReceiver<String>,
     /// Tells the chat what a fresh session under it says.
     sink: Sink,
-    pending_permission_mode: Option<PermissionMode>,
 }
 
 enum Summarise {
@@ -1423,12 +1400,6 @@ impl<'a, 'b> Running<'a, 'b> {
             }
         }
         if let Some(mut replay) = replay {
-            if let ControlFlow::Break(outcome) = self
-                .apply_pending_permission_mode(Some(replay.clone()))
-                .await
-            {
-                return ControlFlow::Break(outcome);
-            }
             if replay.announce {
                 self.take_calm_reports(&mut replay);
                 self.show(&replay);
@@ -1456,9 +1427,6 @@ impl<'a, 'b> Running<'a, 'b> {
                 self.rotate_if_due().await;
             }
             return self.send(replay).await;
-        }
-        if !self.chat.prompted() {
-            return self.apply_pending_permission_mode(None).await;
         }
         ControlFlow::Continue(())
     }
@@ -1503,26 +1471,8 @@ impl<'a, 'b> Running<'a, 'b> {
         rotation::readied(&self.chat, &session, note);
     }
 
-    fn current_mode_denied_by_policy(&self) -> bool {
-        let mode = self.chat.feed.permission_mode();
-        self.chat.core.upgrade().is_some_and(|core| {
-            (core.chat_above().enforce_permission_mode_switch)(&core, self.chat.agent_id(), mode)
-                .is_err()
-        })
-    }
-
     async fn compact_backend(&mut self) -> Result<(), String> {
         if self.backend.needs_permission_sync() {
-            if self.current_mode_denied_by_policy() {
-                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
-                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
-                    self.chat
-                        .set_permission_mode(PermissionMode::WorkspaceWrite);
-                }
-                return Err(
-                    "Organization policy restricted this chat's permission mode.".to_owned(),
-                );
-            }
             self.backend.sync_permission_mode().await?;
             self.chat
                 .note_agent(self.backend.pid(), self.backend.exit_watch());
@@ -1726,9 +1676,6 @@ impl<'a, 'b> Running<'a, 'b> {
                         self.chat.meter.compaction_over();
                         return Summarise::Cancelled;
                     }
-                    Some(ChatCommand::ClampPermissionMode { mode }) => {
-                        self.pending_permission_mode = Some(mode);
-                    }
                     Some(ChatCommand::Steer {
                         text,
                         paths,
@@ -1804,7 +1751,6 @@ impl<'a, 'b> Running<'a, 'b> {
                         reply,
                     }) => {
                         let can_merge = self.chat.prompted()
-                            && self.pending_permission_mode.is_none()
                             && self.chat.can_steer()
                             && !self.chat.has_after_turn()
                             && !crate::server::chat::prompt::is_command(&text);
@@ -1818,10 +1764,7 @@ impl<'a, 'b> Running<'a, 'b> {
                                 merge_steer_into_replay(pending, text, paths, Vec::new(), whose);
                             }
                             let _ = reply.send(Delivery::Steered);
-                        } else if self.chat.prompted()
-                            && self.pending_permission_mode.is_none()
-                            && !self.chat.can_steer()
-                        {
+                        } else if self.chat.prompted() && !self.chat.can_steer() {
                             let _ = reply.send(Delivery::Refused);
                         } else {
                             let _ = reply.send(Delivery::Busy);
@@ -1948,15 +1891,6 @@ impl<'a, 'b> Running<'a, 'b> {
     /// Starts the next turn with `replay`, which is kept to go again should the agent be
     /// started again under the chat, or says why it could not start.
     async fn send(&mut self, mut replay: Replay) -> ControlFlow<Outcome> {
-        if let ControlFlow::Break(outcome) = self
-            .apply_pending_permission_mode(Some(Replay {
-                announce: false,
-                ..replay.clone()
-            }))
-            .await
-        {
-            return ControlFlow::Break(outcome);
-        }
         self.state.turn += 1;
         self.chat.begin_turn();
         let mut pending_mem_rev: Option<(u64, u64)> = None;
@@ -2050,24 +1984,15 @@ impl<'a, 'b> Running<'a, 'b> {
             }
         }
         let prompt_res = if self.backend.needs_permission_sync() {
-            if self.current_mode_denied_by_policy() {
-                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
-                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
+            match self.backend.sync_permission_mode().await {
+                Ok(()) => {
                     self.chat
-                        .set_permission_mode(PermissionMode::WorkspaceWrite);
+                        .note_agent(self.backend.pid(), self.backend.exit_watch());
+                    self.backend
+                        .prompt(self.state.turn, Prompt::from(&replay))
+                        .await
                 }
-                Err("Organization policy restricted this chat's permission mode.".to_owned())
-            } else {
-                match self.backend.sync_permission_mode().await {
-                    Ok(()) => {
-                        self.chat
-                            .note_agent(self.backend.pid(), self.backend.exit_watch());
-                        self.backend
-                            .prompt(self.state.turn, Prompt::from(&replay))
-                            .await
-                    }
-                    Err(error) => Err(error),
-                }
+                Err(error) => Err(error),
             }
         } else {
             self.backend
@@ -2255,15 +2180,6 @@ impl<'a, 'b> Running<'a, 'b> {
                 })));
             }
         }
-        if let ControlFlow::Break(outcome) = self
-            .apply_pending_permission_mode(Some(Replay {
-                announce: false,
-                ..prompt.clone()
-            }))
-            .await
-        {
-            return ControlFlow::Break(outcome);
-        }
         self.sink.update(
             &self.state.session_id,
             crate::acp::failure::retrying(
@@ -2276,18 +2192,6 @@ impl<'a, 'b> Running<'a, 'b> {
         self.chat.clear_open_tools();
         self.state.turn += 1;
         if self.backend.needs_permission_sync() {
-            if self.current_mode_denied_by_policy() {
-                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
-                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
-                    self.chat
-                        .set_permission_mode(PermissionMode::WorkspaceWrite);
-                }
-                self.state.network_retry_active = None;
-                self.chat.fail_turn(error_message(
-                    "Organization policy restricted this chat's permission mode.".to_owned(),
-                ));
-                return ControlFlow::Continue(());
-            }
             if let Err(error) = self.backend.sync_permission_mode().await {
                 self.state.network_retry_active = None;
                 self.chat.fail_turn(error_message(error));
@@ -2701,9 +2605,6 @@ impl<'a, 'b> Running<'a, 'b> {
             ChatCommand::SetPermissionMode { mode, reply } => {
                 return self.set_permission_mode(mode, vec![reply]).await;
             }
-            ChatCommand::ClampPermissionMode { mode } => {
-                return self.clamp_permission_mode(mode).await;
-            }
             ChatCommand::SetConfig {
                 config_id,
                 value,
@@ -2776,7 +2677,7 @@ impl<'a, 'b> Running<'a, 'b> {
         person: bool,
         reply: tokio::sync::oneshot::Sender<Delivery>,
     ) {
-        if self.state.network_retry_wait.is_some() || self.pending_permission_mode.is_some() {
+        if self.state.network_retry_wait.is_some() {
             let _ = reply.send(Delivery::Busy);
             return;
         }
@@ -3082,54 +2983,8 @@ impl<'a, 'b> Running<'a, 'b> {
             );
             return ControlFlow::Continue(());
         }
-        // Re-check policy inside the session loop so a queued SetPermissionMode cannot race
-        // past a live ClampPermissionMode and re-escalate.
-        if let Some(core) = self.chat.core.upgrade() {
-            if let Err(reason) = (core.chat_above().enforce_permission_mode_switch)(
-                &core,
-                self.chat.agent_id(),
-                mode,
-            ) {
-                send_all(replies, Err(reason));
-                return ControlFlow::Continue(());
-            }
-        }
-        if self
-            .pending_permission_mode
-            .is_some_and(|pending| mode > pending)
-        {
-            send_all(
-                replies,
-                Err("Organization policy restricted this chat's permission mode.".into()),
-            );
-            return ControlFlow::Continue(());
-        }
         let result = self.backend.set_permission_mode(mode).await;
         if result.is_ok() {
-            if let Some(core) = self.chat.core.upgrade() {
-                if let Err(reason) = (core.chat_above().enforce_permission_mode_switch)(
-                    &core,
-                    self.chat.agent_id(),
-                    mode,
-                ) {
-                    let feed_mode = self.chat.feed.permission_mode();
-                    let clamped = if feed_mode < mode
-                        && (core.chat_above().enforce_permission_mode_switch)(
-                            &core,
-                            self.chat.agent_id(),
-                            feed_mode,
-                        )
-                        .is_ok()
-                    {
-                        feed_mode
-                    } else {
-                        PermissionMode::WorkspaceWrite
-                    };
-                    send_all(replies, Err(reason));
-                    return self.enforce_clamped_mode(clamped, None).await;
-                }
-            }
-            self.pending_permission_mode = None;
             self.chat
                 .note_agent(self.backend.pid(), self.backend.exit_watch());
             self.chat.set_permission_mode(mode);
@@ -3138,109 +2993,12 @@ impl<'a, 'b> Running<'a, 'b> {
         ControlFlow::Continue(())
     }
 
-    async fn clamp_permission_mode(&mut self, mode: PermissionMode) -> ControlFlow<Outcome> {
-        self.pending_permission_mode = Some(mode);
-        if self.chat.feed.permission_mode() != mode {
-            self.chat.set_permission_mode(mode);
-        }
-        if self.chat.prompted() {
-            // Cancel the active turn immediately so a subprocess running in native Bypass cannot
-            // keep auto-executing tools locally while waiting for turn end.
-            self.state.stopping = Some(self.state.turn);
-            let sent = self.backend.cancel().await;
-            self.chat.cancel_sent(sent, self.state.turn, &self.stalled);
-            return ControlFlow::Continue(());
-        }
-        self.enforce_clamped_mode(mode, None).await
-    }
-
-    async fn apply_pending_permission_mode(
-        &mut self,
-        replay: Option<Replay>,
-    ) -> ControlFlow<Outcome> {
-        let Some(mode) = self.pending_permission_mode else {
-            return ControlFlow::Continue(());
-        };
-        self.enforce_clamped_mode(mode, replay).await
-    }
-
-    async fn enforce_clamped_mode(
-        &mut self,
-        mode: PermissionMode,
-        replay: Option<Replay>,
-    ) -> ControlFlow<Outcome> {
-        self.pending_permission_mode = Some(mode);
-        if self.chat.feed.permission_mode() != mode {
-            self.chat.set_permission_mode(mode);
-        }
-        let apply_res = match self.backend.set_permission_mode(mode).await {
-            Ok(()) if self.backend.needs_permission_sync() => {
-                self.backend.sync_permission_mode().await
-            }
-            other => other,
-        };
-        match apply_res {
-            Ok(()) => {
-                self.pending_permission_mode = None;
-                self.chat
-                    .note_agent(self.backend.pid(), self.backend.exit_watch());
-                ControlFlow::Continue(())
-            }
-            Err(error) => {
-                eprintln!(
-                    "sikemux core: failed to apply clamped permission mode {} for {}: {error}; restarting backend fail-closed",
-                    mode.as_str(),
-                    self.chat.agent_id(),
-                );
-                let mut launch = self.chat.relaunch(self.launch).unwrap_or_else(|| {
-                    let mut fallback = self.chat.current_launch();
-                    fallback.resume_id = None;
-                    fallback
-                });
-                launch.permission_mode = mode;
-                if !self.state.reloadable {
-                    launch.resume_id = None;
-                }
-                let notice = Some(sikemux_fold::update::notice(
-                    "warning",
-                    "Restarted agent to enforce organization permission policy",
-                    Some(&format!(
-                        "The running agent could not switch to {} in place, so Sikemux restarted it to enforce policy.",
-                        mode.as_str()
-                    )),
-                ));
-                ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
-                    launch,
-                    replay,
-                    exhausted: Vec::new(),
-                    signed_in_again: false,
-                    poisoned_recovered: false,
-                    catalog_restarted: false,
-                    mcp_restarted: false,
-                    network_retry: None,
-                    notice,
-                })))
-            }
-        }
-    }
-
     async fn set_config(
         &mut self,
         config_id: String,
         value: String,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
     ) -> ControlFlow<Outcome> {
-        if let Some(core) = self.chat.core.upgrade() {
-            if let Err(reason) = (core.chat_above().enforce_config_mode_switch)(
-                &core,
-                self.chat.agent_id(),
-                &config_id,
-                &value,
-            ) {
-                let _ = reply.send(Err(reason));
-                return ControlFlow::Continue(());
-            }
-        }
         let blocked =
             self.chat.prompted() && !(self.factory.effort_mid_turn() && self.is_effort(&config_id));
         let mut result = if blocked {
@@ -3248,21 +3006,6 @@ impl<'a, 'b> Running<'a, 'b> {
         } else {
             self.backend.set_config(&config_id, &value).await
         };
-        if result.is_ok() {
-            if let Some(core) = self.chat.core.upgrade() {
-                if let Err(reason) = (core.chat_above().enforce_config_mode_switch)(
-                    &core,
-                    self.chat.agent_id(),
-                    &config_id,
-                    &value,
-                ) {
-                    let _ = reply.send(Err(reason));
-                    return self
-                        .enforce_clamped_mode(PermissionMode::WorkspaceWrite, None)
-                        .await;
-                }
-            }
-        }
         let degraded = !crate::acp::pickers::offers_any(&self.state.setup, "model");
         if !blocked
             && degraded
@@ -3344,10 +3087,7 @@ impl<'a, 'b> Running<'a, 'b> {
         whose: Whose,
         reply: tokio::sync::oneshot::Sender<Result<Steered, String>>,
     ) {
-        if !self.chat.prompted()
-            || self.state.network_retry_wait.is_some()
-            || self.pending_permission_mode.is_some()
-        {
+        if !self.chat.prompted() || self.state.network_retry_wait.is_some() {
             let _ = reply.send(Ok(Steered::PromptRequired));
             return;
         }
