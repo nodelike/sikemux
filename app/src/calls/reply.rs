@@ -138,6 +138,14 @@ pub(crate) fn composer(
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
 }
 
+/// Whether `call` has a local agent chat that can receive an `Ask in chat` follow-up note.
+pub(crate) fn can_follow_up(call: &PersonCall) -> bool {
+    !call.settles_on_a_pick()
+        && call.from_person.is_none()
+        && !call.asker.agent_id.is_empty()
+        && !call.asker.agent_id.starts_with("a2a-")
+}
+
 /// What `Ask in chat` does on the composer of `call`, when its asker has a chat to ask in.
 fn ask_in_chat(owner: &str, call: &PersonCall, cx: &mut Context<Workbench>) -> Option<Act> {
     if call.asker.agent_id.is_empty() {
@@ -518,6 +526,9 @@ impl Workbench {
         else {
             return;
         };
+        if !can_follow_up(call) {
+            return self.reply(id, window, cx);
+        }
         let words = composing.content(cx).text().trim().to_owned();
         let (paths, mut context) = composing.outgoing(cx);
         if words.is_empty() && paths.is_empty() {
@@ -563,11 +574,14 @@ impl Workbench {
             title,
         });
         let (to, name) = match self.asked_about(id, agent, cx) {
-            Some(call) => {
+            Some(call) if can_follow_up(&call) => {
                 context.push(call_context(&call));
                 (call.asker.agent_id, call.asker.name)
             }
-            None => {
+            maybe_call => {
+                if let Some(call) = maybe_call {
+                    context.push(call_context(&call));
+                }
                 let name = self.agent_by_id(agent).and_then(|row| row.name);
                 (agent.to_owned(), name.unwrap_or_default())
             }
@@ -658,5 +672,283 @@ impl Workbench {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use sikemux_calls::call;
+    use sikemux_view::calls::{AnswerCallParams, PersonCall};
+    use sikemux_view::chat::{ChatConnection, ChatHead};
+    use sikemux_view::layout::{Pane, PaneKind, SplitDir};
+    use sikemux_wire::protocol::{ChatAttachment, ChatMark};
+
+    use super::owner;
+    use crate::chat::sync::tests::{chatting, settle};
+    use crate::core::{Ask, ChatAttached, ChatNews, Update};
+    use crate::hosts::Place;
+
+    #[gpui::test]
+    fn secondary_enter_in_work_request_reply_submits_answer_without_prompting_chat(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+        let idle = json!({
+            "head": ChatHead {
+                connection: ChatConnection::Ready,
+                running: false,
+                ..ChatHead::default()
+            },
+            "rows": [],
+            "subagents": {},
+            "olderBefore": null,
+        });
+        let attached = ChatAttached::from_wire(ChatAttachment::Live {
+            view: idle,
+            mark: ChatMark {
+                feed: "f1".into(),
+                seq: 1,
+            },
+        });
+        for update in [
+            Update::Connected("test".into()),
+            Update::Chat("worker-1".into(), ChatNews::Attached(attached)),
+        ] {
+            updates.send(update).expect("window listens");
+        }
+        settle(window);
+
+        let work_request: PersonCall = serde_json::from_value(json!({
+            "id": "wr-1",
+            "project": "/tmp/sikemux",
+            "asker": { "agentId": "", "name": "Ankit", "cli": "", "chief": false },
+            "fromPerson": { "member": "usr_ankit", "name": "Ankit" },
+            "question": "Check the release checklist",
+            "canHandBack": false,
+            "state": "open",
+            "options": [
+                { "id": "accept", "label": "Hand to @Chief" },
+                { "id": "decline", "label": "Decline" }
+            ],
+            "work": { "kind": "request", "files": [] },
+            "raisedAt": 1,
+            "shownIn": ["worker-1"],
+        }))
+        .expect("work request call");
+        let agent_ask: PersonCall = serde_json::from_value(json!({
+            "id": "ask-1",
+            "project": "/tmp/sikemux",
+            "asker": { "agentId": "worker-1", "name": "Worker", "cli": "claude", "chief": false },
+            "question": "Ship now?",
+            "canHandBack": false,
+            "state": "open",
+            "options": [
+                { "id": "yes", "label": "Yes" },
+                { "id": "no", "label": "No" }
+            ],
+            "raisedAt": 2,
+            "shownIn": ["worker-1"],
+        }))
+        .expect("agent ask call");
+        let forwarded_ask: PersonCall = serde_json::from_value(json!({
+            "id": "fwd-1",
+            "project": "/tmp/sikemux",
+            "asker": { "agentId": "remote-agent-9", "name": "Remote", "cli": "claude", "chief": false },
+            "fromPerson": { "member": "usr_ankit", "name": "Ankit" },
+            "question": "Approve deploy?",
+            "canHandBack": false,
+            "state": "open",
+            "options": [
+                { "id": "yes", "label": "Yes" }
+            ],
+            "raisedAt": 3,
+            "shownIn": ["worker-1"],
+        }))
+        .expect("forwarded ask call");
+
+        let mut view = window.update(|_, cx| bench.read(cx).this_view().expect("view").clone());
+        if let Some(project) = view.layout.projects.get_mut("p1") {
+            if let Some(tab) = project.tabs.first_mut() {
+                tab.pane = Pane::Split {
+                    id: "s1".into(),
+                    dir: SplitDir::Row,
+                    panes: vec![
+                        Pane::View {
+                            id: "v1".into(),
+                            kind: PaneKind::Agent,
+                            target: "worker-1".into(),
+                        },
+                        Pane::View {
+                            id: "d1".into(),
+                            kind: PaneKind::Desk,
+                            target: "worker-1".into(),
+                        },
+                    ],
+                    sizes: vec![50, 50],
+                };
+            }
+        }
+        view.calls = vec![work_request, agent_ask, forwarded_ask];
+        updates
+            .send(Update::View(Place::This, Box::new(view)))
+            .expect("window listens");
+        settle(window);
+
+        // Open the Asks desk page on the Work Request so its real reply composer is mounted.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_in_asks("wr-1", "worker-1", cx);
+            });
+        });
+        settle(window);
+
+        let wr_owner = owner("wr-1");
+        window.update(|window, cx| {
+            let draft = bench
+                .read(cx)
+                .composing(&wr_owner)
+                .expect("work request reply composer mounted")
+                .draft
+                .clone();
+            draft.update(cx, |draft, cx| {
+                draft.focus(window, cx);
+                draft.replace("Weve already completed it right?", window, cx);
+            });
+        });
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.simulate_keystrokes("secondary-enter");
+        settle(window);
+
+        let mut answered: Option<AnswerCallParams> = None;
+        let mut prompted = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, _reply) = ask {
+                if let Some(params) = method.params_of::<call::AnswerCall>() {
+                    answered = Some(params);
+                }
+                if method.params_of::<call::PromptChat>().is_some() {
+                    prompted = true;
+                }
+            }
+        }
+        assert!(
+            !prompted,
+            "Cmd+Enter in a work request reply composer must never call PromptChat"
+        );
+        let answered = answered.expect("Cmd+Enter must submit AnswerCall for work request");
+        assert_eq!(answered.id, "wr-1");
+        assert_eq!(answered.option.as_deref(), Some("accept"));
+        assert_eq!(
+            answered.note.as_deref(),
+            Some("Weve already completed it right?")
+        );
+        let wr_draft = window.update(|_, cx| {
+            bench
+                .read(cx)
+                .composing(&wr_owner)
+                .expect("composer")
+                .draft
+                .read(cx)
+                .value()
+                .to_string()
+        });
+        assert!(
+            wr_draft.is_empty(),
+            "work request draft must clear on submit"
+        );
+
+        // Forwarded teammate ask has a remote agent_id: Cmd+Enter submits the answer directly.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_in_asks("fwd-1", "worker-1", cx);
+            });
+        });
+        settle(window);
+        let fwd_owner = owner("fwd-1");
+        window.update(|window, cx| {
+            let draft = bench
+                .read(cx)
+                .composing(&fwd_owner)
+                .expect("forwarded reply composer mounted")
+                .draft
+                .clone();
+            draft.update(cx, |draft, cx| {
+                draft.focus(window, cx);
+                draft.replace("Ship it", window, cx);
+            });
+        });
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.simulate_keystrokes("secondary-enter");
+        settle(window);
+
+        let mut fwd_answered: Option<AnswerCallParams> = None;
+        let mut fwd_prompted = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, _reply) = ask {
+                if let Some(params) = method.params_of::<call::AnswerCall>() {
+                    fwd_answered = Some(params);
+                }
+                if method.params_of::<call::PromptChat>().is_some() {
+                    fwd_prompted = true;
+                }
+            }
+        }
+        assert!(
+            !fwd_prompted,
+            "Cmd+Enter on a forwarded teammate ask must not PromptChat a remote agent id"
+        );
+        let fwd_answered =
+            fwd_answered.expect("Cmd+Enter must submit AnswerCall for forwarded ask");
+        assert_eq!(fwd_answered.id, "fwd-1");
+        assert_eq!(fwd_answered.words.as_deref(), Some("Ship it"));
+
+        // Local agent ask still routes Cmd+Enter to Ask in chat (PromptChat) and leaves the ask open.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.open_in_asks("ask-1", "worker-1", cx);
+            });
+        });
+        settle(window);
+        let ask_owner = owner("ask-1");
+        window.update(|window, cx| {
+            let draft = bench
+                .read(cx)
+                .composing(&ask_owner)
+                .expect("agent ask reply composer mounted")
+                .draft
+                .clone();
+            draft.update(cx, |draft, cx| {
+                draft.focus(window, cx);
+                draft.replace("Did CI pass?", window, cx);
+            });
+        });
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.simulate_keystrokes("secondary-enter");
+        settle(window);
+
+        let mut follow_up_agent: Option<String> = None;
+        let mut ask_answered = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, _reply) = ask {
+                if let Some(params) = method.params_of::<call::PromptChat>() {
+                    follow_up_agent = Some(params.agent_id);
+                }
+                if method.params_of::<call::AnswerCall>().is_some() {
+                    ask_answered = true;
+                }
+            }
+        }
+        assert!(
+            !ask_answered,
+            "Cmd+Enter on a local agent ask keeps the ask open as Ask in chat"
+        );
+        assert_eq!(follow_up_agent.as_deref(), Some("worker-1"));
     }
 }

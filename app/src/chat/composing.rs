@@ -1808,7 +1808,14 @@ impl Workbench {
             return;
         }
         match About::of(agent) {
-            Some(About::Call(call)) if primary => return self.follow_up(call, window, cx),
+            Some(About::Call(call))
+                if primary
+                    && self
+                        .call_at(call)
+                        .is_some_and(|(_, call)| crate::calls::reply::can_follow_up(call)) =>
+            {
+                return self.follow_up(call, window, cx);
+            }
             Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
