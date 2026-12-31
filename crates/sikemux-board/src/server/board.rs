@@ -1034,6 +1034,18 @@ fn tell_clients(core: &Core) {
     }
 }
 
+impl Boards {
+    /// Reloads hydrated chat goals from `chat-goals.json` into live RAM without overwriting disk.
+    pub fn reload_chat_goals_from_disk(&self) -> usize {
+        self.chat_goals.reload_from_disk()
+    }
+
+    /// Returns a snapshot `(goal_text, updated_at_ms, status)` for an agent's active chat goal.
+    pub fn chat_goal_snapshot(&self, agent: &str) -> Option<(String, u64, String)> {
+        self.chat_goals.goal_snapshot(agent)
+    }
+}
+
 impl super::part::Part for Boards {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         vec![super::part::on_wake(

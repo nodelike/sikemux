@@ -484,4 +484,44 @@ impl ChatGoals {
     pub fn flush(&self) {
         self.kept.flush();
     }
+
+    /// Merges hydrated `chat-goals.json` records from disk into live RAM so subsequent settles
+    /// do not overwrite hydrated goals with stale in-memory state.
+    pub fn reload_from_disk(&self) -> usize {
+        let disk: BTreeMap<String, Record> = self.kept.load();
+        if disk.is_empty() {
+            return 0;
+        }
+        let mut chats = self.chats.locked();
+        let mut updated = 0usize;
+        for (agent_id, remote_rec) in disk {
+            match chats.get_mut(&agent_id) {
+                None => {
+                    chats.insert(agent_id, remote_rec);
+                    updated += 1;
+                }
+                Some(local_rec) => {
+                    let newer = remote_rec.at > local_rec.at
+                        || (remote_rec.at == local_rec.at
+                            && local_rec.goal.is_none()
+                            && remote_rec.goal.is_some());
+                    if newer {
+                        *local_rec = remote_rec;
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        if updated > 0 {
+            self.save(&mut chats);
+        }
+        updated
+    }
+
+    /// Returns `(project, card_id, name)` for an agent's currently tracked goal in RAM, if any.
+    pub fn goal_snapshot(&self, agent: &str) -> Option<(String, u64, String)> {
+        let chats = self.chats.locked();
+        let goal = chats.get(agent)?.goal.as_ref()?;
+        Some((goal.project.clone(), goal.card, goal.name.clone()))
+    }
 }

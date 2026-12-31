@@ -9,9 +9,10 @@
 //! - Session and artifact pointers (`sessions.sqlite3`, `pages.sqlite3`),
 //! - Wave 1C compact E2EE Search Manifest (`Manifest`), hydrated into `<data_dir>/cloud-search.sqlite3`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -240,6 +241,8 @@ pub struct MemorySourceRow {
     pub published_at: Option<i64>,
     pub ingested_at: i64,
     pub content_sha256: String,
+    #[serde(default)]
+    pub acl_fingerprint: String,
     pub trust_class: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub raw_text_zstd_b64: String,
@@ -335,7 +338,32 @@ pub fn capture_brain(
     scope: Scope,
     redactor: &Redactor,
 ) -> Result<BrainSnapshot, String> {
-    let memory = read_memory_snapshot(&data_dir.join("memory.sqlite3"), scope_id, redactor, scope)?;
+    capture_brain_for_server(
+        data_dir,
+        sikemux_accounts::CLOUD_SERVER_ID,
+        scope_id,
+        scope,
+        redactor,
+    )
+}
+
+/// Captures a scrubbed, consistent Tier-1 Brain snapshot from `data_dir` strictly scoped to
+/// `(server_id, scope_id)` so multi-server org rows sharing a raw org slug never leak across
+/// servers and non-Cloud EE project hashes match canonical server-key normalization.
+pub fn capture_brain_for_server(
+    data_dir: &Path,
+    server_id: &str,
+    scope_id: &str,
+    scope: Scope,
+    redactor: &Redactor,
+) -> Result<BrainSnapshot, String> {
+    let memory = read_memory_snapshot(
+        &data_dir.join("memory.sqlite3"),
+        server_id,
+        scope_id,
+        redactor,
+        scope,
+    )?;
     let now = epoch_ms();
     let trigger_state = capture_trigger_sync_state(data_dir, scope_id, scope, now);
     if scope == Scope::SharedOrg {
@@ -388,7 +416,11 @@ fn capture_trigger_sync_state(
     scope: Scope,
     now: u64,
 ) -> Option<TriggerSyncState> {
-    let mail = capture_mail_trigger_state(data_dir);
+    let mail = if scope == Scope::Personal {
+        capture_mail_trigger_state(data_dir)
+    } else {
+        None
+    };
     let dedupe_path = data_dir
         .join("state")
         .join("triggers")
@@ -575,7 +607,31 @@ pub(crate) fn is_foreign_os_path_for(
             }
             false
         }
-        "windows" => trimmed.starts_with('/'),
+        "windows" => {
+            if trimmed.starts_with('/') {
+                return true;
+            }
+            if is_win {
+                let normalized = trimmed.replace('/', "\\");
+                let lower = normalized.to_ascii_lowercase();
+                let is_win_users_dir =
+                    lower.len() > 9 && lower.as_bytes().get(1..9) == Some(b":\\users\\");
+                if is_win_users_dir {
+                    if let Some(home) = current_home {
+                        let home_norm = home.trim().replace('/', "\\");
+                        let home_trimmed = home_norm.trim_end_matches('\\').to_ascii_lowercase();
+                        if !home_trimmed.is_empty()
+                            && lower != home_trimmed
+                            && !lower.starts_with(&format!("{home_trimmed}\\"))
+                            && !Path::new(trimmed).exists()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
         _ => is_win,
     }
 }
@@ -597,35 +653,111 @@ fn json_item_ts(item: &Value) -> u64 {
     best
 }
 
-fn board_items_same_identity(local: &Value, remote: &Value) -> bool {
-    for key in ["syncId", "cardId", "ticket"] {
+fn item_created_ts(item: &Value) -> u64 {
+    item.get("createdAt")
+        .or_else(|| item.get("at"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn item_trimmed_title(item: &Value) -> &str {
+    item.get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+}
+
+fn sanitize_board_item_paths(item: &Value, local: Option<&Value>) -> Value {
+    let mut cleaned = item.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        let local_obj = local.and_then(Value::as_object);
+        for path_key in ["folder", "cwd", "worktree"] {
+            let is_foreign = obj
+                .get(path_key)
+                .and_then(Value::as_str)
+                .is_some_and(is_foreign_host_path);
+            if !is_foreign {
+                continue;
+            }
+            let local_replacement = local_obj
+                .and_then(|lo| lo.get(path_key))
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && !is_foreign_host_path(p));
+            if let Some(local_p) = local_replacement {
+                obj.insert(path_key.to_owned(), Value::String(local_p.to_owned()));
+            } else {
+                obj.remove(path_key);
+            }
+        }
+    }
+    cleaned
+}
+
+fn board_items_match_strong(local: &Value, remote: &Value) -> bool {
+    for key in ["syncId", "cardId"] {
         if let (Some(a), Some(b)) = (
             local
                 .get(key)
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty()),
             remote
                 .get(key)
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty()),
         ) {
             return a == b;
         }
     }
-    let local_created = local.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
-    let remote_created = remote.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+    if let (Some(a), Some(b)) = (
+        local.get("ticket").filter(|v| !v.is_null()),
+        remote.get("ticket").filter(|v| !v.is_null()),
+    ) {
+        return a == b;
+    }
+    let local_created = item_created_ts(local);
+    let remote_created = item_created_ts(remote);
+    let local_title = item_trimmed_title(local);
+    let remote_title = item_trimmed_title(remote);
+    local_created > 0
+        && local_created == remote_created
+        && !local_title.is_empty()
+        && local_title.eq_ignore_ascii_case(remote_title)
+}
+
+fn board_items_same_identity(local: &Value, remote: &Value) -> bool {
+    for key in ["syncId", "cardId"] {
+        if let (Some(a), Some(b)) = (
+            local
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            remote
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            return a == b;
+        }
+    }
+    if let (Some(a), Some(b)) = (
+        local.get("ticket").filter(|v| !v.is_null()),
+        remote.get("ticket").filter(|v| !v.is_null()),
+    ) {
+        return a == b;
+    }
+    let local_created = item_created_ts(local);
+    let remote_created = item_created_ts(remote);
     if local_created > 0 && remote_created > 0 && local_created != remote_created {
-        let local_title = local
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let remote_title = remote
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if !local_title.is_empty() && !remote_title.is_empty() && local_title != remote_title {
+        let local_title = item_trimmed_title(local);
+        let remote_title = item_trimmed_title(remote);
+        if !local_title.is_empty()
+            && !remote_title.is_empty()
+            && !local_title.eq_ignore_ascii_case(remote_title)
+        {
             return false;
         }
     }
@@ -647,43 +779,42 @@ fn merge_board_items_array(
 
     for remote_item in remote_arr {
         let Some(remote_id) = remote_item.get("id").and_then(Value::as_u64) else {
-            if !merged.contains(remote_item) {
-                merged.push(remote_item.clone());
+            let cleaned = sanitize_board_item_paths(remote_item, None);
+            if !merged.contains(&cleaned) {
+                merged.push(cleaned);
             }
             continue;
         };
+
+        // Match by stable logical identity first so previously renumbered cards never duplicate
+        // on subsequent syncs.
+        if let Some(local_slot) = merged
+            .iter_mut()
+            .find(|local_item| board_items_match_strong(local_item, remote_item))
+        {
+            if json_item_ts(remote_item) > json_item_ts(local_slot) {
+                let kept_id = local_slot.get("id").and_then(Value::as_u64);
+                let mut updated = sanitize_board_item_paths(remote_item, Some(local_slot));
+                if let (Some(id), Some(obj)) = (kept_id, updated.as_object_mut()) {
+                    obj.insert("id".to_owned(), Value::from(id));
+                }
+                *local_slot = updated;
+            }
+            continue;
+        }
+
         if let Some(local_slot) = merged
             .iter_mut()
             .find(|local_item| local_item.get("id").and_then(Value::as_u64) == Some(remote_id))
         {
             if board_items_same_identity(local_slot, remote_item) {
                 if json_item_ts(remote_item) > json_item_ts(local_slot) {
-                    let mut updated = remote_item.clone();
-                    // Preserve any local host-specific path fields if the remote carries a foreign one.
-                    if let (Some(local_obj), Some(upd_obj)) =
-                        (local_slot.as_object(), updated.as_object_mut())
-                    {
-                        for path_key in ["folder", "cwd", "worktree"] {
-                            if let (Some(local_p), Some(remote_p)) = (
-                                local_obj.get(path_key).and_then(Value::as_str),
-                                upd_obj.get(path_key).and_then(Value::as_str),
-                            ) {
-                                if is_foreign_host_path(remote_p) && !is_foreign_host_path(local_p)
-                                {
-                                    upd_obj.insert(
-                                        path_key.to_owned(),
-                                        Value::String(local_p.to_owned()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    *local_slot = updated;
+                    *local_slot = sanitize_board_item_paths(remote_item, Some(local_slot));
                 }
             } else {
                 // Independent local cards collided on integer id: keep both by renumbering remote.
                 max_id = max_id.saturating_add(1);
-                let mut renumbered = remote_item.clone();
+                let mut renumbered = sanitize_board_item_paths(remote_item, None);
                 if let Some(obj) = renumbered.as_object_mut() {
                     obj.insert("id".to_owned(), Value::from(max_id));
                 }
@@ -691,7 +822,7 @@ fn merge_board_items_array(
             }
         } else {
             max_id = max_id.max(remote_id);
-            merged.push(remote_item.clone());
+            merged.push(sanitize_board_item_paths(remote_item, None));
         }
     }
     *next_id = (*next_id).max(max_id.saturating_add(1));
@@ -710,6 +841,23 @@ pub(crate) fn merge_board_json(local: Option<&Value>, remote: &Value) -> Value {
             .is_some_and(is_foreign_host_path)
         {
             sanitized.insert("folder".to_owned(), Value::String(String::new()));
+        }
+        for list_key in ["cards", "tasks"] {
+            if let Some(arr) = sanitized.get_mut(list_key).and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    *item = sanitize_board_item_paths(item, None);
+                }
+            }
+        }
+        if let Some(dec_arr) = sanitized
+            .get_mut("decided")
+            .and_then(Value::as_object_mut)
+            .and_then(|d| d.get_mut("decisions"))
+            .and_then(Value::as_array_mut)
+        {
+            for item in dec_arr.iter_mut() {
+                *item = sanitize_board_item_paths(item, None);
+            }
         }
         return Value::Object(sanitized);
     };
@@ -1155,20 +1303,91 @@ fn infer_org_id_from_key(store_key: &str) -> Option<String> {
     None
 }
 
-fn org_id_matches(candidate: &str, target: &str) -> bool {
+pub(crate) fn is_cloud_server_id(server_id: &str) -> bool {
+    let trimmed = server_id.trim();
+    trimmed.is_empty() || trimmed == sikemux_accounts::CLOUD_SERVER_ID || trimmed == "primary"
+}
+
+fn effective_server_id(server_id: &str) -> sikemux_accounts::ServerId {
+    if let Some(parsed) = sikemux_accounts::ServerId::parse_id(server_id) {
+        return parsed;
+    }
+    if is_cloud_server_id(server_id) {
+        sikemux_accounts::ServerId::cloud()
+    } else {
+        sikemux_accounts::ServerId::from_origin(&format!("https://{}.invalid", server_id.trim()))
+            .unwrap_or_else(|_| {
+                sikemux_accounts::ServerId::from_origin("https://ee.invalid")
+                    .unwrap_or_else(|_| sikemux_accounts::ServerId::cloud())
+            })
+    }
+}
+
+/// Computes the canonical hashed project key for `(raw_org, org_project_id)` under `server_id`,
+/// applying Cloud case-preserving vs non-Cloud EE lowercasing rules identically to Track 2.
+pub(crate) fn org_project_key_for_server(
+    org_id: &str,
+    server_id: &str,
+    org_project_id: &str,
+) -> String {
+    let raw_segment = org_id
+        .trim()
+        .rsplit_once('/')
+        .map(|(_, raw)| raw)
+        .unwrap_or(org_id.trim());
+    let sid = effective_server_id(server_id);
+    if let Some(raw) = sikemux_accounts::RawOrgId::parse(raw_segment) {
+        crate::server::shares::org_project_key(&raw, &sid, org_project_id)
+    } else {
+        crate::server::shares::org_project_key_str(org_id, org_project_id)
+    }
+}
+
+fn org_id_matches_for_server(candidate: &str, target: &str, server_id: &str) -> bool {
     let candidate = candidate.trim();
     let target = target.trim();
     if candidate.is_empty() || target.is_empty() {
         return false;
     }
-    if candidate == target {
-        return true;
-    }
-    match (candidate.rsplit_once('/'), target.rsplit_once('/')) {
-        (Some(_), Some(_)) => false,
-        (Some((_, raw)), None) => raw == target,
-        (None, Some((_, raw))) => candidate == raw,
-        (None, None) => false,
+    let cloud = is_cloud_server_id(server_id);
+    let target_raw = match target.split_once('/') {
+        Some((t_srv, t_raw)) => {
+            let same_srv = if cloud {
+                is_cloud_server_id(t_srv)
+            } else {
+                t_srv.trim() == server_id.trim()
+            };
+            if !same_srv {
+                return false;
+            }
+            t_raw.trim()
+        }
+        None => target,
+    };
+    let Some(parsed_target) = sikemux_accounts::RawOrgId::parse(target_raw) else {
+        return false;
+    };
+
+    match candidate.split_once('/') {
+        Some((c_srv, c_raw)) => {
+            let same_srv = if cloud {
+                is_cloud_server_id(c_srv)
+            } else {
+                c_srv.trim() == server_id.trim()
+            };
+            if !same_srv {
+                return false;
+            }
+            sikemux_accounts::RawOrgId::parse(c_raw)
+                .is_some_and(|parsed_cand| parsed_cand.same_on_server(&parsed_target, !cloud))
+        }
+        None => {
+            if !cloud {
+                return false;
+            }
+            sikemux_accounts::RawOrgId::parse(candidate)
+                .is_some_and(|parsed_cand| parsed_cand.same_on_server(&parsed_target, false))
+        }
     }
 }
 
@@ -1183,31 +1402,51 @@ fn parse_org_project_scope(scope_id: &str) -> Option<(&str, &str)> {
     Some((org, proj))
 }
 
-fn is_org_project_store_key(store_key: &str) -> bool {
+pub(crate) fn is_org_project_store_key(store_key: &str) -> bool {
     if parse_org_project_scope(store_key).is_some() {
         return true;
     }
     if let Some(rest) = store_key.strip_prefix("org:") {
-        return rest
-            .split_once(':')
-            .is_some_and(|(o, p)| !o.trim().is_empty() && !p.trim().is_empty());
+        return rest.split_once(':').is_some_and(|(o, p)| {
+            let o = o.trim();
+            let p = p.trim();
+            !o.is_empty() && !p.is_empty() && p != "wide"
+        });
     }
     false
 }
 
 /// Checks whether a `memory.sqlite3` row `(store_key, org_id)` strictly belongs to Cloud State
-/// `scope_id` (fails closed on unknown/malformed scope IDs):
-/// - `personal:<user>` excludes any org-scoped (`org:*`, `project:<org>:<proj>`, `org_id.is_some()`)
-///   and `space:*` rows.
-/// - `org:<id>` strictly selects org-wide rows belonging to `<id>` (never personal, other orgs,
-///   or isolated org-project rows).
-/// - `project:<org>:<proj>` strictly selects only rows belonging to that org project (never
-///   personal rows, other orgs, or sibling projects).
-/// - `space:<id>` strictly selects only rows in `space:<id>` (or `space:<id>:*`).
+/// `scope_id` on the default Cloud server (fails closed on unknown/malformed scope IDs).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn row_matches_cloud_scope(
     store_key: &str,
     org_id: Option<&str>,
     scope_id: &str,
+) -> bool {
+    row_matches_cloud_scope_for_server(
+        store_key,
+        org_id,
+        scope_id,
+        sikemux_accounts::CLOUD_SERVER_ID,
+    )
+}
+
+/// Checks whether a `memory.sqlite3` row `(store_key, org_id)` strictly belongs to Cloud State
+/// `scope_id` on `server_id` (fails closed on unknown/malformed scope IDs and across servers):
+/// - `personal:<user>` excludes any org-scoped (`org:*`, `project:<org>:<proj>`, `org_id.is_some()`)
+///   and `space:*` rows.
+/// - `org:<id>` strictly selects org-wide rows (`org:<canon>`, `org:<canon>:wide`) belonging to
+///   `(server_id, <id>)`, never personal, other servers/orgs, or isolated org-project rows.
+/// - `project:<org>:<proj>` strictly selects only rows belonging to that server's org project
+///   (using server-aware `org_project_key` normalization), never personal rows, other servers,
+///   other orgs, or sibling projects.
+/// - `space:<id>` strictly selects only rows in `space:<id>` (or `space:<id>:*`).
+pub(crate) fn row_matches_cloud_scope_for_server(
+    store_key: &str,
+    org_id: Option<&str>,
+    scope_id: &str,
+    server_id: &str,
 ) -> bool {
     let effective_org = org_id
         .map(str::trim)
@@ -1224,34 +1463,26 @@ pub(crate) fn row_matches_cloud_scope(
             && !is_org_project_store_key(store_key);
     }
     if let Some((target_org, target_proj)) = parse_org_project_scope(scope_id) {
-        if store_key == scope_id
-            || store_key
-                .strip_prefix(scope_id)
-                .is_some_and(|rest| rest.starts_with(':'))
-        {
-            return true;
+        let Some(eff_org) = effective_org.as_deref() else {
+            return false;
+        };
+        if !org_id_matches_for_server(eff_org, target_org, server_id) {
+            return false;
         }
-        let raw_target_org = target_org
-            .rsplit_once('/')
-            .map(|(_, raw)| raw)
-            .unwrap_or(target_org);
-        let project_hash = crate::server::shares::org_project_key_str(raw_target_org, target_proj);
+        if let Some((row_org, row_proj)) = parse_org_project_scope(store_key) {
+            let org_ok = org_id_matches_for_server(row_org, target_org, server_id)
+                || (org_id.is_some() && row_org == target_org);
+            if org_ok
+                && (row_proj == target_proj || row_proj.starts_with(&format!("{target_proj}:")))
+            {
+                return true;
+            }
+        }
+        let project_hash = org_project_key_for_server(target_org, server_id, target_proj);
         let hash_suffix = format!(":{project_hash}");
         let proj_suffix = format!(":{target_proj}");
-        if let Some(eff_org) = effective_org.as_deref() {
-            if org_id_matches(eff_org, target_org) {
-                if store_key.ends_with(&hash_suffix) || store_key.ends_with(&proj_suffix) {
-                    return true;
-                }
-                if let Some((row_org, row_proj)) = parse_org_project_scope(store_key) {
-                    if org_id_matches(row_org, target_org)
-                        && (row_proj == target_proj
-                            || row_proj.starts_with(&format!("{target_proj}:")))
-                    {
-                        return true;
-                    }
-                }
-            }
+        if store_key.ends_with(&hash_suffix) || store_key.ends_with(&proj_suffix) {
+            return true;
         }
         return false;
     }
@@ -1265,7 +1496,7 @@ pub(crate) fn row_matches_cloud_scope(
         }
         return effective_org
             .as_deref()
-            .is_some_and(|eff| org_id_matches(eff, target_org));
+            .is_some_and(|eff| org_id_matches_for_server(eff, target_org, server_id));
     }
     if let Some(space) = scope_id.strip_prefix("space:") {
         if space.trim().is_empty() {
@@ -1281,6 +1512,7 @@ pub(crate) fn row_matches_cloud_scope(
 
 fn read_memory_snapshot(
     path: &Path,
+    server_id: &str,
     scope_id: &str,
     redactor: &Redactor,
     scope: Scope,
@@ -1290,6 +1522,7 @@ fn read_memory_snapshot(
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("open memory.sqlite3: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     let mut snap = MemorySnapshot::default();
 
     if has_table(&conn, "stores") {
@@ -1308,7 +1541,7 @@ fn read_memory_snapshot(
             if row.key == crate::server::memory::mirror::MIRROR_HOST_SALT_KEY {
                 continue;
             }
-            if !row_matches_cloud_scope(&row.key, None, scope_id) {
+            if !row_matches_cloud_scope_for_server(&row.key, None, scope_id, server_id) {
                 continue;
             }
             snap.stores.push(row);
@@ -1359,7 +1592,12 @@ fn read_memory_snapshot(
             let parsed_org = serde_json::from_str::<Value>(&row.body)
                 .ok()
                 .and_then(|v| v.get("orgId").and_then(Value::as_str).map(str::to_owned));
-            if !row_matches_cloud_scope(&row.key, parsed_org.as_deref(), scope_id) {
+            if !row_matches_cloud_scope_for_server(
+                &row.key,
+                parsed_org.as_deref(),
+                scope_id,
+                server_id,
+            ) {
                 continue;
             }
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&row.body) {
@@ -1406,7 +1644,12 @@ fn read_memory_snapshot(
             })
             .map_err(|e| format!("read memory_edges: {e}"))?;
         for mut row in rows.flatten() {
-            if !row_matches_cloud_scope(&row.store_key, row.org_id.as_deref(), scope_id) {
+            if !row_matches_cloud_scope_for_server(
+                &row.store_key,
+                row.org_id.as_deref(),
+                scope_id,
+                server_id,
+            ) {
                 continue;
             }
             if let Some(reason) = row.reason.as_mut() {
@@ -1423,11 +1666,16 @@ fn read_memory_snapshot(
         } else {
             "NULL"
         };
+        let acl_expr = if cols.contains("acl_fingerprint") {
+            "COALESCE(acl_fingerprint, '')"
+        } else {
+            "''"
+        };
         // Tier-1/Tier-2 split: omit `raw_text_zstd` and `source_chunks` from Tier-1 BrainSnapshot.
         // Source bodies sync separately as immutable content-addressed Tier-2 R2 AssetSeal blobs.
         let sql = format!(
             "SELECT source_id, store_key, org_id, kind, title, author, canonical_url,
-                    published_at, ingested_at, content_sha256, trust_class,
+                    published_at, ingested_at, content_sha256, {acl_expr}, trust_class,
                     raw_chars, raw_bytes, metadata_json, topics_json, distill_status,
                     last_mined_at, archived_at, {deleted_expr}
              FROM sources ORDER BY source_id"
@@ -1448,21 +1696,27 @@ fn read_memory_snapshot(
                     published_at: row.get(7)?,
                     ingested_at: row.get(8)?,
                     content_sha256: row.get(9)?,
-                    trust_class: row.get(10)?,
+                    acl_fingerprint: row.get(10)?,
+                    trust_class: row.get(11)?,
                     raw_text_zstd_b64: String::new(),
-                    raw_chars: row.get(11)?,
-                    raw_bytes: row.get(12)?,
-                    metadata_json: row.get(13)?,
-                    topics_json: row.get(14)?,
-                    distill_status: row.get(15)?,
-                    last_mined_at: row.get(16)?,
-                    archived_at: row.get(17)?,
-                    deleted_at_ms: row.get(18)?,
+                    raw_chars: row.get(12)?,
+                    raw_bytes: row.get(13)?,
+                    metadata_json: row.get(14)?,
+                    topics_json: row.get(15)?,
+                    distill_status: row.get(16)?,
+                    last_mined_at: row.get(17)?,
+                    archived_at: row.get(18)?,
+                    deleted_at_ms: row.get(19)?,
                 })
             })
             .map_err(|e| format!("read sources: {e}"))?;
         for mut row in rows.flatten() {
-            if !row_matches_cloud_scope(&row.store_key, row.org_id.as_deref(), scope_id) {
+            if !row_matches_cloud_scope_for_server(
+                &row.store_key,
+                row.org_id.as_deref(),
+                scope_id,
+                server_id,
+            ) {
                 continue;
             }
             row.title = redactor.text(&row.title).into_owned();
@@ -1474,92 +1728,14 @@ fn read_memory_snapshot(
 }
 
 fn ensure_memory_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS stores (
-            key TEXT PRIMARY KEY,
-            meta TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS entries (
-            rowid INTEGER PRIMARY KEY,
-            key TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            id INTEGER NOT NULL,
-            nth INTEGER NOT NULL,
-            pos INTEGER NOT NULL,
-            body TEXT NOT NULL,
-            entry_subtype TEXT,
-            source_refs_json TEXT,
-            topics_json TEXT,
-            review_after INTEGER,
-            deleted_at_ms INTEGER,
-            updated_at_ms INTEGER,
-            UNIQUE (key, kind, id, nth)
-         );
-         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-            text, about, why,
-            content = '', contentless_delete = 1,
-            tokenize = 'porter unicode61'
-         );
-         CREATE TABLE IF NOT EXISTS memory_edges (
-            edge_id TEXT PRIMARY KEY,
-            store_key TEXT NOT NULL,
-            org_id TEXT,
-            from_kind TEXT NOT NULL,
-            from_id INTEGER NOT NULL,
-            to_kind TEXT NOT NULL,
-            to_id INTEGER NOT NULL,
-            relation TEXT NOT NULL,
-            valid_at INTEGER NOT NULL,
-            invalid_at INTEGER,
-            reason TEXT,
-            created_by TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS sources (
-            source_id TEXT PRIMARY KEY,
-            store_key TEXT NOT NULL,
-            org_id TEXT,
-            kind TEXT NOT NULL,
-            title TEXT NOT NULL,
-            author TEXT,
-            canonical_url TEXT,
-            published_at INTEGER,
-            ingested_at INTEGER NOT NULL,
-            content_sha256 TEXT NOT NULL,
-            trust_class TEXT NOT NULL DEFAULT 'external_untrusted',
-            raw_text_zstd BLOB NOT NULL,
-            raw_chars INTEGER NOT NULL,
-            raw_bytes INTEGER NOT NULL,
-            metadata_json TEXT NOT NULL DEFAULT '{}',
-            topics_json TEXT NOT NULL DEFAULT '[]',
-            distill_status TEXT NOT NULL DEFAULT 'pending',
-            last_mined_at INTEGER,
-            archived_at INTEGER,
-            deleted_at_ms INTEGER,
-            UNIQUE (store_key, content_sha256)
-         );
-         CREATE TABLE IF NOT EXISTS source_chunks (
-            rowid INTEGER PRIMARY KEY,
-            chunk_id TEXT NOT NULL UNIQUE,
-            source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
-            store_key TEXT NOT NULL,
-            org_id TEXT,
-            chunk_index INTEGER NOT NULL,
-            char_start INTEGER NOT NULL,
-            char_end INTEGER NOT NULL,
-            anchor_label TEXT,
-            context_header TEXT NOT NULL,
-            body TEXT NOT NULL,
-            UNIQUE (source_id, chunk_index)
-         );
-         CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
-            context_header, body,
-            content = '', contentless_delete = 1,
-            tokenize = 'porter unicode61'
-         );
-         PRAGMA user_version = 4;",
-    )
+         PRAGMA synchronous = NORMAL;",
+    )?;
+    crate::server::memory::db::create_schema(conn)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1660,26 +1836,21 @@ fn entries_same_logical_identity(local: &LocalEntryMeta, remote_body: &Value) ->
         (None, None) => {}
     }
 
-    let (local_at, local_origin) = entry_origin_provenance(&local.body_val);
-    let (remote_at, remote_origin) = entry_origin_provenance(remote_body);
     let local_text = entry_normalized_text(&local.body_val);
     let remote_text = entry_normalized_text(remote_body);
-
-    if local_at > 0 && remote_at > 0 {
-        if local_at == remote_at {
-            if !local_origin.is_empty() && !remote_origin.is_empty() {
-                return local_origin == remote_origin;
-            }
-            return local_text == remote_text;
-        }
-        // Different creation timestamps with different text are distinct entries.
-        if !local_text.is_empty() && local_text == remote_text && local_origin == remote_origin {
-            return true;
-        }
+    if local_text.is_empty() || local_text != remote_text {
         return false;
     }
 
-    !local_text.is_empty() && local_text == remote_text
+    let (local_at, local_origin) = entry_origin_provenance(&local.body_val);
+    let (remote_at, remote_origin) = entry_origin_provenance(remote_body);
+    if !local_origin.is_empty() && !remote_origin.is_empty() && local_origin != remote_origin {
+        return false;
+    }
+    if local_at > 0 && remote_at > 0 && local_at != remote_at && local_origin != remote_origin {
+        return false;
+    }
+    true
 }
 
 fn rewrite_body_id(body: &str, new_id: i64) -> String {
@@ -1780,15 +1951,47 @@ fn bump_store_meta_next(
     Ok(())
 }
 
+fn json_field_present(val: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| val.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+fn is_entry_live_for_fts(kind: &str, parsed: &Value, deleted_at_ms: Option<i64>) -> bool {
+    if deleted_at_ms.is_some() || kind == "receipt" {
+        return false;
+    }
+    let superseded = json_field_present(parsed, &["supersededBy", "superseded_by"]);
+    let stale = json_field_present(parsed, &["stale"]);
+    match kind {
+        "rule" => {
+            if superseded {
+                return false;
+            }
+            let by_agent = parsed
+                .pointer("/learned/agent")
+                .is_some_and(|v| !v.is_null());
+            let pinned = parsed
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            !(by_agent && !pinned && stale)
+        }
+        "knowledge" => !superseded && !stale,
+        "decision" => !superseded && !json_field_present(parsed, &["retired"]),
+        _ => true,
+    }
+}
+
 fn upsert_entry_fts(
     tx: &rusqlite::Transaction<'_>,
     rowid: i64,
+    kind: &str,
     body: &str,
     deleted_at_ms: Option<i64>,
 ) -> Result<(), String> {
     let _ = tx.execute("DELETE FROM entries_fts WHERE rowid = ?1", params![rowid]);
-    if deleted_at_ms.is_none() {
-        let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+    let parsed: Value = serde_json::from_str(body).unwrap_or_default();
+    if is_entry_live_for_fts(kind, &parsed, deleted_at_ms) {
         let text = parsed
             .get("text")
             .or_else(|| parsed.get("action"))
@@ -1852,11 +2055,15 @@ fn hydrate_memory_sqlite(
         report.memory_stores += 1;
     }
 
-    // Track per-(key, kind) local entries, per-store max integer id, and remapped remote ids
-    // so colliding host-local auto-increment ids never overwrite each other.
+    // Track per-(key, kind) local entries, per-store occupied IDs across ALL kinds (since
+    // rule/knowledge/decision share one `Held.next` counter), per-store max integer ID, and
+    // remapped remote IDs so colliding host-local IDs never overwrite each other and all
+    // `(id, nth)` rows of a colliding entry remap together.
     let mut local_entries_cache: HashMap<(String, String), Vec<LocalEntryMeta>> = HashMap::new();
+    let mut store_occupied_ids: HashMap<String, BTreeSet<i64>> = HashMap::new();
     let mut store_max_id: HashMap<String, i64> = HashMap::new();
     let mut remapped_ids: HashMap<(String, String, i64), i64> = HashMap::new();
+    let mut remote_accepted_ids: HashSet<(String, String, i64)> = HashSet::new();
 
     for entry in &mem.entries {
         if entry.kind == crate::server::memory::research::TOPIC_CARD_KIND {
@@ -1905,13 +2112,22 @@ fn hydrate_memory_sqlite(
             local_entries_cache.insert(bucket_key.clone(), collected);
         }
 
+        if !store_occupied_ids.contains_key(&entry.key) {
+            let mut stmt = tx
+                .prepare("SELECT DISTINCT id FROM entries WHERE key = ?1")
+                .map_err(|e| format!("query store ids: {e}"))?;
+            let ids: BTreeSet<i64> = stmt
+                .query_map(params![entry.key], |row| row.get(0))
+                .map_err(|e| format!("map store ids: {e}"))?
+                .flatten()
+                .collect();
+            store_occupied_ids.insert(entry.key.clone(), ids);
+        }
+
         if !store_max_id.contains_key(&entry.key) {
-            let db_max: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(id), 0) FROM entries WHERE key = ?1",
-                    params![entry.key],
-                    |row| row.get(0),
-                )
+            let db_max = store_occupied_ids
+                .get(&entry.key)
+                .and_then(|ids| ids.iter().next_back().copied())
                 .unwrap_or(0);
             let meta_next: i64 = tx
                 .query_row(
@@ -1938,97 +2154,143 @@ fn hydrate_memory_sqlite(
             entry_effective_timestamp(entry.updated_at_ms, entry.deleted_at_ms, &remote_body_val);
 
         let local_bucket = local_entries_cache.entry(bucket_key).or_default();
+        let remap_key = (entry.key.clone(), entry.kind.clone(), entry.id);
 
-        // 1. Check for an existing local entry with the same logical identity (even under another id).
-        if let Some(local_row) = local_bucket
-            .iter_mut()
-            .find(|local| entries_same_logical_identity(local, &remote_body_val))
-        {
-            let local_ts = entry_effective_timestamp(
-                local_row.updated_at_ms,
-                local_row.deleted_at_ms,
-                &local_row.body_val,
-            );
-            let tombstone_wins_tie = remote_ts == local_ts
-                && entry.deleted_at_ms.is_some()
-                && local_row.deleted_at_ms.is_none();
-            if remote_ts < local_ts || (remote_ts == local_ts && !tombstone_wins_tie) {
-                if local_row.id != entry.id {
-                    remapped_ids.insert(
-                        (entry.key.clone(), entry.kind.clone(), entry.id),
-                        local_row.id,
-                    );
+        // 1. Check for an existing local entry with the same logical identity (preferring exact
+        //    `nth` when multi-row entries exist).
+        let matched_idx = local_bucket
+            .iter()
+            .position(|local| {
+                local.nth == entry.nth && entries_same_logical_identity(local, &remote_body_val)
+            })
+            .or_else(|| {
+                (entry.nth == 0).then(|| {
+                    local_bucket
+                        .iter()
+                        .position(|local| entries_same_logical_identity(local, &remote_body_val))
+                })?
+            });
+
+        if let Some(idx) = matched_idx {
+            if let Some(local_row) = local_bucket.get_mut(idx) {
+                let local_ts = entry_effective_timestamp(
+                    local_row.updated_at_ms,
+                    local_row.deleted_at_ms,
+                    &local_row.body_val,
+                );
+                let tombstone_wins_tie = remote_ts == local_ts
+                    && entry.deleted_at_ms.is_some()
+                    && local_row.deleted_at_ms.is_none();
+                if remote_ts < local_ts || (remote_ts == local_ts && !tombstone_wins_tie) {
+                    if local_row.id != entry.id {
+                        remapped_ids.insert(remap_key, local_row.id);
+                    }
+                    report.memory_entries_skipped_stale += 1;
+                    continue;
                 }
-                report.memory_entries_skipped_stale += 1;
+
+                let target_id = local_row.id;
+                let rewritten_body = if target_id != entry.id {
+                    remapped_ids.insert(remap_key, target_id);
+                    rewrite_body_id(&entry.body, target_id)
+                } else {
+                    entry.body.clone()
+                };
+                let effective_deleted = match (local_row.deleted_at_ms, entry.deleted_at_ms) {
+                    (Some(l), Some(r)) => Some(l.max(r)),
+                    (Some(l), None) if remote_ts <= l => Some(l),
+                    (_, r) => r,
+                };
+                let effective_updated = match (local_row.updated_at_ms, entry.updated_at_ms) {
+                    (Some(l), Some(r)) => Some(l.max(r)),
+                    (l, r) => r.or(l),
+                };
+                tx.execute(
+                    "UPDATE entries SET
+                        pos = ?1,
+                        body = ?2,
+                        entry_subtype = ?3,
+                        source_refs_json = ?4,
+                        topics_json = ?5,
+                        review_after = ?6,
+                        deleted_at_ms = ?7,
+                        updated_at_ms = ?8
+                     WHERE rowid = ?9",
+                    params![
+                        entry.pos,
+                        rewritten_body,
+                        entry.entry_subtype,
+                        entry.source_refs_json,
+                        entry.topics_json,
+                        entry.review_after,
+                        effective_deleted,
+                        effective_updated,
+                        local_row.rowid,
+                    ],
+                )
+                .map_err(|e| format!("update memory entry: {e}"))?;
+                upsert_entry_fts(
+                    &tx,
+                    local_row.rowid,
+                    &entry.kind,
+                    &rewritten_body,
+                    effective_deleted,
+                )?;
+                local_row.body_val = serde_json::from_str(&rewritten_body).unwrap_or_default();
+                local_row.updated_at_ms = effective_updated;
+                local_row.deleted_at_ms = effective_deleted;
+                report.memory_entries += 1;
+                if entry.entry_subtype.as_deref() == Some("topic_card")
+                    || entry.kind == "topic_card"
+                {
+                    report.research_topic_cards += 1;
+                    dirty_scopes.insert((entry.key.clone(), infer_org_id_from_key(&entry.key)));
+                }
                 continue;
             }
-
-            let target_id = local_row.id;
-            let rewritten_body = if target_id != entry.id {
-                remapped_ids.insert((entry.key.clone(), entry.kind.clone(), entry.id), target_id);
-                rewrite_body_id(&entry.body, target_id)
-            } else {
-                entry.body.clone()
-            };
-            let effective_deleted = match (local_row.deleted_at_ms, entry.deleted_at_ms) {
-                (Some(l), Some(r)) => Some(l.max(r)),
-                (Some(l), None) if remote_ts <= l => Some(l),
-                (_, r) => r,
-            };
-            let effective_updated = match (local_row.updated_at_ms, entry.updated_at_ms) {
-                (Some(l), Some(r)) => Some(l.max(r)),
-                (l, r) => r.or(l),
-            };
-            tx.execute(
-                "UPDATE entries SET
-                    pos = ?1,
-                    body = ?2,
-                    entry_subtype = ?3,
-                    source_refs_json = ?4,
-                    topics_json = ?5,
-                    review_after = ?6,
-                    deleted_at_ms = ?7,
-                    updated_at_ms = ?8
-                 WHERE rowid = ?9",
-                params![
-                    entry.pos,
-                    rewritten_body,
-                    entry.entry_subtype,
-                    entry.source_refs_json,
-                    entry.topics_json,
-                    entry.review_after,
-                    effective_deleted,
-                    effective_updated,
-                    local_row.rowid,
-                ],
-            )
-            .map_err(|e| format!("update memory entry: {e}"))?;
-            upsert_entry_fts(&tx, local_row.rowid, &rewritten_body, effective_deleted)?;
-            local_row.body_val = serde_json::from_str(&rewritten_body).unwrap_or_default();
-            local_row.updated_at_ms = effective_updated;
-            local_row.deleted_at_ms = effective_deleted;
-            report.memory_entries += 1;
-            if entry.entry_subtype.as_deref() == Some("topic_card") || entry.kind == "topic_card" {
-                report.research_topic_cards += 1;
-                dirty_scopes.insert((entry.key.clone(), infer_org_id_from_key(&entry.key)));
-            }
-            continue;
         }
 
-        // 2. New logical entry: check whether `(id, nth)` is already taken by a different local row.
-        let slot_occupied = local_bucket
-            .iter()
-            .any(|local| local.id == entry.id && local.nth == entry.nth);
-        let (target_id, final_body) = if slot_occupied {
+        // 2. New logical entry (or additional `nth` row of an already-remapped entry):
+        //    check per-store occupied IDs across ALL kinds so shared `Held.next` IDs never collide,
+        //    and keep sibling `(id, nth)` rows grouped under one target ID.
+        let occupied = store_occupied_ids.entry(entry.key.clone()).or_default();
+        let (target_id, final_body) = if let Some(&existing_target) = remapped_ids.get(&remap_key) {
+            let slot_free = !local_bucket
+                .iter()
+                .any(|local| local.id == existing_target && local.nth == entry.nth);
+            if slot_free {
+                (
+                    existing_target,
+                    rewrite_body_id(&entry.body, existing_target),
+                )
+            } else {
+                let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
+                *max_entry = max_entry.saturating_add(1).max(1);
+                let allocated = *max_entry;
+                occupied.insert(allocated);
+                report.memory_entries_remapped += 1;
+                (allocated, rewrite_body_id(&entry.body, allocated))
+            }
+        } else if entry.nth > 0
+            && remote_accepted_ids.contains(&remap_key)
+            && !local_bucket
+                .iter()
+                .any(|local| local.id == entry.id && local.nth == entry.nth)
+        {
+            (entry.id, entry.body.clone())
+        } else if occupied.contains(&entry.id) {
             let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
             *max_entry = max_entry.saturating_add(1).max(1);
             let allocated = *max_entry;
-            remapped_ids.insert((entry.key.clone(), entry.kind.clone(), entry.id), allocated);
+            occupied.insert(allocated);
+            remapped_ids.insert(remap_key, allocated);
             report.memory_entries_remapped += 1;
             (allocated, rewrite_body_id(&entry.body, allocated))
         } else {
             let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
             *max_entry = (*max_entry).max(entry.id);
+            occupied.insert(entry.id);
+            remote_accepted_ids.insert(remap_key);
             (entry.id, entry.body.clone())
         };
 
@@ -2061,7 +2323,7 @@ fn hydrate_memory_sqlite(
                 |row| row.get(0),
             )
             .map_err(|e| format!("fetch entry rowid: {e}"))?;
-        upsert_entry_fts(&tx, rowid, &final_body, entry.deleted_at_ms)?;
+        upsert_entry_fts(&tx, rowid, &entry.kind, &final_body, entry.deleted_at_ms)?;
         local_bucket.push(LocalEntryMeta {
             rowid,
             id: target_id,
@@ -2122,6 +2384,7 @@ fn hydrate_memory_sqlite(
         report.memory_edges += 1;
     }
 
+    let mut remapped_source_ids: HashMap<String, String> = HashMap::new();
     for src in &mem.sources {
         let raw_blob = if src.raw_text_zstd_b64.is_empty() {
             Vec::new()
@@ -2130,31 +2393,55 @@ fn hydrate_memory_sqlite(
                 .decode(&src.raw_text_zstd_b64)
                 .map_err(|e| format!("decode source blob: {e}"))?
         };
-        // Avoid UNIQUE(store_key, content_sha256) collision if another source_id already holds the hash.
-        let duplicate_id: Option<String> = tx
-            .query_row(
-                "SELECT source_id FROM sources
-                 WHERE store_key = ?1 AND content_sha256 = ?2 AND source_id != ?3",
-                params![src.store_key, src.content_sha256, src.source_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("check duplicate source hash: {e}"))?;
-        if duplicate_id.is_some() {
-            continue;
+        // Respect v6 partial unique index `idx_sources_store_hash_acl_live` on
+        // `(store_key, content_sha256, acl_fingerprint) WHERE archived_at IS NULL`.
+        if src.archived_at.is_none() {
+            let duplicate_id: Option<String> = tx
+                .query_row(
+                    "SELECT source_id FROM sources
+                     WHERE store_key = ?1
+                       AND content_sha256 = ?2
+                       AND COALESCE(acl_fingerprint, '') = ?3
+                       AND archived_at IS NULL
+                       AND source_id != ?4",
+                    params![
+                        src.store_key,
+                        src.content_sha256,
+                        src.acl_fingerprint,
+                        src.source_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("check duplicate source hash: {e}"))?;
+            if let Some(existing_id) = duplicate_id {
+                remapped_source_ids.insert(src.source_id.clone(), existing_id);
+                continue;
+            }
         }
+        let trust_class = match src.trust_class.as_str() {
+            "external_untrusted" | "internal_authored" | "human_curated" => {
+                src.trust_class.as_str()
+            }
+            _ => "external_untrusted",
+        };
+        let distill_status = match src.distill_status.as_str() {
+            "pending" | "distilled" | "re_mine_queued" => src.distill_status.as_str(),
+            _ => "distilled",
+        };
         tx.execute(
             "INSERT INTO sources (
                 source_id, store_key, org_id, kind, title, author, canonical_url,
-                published_at, ingested_at, content_sha256, trust_class, raw_text_zstd,
-                raw_chars, raw_bytes, metadata_json, topics_json, distill_status,
-                last_mined_at, archived_at, deleted_at_ms
+                published_at, ingested_at, content_sha256, acl_fingerprint, trust_class,
+                raw_text_zstd, raw_chars, raw_bytes, metadata_json, topics_json,
+                distill_status, last_mined_at, archived_at, deleted_at_ms
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+                ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
              )
              ON CONFLICT(source_id) DO UPDATE SET
                 title = excluded.title,
+                acl_fingerprint = excluded.acl_fingerprint,
                 metadata_json = excluded.metadata_json,
                 topics_json = excluded.topics_json,
                 distill_status = excluded.distill_status,
@@ -2199,13 +2486,14 @@ fn hydrate_memory_sqlite(
                 src.published_at,
                 src.ingested_at,
                 src.content_sha256,
-                src.trust_class,
+                src.acl_fingerprint,
+                trust_class,
                 raw_blob,
                 src.raw_chars,
                 src.raw_bytes,
                 src.metadata_json,
                 src.topics_json,
-                src.distill_status,
+                distill_status,
                 src.last_mined_at,
                 src.archived_at,
                 src.deleted_at_ms,
@@ -2221,6 +2509,35 @@ fn hydrate_memory_sqlite(
     }
 
     for chunk in &mem.source_chunks {
+        let target_source_id = remapped_source_ids
+            .get(&chunk.source_id)
+            .map(String::as_str)
+            .unwrap_or(chunk.source_id.as_str());
+        let parent_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE source_id = ?1)",
+                params![target_source_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !parent_exists {
+            continue;
+        }
+        if remapped_source_ids.contains_key(&chunk.source_id) {
+            let index_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM source_chunks
+                        WHERE source_id = ?1 AND chunk_index = ?2
+                    )",
+                    params![target_source_id, chunk.chunk_index],
+                    |row| row.get(0),
+                )
+                .unwrap_or(false);
+            if index_exists {
+                continue;
+            }
+        }
         tx.execute(
             "INSERT INTO source_chunks (
                 chunk_id, source_id, store_key, org_id, chunk_index, char_start,
@@ -2231,7 +2548,7 @@ fn hydrate_memory_sqlite(
                 body = excluded.body",
             params![
                 chunk.chunk_id,
-                chunk.source_id,
+                target_source_id,
                 chunk.store_key,
                 chunk.org_id,
                 chunk.chunk_index,
@@ -2276,6 +2593,7 @@ fn read_sessions_snapshot(
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("open sessions.sqlite3: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     if !has_table(&conn, "sessions") {
         return Ok(Vec::new());
     }
@@ -2308,6 +2626,7 @@ fn read_sessions_snapshot(
 
 fn hydrate_sessions_sqlite(path: &Path, rows: &[SessionPointerRow]) -> Result<(), String> {
     let mut conn = Connection::open(path).map_err(|e| format!("open sessions.sqlite3: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS sessions (
             agent TEXT NOT NULL,
@@ -2349,6 +2668,7 @@ fn read_pages_snapshot(path: &Path, redactor: &Redactor) -> Result<Vec<PagePoint
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| format!("open pages.sqlite3: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     if !has_table(&conn, "pages") {
         return Ok(Vec::new());
     }
@@ -2376,6 +2696,7 @@ fn read_pages_snapshot(path: &Path, redactor: &Redactor) -> Result<Vec<PagePoint
 
 fn hydrate_pages_sqlite(path: &Path, rows: &[PagePointerRow]) -> Result<(), String> {
     let mut conn = Connection::open(path).map_err(|e| format!("open pages.sqlite3: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS pages (
             id TEXT PRIMARY KEY,

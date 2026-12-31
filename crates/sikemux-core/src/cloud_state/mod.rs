@@ -2,7 +2,7 @@
 //! the folded chat archive and the search manifest each device indexes for itself.
 
 mod archive;
-mod brain;
+pub(crate) mod brain;
 mod collect;
 mod diff;
 mod index;

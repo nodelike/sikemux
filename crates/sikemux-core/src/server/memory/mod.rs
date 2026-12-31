@@ -34,7 +34,7 @@ use super::Core;
 mod anchor;
 mod brief;
 mod check;
-mod db;
+pub(crate) mod db;
 pub mod dream;
 
 #[cfg(test)]
@@ -811,17 +811,18 @@ impl Memory {
 
     /// Reloads hydrated stores from `memory.sqlite3` into live RAM without restarting the core,
     /// preserving transient runtime mappings (`keys`, `spaces`, `shared`, `wide`) and notifying
-    /// connected clients.
+    /// connected clients. Acquires `state` before `db` to match canonical lock order and prevent
+    /// concurrent writes from being overwritten between reload and replacement.
     pub(crate) fn reload_from_db(core: &Core) -> Result<usize, String> {
         let memory = core.memory();
-        let reloaded = {
-            let mut db = memory.db.locked();
-            db.reload()
-                .map_err(|error| format!("reload memory.sqlite3: {error}"))?
-        };
-        let count = reloaded.len();
-        {
+        let count = {
             let mut state = memory.state.locked();
+            let reloaded = {
+                let mut db = memory.db.locked();
+                db.reload()
+                    .map_err(|error| format!("reload memory.sqlite3: {error}"))?
+            };
+            let count = reloaded.len();
             for mut held in reloaded {
                 if let Some(existing) = state.held.get(&held.key) {
                     if matches!(existing.seeding, Some(Seeding::Reading { .. })) {
@@ -832,7 +833,8 @@ impl Memory {
                 }
                 state.held.insert(held.key.clone(), held);
             }
-        }
+            count
+        };
         memory.rev.fetch_add(1, Ordering::AcqRel);
         memory.wake.now();
         tell_clients(core, false);

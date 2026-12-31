@@ -1846,18 +1846,17 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
     };
     match pushed {
         Ok(pushed) => {
-            let memory = core.memory();
-            let mut state = memory.state.locked();
-            if let Some(held) = state.held.get_mut(&key) {
-                held.base = Some(Base {
+            apply_pushed_cloud_base(
+                core,
+                shared,
+                &body,
+                &checked,
+                Base {
                     revision: pushed.revision,
-                    body: pushed.body,
+                    body: pushed.body.shared_part(),
                     made: Some(made),
-                });
-                held.refused.clear();
-                held.keeps.retain(|keep| !checked.contains(keep));
-            }
-            memory.save(&mut state, &key);
+                },
+            );
         }
         Err(super::org_cloud_state::CloudOrgMemoryError::Revoked(_)) => {
             if let Some(op_id) = shared.org_project_id.as_deref() {
@@ -1874,6 +1873,123 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
             );
         }
     }
+}
+
+fn remap_body_id(body: &mut Body, old_id: u64, new_id: u64) {
+    if old_id == new_id {
+        return;
+    }
+    for rule in body.rules.iter_mut().filter(|rule| rule.id == old_id) {
+        rule.id = new_id;
+    }
+    for known in body.knowledge.iter_mut().filter(|known| known.id == old_id) {
+        known.id = new_id;
+    }
+    if let Some(writer) = body.writers.remove(&old_id) {
+        body.writers.insert(new_id, writer);
+    }
+    body.next = body.next.max(new_id.saturating_add(1));
+}
+
+/// Applies the committed Cloud State body back into live `held` after a push (including any
+/// concurrent teammate rules merged during a 409 CAS retry), rebasing any in-flight local edits
+/// made while the async push was running against `pre_push_body`, persisting, and notifying
+/// connected clients.
+fn apply_pushed_cloud_base(
+    core: &Core,
+    shared: &Shared,
+    pre_push_body: &Body,
+    checked: &[super::waiting::Keep],
+    remote: Base,
+) {
+    let memory = core.memory();
+    let mut state = memory.state.locked();
+    let key = shared.key();
+    let Some(held) = state.held.get_mut(&key) else {
+        return;
+    };
+    held.keeps.retain(|keep| !checked.contains(keep));
+
+    let mut diff_base = pre_push_body.clone().shared_part();
+    let mut mine = Body::of(held);
+
+    let remote_entries = remote.body.entries();
+    let pre_entries = diff_base.entries();
+    let mut id_moves: Vec<(u64, u64)> = Vec::new();
+    for (old_id, pre_entry) in &pre_entries {
+        if remote_entries.get(old_id) == Some(pre_entry) {
+            continue;
+        }
+        if let Some((new_id, _)) = remote_entries
+            .iter()
+            .find(|(rid, re)| *rid != old_id && re.same_words(pre_entry))
+        {
+            id_moves.push((*old_id, *new_id));
+        }
+    }
+
+    let final_body = if mine.same_entries(&diff_base) {
+        for &(old_id, new_id) in &id_moves {
+            moving::renumbered(held, old_id, new_id);
+        }
+        remote.body.clone()
+    } else {
+        // Move any newly added in-flight local entries out of target IDs that pre-push entries
+        // were remapped to during a 409 merge before rebasing.
+        let mut temp_next = mine
+            .next
+            .max(remote.body.next)
+            .max(diff_base.next)
+            .max(held.next);
+        let move_targets: HashSet<u64> = id_moves.iter().map(|&(_, new_id)| new_id).collect();
+        let in_flight_colliders: Vec<u64> = mine
+            .entries()
+            .keys()
+            .copied()
+            .filter(|id| !pre_entries.contains_key(id) && move_targets.contains(id))
+            .collect();
+        for id in in_flight_colliders {
+            let fresh = temp_next;
+            temp_next = temp_next.saturating_add(1);
+            remap_body_id(&mut mine, id, fresh);
+            moving::renumbered(held, id, fresh);
+        }
+        for &(old_id, new_id) in &id_moves {
+            remap_body_id(&mut diff_base, old_id, new_id);
+            remap_body_id(&mut mine, old_id, new_id);
+            moving::renumbered(held, old_id, new_id);
+        }
+        held.next = held.next.max(remote.body.next).max(temp_next);
+        let (rebased_body, moved) =
+            rebased(&remote.body, &diff_base, &mine, || state.next_id(&key));
+        if let Some(held) = state.held.get_mut(&key) {
+            for (old, new) in moved {
+                moving::renumbered(held, old, new);
+            }
+        }
+        rebased_body
+    };
+
+    let Some(held) = state.held.get_mut(&key) else {
+        return;
+    };
+    held.next = final_body.next.max(remote.body.next).max(held.next);
+    held.rules = final_body.rules;
+    held.knowledge = with_local_checks(final_body.knowledge, &held.knowledge);
+    held.writers = final_body.writers;
+    held.base = Some(remote);
+    held.refused.clear();
+
+    let mut touched = renumber_clashes(&mut state, shared);
+    touched.extend(drop_copies(&mut state, shared));
+    touched.sort();
+    touched.dedup();
+    memory.save(&mut state, &key);
+    for local in touched {
+        memory.save(&mut state, &local);
+    }
+    drop(state);
+    tell_clients(core, false);
 }
 
 /// Why the store under `key` cannot take what it holds now: the org's vault would refuse it.
@@ -2137,5 +2253,210 @@ mod wave_a3_tests {
         assert!(!core.servers().primary().remote.loaded());
         assert!(core.servers().primary().remote.owner().is_none());
         assert_eq!(sync_readiness(&core), (true, true));
+    }
+
+    #[test]
+    fn p0_1_apply_pushed_cloud_base_updates_live_held_so_next_tick_preserves_teammate_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-hash-1".into(),
+            org_project_id: Some("proj-1".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Baseline shared rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        // Local host added rule #2 locally on top of rev 1 base.
+        let pre_push_body = {
+            let memory = core.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 3;
+            held.rules.push(test_rule(1, "Baseline shared rule"));
+            held.rules.push(test_rule(2, "Host A concurrent rule"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        // 409 CAS merge on push committed rev 3: Host B's rule took #2, Host A's rule renumbered to #3.
+        let committed_v3 = Body::from_parts(
+            4,
+            vec![
+                test_rule(1, "Baseline shared rule"),
+                test_rule(2, "Host B concurrent rule"),
+                test_rule(3, "Host A concurrent rule"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core,
+            &shared,
+            &pre_push_body,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:40Z".into()),
+            },
+        );
+
+        // Live `held` must now reflect rev 3 AND match `held.base.body` so the next sync tick
+        // does NOT push a stale v4 that drops Host B's rule.
+        let state = core.memory().state.locked();
+        let held = state.held.get(&key).expect("org store present");
+        let base = held.base.as_ref().expect("base set");
+        assert_eq!(base.revision, 3);
+        let texts: Vec<&str> = held.rules.iter().map(|r| r.text.as_str()).collect();
+        assert!(texts.contains(&"Baseline shared rule"));
+        assert!(texts.contains(&"Host B concurrent rule"));
+        assert!(texts.contains(&"Host A concurrent rule"));
+        assert!(
+            Body::of(held).same_entries(&base.body),
+            "next sync tick must see zero diff after 409 CAS merge and must not push stale v4"
+        );
+    }
+
+    #[test]
+    fn p0_1_apply_pushed_cloud_base_rebases_in_flight_local_edit_onto_409_merge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-hash-2".into(),
+            org_project_id: Some("proj-2".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Baseline shared rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        let pre_push_body = {
+            let memory = core.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 3;
+            held.rules.push(test_rule(1, "Baseline shared rule"));
+            held.rules.push(test_rule(2, "Host A pushed rule"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            // Simulate an in-flight local edit added while the async push was in flight,
+            // colliding with ID #3 that the 409 merge assigns to Host A's pushed rule.
+            held.rules.push(test_rule(3, "Host A in-flight local rule"));
+            held.writers.insert(3, "member-a".into());
+            held.next = 4;
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        let committed_v3 = Body::from_parts(
+            4,
+            vec![
+                test_rule(1, "Baseline shared rule"),
+                test_rule(2, "Host B concurrent rule"),
+                test_rule(3, "Host A pushed rule"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core,
+            &shared,
+            &pre_push_body,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:40Z".into()),
+            },
+        );
+
+        let state = core.memory().state.locked();
+        let held = state.held.get(&key).expect("org store present");
+        let texts: Vec<&str> = held.rules.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(held.rules.len(), 4);
+        assert!(texts.contains(&"Baseline shared rule"));
+        assert!(texts.contains(&"Host B concurrent rule"));
+        assert!(texts.contains(&"Host A pushed rule"));
+        assert!(texts.contains(&"Host A in-flight local rule"));
+        let unique_ids: HashSet<u64> = held.rules.iter().map(|r| r.id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            4,
+            "all rebased rules must have unique IDs"
+        );
+        assert!(
+            !Body::of(held).same_entries(&held.base.as_ref().unwrap().body),
+            "in-flight local rule remains pending for next push without dropping Host B's rule"
+        );
     }
 }

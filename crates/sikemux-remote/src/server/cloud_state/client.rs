@@ -699,6 +699,7 @@ pub mod mock {
         pending_uploads: BTreeMap<String, PendingUpload>,
         deltas: BTreeMap<String, Vec<CloudStateDelta>>,
         revoked_members: std::collections::BTreeSet<(String, String)>,
+        read_only_members: std::collections::BTreeSet<(String, String)>,
         next_upload_seq: u64,
         range_download_calls: usize,
         range_download_bytes: u64,
@@ -796,6 +797,14 @@ pub mod mock {
         pub fn range_download_stats(&self) -> (usize, u64) {
             let st = self.state.locked();
             (st.range_download_calls, st.range_download_bytes)
+        }
+
+        /// Marks `user_id` as a read-only viewer on `scope_id` (reads succeed; writes return 403).
+        pub fn set_scope_read_only(&self, scope_id: &str, user_id: &str) {
+            self.state
+                .locked()
+                .read_only_members
+                .insert((scope_id.to_owned(), user_id.to_owned()));
         }
 
         /// Sets the exact authorized member set for `scope_id`, mirroring EE's
@@ -974,6 +983,19 @@ pub mod mock {
                     "cloud state 403 Forbidden: user {user_id} is not an active member of scope {scope_id}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn check_write_acl(st: &MockState, scope_id: &str, user_id: &str) -> CoreResult<()> {
+        check_acl(st, scope_id, user_id)?;
+        if st
+            .read_only_members
+            .contains(&(scope_id.to_owned(), user_id.to_owned()))
+        {
+            return Err(forbidden_error(format!(
+                "cloud state 403 Forbidden: read-only viewer {user_id} cannot write to scope {scope_id}"
+            )));
         }
         Ok(())
     }
@@ -1518,7 +1540,7 @@ pub mod mock {
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
-                check_acl(&st, &body.scope_id, &user_id)?;
+                check_write_acl(&st, &body.scope_id, &user_id)?;
                 if let Some(existing_id) = body.object_id.as_deref() {
                     if let Some(existing) = st.objects.get(existing_id).cloned() {
                         if existing.deleted_at.is_some() {
@@ -1613,7 +1635,7 @@ pub mod mock {
                 if pending.object_id != object_id {
                     return Err(CoreError::from("upload ticket objectId mismatch"));
                 }
-                check_acl(&st, &pending.scope_id, &user_id)?;
+                check_write_acl(&st, &pending.scope_id, &user_id)?;
                 if !st.blobs.contains_key(&pending.r2_key) {
                     return Err(CoreError::from("uploaded blob missing from mock R2"));
                 }

@@ -220,6 +220,10 @@ pub struct LocalCloudStateMeta {
 }
 
 impl LocalCloudStateMeta {
+    pub fn scoped_key(server_id: &str, key: &str) -> String {
+        format!("{server_id}|{key}")
+    }
+
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join(STATE_FILE)
     }

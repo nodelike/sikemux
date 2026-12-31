@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-pub(super) const SCHEMA_VERSION: i64 = 6;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -1340,7 +1340,7 @@ fn open_file(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
-pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
         return Ok(());

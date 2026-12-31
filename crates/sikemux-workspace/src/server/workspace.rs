@@ -403,7 +403,173 @@ fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
     true
 }
 
+/// Summary of portable workspace fields reloaded into live RAM from a hydrated `workspace.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PortableWorkspaceReload {
+    pub spaces_added: usize,
+    pub projects_updated: usize,
+    pub changed: bool,
+}
+
 impl Workspaces {
+    /// Merges portable metadata from a newly hydrated `workspace.json` on disk into live RAM
+    /// without overwriting host-local paths, running agents, launchers, or clobbering any
+    /// newly hydrated portable fields on disk.
+    pub fn reload_portable_from_disk(&self) -> PortableWorkspaceReload {
+        let read: Value = self.file.load();
+        if read.is_null() {
+            return PortableWorkspaceReload::default();
+        }
+        let Ok(disk) = Saved::deserialize(&read) else {
+            return PortableWorkspaceReload::default();
+        };
+
+        let mut summary = PortableWorkspaceReload::default();
+        let mut published = self.published.locked();
+        let saved = &mut published.saved;
+
+        // 1. Merge spaces (add new ones and fill missing portable fields on existing ones).
+        for remote_space in disk.spaces {
+            if let Some(existing) = saved
+                .spaces
+                .iter_mut()
+                .find(|space| space.id == remote_space.id)
+            {
+                if existing.icon.is_empty() && !remote_space.icon.is_empty() {
+                    existing.icon = remote_space.icon;
+                    summary.changed = true;
+                }
+                if existing.browser_profile.is_none() && remote_space.browser_profile.is_some() {
+                    existing.browser_profile = remote_space.browser_profile;
+                    summary.changed = true;
+                }
+                if existing.org_id.is_none() && remote_space.org_id.is_some() {
+                    existing.org_id = remote_space.org_id;
+                    summary.changed = true;
+                }
+                for overlap in remote_space.overlap_spaces {
+                    if !existing.overlap_spaces.contains(&overlap) {
+                        existing.overlap_spaces.push(overlap);
+                        summary.changed = true;
+                    }
+                }
+            } else if saved.spaces.len() < MAX_SPACES {
+                saved.spaces.push(remote_space);
+                summary.spaces_added += 1;
+                summary.changed = true;
+            }
+        }
+
+        // 2. Merge portable default permission mode, model picks, and recent models.
+        if saved.permission_mode.is_none() && disk.permission_mode.is_some() {
+            saved.permission_mode = disk.permission_mode;
+            summary.changed = true;
+        }
+        for (kind, pick) in disk.model_picks {
+            if let std::collections::btree_map::Entry::Vacant(e) = saved.model_picks.entry(kind) {
+                e.insert(pick);
+                summary.changed = true;
+            }
+        }
+        for (kind, models) in disk.recent_models {
+            let entry = saved.recent_models.entry(kind).or_default();
+            for model in models {
+                if !entry.contains(&model) {
+                    entry.push(model);
+                    summary.changed = true;
+                }
+            }
+        }
+
+        // 3. Merge portable project metadata while strictly preserving host-local paths,
+        //    attached repos, and attached folders.
+        for remote_proj in disk.projects {
+            if let Some(lp) = saved.projects.iter_mut().find(|lp| {
+                (lp.identity.is_some() && lp.identity == remote_proj.identity)
+                    || (lp
+                        .org_project
+                        .as_ref()
+                        .zip(remote_proj.org_project.as_ref()))
+                    .is_some_and(|(a, b)| {
+                        a.org_id == b.org_id && a.org_project_id == b.org_project_id
+                    })
+                    || (!lp.id.is_empty() && lp.id == remote_proj.id)
+                    || (!lp.path.as_os_str().is_empty() && lp.path == remote_proj.path)
+            }) {
+                let mut touched = false;
+                if lp.space.is_none() && remote_proj.space.is_some() {
+                    lp.space = remote_proj.space;
+                    touched = true;
+                }
+                if lp.space_parent.is_none() && remote_proj.space_parent.is_some() {
+                    lp.space_parent = remote_proj.space_parent;
+                    touched = true;
+                }
+                if !lp.space_followed && remote_proj.space_followed {
+                    lp.space_followed = true;
+                    touched = true;
+                }
+                if !lp.space_unassigned && remote_proj.space_unassigned {
+                    lp.space_unassigned = true;
+                    touched = true;
+                }
+                if !lp.pinned && remote_proj.pinned {
+                    lp.pinned = true;
+                    touched = true;
+                }
+                if !lp.worktree_default && remote_proj.worktree_default {
+                    lp.worktree_default = true;
+                    touched = true;
+                }
+                if lp.org_project.is_none() && remote_proj.org_project.is_some() {
+                    lp.org_project = remote_proj.org_project;
+                    touched = true;
+                }
+                if lp.org_match_hint.is_none() && remote_proj.org_match_hint.is_some() {
+                    lp.org_match_hint = remote_proj.org_match_hint;
+                    touched = true;
+                }
+                if lp.browser_profile.is_none() && remote_proj.browser_profile.is_some() {
+                    lp.browser_profile = remote_proj.browser_profile;
+                    touched = true;
+                }
+                for (host, choice) in remote_proj.code_hosts {
+                    if let std::collections::btree_map::Entry::Vacant(e) = lp.code_hosts.entry(host)
+                    {
+                        e.insert(choice);
+                        touched = true;
+                    }
+                }
+                for separate in remote_proj.kept_separate {
+                    if !lp.kept_separate.contains(&separate) {
+                        lp.kept_separate.push(separate);
+                        touched = true;
+                    }
+                }
+                if touched {
+                    summary.projects_updated += 1;
+                    summary.changed = true;
+                }
+            } else if !remote_proj.path.as_os_str().is_empty()
+                && !is_managed_host_mirror(&remote_proj.path)
+                && saved.projects.len() < MAX_PROJECTS
+                && !saved.projects.iter().any(|p| p.path == remote_proj.path)
+            {
+                saved.projects.push(remote_proj);
+                summary.projects_updated += 1;
+                summary.changed = true;
+            }
+        }
+
+        if summary.changed {
+            self.file.save_soon(&published.saved);
+            drop(published);
+            self.invalidate_canonical_paths();
+            self.wake.now();
+        }
+        summary
+    }
+
     /// The workspace kept in `data_dir`, taking over what the earlier app last saved, `app`,
     /// the first time.
     pub fn new(data_dir: Option<&Path>, app: Option<Value>) -> Self {
