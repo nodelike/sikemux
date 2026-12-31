@@ -569,7 +569,7 @@ fn checkout_of_with_repos(
     let finish = |dir: PathBuf, top: PathBuf, effective: String| {
         let matched = repos::find_by_top(project_repos, &top);
         let origin = origin_of(&top).or_else(|| matched.and_then(|r| r.origin.clone()));
-        let is_primary = matched.is_none_or(|r| r.is_primary);
+        let is_primary = matched.map_or(project_repos.is_empty(), |r| r.is_primary);
         ResolvedCheckout {
             dir,
             top,
@@ -871,15 +871,99 @@ pub fn behind(
 enum Asked {
     Found(Found),
     Ci(ci::Asked),
-    Pull { number: u64, slug: String },
+    Pull {
+        number: u64,
+        slug: String,
+        expected_slug: String,
+    },
 }
 
 struct Prepared {
     top: PathBuf,
     origin: Option<String>,
     is_primary: bool,
+    explicit_url: bool,
     asked: Asked,
     uncommitted: Vec<Value>,
+}
+
+fn effective_picks(
+    is_primary: bool,
+    explicit_url: bool,
+    picks: BTreeMap<String, sikemux_view::workspace::CodeHostChoice>,
+) -> BTreeMap<String, sikemux_view::workspace::CodeHostChoice> {
+    if !is_primary {
+        return BTreeMap::new();
+    }
+    if !explicit_url {
+        return picks;
+    }
+    picks
+        .into_iter()
+        .filter_map(|(host, mut choice)| {
+            choice.repo = None;
+            choice.account.is_some().then_some((host, choice))
+        })
+        .collect()
+}
+
+fn verify_pull_slug(resolved_slug: &str, expected_slug: &str) -> Result<(), String> {
+    if !resolved_slug.eq_ignore_ascii_case(expected_slug) {
+        return Err(format!(
+            "that pull request is in {expected_slug}, which does not match resolved repository {resolved_slug}"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_local_pull_commits(
+    top: &Path,
+    shas: &[String],
+    number: u64,
+    slug: &str,
+) -> Result<Found, String> {
+    let mut local: Vec<String> = Vec::new();
+    let mut missing = 0usize;
+    for sha in shas {
+        let spec = format!("{sha}^{{commit}}");
+        match git(
+            top,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        ) {
+            Ok(full) => {
+                let full = full.trim();
+                if !full.is_empty() && !local.iter().any(|seen| seen.eq_ignore_ascii_case(full)) {
+                    local.push(full.to_owned());
+                }
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    if local.is_empty() {
+        return Err(format!(
+            "the commits of pull request #{number} in {slug} are not in this checkout; fetch them first"
+        ));
+    }
+    let total_distinct = local.len() + missing;
+    let mut found = Found::new("pull");
+    if local.len() < total_distinct {
+        found.notes.push(format!(
+            "Showing {} of {} commits in pull request #{number} present in this checkout.",
+            local.len(),
+            total_distinct
+        ));
+    }
+    if local.len() > MAX_COMMITS {
+        found.total = Some(local.len());
+    }
+    found.commits = local.into_iter().map(|sha| (sha, Vec::new())).collect();
+    Ok(found)
 }
 
 fn prepare_url_target(
@@ -918,6 +1002,7 @@ fn prepare_url_target(
         repos::UrlKind::Pull { number } => Asked::Pull {
             number,
             slug: matched.slug,
+            expected_slug: parsed.slug,
         },
         repos::UrlKind::File { rest, range } => {
             let file = repos::resolve_blob_file(&matched.top, &rest).ok_or_else(|| {
@@ -951,8 +1036,10 @@ async fn resolve_pull(
     top: PathBuf,
     number: u64,
     slug: String,
+    expected_slug: String,
 ) -> Result<(Found, HashMap<String, Value>), String> {
     let repo = ci::timed(ci::ASK_BUDGET, codehost::find(core, origin, picks)).await?;
+    verify_pull_slug(&repo.slug(), &expected_slug)?;
     let (pull_res, commits_res) = tokio::join!(
         ci::timed(ci::ASK_BUDGET, codehost::pull(&repo, number)),
         ci::timed(ci::ASK_BUDGET, codehost::pull_commits(&repo, number)),
@@ -989,36 +1076,9 @@ async fn resolve_pull(
             "the code host did not list any commits for pull request #{number} in {slug}"
         ));
     }
-    let total_pr = shas.len();
-    let found = blocking(move || {
-        let mut local: Vec<String> = Vec::new();
-        for sha in &shas {
-            if ci::is_commit(&top, sha) {
-                local.push(sha.clone());
-            }
-        }
-        if local.is_empty() {
-            return Err(format!(
-                "the commits of pull request #{number} in {slug} are not in this checkout; fetch them first"
-            )
-            .into());
-        }
-        let mut found = Found::new("pull");
-        if local.len() < total_pr {
-            found.notes.push(format!(
-                "Showing {} of {} commits in pull request #{number} present in this checkout.",
-                local.len(),
-                total_pr
-            ));
-        }
-        if local.len() > MAX_COMMITS {
-            found.total = Some(local.len());
-        }
-        found.commits = local.into_iter().map(|sha| (sha, Vec::new())).collect();
-        Ok(found)
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+    let found = blocking(move || Ok(resolve_local_pull_commits(&top, &shas, number, &slug)?))
+        .await
+        .map_err(|error| error.to_string())?;
 
     let mut known_pulls = HashMap::new();
     if let Some(pr) = pull {
@@ -1050,9 +1110,13 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         let (project_info, project_repos) =
             repos::collect(&core_for_owners, agent_id.as_deref(), &project, &own);
         let project_picks = project_info.map(|info| info.code_hosts);
-        let (top, origin, is_primary, asked) =
+        let (top, origin, is_primary, explicit_url, asked) =
             match repos::parse_target_url(&target, &run_paths, &job_paths)? {
-                Some(parsed) => prepare_url_target(&project_repos, parsed)?,
+                Some(parsed) => {
+                    let (top, origin, is_primary, asked) =
+                        prepare_url_target(&project_repos, parsed)?;
+                    (top, origin, is_primary, true, asked)
+                }
                 None => {
                     let checkout = checkout_of_with_repos(&project, &own, &target, &project_repos)?;
                     let asked = match ci::asked(&checkout.top, &checkout.target)? {
@@ -1061,7 +1125,13 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                             Asked::Found(resolve(&checkout.dir, &checkout.top, &checkout.target)?)
                         }
                     };
-                    (checkout.top, checkout.origin, checkout.is_primary, asked)
+                    (
+                        checkout.top,
+                        checkout.origin,
+                        checkout.is_primary,
+                        false,
+                        asked,
+                    )
                 }
             };
         let uncommitted = match &asked {
@@ -1081,6 +1151,7 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                 top,
                 origin,
                 is_primary,
+                explicit_url,
                 asked,
                 uncommitted,
             },
@@ -1092,14 +1163,16 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         top,
         origin,
         is_primary,
+        explicit_url,
         asked,
         uncommitted,
     } = prepared;
-    let picks = if is_primary {
+    let raw_picks = if is_primary {
         project_picks.unwrap_or_else(|| codehost::picks(core, Path::new(&request.project)))
     } else {
         BTreeMap::new()
     };
+    let picks = effective_picks(is_primary, explicit_url, raw_picks);
     let (found, ci, mut pulls) = match asked {
         Asked::Found(found) => (found, None, HashMap::new()),
         Asked::Ci(run) => {
@@ -1112,12 +1185,24 @@ pub async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                 .await
                 .map_err(|error| error.to_string())?
         }
-        Asked::Pull { number, slug } => {
+        Asked::Pull {
+            number,
+            slug,
+            expected_slug,
+        } => {
             let origin = origin
                 .as_deref()
                 .ok_or("this project has no origin remote to read pull requests on")?;
-            let (found, known_pulls) =
-                resolve_pull(core, origin, &picks, top.clone(), number, slug).await?;
+            let (found, known_pulls) = resolve_pull(
+                core,
+                origin,
+                &picks,
+                top.clone(),
+                number,
+                slug,
+                expected_slug,
+            )
+            .await?;
             (found, None, known_pulls)
         }
     };
@@ -1416,7 +1501,7 @@ mod tests {
         assert_eq!(top, primary);
         assert_eq!(
             origin.as_deref(),
-            Some("https://github.com/nodelike/sikemux")
+            Some("git@github.com:nodelike/sikemux.git")
         );
         assert!(is_primary);
         assert!(matches!(
@@ -1441,7 +1526,7 @@ mod tests {
         assert_eq!(top, sibling);
         assert_eq!(
             origin.as_deref(),
-            Some("https://github.com/nodelike/sikemux-ee")
+            Some("git@github.com:nodelike/sikemux-ee.git")
         );
         assert!(!is_primary);
         assert!(matches!(
@@ -1484,7 +1569,7 @@ mod tests {
         assert_eq!(top, sibling);
         assert_eq!(
             origin.as_deref(),
-            Some("https://github.com/nodelike/sikemux-ee")
+            Some("git@github.com:nodelike/sikemux-ee.git")
         );
         assert!(!is_primary);
         assert!(matches!(
@@ -1492,7 +1577,8 @@ mod tests {
             Asked::Pull {
                 number: 77,
                 ref slug,
-            } if slug == "nodelike/sikemux-ee"
+                ref expected_slug,
+            } if slug == "nodelike/sikemux-ee" && expected_slug == "nodelike/sikemux-ee"
         ));
 
         // 5. Catalog-attached sibling repo blob URL -> blames line in sibling checkout.
@@ -1558,5 +1644,95 @@ mod tests {
                 .as_deref(),
             Some("src/main.txt")
         );
+
+        // 8. Unmatched external checkout outside project_repos does not inherit is_primary.
+        let (external, _) = repo_with_file(&root, "external-repo");
+        let ext_file = external.join("src/main.txt").to_string_lossy().into_owned();
+        let ext_co = checkout_of_with_repos(&primary, &primary, &ext_file, &project_repos).unwrap();
+        assert_eq!(ext_co.top, external);
+        assert!(!ext_co.is_primary);
+        let standalone_co = checkout_of_with_repos(&primary, &primary, &ext_file, &[]).unwrap();
+        assert!(standalone_co.is_primary);
+    }
+
+    #[test]
+    fn pull_slug_guard_canonical_shas_and_explicit_url_picks() {
+        use sikemux_view::workspace::CodeHostChoice;
+
+        // 1. Pull slug guard accepts case-insensitive match and rejects mismatch.
+        assert!(verify_pull_slug("nodelike/sikemux-ee", "Nodelike/SIKEMUX-EE").is_ok());
+        let mismatch = verify_pull_slug("other/repo", "nodelike/sikemux-ee").unwrap_err();
+        assert!(mismatch.contains("nodelike/sikemux-ee") && mismatch.contains("other/repo"));
+
+        // 2. Pull commit resolution canonicalizes short (12-char) SHAs to 40-char hashes and deduplicates.
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        let (repo, full_sha) = repo_with_file(&root, "bb-repo");
+        let short_sha: String = full_sha.chars().take(12).collect();
+        let found = resolve_local_pull_commits(
+            &repo,
+            &[short_sha.clone(), full_sha.clone()],
+            42,
+            "team/bb-repo",
+        )
+        .unwrap();
+        assert_eq!(found.commits.len(), 1);
+        assert_eq!(found.commits[0].0, full_sha);
+        assert!(found.notes.is_empty());
+
+        let partial = resolve_local_pull_commits(
+            &repo,
+            &[
+                short_sha,
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned(),
+            ],
+            42,
+            "team/bb-repo",
+        )
+        .unwrap();
+        assert_eq!(partial.commits.len(), 1);
+        assert_eq!(partial.commits[0].0, full_sha);
+        assert_eq!(
+            partial.notes,
+            vec!["Showing 1 of 2 commits in pull request #42 present in this checkout."]
+        );
+
+        // 3. Explicit URLs strip `pick.repo` while retaining `pick.account`; siblings drop all picks.
+        let mut raw_picks = BTreeMap::new();
+        raw_picks.insert(
+            "sikemux.github".to_owned(),
+            CodeHostChoice {
+                repo: Some("pinned/other".to_owned()),
+                account: Some("alice".to_owned()),
+            },
+        );
+        raw_picks.insert(
+            "sikemux.gitlab".to_owned(),
+            CodeHostChoice {
+                repo: Some("pinned/gl".to_owned()),
+                account: None,
+            },
+        );
+
+        let url_primary = effective_picks(true, true, raw_picks.clone());
+        assert_eq!(url_primary.len(), 1);
+        assert_eq!(url_primary["sikemux.github"].repo, None);
+        assert_eq!(
+            url_primary["sikemux.github"].account.as_deref(),
+            Some("alice")
+        );
+
+        let non_url_primary = effective_picks(true, false, raw_picks.clone());
+        assert_eq!(
+            non_url_primary["sikemux.github"].repo.as_deref(),
+            Some("pinned/other")
+        );
+        assert_eq!(
+            non_url_primary["sikemux.gitlab"].repo.as_deref(),
+            Some("pinned/gl")
+        );
+
+        assert!(effective_picks(false, true, raw_picks.clone()).is_empty());
+        assert!(effective_picks(false, false, raw_picks).is_empty());
     }
 }

@@ -25,8 +25,13 @@ pub(super) struct ProjectRepo {
     pub name: Option<String>,
     pub top: Option<PathBuf>,
     pub origin: Option<String>,
-    /// Lowercased canonical hostname without port (e.g. `github.com`).
+    /// Additional trusted remote URLs for this repo (e.g. catalog `remote_url`
+    /// when local `origin` points to a fork or SSH endpoint).
+    pub trusted_remotes: Vec<String>,
+    /// Lowercased canonical hostname without port (bracketed for IPv6, e.g. `[::1]`).
     pub host: Option<String>,
+    /// Non-default HTTP/HTTPS port for `host` (80 for http and 443 for https normalize to `None`).
+    pub port: Option<u16>,
     /// Allowed `owner/repo` (or nested GitLab `group/sub/repo`) slugs for this repo.
     pub slugs: Vec<String>,
     pub is_primary: bool,
@@ -37,7 +42,7 @@ impl ProjectRepo {
         self.slugs.first().map(String::as_str)
     }
 
-    pub fn matches_url(&self, host: Option<&str>, slug: &str) -> bool {
+    pub fn matches_url(&self, host: Option<&str>, port: Option<u16>, slug: &str) -> bool {
         let slug_ok = self
             .slugs
             .iter()
@@ -46,9 +51,37 @@ impl ProjectRepo {
             return false;
         }
         match (host, self.host.as_deref()) {
-            (Some(want), Some(have)) => want.eq_ignore_ascii_case(have),
-            _ => true,
+            (Some(want), Some(have)) => want.eq_ignore_ascii_case(have) && port == self.port,
+            (Some(_), None) => false,
+            (None, _) => port.is_none(),
         }
+    }
+
+    /// Returns a trusted remote URL for `slug` derived only from local git `origin`,
+    /// catalog `remote_url`, or validated `(host, port, slug)` fields -- never from
+    /// raw caller-supplied URLs.
+    pub fn trusted_remote_for(&self, slug: &str) -> Option<String> {
+        for remote in self.origin.iter().chain(self.trusted_remotes.iter()) {
+            if let Some((_, _, _, remote_slug)) = parse_remote_host_port_slug(remote) {
+                if remote_slug.eq_ignore_ascii_case(slug) {
+                    return Some(remote.clone());
+                }
+            }
+        }
+        let canonical_slug = self
+            .slugs
+            .iter()
+            .find(|known| known.eq_ignore_ascii_case(slug))
+            .map(String::as_str)
+            .unwrap_or(slug);
+        if let Some(host) = self.host.as_deref() {
+            let authority = match self.port {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            };
+            return Some(format!("https://{authority}/{canonical_slug}"));
+        }
+        self.origin.clone()
     }
 }
 
@@ -88,7 +121,7 @@ impl UrlKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParsedUrl {
     pub host: Option<String>,
-    pub repo_url: Option<String>,
+    pub port: Option<u16>,
     pub slug: String,
     pub kind: UrlKind,
 }
@@ -178,24 +211,51 @@ pub(super) fn collect_from(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let origin = local_origin.clone().or_else(|| catalog_remote.clone());
+            let mut trusted_remotes = Vec::new();
+            if let Some(ref cr) = catalog_remote {
+                if origin.as_deref() != Some(cr.as_str()) {
+                    trusted_remotes.push(cr.clone());
+                }
+            }
 
             let mut host: Option<String> = None;
+            let mut port: Option<u16> = None;
+            let mut has_http_port = false;
             let mut slugs: Vec<String> = Vec::new();
             for remote in [local_origin.as_deref(), catalog_remote.as_deref()]
                 .into_iter()
                 .flatten()
             {
-                if let Some((h, s)) = host_and_slug_from_remote(remote) {
+                if let Some((h, p, is_http, s)) = parse_remote_host_port_slug(remote) {
                     if host.is_none() {
                         host = Some(h);
+                        port = p;
+                        has_http_port = is_http;
+                    } else if !has_http_port
+                        && is_http
+                        && host
+                            .as_deref()
+                            .is_some_and(|have| have.eq_ignore_ascii_case(&h))
+                    {
+                        port = p;
+                        has_http_port = true;
                     }
                     push_slug(&mut slugs, &s);
                 }
             }
             if let Some(identity) = attached.identity.as_deref() {
-                if let Some((h, s)) = host_and_slug_from_identity(identity) {
+                if let Some((h, p, s)) = host_and_slug_from_identity(identity) {
                     if host.is_none() {
                         host = Some(h);
+                        port = p;
+                    } else if !has_http_port
+                        && port.is_none()
+                        && p.is_some()
+                        && host
+                            .as_deref()
+                            .is_some_and(|have| have.eq_ignore_ascii_case(&h))
+                    {
+                        port = p;
                     }
                     push_slug(&mut slugs, &s);
                 }
@@ -209,8 +269,12 @@ pub(super) fn collect_from(
             if is_primary {
                 add_project_level_slugs(info, &mut slugs);
             }
-            if host.is_none() && attached.provider == Some(GitProvider::BitbucketCloud) {
-                host = Some("bitbucket.org".to_owned());
+            if host.is_none() {
+                host = match attached.provider {
+                    Some(GitProvider::Github) => Some("github.com".to_owned()),
+                    Some(GitProvider::BitbucketCloud) => Some("bitbucket.org".to_owned()),
+                    _ => None,
+                };
             }
             let name = (!attached.name.trim().is_empty())
                 .then(|| attached.name.trim().to_owned())
@@ -224,7 +288,9 @@ pub(super) fn collect_from(
                 name,
                 top,
                 origin,
+                trusted_remotes,
                 host,
+                port,
                 slugs,
                 is_primary,
             });
@@ -240,10 +306,12 @@ pub(super) fn collect_from(
         let is_primary = !repos.iter().any(|r| r.is_primary);
         let origin = git_origin(&candidate);
         let mut host = None;
+        let mut port = None;
         let mut slugs = Vec::new();
         if let Some(ref remote) = origin {
-            if let Some((h, s)) = host_and_slug_from_remote(remote) {
+            if let Some((h, p, _, s)) = parse_remote_host_port_slug(remote) {
                 host = Some(h);
+                port = p;
                 push_slug(&mut slugs, &s);
             }
         }
@@ -260,7 +328,9 @@ pub(super) fn collect_from(
             name,
             top: Some(candidate),
             origin,
+            trusted_remotes: Vec::new(),
             host,
+            port,
             slugs,
             is_primary,
         });
@@ -286,16 +356,19 @@ pub(super) fn collect_from(
             }
             seen_tops.push((top.clone(), common));
             let origin = git_origin(&top);
-            let (host, slugs) = match origin.as_deref().and_then(host_and_slug_from_remote) {
-                Some((h, s)) => (Some(h), vec![s]),
-                None => (None, Vec::new()),
+            let (host, port, slugs) = match origin.as_deref().and_then(parse_remote_host_port_slug)
+            {
+                Some((h, p, _, s)) => (Some(h), p, vec![s]),
+                None => (None, None, Vec::new()),
             };
             let name = top.file_name().and_then(|n| n.to_str()).map(str::to_owned);
             repos.push(ProjectRepo {
                 name,
                 top: Some(top),
                 origin,
+                trusted_remotes: Vec::new(),
                 host,
+                port,
                 slugs,
                 is_primary: false,
             });
@@ -333,21 +406,22 @@ pub(super) fn parse_target_url(
 
     // Repo-prefixed run path without scheme, e.g. `nodelike/sikemux-ee/actions/runs/123`.
     if !trimmed.contains(char::is_whitespace) {
+        let clean_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
         for run_path in effective_run_paths {
-            let Some((prefix, rest)) = trimmed.split_once(run_path) else {
+            let Some((prefix, rest)) = clean_path.split_once(run_path) else {
                 continue;
             };
             let Some(slug) = valid_repo_slug(prefix) else {
                 continue;
             };
-            let id_segment = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let id_segment = rest.split('/').next().unwrap_or_default();
             if id_segment.is_empty() || !id_segment.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
-            let job_id = extract_job_id(trimmed, effective_job_paths);
+            let job_id = extract_job_id(clean_path, effective_job_paths);
             return Ok(Some(ParsedUrl {
                 host: None,
-                repo_url: None,
+                port: None,
                 slug: slug.to_owned(),
                 kind: UrlKind::Run {
                     run_id: Value::String(id_segment.to_owned()),
@@ -358,6 +432,28 @@ pub(super) fn parse_target_url(
     }
 
     Ok(None)
+}
+
+enum MarkerMatch<'a> {
+    Run { slug: &'a str, rest: &'a str },
+    PullCommit { slug: &'a str, sha: &'a str },
+    Commit { slug: &'a str, sha: &'a str },
+    Pull { slug: &'a str, number: u64 },
+    File { slug: &'a str, rest: &'a str },
+}
+
+fn update_best<'a>(
+    best: &mut Option<(usize, u8, MarkerMatch<'a>)>,
+    pos: usize,
+    prio: u8,
+    matched: MarkerMatch<'a>,
+) {
+    if best
+        .as_ref()
+        .is_none_or(|(best_pos, best_prio, _)| (pos, prio) < (*best_pos, *best_prio))
+    {
+        *best = Some((pos, prio, matched));
+    }
 }
 
 fn parse_full_url(
@@ -384,6 +480,10 @@ fn parse_full_url(
         .filter(|host| !host.is_empty())
         .ok_or_else(invalid)?
         .to_ascii_lowercase();
+    let port = parsed.port();
+    if is_public_code_host(&host) && port.is_some() {
+        return Err(invalid());
+    }
     let after_scheme = trimmed.split_once("://").ok_or_else(invalid)?.1;
     let path_start = after_scheme.find('/').ok_or_else(invalid)?;
     let raw_path = after_scheme
@@ -395,64 +495,67 @@ fn parse_full_url(
     if raw_path.contains('\\') || raw_path.contains('%') || raw_path != parsed.path() {
         return Err(invalid());
     }
-    let authority = match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.clone(),
-    };
     let make_url = |slug: &str, kind: UrlKind| ParsedUrl {
         host: Some(host.clone()),
-        repo_url: Some(format!("{}://{authority}/{slug}", parsed.scheme())),
+        port,
         slug: slug.to_owned(),
         kind,
     };
 
-    // 1. CI Run URL
+    // Pick the earliest marker in `raw_path` so file paths containing `/pull/<n>`,
+    // `/commit/<sha>`, or `/actions/runs/<n>` stay parsed as blob URLs.
+    let mut best: Option<(usize, u8, MarkerMatch<'_>)> = None;
+
     for run_path in run_paths {
-        let Some((repo_path, rest)) = raw_path.split_once(run_path) else {
+        let Some(pos) = raw_path.find(run_path) else {
+            continue;
+        };
+        let (Some(repo_path), Some(rest)) =
+            (raw_path.get(..pos), raw_path.get(pos + run_path.len()..))
+        else {
+            continue;
+        };
+        if let Some(slug) = valid_repo_slug(repo_path) {
+            update_best(&mut best, pos, 0, MarkerMatch::Run { slug, rest });
+        }
+    }
+
+    for marker in PULL_MARKERS {
+        let Some(pos) = raw_path.find(marker) else {
+            continue;
+        };
+        let (Some(repo_path), Some(rest)) =
+            (raw_path.get(..pos), raw_path.get(pos + marker.len()..))
+        else {
             continue;
         };
         let Some(slug) = valid_repo_slug(repo_path) else {
             continue;
         };
-        let id_segment = rest.split('/').next().unwrap_or_default();
-        if id_segment.is_empty() || !id_segment.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        let job_id = extract_job_id(raw_path, job_paths);
-        return Ok(make_url(
-            slug,
-            UrlKind::Run {
-                run_id: Value::String(id_segment.to_owned()),
-                job_id,
-            },
-        ));
-    }
-
-    // 2. Pull request commit URL, e.g. `/pull/42/commits/<sha>`
-    for marker in PULL_MARKERS {
-        let Some((repo_path, rest)) = raw_path.split_once(marker) else {
-            continue;
-        };
         let mut parts = rest.split('/');
-        let (Some(num), Some("commits"), Some(sha)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let first = parts.next().unwrap_or_default();
+        let Ok(number) = first.parse::<u64>() else {
             continue;
         };
-        if num.parse::<u64>().ok().is_some_and(|n| n > 0) && is_hash(sha) {
-            if let Some(slug) = valid_repo_slug(repo_path) {
-                return Ok(make_url(
-                    slug,
-                    UrlKind::Commit {
-                        sha: sha.to_owned(),
-                    },
-                ));
+        if number == 0 {
+            continue;
+        }
+        if matches!(parts.next(), Some("commits")) {
+            if let Some(sha) = parts.next().filter(|sha| is_hash(sha)) {
+                update_best(&mut best, pos, 1, MarkerMatch::PullCommit { slug, sha });
+                continue;
             }
         }
+        update_best(&mut best, pos, 3, MarkerMatch::Pull { slug, number });
     }
 
-    // 3. Commit URL
     for marker in COMMIT_MARKERS {
-        let Some((repo_path, rest)) = raw_path.split_once(marker) else {
+        let Some(pos) = raw_path.find(marker) else {
+            continue;
+        };
+        let (Some(repo_path), Some(rest)) =
+            (raw_path.get(..pos), raw_path.get(pos + marker.len()..))
+        else {
             continue;
         };
         let sha = rest.split('/').next().unwrap_or_default();
@@ -460,33 +563,17 @@ fn parse_full_url(
             continue;
         }
         if let Some(slug) = valid_repo_slug(repo_path) {
-            return Ok(make_url(
-                slug,
-                UrlKind::Commit {
-                    sha: sha.to_owned(),
-                },
-            ));
+            update_best(&mut best, pos, 2, MarkerMatch::Commit { slug, sha });
         }
     }
 
-    // 4. Pull / Merge Request URL
-    for marker in PULL_MARKERS {
-        let Some((repo_path, rest)) = raw_path.split_once(marker) else {
+    for marker in FILE_MARKERS {
+        let Some(pos) = raw_path.find(marker) else {
             continue;
         };
-        let num_str = rest.split('/').next().unwrap_or_default();
-        if let Ok(number) = num_str.parse::<u64>() {
-            if number > 0 {
-                if let Some(slug) = valid_repo_slug(repo_path) {
-                    return Ok(make_url(slug, UrlKind::Pull { number }));
-                }
-            }
-        }
-    }
-
-    // 5. File / Blob URL
-    for marker in FILE_MARKERS {
-        let Some((repo_path, rest)) = raw_path.split_once(marker) else {
+        let (Some(repo_path), Some(rest)) =
+            (raw_path.get(..pos), raw_path.get(pos + marker.len()..))
+        else {
             continue;
         };
         let rest = rest.trim_matches('/');
@@ -494,18 +581,49 @@ fn parse_full_url(
             continue;
         }
         if let Some(slug) = valid_repo_slug(repo_path) {
-            let range = parsed.fragment().and_then(parse_url_line_range);
-            return Ok(make_url(
-                slug,
-                UrlKind::File {
-                    rest: rest.to_owned(),
-                    range,
-                },
-            ));
+            update_best(&mut best, pos, 4, MarkerMatch::File { slug, rest });
         }
     }
 
-    // 6. Any other repository URL (still enforce project repo boundary).
+    if let Some((_, _, matched)) = best {
+        return match matched {
+            MarkerMatch::Run { slug, rest } => {
+                let id_segment = rest.split('/').next().unwrap_or_default();
+                if id_segment.is_empty() || !id_segment.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                let job_id = extract_job_id(raw_path, job_paths);
+                Ok(make_url(
+                    slug,
+                    UrlKind::Run {
+                        run_id: Value::String(id_segment.to_owned()),
+                        job_id,
+                    },
+                ))
+            }
+            MarkerMatch::PullCommit { slug, sha } | MarkerMatch::Commit { slug, sha } => {
+                Ok(make_url(
+                    slug,
+                    UrlKind::Commit {
+                        sha: sha.to_owned(),
+                    },
+                ))
+            }
+            MarkerMatch::Pull { slug, number } => Ok(make_url(slug, UrlKind::Pull { number })),
+            MarkerMatch::File { slug, rest } => {
+                let range = parsed.fragment().and_then(parse_url_line_range);
+                Ok(make_url(
+                    slug,
+                    UrlKind::File {
+                        rest: rest.to_owned(),
+                        range,
+                    },
+                ))
+            }
+        };
+    }
+
+    // Any other repository URL (still enforce project repo boundary).
     if let Some((repo_path, _)) = raw_path.split_once("/-/") {
         if let Some(slug) = valid_repo_slug(repo_path) {
             return Ok(make_url(slug, UrlKind::Other));
@@ -532,21 +650,27 @@ pub(super) fn resolve_url_repo(
 ) -> Result<MatchedRepo, String> {
     let matched = repos
         .iter()
-        .filter(|repo| repo.matches_url(parsed.host.as_deref(), &parsed.slug))
+        .filter(|repo| repo.matches_url(parsed.host.as_deref(), parsed.port, &parsed.slug))
         .max_by_key(|repo| (repo.top.is_some(), repo.is_primary));
 
     let Some(repo) = matched else {
         return Err(reject_foreign_repo(repos, parsed));
     };
 
-    let display = repo.display_slug().unwrap_or(&parsed.slug).to_owned();
+    let display = repo
+        .slugs
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(&parsed.slug))
+        .cloned()
+        .or_else(|| repo.display_slug().map(str::to_owned))
+        .unwrap_or_else(|| parsed.slug.clone());
     let Some(top) = repo.top.as_ref() else {
         return Err(format!(
             "{display} is attached to this project, but is not cloned locally on this host"
         ));
     };
 
-    let remote_url = parsed.repo_url.clone().or_else(|| repo.origin.clone());
+    let remote_url = repo.trusted_remote_for(&display);
     Ok(MatchedRepo {
         top: top.clone(),
         remote_url,
@@ -564,35 +688,78 @@ fn reject_foreign_repo(repos: &[ProjectRepo], parsed: &ParsedUrl) -> String {
             }
         }
     }
+    let same_slug_elsewhere = allowed
+        .iter()
+        .any(|slug| slug.eq_ignore_ascii_case(&parsed.slug));
+    let target_label = match (&parsed.host, parsed.port) {
+        (Some(host), Some(port)) if same_slug_elsewhere => format!("{host}:{port}/{}", parsed.slug),
+        (Some(host), None) if same_slug_elsewhere => format!("{host}/{}", parsed.slug),
+        _ => parsed.slug.clone(),
+    };
     let noun = parsed.kind.noun();
     match allowed.as_slice() {
         [] => format!(
-            "{noun} is in {}, which does not match any repository attached to this project",
-            parsed.slug
+            "{noun} is in {target_label}, which does not match any repository attached to this project"
         ),
         [only] => format!(
-            "{noun} is in {}, which is not in this project's repository ({only})",
-            parsed.slug
+            "{noun} is in {target_label}, which is not in this project's repository ({only})"
         ),
         many => format!(
-            "{noun} is in {}, which is not in this project's repositories ({})",
-            parsed.slug,
+            "{noun} is in {target_label}, which is not in this project's repositories ({})",
             many.join(", ")
         ),
     }
 }
 
 /// Resolves the path portion of a blob URL (`<ref>/<file_path>`) inside `top`, handling
-/// branch names that themselves contain `/` (e.g. `feat/fix/src/lib.rs`).
+/// branch names that themselves contain `/` (e.g. `feat/fix/src/lib.rs`) only when the
+/// multi-segment prefix resolves to an actual git ref or commit.
 pub(super) fn resolve_blob_file(top: &Path, rest: &str) -> Option<String> {
-    let mut remaining = rest.trim_matches('/');
-    while let Some((_, tail)) = remaining.split_once('/') {
+    let trimmed = rest.trim_matches('/');
+    for (idx, _) in trimmed.match_indices('/') {
+        let ref_prefix = trimmed.get(..idx)?;
+        let tail = trimmed.get(idx + 1..)?;
+        if ref_prefix.is_empty() || tail.is_empty() {
+            continue;
+        }
+        if ref_prefix.contains('/') && !is_git_ref(top, ref_prefix) {
+            continue;
+        }
         if let Some(found) = file_in(top, top, tail) {
             return Some(found);
         }
-        remaining = tail;
     }
     None
+}
+
+fn is_git_ref(top: &Path, candidate: &str) -> bool {
+    let direct = format!("{candidate}^{{commit}}");
+    if git(
+        top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &direct,
+        ],
+    )
+    .is_ok()
+    {
+        return true;
+    }
+    let remote = format!("refs/remotes/origin/{candidate}^{{commit}}");
+    git(
+        top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &remote,
+        ],
+    )
+    .is_ok()
 }
 
 /// Matches a relative target starting with an attached local repo's alias name
@@ -755,35 +922,92 @@ fn add_project_level_slugs(info: &ProjectInfo, slugs: &mut Vec<String>) {
     }
 }
 
-fn host_and_slug_from_remote(remote: &str) -> Option<(String, String)> {
-    let normalized = sikemux_git::remote::normalized_remote(remote);
+fn is_public_code_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "bitbucket.org" | "gitlab.com"
+    )
+}
+
+fn is_valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && (host.contains('.')
+            || host == "localhost"
+            || (host.starts_with('[') && host.ends_with(']')))
+}
+
+/// Parses `(host, http_port, is_http, slug)` from a git remote URL.
+/// HTTP/HTTPS remotes preserve non-default ports (80/443 normalize to `None`);
+/// SSH/git remotes ignore SSH ports so they do not masquerade as web ports.
+fn parse_remote_host_port_slug(remote: &str) -> Option<(String, Option<u16>, bool, String)> {
+    let trimmed = remote.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            let host = parsed.host_str()?.to_ascii_lowercase();
+            if !is_valid_host(&host) {
+                return None;
+            }
+            let port = parsed.port();
+            if is_public_code_host(&host) && port.is_some() {
+                return None;
+            }
+            let slug = clean_slug(parsed.path())?;
+            return Some((host, port, true, slug));
+        }
+    }
+
+    let normalized = sikemux_git::remote::normalized_remote(trimmed);
     let (raw_host, norm_path) = normalized.split_once('/')?;
-    let host = strip_port(raw_host);
-    if host.is_empty() || (!host.contains('.') && host != "localhost") {
+    let host = strip_port(raw_host).to_ascii_lowercase();
+    if !is_valid_host(&host) {
         return None;
     }
     let norm_slug = clean_slug(norm_path)?;
-    let display_slug = split_remote(remote)
+    let display_slug = split_remote(trimmed)
         .and_then(|(_, path)| clean_slug(path))
         .filter(|display| display.eq_ignore_ascii_case(&norm_slug))
         .unwrap_or(norm_slug);
-    Some((host.to_owned(), display_slug))
+    Some((host, None, false, display_slug))
 }
 
-fn host_and_slug_from_identity(identity: &str) -> Option<(String, String)> {
+fn host_and_slug_from_identity(identity: &str) -> Option<(String, Option<u16>, String)> {
     let repo_part = identity.split("//").next().unwrap_or(identity);
     let (raw_host, rest) = repo_part.split_once('/')?;
-    let host = strip_port(raw_host).to_ascii_lowercase();
-    if host.is_empty() || (!host.contains('.') && host != "localhost") {
+    let (host, port) = split_host_and_port(raw_host)?;
+    if !is_valid_host(&host) || (is_public_code_host(&host) && port.is_some()) {
         return None;
     }
     let slug = clean_slug(rest)?;
-    Some((host, slug))
+    Some((host, port, slug))
+}
+
+fn split_host_and_port(raw_host: &str) -> Option<(String, Option<u16>)> {
+    if raw_host.starts_with('[') {
+        let end = raw_host.find(']')?;
+        let host = raw_host.get(..=end)?.to_ascii_lowercase();
+        let rest = raw_host.get(end + 1..).unwrap_or_default();
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port = rest.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = raw_host.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_ascii_lowercase(), Some(port)));
+    }
+    Some((raw_host.to_ascii_lowercase(), None))
 }
 
 fn strip_port(raw_host: &str) -> &str {
     if raw_host.starts_with('[') {
-        raw_host.rsplit_once("]:").map_or(raw_host, |(h, _)| h)
+        match raw_host.find(']') {
+            Some(end) => raw_host.get(..=end).unwrap_or(raw_host),
+            None => raw_host,
+        }
     } else {
         raw_host.split(':').next().unwrap_or(raw_host)
     }
@@ -952,7 +1176,7 @@ mod tests {
         assert_eq!(matched.slug, "nodelike/sikemux");
         assert_eq!(
             matched.remote_url.as_deref(),
-            Some("https://github.com/nodelike/sikemux")
+            Some("git@github.com:nodelike/sikemux.git")
         );
         assert!(matched.is_primary);
 
@@ -976,7 +1200,7 @@ mod tests {
         assert_eq!(matched_sibling.slug, "nodelike/sikemux-ee");
         assert_eq!(
             matched_sibling.remote_url.as_deref(),
-            Some("https://github.com/Nodelike/SIKEMUX-EE")
+            Some("git@github.com:nodelike/sikemux-ee.git")
         );
         assert!(!matched_sibling.is_primary);
 
@@ -1226,10 +1450,318 @@ mod tests {
         let commit_repo = find_commit_repo(&repos, &wt_real, &sibling_sha).unwrap();
         assert_eq!(commit_repo.top.as_deref(), Some(sibling_top.as_path()));
 
-        // Blob file resolution works with multi-segment branch names.
+        // Blob file resolution works with real multi-segment branch names,
+        // and does not strip nonexistent directories to match a root file.
+        std::fs::write(sibling_top.join("Cargo.toml"), "[package]\n").unwrap();
+        git(
+            &sibling_top,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "add",
+                "Cargo.toml",
+            ],
+        )
+        .unwrap();
+        git(
+            &sibling_top,
+            &[
+                "-c",
+                "user.name=tester",
+                "-c",
+                "user.email=tester@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "add cargo",
+            ],
+        )
+        .unwrap();
+        git(&sibling_top, &["branch", "feat/my-branch"]).unwrap();
         assert_eq!(
             resolve_blob_file(&sibling_top, "feat/my-branch/src/ee.rs").as_deref(),
             Some("src/ee.rs")
+        );
+        assert_eq!(
+            resolve_blob_file(&sibling_top, "main/deleted_dir/Cargo.toml"),
+            None
+        );
+        assert_eq!(
+            resolve_blob_file(&sibling_top, "feat/my-branch/deleted_dir/Cargo.toml"),
+            None
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_missing_host_defaults_github_and_enforces_ports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (no_origin_top, _) = init_repo(&tmp.path().join("no-origin"), "a.rs", None);
+        let (local_http_top, _) = init_repo(
+            &tmp.path().join("local-http"),
+            "b.rs",
+            Some("http://localhost:3000/org/app.git"),
+        );
+        let (local_default_top, _) = init_repo(
+            &tmp.path().join("local-default"),
+            "c.rs",
+            Some("http://localhost:80/org/web.git"),
+        );
+        let (ssh_port_top, _) = init_repo(
+            &tmp.path().join("ssh-port"),
+            "d.rs",
+            Some("ssh://git@git.corp.internal:2222/team/svc.git"),
+        );
+        let (ipv6_top, _) = init_repo(
+            &tmp.path().join("ipv6"),
+            "e.rs",
+            Some("https://[::1]:8443/team/v6.git"),
+        );
+
+        // 1. ProjectRepo with host: None fails closed for full URLs, allows schemeless slug runs.
+        let hostless = vec![ProjectRepo {
+            name: Some("hostless".to_owned()),
+            top: Some(no_origin_top.clone()),
+            origin: None,
+            trusted_remotes: Vec::new(),
+            host: None,
+            port: None,
+            slugs: vec!["nodelike/sikemux".to_owned()],
+            is_primary: true,
+        }];
+        let evil_url = parse_target_url(
+            "https://evil.example/nodelike/sikemux/actions/runs/1",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(resolve_url_repo(&hostless, &evil_url).is_err());
+        let schemeless = parse_target_url("nodelike/sikemux/actions/runs/1", &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_url_repo(&hostless, &schemeless).unwrap().top,
+            no_origin_top
+        );
+
+        // 2. Catalog repo with provider: Github and no origin/remote_url defaults host to github.com.
+        let gh_info = ProjectInfo {
+            id: "proj-gh".to_owned(),
+            name: "GH".to_owned(),
+            path: no_origin_top.clone(),
+            repos: vec![AttachedRepo {
+                id: "r-gh".to_owned(),
+                name: "sikemux-ee".to_owned(),
+                path: Some(no_origin_top.clone()),
+                primary: true,
+                identity: None,
+                git: None,
+                code_host: None,
+                org_repo_id: None,
+                remote_url: None,
+                repo_slug: Some("nodelike/sikemux-ee".to_owned()),
+                provider: Some(GitProvider::Github),
+                default_branch: None,
+                suggested_local_path: None,
+                existing_project: None,
+            }],
+            ..Default::default()
+        };
+        let gh_repos = collect_from(Some(&gh_info), &no_origin_top, &no_origin_top);
+        assert_eq!(gh_repos[0].host.as_deref(), Some("github.com"));
+        let gh_ok = parse_target_url(
+            "https://github.com:443/nodelike/sikemux-ee/actions/runs/10",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        let matched = resolve_url_repo(&gh_repos, &gh_ok).unwrap();
+        assert_eq!(
+            matched.remote_url.as_deref(),
+            Some("https://github.com/nodelike/sikemux-ee")
+        );
+        let gh_evil = parse_target_url(
+            "https://evil.example/nodelike/sikemux-ee/actions/runs/10",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(resolve_url_repo(&gh_repos, &gh_evil).is_err());
+
+        // Non-default port on standard public host is rejected outright.
+        assert!(parse_target_url(
+            "https://github.com:9999/nodelike/sikemux-ee/actions/runs/10",
+            &[],
+            &[],
+        )
+        .is_err());
+
+        // 3. Self-hosted HTTP/HTTPS port matching + trusted remote forwarding.
+        let self_hosted_repos = vec![
+            collect_from(None, &local_http_top, &local_http_top)
+                .into_iter()
+                .next()
+                .unwrap(),
+            collect_from(None, &local_default_top, &local_default_top)
+                .into_iter()
+                .next()
+                .unwrap(),
+            collect_from(None, &ssh_port_top, &ssh_port_top)
+                .into_iter()
+                .next()
+                .unwrap(),
+            collect_from(None, &ipv6_top, &ipv6_top)
+                .into_iter()
+                .next()
+                .unwrap(),
+        ];
+
+        // Exact non-default port matches and keeps trusted origin (never caller's scheme).
+        let ok_3000 = parse_target_url("https://localhost:3000/org/app/actions/runs/1", &[], &[])
+            .unwrap()
+            .unwrap();
+        let matched_3000 = resolve_url_repo(&self_hosted_repos, &ok_3000).unwrap();
+        assert_eq!(matched_3000.top, local_http_top);
+        assert_eq!(
+            matched_3000.remote_url.as_deref(),
+            Some("http://localhost:3000/org/app.git")
+        );
+        // Wrong port or missing port rejected.
+        for wrong in [
+            "http://localhost:4000/org/app/actions/runs/1",
+            "http://localhost/org/app/actions/runs/1",
+        ] {
+            let parsed = parse_target_url(wrong, &[], &[]).unwrap().unwrap();
+            assert!(
+                resolve_url_repo(&self_hosted_repos, &parsed).is_err(),
+                "expected port mismatch rejection for {wrong}"
+            );
+        }
+
+        // Default HTTP port 80 normalizes away.
+        let ok_default = parse_target_url("http://localhost/org/web/actions/runs/2", &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_url_repo(&self_hosted_repos, &ok_default)
+                .unwrap()
+                .top,
+            local_default_top
+        );
+
+        // SSH port 2222 is ignored (not treated as an HTTP port).
+        let ok_ssh = parse_target_url(
+            "https://git.corp.internal/team/svc/actions/runs/3",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolve_url_repo(&self_hosted_repos, &ok_ssh).unwrap().top,
+            ssh_port_top
+        );
+        for wrong in [
+            "https://git.corp.internal:2222/team/svc/actions/runs/3",
+            "https://git.corp.internal:9999/team/svc/actions/runs/3",
+        ] {
+            let parsed = parse_target_url(wrong, &[], &[]).unwrap().unwrap();
+            assert!(
+                resolve_url_repo(&self_hosted_repos, &parsed).is_err(),
+                "expected SSH port mismatch rejection for {wrong}"
+            );
+        }
+
+        // Bracketed IPv6 host + port matching & strip_port preserves closing ']'.
+        assert_eq!(strip_port("[::1]:8080"), "[::1]");
+        assert_eq!(strip_port("[::1]"), "[::1]");
+        let ok_v6 = parse_target_url("https://[::1]:8443/team/v6/actions/runs/4", &[], &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolve_url_repo(&self_hosted_repos, &ok_v6).unwrap().top,
+            ipv6_top
+        );
+        let wrong_v6 = parse_target_url("https://[::1]:9443/team/v6/actions/runs/4", &[], &[])
+            .unwrap()
+            .unwrap();
+        assert!(resolve_url_repo(&self_hosted_repos, &wrong_v6).is_err());
+    }
+
+    #[test]
+    fn earliest_marker_precedence_and_schemeless_query_strip() {
+        // Blob URLs whose file paths contain `/pull/<n>`, `/commit/<sha>`, or `/actions/runs/<n>`
+        // stay parsed as File URLs rather than PR/Commit/Run URLs.
+        let blob_pull = parse_target_url(
+            "https://github.com/nodelike/sikemux/blob/main/fixtures/pull/42/sample.json#L3",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(blob_pull.slug, "nodelike/sikemux");
+        assert_eq!(
+            blob_pull.kind,
+            UrlKind::File {
+                rest: "main/fixtures/pull/42/sample.json".to_owned(),
+                range: Some((3, 3)),
+            }
+        );
+
+        let blob_run = parse_target_url(
+            "https://github.com/nodelike/sikemux/blob/main/tests/actions/runs/123/log.txt",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(blob_run.slug, "nodelike/sikemux");
+        assert_eq!(
+            blob_run.kind,
+            UrlKind::File {
+                rest: "main/tests/actions/runs/123/log.txt".to_owned(),
+                range: None,
+            }
+        );
+
+        let blob_commit = parse_target_url(
+            "https://github.com/nodelike/sikemux/blob/main/docs/commit/abcdef1234567/note.md",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(blob_commit.slug, "nodelike/sikemux");
+        assert_eq!(
+            blob_commit.kind,
+            UrlKind::File {
+                rest: "main/docs/commit/abcdef1234567/note.md".to_owned(),
+                range: None,
+            }
+        );
+
+        // Schemeless run path strips `?` / `#` before extracting job_id.
+        let schemeless_qs = parse_target_url(
+            "nodelike/sikemux-ee/actions/runs/123?redirect=/job/999#frag/job/888",
+            &[],
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            schemeless_qs.kind,
+            UrlKind::Run {
+                run_id: Value::String("123".to_owned()),
+                job_id: None,
+            }
         );
     }
 }
