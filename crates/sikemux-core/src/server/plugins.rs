@@ -373,11 +373,9 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
     Ok(Value::Array(tools))
 }
 
-/// Runs the tool an agent called, or puts the call to the person when they
-/// approve each one.
-#[cfg_attr(not(test), allow(dead_code))]
 /// Runs the tool an agent called, enforcing real Exit Walls (#1 external publish, #4 sign-in
 /// asks, gated plugins, and org viewer write checks) without security-theater ceremony.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,

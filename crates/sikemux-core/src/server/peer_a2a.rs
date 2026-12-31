@@ -2077,13 +2077,10 @@ pub(crate) async fn handle_agent_message(
                 );
             }
             let cutoff = now.saturating_sub(LOOP_WINDOW_MS);
-            while thread
+            let max_ts = now.saturating_add(LOOP_WINDOW_MS);
+            thread
                 .recent_hashes
-                .front()
-                .is_some_and(|&(ts, _)| ts < cutoff)
-            {
-                thread.recent_hashes.pop_front();
-            }
+                .retain(|&(ts, _)| ts >= cutoff && ts <= max_ts);
             if thread.recent_hashes.len() >= LOOP_RAPID_MESSAGES {
                 thread.state = ThreadState::Escalated;
                 thread.updated_at = now;
@@ -2098,6 +2095,13 @@ pub(crate) async fn handle_agent_message(
                     None,
                 );
             }
+            // Reserve the turn/duplicate/rate-limit slot atomically before releasing the lock
+            // so concurrent bursts cannot race past the 30 msg/min breaker or duplicate filter.
+            thread.turns_seen = next_turn;
+            thread.last_hop = claimed_hop;
+            thread.updated_at = now;
+            record_seen(thread, &message_id, now, fingerprint);
+            core.peer().a2a.file.save_soon(&*stored);
             (next_turn, active_max_turns, active_max_hops, false)
         }
     };
@@ -2158,12 +2162,6 @@ pub(crate) async fn handle_agent_message(
 
     if pull_only {
         let mut stored = core.peer().a2a.stored.locked();
-        if let Some(thread) = stored.threads.get_mut(&msg.thread_id) {
-            thread.turns_seen = next_turn;
-            thread.last_hop = claimed_hop;
-            thread.updated_at = now;
-            record_seen(thread, &message_id, now, fingerprint);
-        }
         stored.pull_queue.push(PendingPullMessage {
             message_id: message_id.clone(),
             thread_id: msg.thread_id.clone(),
@@ -2260,12 +2258,9 @@ pub(crate) async fn handle_agent_message(
         Ok(_) => {
             let mut stored = core.peer().a2a.stored.locked();
             if let Some(thread) = stored.threads.get_mut(&msg.thread_id) {
-                thread.turns_seen = next_turn;
-                thread.last_hop = claimed_hop;
                 thread.updated_at = now;
                 thread.last_activity_at = now;
                 thread.session_agent_id = Some(target.agent_id.clone());
-                record_seen(thread, &message_id, now, fingerprint);
             }
             core.peer().a2a.file.save_soon(&*stored);
             drop(stored);
@@ -6467,5 +6462,170 @@ mod tests {
             .contains("Rotated-key offline handoff payload"));
 
         mock_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a2a_loop_breaker_atomic_slot_reservation_duplicate_filter_and_ntp_clock_step() {
+        let (core, _dir, folder, org_id) = setup_core_with_repo_free_project().await;
+        let signing = SecretKey::from_bytes(&[9u8; 32]);
+        let project_uid = "proj:01LOOPTEST";
+        core.peer()
+            .a2a
+            .bind_project_uid(&org_id, project_uid, &folder);
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            "member-burst",
+            Some(&org_id),
+            Some("BurstPeer"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            epoch_ms(),
+        );
+        let ticket = signed_v2_ticket(
+            &signing,
+            &org_id,
+            &org_id,
+            Some(project_uid),
+            "member-burst",
+            "host-a",
+            "host-b",
+            1,
+        );
+
+        // 1. Concurrent burst of identical message_id: atomic reservation ensures only 1 is queued.
+        let mut dup_set = tokio::task::JoinSet::new();
+        for i in 0..8u64 {
+            let core_c = core.clone();
+            let ticket_c = ticket.clone();
+            let msg = make_message(
+                &ticket_c,
+                ProjectBinding::ProjectUid(project_uid.into()),
+                "thread-dup-race",
+                "dup-msg-1",
+                "Hello once",
+                1,
+                1,
+                None,
+                None,
+                Some("Chief"),
+            );
+            dup_set.spawn(async move {
+                handle_agent_message(&core_c, &ticket_c, "host-a", i, msg).await
+            });
+        }
+        let mut dup_ignored = 0usize;
+        while let Some(joined) = dup_set.join_next().await {
+            if let PeerHear::AgentMessageAck { reason, .. } = joined.expect("join") {
+                if reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("duplicate message ignored"))
+                {
+                    dup_ignored += 1;
+                }
+            }
+        }
+        assert_eq!(
+            dup_ignored, 7,
+            "7 of 8 concurrent duplicates must be ignored"
+        );
+        assert_eq!(core.peer().a2a.pull_queue_for(&folder).len(), 1);
+
+        // 2. Concurrent burst of LOOP_RAPID_MESSAGES + 10 distinct messages on one thread:
+        //    at most LOOP_RAPID_MESSAGES (30) may pass; the rest MUST trip the loop breaker.
+        let total_burst = LOOP_RAPID_MESSAGES + 10;
+        let mut burst_set = tokio::task::JoinSet::new();
+        for i in 0..total_burst {
+            let core_c = core.clone();
+            let ticket_c = ticket.clone();
+            let msg = make_message(
+                &ticket_c,
+                ProjectBinding::ProjectUid(project_uid.into()),
+                "thread-loop-race",
+                &format!("burst-msg-{i}"),
+                &format!("Ping {i}"),
+                1,
+                1,
+                Some(64),
+                None,
+                Some("Chief"),
+            );
+            burst_set.spawn(async move {
+                handle_agent_message(&core_c, &ticket_c, "host-a", i as u64, msg).await
+            });
+        }
+        let mut queued_ok = 0usize;
+        let mut blocked = 0usize;
+        while let Some(joined) = burst_set.join_next().await {
+            match joined.expect("join") {
+                PeerHear::AgentMessageAck {
+                    status: AgentDeliveryStatus::QueuedPullOnly,
+                    ..
+                } => queued_ok += 1,
+                PeerHear::AgentMessageAck {
+                    status: AgentDeliveryStatus::CapReached | AgentDeliveryStatus::Rejected,
+                    ..
+                } => blocked += 1,
+                other => panic!("unexpected burst ack: {other:?}"),
+            }
+        }
+        assert_eq!(
+            queued_ok, LOOP_RAPID_MESSAGES,
+            "exactly LOOP_RAPID_MESSAGES ({LOOP_RAPID_MESSAGES}) should pass before breaker trips"
+        );
+        assert_eq!(blocked, 10, "remaining 10 messages must be blocked");
+
+        // 3. Backward NTP clock step: future timestamps (> now + LOOP_WINDOW_MS) at the head
+        //    of `recent_hashes` are pruned by `retain` and do not jam the thread.
+        let first_ntp = make_message(
+            &ticket,
+            ProjectBinding::ProjectUid(project_uid.into()),
+            "thread-ntp-step",
+            "ntp-seed",
+            "seed",
+            1,
+            1,
+            Some(64),
+            None,
+            Some("Chief"),
+        );
+        match handle_agent_message(&core, &ticket, "host-a", 100, first_ntp).await {
+            PeerHear::AgentMessageAck {
+                status: AgentDeliveryStatus::QueuedPullOnly,
+                ..
+            } => {}
+            other => panic!("seed failed: {other:?}"),
+        }
+        {
+            let mut stored = core.peer().a2a.stored.locked();
+            let thread = stored
+                .threads
+                .get_mut("thread-ntp-step")
+                .expect("thread exists");
+            let far_future = epoch_ms().saturating_add(LOOP_WINDOW_MS * 10);
+            thread.recent_hashes.clear();
+            for k in 0..LOOP_RAPID_MESSAGES {
+                thread.recent_hashes.push_back((far_future, k as u64));
+            }
+        }
+        let after_ntp = make_message(
+            &ticket,
+            ProjectBinding::ProjectUid(project_uid.into()),
+            "thread-ntp-step",
+            "ntp-after",
+            "after backward clock step",
+            2,
+            1,
+            Some(64),
+            None,
+            Some("Chief"),
+        );
+        match handle_agent_message(&core, &ticket, "host-a", 101, after_ntp).await {
+            PeerHear::AgentMessageAck {
+                status: AgentDeliveryStatus::QueuedPullOnly,
+                ..
+            } => {}
+            other => panic!("future timestamps should have been pruned by retain, got {other:?}"),
+        }
     }
 }

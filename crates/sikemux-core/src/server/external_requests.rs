@@ -2646,9 +2646,7 @@ mod tests {
             &project,
             None,
             "Share architecture spec",
-            None,
-            None,
-            false,
+            super::super::auto_classifier::EvalContext::default(),
         );
         assert!(matches!(
             outcome,
@@ -3042,7 +3040,8 @@ mod tests {
 
         // Exit Wall #1 covers external request outbound mutations (`request.reply` / `request.status`).
         for method in ["request.reply", "request.status"] {
-            let wall = super::super::auto_classifier::match_exit_wall(method, &root_id, None, "");
+            let wall =
+                super::super::auto_classifier::match_exit_wall(method, &root_id, None, None, "");
             assert!(
                 matches!(wall, Some(("external_request", _))),
                 "{method} must trigger Exit Wall #1 (external_request), got {wall:?}"

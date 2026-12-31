@@ -9,6 +9,7 @@ use sikemux_agents::sessions::asked::{
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_remote::server::remote_state::RemoteParts;
 
 const MAX_SOURCES: usize = 16;
 
@@ -17,6 +18,27 @@ pub(crate) fn canonical_org_key(raw: &str) -> String {
     sikemux_accounts::OrgRef::parse(trimmed)
         .map(|parsed| parsed.to_canonical())
         .unwrap_or_else(|| trimmed.to_owned())
+}
+
+/// Returns true when the signed-in user belongs to 2 or more distinct organizations across all
+/// configured servers, so Org -> Personal writes are blocked to prevent 2-hop cross-org laundering.
+pub(crate) fn is_multi_org(core: &crate::server::Core) -> bool {
+    let mut ids = HashSet::new();
+    for org in core
+        .servers()
+        .all_orgs()
+        .into_iter()
+        .chain(core.servers().shown_orgs())
+    {
+        let key = canonical_org_key(&org.id);
+        if !key.is_empty() {
+            ids.insert(key);
+            if ids.len() > 1 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,12 +112,6 @@ pub(crate) enum WriteTarget<'a> {
     },
 }
 
-impl TaintState {
-    pub(crate) fn is_lethal_trifecta(&self) -> bool {
-        false
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct TaintRegistry {
     sessions: Mutex<HashMap<String, TaintState>>,
@@ -154,14 +170,19 @@ impl TaintRegistry {
     /// Enforces Cross-Org, cross-server, and Personal Vault secret isolation on writes to Memory
     /// or Shared Space. Cloud orgs (`<org_id>`) and self-hosted orgs (`<server_id>/<org_id>`) are
     /// compared in canonical `OrgRef` form so identical raw org IDs on different servers never
-    /// bleed across server boundaries. Personal <-> Own-Org flows freely unless Personal Vault
-    /// secrets were read.
+    /// bleed across server boundaries.
+    ///
+    /// Single-org users (`multi_org == false`) get zero Personal <-> Own-Org friction (unless
+    /// Personal Vault secrets were read). Multi-org users (`multi_org == true`, or sessions that
+    /// already touched >1 org) block Org -> Personal / non-org Space / non-org Project writes to
+    /// prevent 2-hop context laundering between organizations.
     pub(crate) fn check_space_boundary_write(
         &self,
         agent_id: Option<&str>,
         _caller_space_id: Option<&str>,
         caller_org_id: Option<&str>,
         target: WriteTarget<'_>,
+        multi_org: bool,
     ) -> Result<(), String> {
         let state = agent_id.map(|id| self.state(id)).unwrap_or_default();
         let mut orgs: Vec<String> = state
@@ -178,8 +199,17 @@ impl TaintRegistry {
                 orgs.push(org);
             }
         }
+        let enforce_non_org_isolation = multi_org || orgs.len() > 1;
         match target {
-            WriteTarget::Personal => {}
+            WriteTarget::Personal => {
+                if enforce_non_org_isolation {
+                    if let Some(org) = orgs.first() {
+                        return Err(format!(
+                            "Org boundary guard refused write to personal scope from session holding org {org} context (multi-org isolation)."
+                        ));
+                    }
+                }
+            }
             WriteTarget::Space { space_id, org_id } => {
                 if let Some(target_org) =
                     org_id.map(canonical_org_key).filter(|org| !org.is_empty())
@@ -193,6 +223,12 @@ impl TaintRegistry {
                     if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
                         return Err(format!(
                             "Org boundary guard refused write to space '{space_id}' (org {target_org}) from session holding org {other_org} context."
+                        ));
+                    }
+                } else if enforce_non_org_isolation {
+                    if let Some(org) = orgs.first() {
+                        return Err(format!(
+                            "Org boundary guard refused write to non-org space '{space_id}' from session holding org {org} context (multi-org isolation)."
                         ));
                     }
                 }
@@ -210,6 +246,12 @@ impl TaintRegistry {
                     if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
                         return Err(format!(
                             "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
+                        ));
+                    }
+                } else if enforce_non_org_isolation {
+                    if let Some(org) = orgs.first() {
+                        return Err(format!(
+                            "Org boundary guard refused write to non-org project from session holding org {org} context (multi-org isolation)."
                         ));
                     }
                 }
@@ -1273,7 +1315,7 @@ fn is_file_extension(tld: &str) -> bool {
     )
 }
 
-fn check_mail_payload_for_secrets(
+pub(crate) fn check_mail_payload_for_secrets(
     params: &serde_json::Value,
     vault_secret_tokens: &[String],
 ) -> Result<(), String> {
@@ -1322,7 +1364,7 @@ fn check_mail_payload_for_secrets(
     Ok(())
 }
 
-fn contains_vault_blind_fill_ref(text: &str) -> bool {
+pub(crate) fn contains_vault_blind_fill_ref(text: &str) -> bool {
     text.split(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -1396,7 +1438,7 @@ const MAX_PERCENT_DECODE_PASSES: usize = 8;
 /// Decodes nested percent-encoding until fixpoint (bounded at `MAX_PERCENT_DECODE_PASSES`).
 /// Fails closed if the input still changes after the bound so deeply nested encoding cannot
 /// smuggle secrets past tainted-URL checks.
-fn percent_decode_iterative(input: &str, plus_as_space: bool) -> Result<String, String> {
+pub(crate) fn percent_decode_iterative(input: &str, plus_as_space: bool) -> Result<String, String> {
     let mut current = input.to_owned();
     for pass in 0..MAX_PERCENT_DECODE_PASSES {
         let next = percent_decode_once(&current, pass == 0 && plus_as_space);

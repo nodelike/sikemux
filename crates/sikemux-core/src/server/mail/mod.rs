@@ -1503,7 +1503,10 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     // Resolve draft details (subject, full recipients, body, attachments) for rich approval cards.
     let resolved_draft = match draft_id {
         Some(id) => match resolve_draft_for_approval(core, &account, id).await {
-            Ok(draft) => Some(draft),
+            Ok(draft) => {
+                check_resolved_draft_for_secrets(&draft, &vault_secrets)?;
+                Some(draft)
+            }
             Err(error) => {
                 eprintln!(
                     "sikemux core: mail_send could not resolve draft `{id}` for approval preview: {error}"
@@ -2550,9 +2553,29 @@ fn check_account_space_boundary(
         MailSpaceScope::Home => WriteTarget::Personal,
         MailSpaceScope::Org { org_id } => WriteTarget::Org { org_id },
     };
-    core.space()
-        .taint()
-        .check_space_boundary_write(agent_id, None, None, target)
+    core.space().taint().check_space_boundary_write(
+        agent_id,
+        None,
+        None,
+        target,
+        crate::server::space::taint::is_multi_org(core),
+    )
+}
+
+pub(crate) fn check_resolved_draft_for_secrets(
+    draft: &ResolvedMailDraft,
+    vault_secrets: &[String],
+) -> Result<(), String> {
+    let payload = json!({
+        "subject": draft.subject,
+        "body": draft.body,
+        "to": draft.to,
+        "cc": draft.cc,
+        "bcc": draft.bcc,
+        "inReplyTo": draft.in_reply_to,
+        "references": draft.references,
+    });
+    crate::server::space::taint::check_mail_payload_for_secrets(&payload, vault_secrets)
 }
 
 async fn imap_search_items(

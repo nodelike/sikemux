@@ -89,6 +89,7 @@ pub(super) fn check_add_org_boundaries(
     space_org: Option<&str>,
     project_orgs: &[String],
     store: Store,
+    multi_org: bool,
 ) -> Result<(), String> {
     let check_for = |caller_org: Option<&str>| -> Result<(), String> {
         let target = match store {
@@ -104,7 +105,13 @@ pub(super) fn check_add_org_boundaries(
                 org_id: caller_org.unwrap_or(""),
             },
         };
-        taint.check_space_boundary_write(Some(agent_id), caller_space, caller_org, target)
+        taint.check_space_boundary_write(
+            Some(agent_id),
+            caller_space,
+            caller_org,
+            target,
+            multi_org,
+        )
     };
     if project_orgs.is_empty() {
         check_for(None)
@@ -165,6 +172,7 @@ fn check_agent_write_boundaries_with_state(
         space_org.as_deref(),
         &project_orgs,
         store,
+        crate::server::space::taint::is_multi_org(core),
     )?;
     Ok(())
 }

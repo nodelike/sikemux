@@ -224,29 +224,77 @@ fn polyrepo_memory_add_validates_against_all_shared_orgs() {
 
     // Session holding org-alpha context must be blocked from writing to a polyrepo also shared with org-beta.
     taint.mark_org("agent-alpha", "org-alpha");
-    let err = check_add_org_boundaries(&taint, "agent-alpha", None, None, &orgs, Store::Project)
-        .unwrap_err();
+    let err = check_add_org_boundaries(
+        &taint,
+        "agent-alpha",
+        None,
+        None,
+        &orgs,
+        Store::Project,
+        true,
+    )
+    .unwrap_err();
     assert!(err.contains("org-beta"), "unexpected error: {err}");
 
     // Session holding org-beta context must also be blocked (not bypassed by checking only .first()).
     taint.mark_org("agent-beta", "org-beta");
-    let err = check_add_org_boundaries(&taint, "agent-beta", None, None, &orgs, Store::Project)
-        .unwrap_err();
+    let err = check_add_org_boundaries(
+        &taint,
+        "agent-beta",
+        None,
+        None,
+        &orgs,
+        Store::Project,
+        true,
+    )
+    .unwrap_err();
     assert!(err.contains("org-alpha"), "unexpected error: {err}");
 
     // Writing to an org-shared polyrepo after reading Personal Vault secrets is blocked.
     taint.mark_private("agent-vault", "vault:vlt_personal_1");
-    assert!(
-        check_add_org_boundaries(&taint, "agent-vault", None, None, &orgs, Store::Project).is_err()
-    );
+    assert!(check_add_org_boundaries(
+        &taint,
+        "agent-vault",
+        None,
+        None,
+        &orgs,
+        Store::Project,
+        false,
+    )
+    .is_err());
 
-    // Clean session with no cross-org taint succeeds on Store::Project and Store::Personal.
-    assert!(
-        check_add_org_boundaries(&taint, "agent-clean", None, None, &orgs, Store::Project).is_ok()
-    );
-    assert!(
-        check_add_org_boundaries(&taint, "agent-clean", None, None, &orgs, Store::Personal).is_ok()
-    );
+    // Clean session with no cross-org taint succeeds on Store::Project and Store::Personal (single-org).
+    assert!(check_add_org_boundaries(
+        &taint,
+        "agent-clean",
+        None,
+        None,
+        &orgs,
+        Store::Project,
+        false,
+    )
+    .is_ok());
+    assert!(check_add_org_boundaries(
+        &taint,
+        "agent-clean",
+        None,
+        None,
+        &orgs,
+        Store::Personal,
+        false,
+    )
+    .is_ok());
+    // In multi-org mode, a session holding org context cannot launder it into Store::Personal.
+    assert!(check_add_org_boundaries(
+        &taint,
+        "agent-alpha",
+        None,
+        None,
+        &[],
+        Store::Personal,
+        true,
+    )
+    .is_err());
 }
 
 use crate::server::ServerCore as _;

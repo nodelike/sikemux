@@ -94,6 +94,25 @@ pub(crate) struct RoutingDirectory {
 }
 
 impl RoutingDirectory {
+    pub(crate) fn is_multi_org(&self) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        for org_id in self
+            .spaces
+            .iter()
+            .filter_map(|s| s.org_id.as_deref())
+            .chain(self.projects.iter().filter_map(|p| p.org_id.as_deref()))
+        {
+            let key = crate::server::space::taint::canonical_org_key(org_id);
+            if !key.is_empty() {
+                ids.insert(key);
+                if ids.len() > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn space_by_id(&self, id: &str) -> Option<&DirectorySpace> {
         self.spaces.iter().find(|space| space.id == id)
     }

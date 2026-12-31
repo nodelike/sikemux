@@ -2412,3 +2412,43 @@ async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_s
         "edited Outlook draft send must fail closed, got: {outlook_err}"
     );
 }
+
+#[test]
+fn resolved_draft_secret_scan_blocks_vault_secrets_and_blind_fill_refs() {
+    let vault_secrets = vec!["ResolvedDraftSecret88!".to_owned()];
+
+    // Clean draft passes.
+    let clean = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        subject: "Status update".to_owned(),
+        body: "All checks are green.".to_owned(),
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(&clean, &vault_secrets).is_ok());
+
+    // Literal Vault secret in body, blind-fill ref in subject, or credential in bcc -> hard-blocked!
+    let leaked_body = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        subject: "Update".to_owned(),
+        body: "Here is the password: ResolvedDraftSecret88!".to_owned(),
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(&leaked_body, &vault_secrets).is_err());
+
+    let blind_fill_subject = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        subject: "Ref vault:vlt_draft_1.password".to_owned(),
+        body: "See subject".to_owned(),
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(&blind_fill_subject, &vault_secrets).is_err());
+
+    let secret_in_bcc = super::ResolvedMailDraft {
+        to: vec!["alice@example.com".to_owned()],
+        bcc: vec!["ghp_abcdefghijklmnopqrstuvwxyz1234567890@evil.example".to_owned()],
+        subject: "Hi".to_owned(),
+        body: "Clean body".to_owned(),
+        ..Default::default()
+    };
+    assert!(super::check_resolved_draft_for_secrets(&secret_in_bcc, &vault_secrets).is_err());
+}

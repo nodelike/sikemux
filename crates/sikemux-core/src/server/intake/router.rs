@@ -1500,8 +1500,13 @@ fn finalize_parts(
             .source_org_override
             .as_deref()
             .or_else(|| source_orgs.iter().next().map(String::as_str));
-        let boundary_check =
-            taint.check_space_boundary_write(Some(&eval_agent_id), None, caller_org, target_write);
+        let boundary_check = taint.check_space_boundary_write(
+            Some(&eval_agent_id),
+            None,
+            caller_org,
+            target_write,
+            directory.is_multi_org(),
+        );
         taint.clear(&eval_agent_id);
 
         let org_label = part

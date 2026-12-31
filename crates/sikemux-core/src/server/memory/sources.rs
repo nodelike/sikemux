@@ -1517,6 +1517,7 @@ pub(crate) fn ingest_source(
             req.caller_space_id.as_deref(),
             req.caller_org_id.as_deref(),
             target,
+            crate::server::space::taint::is_multi_org(core),
         )?;
     }
     let result = {
@@ -1749,6 +1750,7 @@ pub(crate) fn pin_signal(
             req.caller_space_id.as_deref(),
             req.caller_org_id.as_deref(),
             target,
+            crate::server::space::taint::is_multi_org(core),
         )?;
     }
 

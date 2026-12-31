@@ -1828,6 +1828,7 @@ pub(crate) async fn tool_save(core: &Arc<Core>, request: &HarnessRequest) -> Res
             caller_space_id.as_deref(),
             caller_org_id.as_deref(),
             target,
+            crate::server::space::taint::is_multi_org(&core),
         )?;
 
         let markdown = match input.from_file.as_deref() {

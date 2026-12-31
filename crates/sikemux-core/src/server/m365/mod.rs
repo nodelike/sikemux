@@ -198,9 +198,13 @@ pub(crate) fn check_m365_space_boundary(
         M365SpaceScope::Home => WriteTarget::Personal,
         M365SpaceScope::Org { org_id } => WriteTarget::Org { org_id },
     };
-    core.space()
-        .taint()
-        .check_space_boundary_write(agent_id, None, None, target)
+    core.space().taint().check_space_boundary_write(
+        agent_id,
+        None,
+        None,
+        target,
+        crate::server::space::taint::is_multi_org(core),
+    )
 }
 
 /// Wraps external Microsoft 365 content (calendar descriptions, file contents, listings) in a

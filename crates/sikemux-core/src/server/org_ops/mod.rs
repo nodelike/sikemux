@@ -2340,7 +2340,7 @@ mod tests {
 
     #[test]
     fn org_apply_enforces_deterministic_human_gate() {
-        use crate::server::auto_classifier::{evaluate_action, CheckOutcome};
+        use crate::server::auto_classifier::{evaluate_action, CheckOutcome, EvalContext};
 
         assert!(matches!(
             evaluate_action(
@@ -2348,9 +2348,7 @@ mod tests {
                 "orgplan_123",
                 None,
                 r#"{"planId":"orgplan_123","stateRevision":"rev_1"}"#,
-                None,
-                None,
-                false,
+                EvalContext::default(),
             ),
             CheckOutcome::AlwaysHuman {
                 category: "org_plan_apply",
@@ -2360,7 +2358,13 @@ mod tests {
 
         for read_method in ["org.audit", "org.fleet", "org.policies"] {
             assert_eq!(
-                evaluate_action(read_method, "/tmp/space", None, "{}", None, None, false),
+                evaluate_action(
+                    read_method,
+                    "/tmp/space",
+                    None,
+                    "{}",
+                    EvalContext::default()
+                ),
                 CheckOutcome::Allow,
                 "{read_method} should pass Zone 1 without triggering an exit wall"
             );

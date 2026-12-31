@@ -294,7 +294,6 @@ impl EgressProxy {
 
     /// Explicitly approves a normalized host for every active grant belonging to `agent_id`
     /// (for example after a human approves an Ask override).
-    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(dead_code)]
     pub(crate) fn approve_host_for_agent(&self, agent_id: &str, host: &str) {
         let normalized = normalize_host(host);
@@ -618,7 +617,7 @@ async fn handle_connect(
             return;
         };
         let client_io = TokioIo::new(upgraded);
-        let bytes_sent = tunnel_bidirectional(client_io, upstream, None).await;
+        let bytes_sent = tunnel_bidirectional(client_io, upstream).await;
         push_audit(
             &audit,
             EgressAuditEvent {
@@ -639,11 +638,7 @@ async fn handle_connect(
         .unwrap_or_else(|_| Response::new(reqwest::Body::default()))
 }
 
-async fn tunnel_bidirectional<C>(
-    client: C,
-    upstream: TcpStream,
-    max_client_to_upstream_bytes: Option<u64>,
-) -> u64
+async fn tunnel_bidirectional<C>(client: C, upstream: TcpStream) -> u64
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -658,10 +653,6 @@ where
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     total = total.saturating_add(n as u64);
-                    if max_client_to_upstream_bytes.is_some_and(|limit| total > limit) {
-                        let _ = u_write.shutdown().await;
-                        break;
-                    }
                     let Some(chunk) = buf.get(..n) else {
                         break;
                     };
@@ -1470,15 +1461,6 @@ fn looks_like_scheme_relative_host(candidate: &str) -> bool {
 /// IPv4-mapped IPv6 (`::ffff:0:0/96`), and obfuscated IP literals. Standard loopback (`localhost`,
 /// `127.0.0.1`, `[::1]`) remains permitted when `allow_local_dev` is true so local app previews
 /// and OAuth callbacks continue working.
-pub(crate) fn check_browser_url_policy(
-    raw_url: &str,
-    org_policy: &OrgAutonomyPolicy,
-    taint: &TaintState,
-    allow_local_dev: bool,
-) -> Result<(), String> {
-    check_browser_url_policy_with_vault(raw_url, org_policy, taint, allow_local_dev, &[], &[])
-}
-
 pub(crate) fn check_browser_url_policy_with_vault(
     raw_url: &str,
     org_policy: &OrgAutonomyPolicy,
@@ -1582,12 +1564,18 @@ pub(crate) fn check_browser_url_policy_with_vault(
             EgressMode::Standard => {}
         }
 
+        let decoded = crate::server::space::taint::percent_decode_iterative(parsed.as_str(), true)?;
         if crate::server::space::taint::contains_literal_vault_secret(
             parsed.as_str(),
             vault_secret_tokens,
-        ) {
+        ) || crate::server::space::taint::contains_literal_vault_secret(
+            &decoded,
+            vault_secret_tokens,
+        ) || crate::server::space::taint::contains_vault_blind_fill_ref(parsed.as_str())
+            || crate::server::space::taint::contains_vault_blind_fill_ref(&decoded)
+        {
             return Err(format!(
-                "Blocked browser access to `{host}`: URL contains a saved Vault secret value"
+                "Blocked browser access to `{host}`: URL contains a saved Vault secret or blind-fill reference"
             ));
         }
     }
@@ -1597,13 +1585,33 @@ pub(crate) fn check_browser_url_policy_with_vault(
 
 /// Pre-scans `browser.evaluate` or `browser.drive` script text for disallowed URL literals before
 /// execution in WebKit.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_browser_script_urls(
     script: &str,
     org_policy: &OrgAutonomyPolicy,
     taint: &TaintState,
 ) -> Result<(), String> {
+    scan_browser_script_urls_with_vault(script, org_policy, taint, &[], &[])
+}
+
+/// Pre-scans `browser.evaluate` or `browser.drive` script text for disallowed URL literals and
+/// Vault secret / blind-fill exfiltration before execution in WebKit.
+pub(crate) fn scan_browser_script_urls_with_vault(
+    script: &str,
+    org_policy: &OrgAutonomyPolicy,
+    taint: &TaintState,
+    vault_domains: &[String],
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
     for url in extract_script_urls(script) {
-        check_browser_url_policy(&url, org_policy, taint, true)?;
+        check_browser_url_policy_with_vault(
+            &url,
+            org_policy,
+            taint,
+            true,
+            vault_domains,
+            vault_secret_tokens,
+        )?;
     }
     Ok(())
 }

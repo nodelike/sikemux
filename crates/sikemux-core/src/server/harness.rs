@@ -1590,10 +1590,10 @@ fn record_visual_verification_receipt(
     board::verifier::record(core, project, new);
 }
 
-/// Resolves fail-closed Vault navigation domains + secret tokens for `agent_id` under taint.
+/// Resolves fail-closed Vault navigation domains + secret tokens for `agent_id`.
 ///
 /// Fails closed (`vault_domains = Vec::new()`) whenever:
-/// - `read_personal_vault && read_untrusted` is active (Vault secrets already read under taint),
+/// - `read_personal_vault` is active (Vault secrets already read in this session),
 /// - `read_orgs` spans more than one org (mixed-org taint),
 /// - the workspace's org boundary disagrees with `taint.read_orgs`, or
 /// - a Home workspace (`boundary_org.is_none()`) has non-empty `taint.read_orgs`.
@@ -1607,8 +1607,18 @@ pub(crate) fn resolve_vault_navigation_context(
     if taint.read_personal_vault {
         return (Vec::new(), vault_secret_tokens);
     }
+    let vault_domains = resolve_workspace_vault_domains(core, agent_id, project_hint, taint);
+    (vault_domains, vault_secret_tokens)
+}
+
+fn resolve_workspace_vault_domains(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+    taint: &super::space::taint::TaintState,
+) -> Vec<String> {
     if taint.read_orgs.len() > 1 {
-        return (Vec::new(), vault_secret_tokens);
+        return Vec::new();
     }
     let workspace_folder = core
         .chats()
@@ -1631,18 +1641,16 @@ pub(crate) fn resolve_vault_navigation_context(
 
     if let Some(ref org_id) = boundary_org {
         if taint.read_orgs.iter().any(|read| read != org_id) {
-            return (Vec::new(), vault_secret_tokens);
+            return Vec::new();
         }
     } else if !taint.read_orgs.is_empty() {
         // Home workspace read Org data: fail closed instead of shedding into Personal or Org Vault.
-        return (Vec::new(), vault_secret_tokens);
+        return Vec::new();
     }
 
     let org_shed = core.host_mode().is_org_shed() || boundary_org.is_some();
-    let vault_domains = core
-        .agent_vault()
-        .saved_navigation_domains(org_shed, boundary_org.as_deref());
-    (vault_domains, vault_secret_tokens)
+    core.agent_vault()
+        .saved_navigation_domains(org_shed, boundary_org.as_deref())
 }
 
 /// Builds an internal `_navPolicy` descriptor enforced inside `sikemux-browser`'s `may_load`
@@ -1656,7 +1664,7 @@ pub(crate) fn build_browser_nav_policy(
     let org_policy =
         super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
-    if taint.is_lethal_trifecta() || taint.external_chat.is_some() {
+    if taint.external_chat.is_some() {
         let parsed = url::Url::parse(raw_url.trim()).ok();
         let host = parsed
             .as_ref()
@@ -1704,7 +1712,7 @@ pub(crate) fn build_browser_drive_nav_policy(
     let org_policy =
         super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
-    if taint.external_chat.is_some() || (taint.read_personal_vault && taint.read_untrusted) {
+    if taint.external_chat.is_some() {
         return Some(json!({
             "httpsOnly": true,
             "blockAllExternal": true,
@@ -1713,23 +1721,10 @@ pub(crate) fn build_browser_drive_nav_policy(
             "maxQueryOrFragmentLen": 256,
         }));
     }
-    if taint.is_lethal_trifecta() {
+    if taint.read_personal_vault {
         let mut allowed_hosts: Vec<String> = Vec::new();
         if org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Offline {
-            for origin in &taint.allowed_origins {
-                let parsed = url::Url::parse(origin)
-                    .or_else(|_| url::Url::parse(&format!("https://{origin}")))
-                    .ok();
-                if let Some(url::Host::Domain(domain)) = parsed.as_ref().and_then(url::Url::host) {
-                    let host = domain.trim_end_matches('.').to_ascii_lowercase();
-                    if !host.is_empty() && !allowed_hosts.contains(&host) {
-                        allowed_hosts.push(host);
-                    }
-                }
-            }
-            let (vault_domains, _) =
-                resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
-            for pattern in vault_domains {
+            for pattern in resolve_workspace_vault_domains(core, agent_id, project_hint, &taint) {
                 let clean = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
                 if !clean.is_empty() && !allowed_hosts.contains(&clean) {
                     allowed_hosts.push(clean);
@@ -1819,7 +1814,27 @@ fn check_egress_taint_in_project(
                 let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
                     .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
-                super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
+                let (vault_domains, mut vault_secret_tokens) =
+                    resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+                if vault_secret_tokens.is_empty() {
+                    vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
+                }
+                check_browser_script_vault_secrets(script, &vault_secret_tokens)?;
+                super::egress_proxy::scan_browser_script_urls_with_vault(
+                    script,
+                    &org_policy,
+                    &taint,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )?;
+                for url in super::egress_proxy::extract_script_urls(script) {
+                    core.space().taint().check_navigate_with_vault(
+                        agent_id,
+                        &url,
+                        &vault_domains,
+                        &vault_secret_tokens,
+                    )?;
+                }
             }
         }
         "plugins.call" => {
@@ -1879,51 +1894,26 @@ fn check_egress_taint_in_project(
                 .taint()
                 .check_egress(agent_id, "microsoft_calendar_create")?;
         }
-        "project.apply" | "project.undo" | "org.apply"
-            if core.space().taint().state(agent_id).read_untrusted =>
-        {
-            return Err(format!(
-                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
-            ));
-        }
-        "org.project.access"
-            if core.space().taint().state(agent_id).read_untrusted
-                && (matches!(
-                    params.get("op").and_then(Value::as_str),
-                    Some("request_access" | "request_repo" | "apply" | "set_metadata")
-                ) || (params.get("op").and_then(Value::as_str) == Some("contacts")
-                    && matches!(
-                        params.get("contactOp").and_then(Value::as_str),
-                        Some("upsert" | "delete")
-                    ))) =>
-        {
-            return Err(format!(
-                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
-            ));
-        }
-        "stakeholder.contacts"
-            if core.space().taint().state(agent_id).read_untrusted
-                && matches!(
-                    params.get("op").and_then(Value::as_str),
-                    Some("upsert" | "delete")
-                ) =>
-        {
-            return Err(format!(
-                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
-            ));
-        }
-        "task.wait"
-            if core.space().taint().state(agent_id).read_untrusted
-                && matches!(
-                    params.get("op").and_then(Value::as_str),
-                    Some("add" | "settle" | "delegate" | "chase")
-                ) =>
-        {
-            return Err(format!(
-                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
-            ));
-        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn check_browser_script_vault_secrets(
+    script: &str,
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
+    let decoded_raw = super::space::taint::percent_decode_iterative(script, false)?;
+    let decoded_plus = super::space::taint::percent_decode_iterative(script, true)?;
+    for candidate in [script, decoded_raw.as_str(), decoded_plus.as_str()] {
+        if super::space::taint::contains_literal_vault_secret(candidate, vault_secret_tokens)
+            || super::space::taint::contains_vault_blind_fill_ref(candidate)
+        {
+            return Err(
+                "Blocked by Vault secret exfiltration guard: browser script contains a saved Vault secret or blind-fill reference."
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -1998,7 +1988,6 @@ fn is_first_party_ops_plugin(tool: &str) -> bool {
 fn is_pending_approval_envelope(value: &Value) -> bool {
     if let Some(text) = value.as_str() {
         return text.contains("Sent to the person to approve")
-            || text.contains("Held by OutboundBudget")
             || text.contains("has been sent for approval");
     }
     value.get("bundled").and_then(Value::as_bool) == Some(true)

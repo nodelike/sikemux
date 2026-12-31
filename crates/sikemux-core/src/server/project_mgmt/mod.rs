@@ -1891,6 +1891,7 @@ fn check_boundary_for_space(
         Some(&space.id),
         space.org_id.as_deref(),
         target,
+        crate::server::space::taint::is_multi_org(core),
     )
 }
 

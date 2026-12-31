@@ -190,12 +190,14 @@ fn check_boundary_for_scope(
     scope: &Scope,
 ) -> Result<(), String> {
     let (caller_space, caller_org) = caller_space_and_org(core, request);
+    let multi_org = taint::is_multi_org(core);
     match scope {
         Scope::Personal => core.space().taint().check_space_boundary_write(
             caller_id,
             caller_space.as_deref(),
             caller_org.as_deref(),
             WriteTarget::Personal,
+            multi_org,
         ),
         Scope::Space { space_id } => {
             let target_org = core
@@ -210,6 +212,7 @@ fn check_boundary_for_scope(
                     space_id,
                     org_id: target_org.as_deref(),
                 },
+                multi_org,
             )
         }
         Scope::Project { .. } => {
@@ -222,6 +225,7 @@ fn check_boundary_for_scope(
                 WriteTarget::Project {
                     org_id: target_org.as_deref(),
                 },
+                multi_org,
             )
         }
         Scope::Org { org_id, .. } => core.space().taint().check_space_boundary_write(
@@ -229,6 +233,7 @@ fn check_boundary_for_scope(
             caller_space.as_deref(),
             caller_org.as_deref(),
             WriteTarget::Org { org_id },
+            multi_org,
         ),
     }
 }
