@@ -7,8 +7,8 @@ use super::*;
 use gpui_kit::component::ThemeStyled;
 use gpui_kit::{font, FocusHandle, Font, Pixels, RenderOnce, StyledText, TextRun};
 
-use super::asked::{Asked, CardRoom};
-use crate::theme::{SPACE_0, SPACE_1, SPACE_1H, SPACE_2H, SPACE_3, SPACE_3H, TEXT_XS};
+use super::asked::{typed, Asked, CardRoom};
+use crate::theme::{SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, TEXT_XS};
 use crate::ui::OnClick;
 
 /// Words with less room than this beside the shield go under it.
@@ -53,7 +53,7 @@ pub(super) fn permission(
         .mt(SPACE_0)
         .text_color(t.warn);
     div()
-        .px(SPACE_3)
+        .px(if room.tight() { SPACE_2 } else { SPACE_3 })
         .py(SPACE_2H)
         .child(
             div()
@@ -165,7 +165,7 @@ impl Answer {
         for code in &self.code {
             let mono = Font {
                 scale: gpui::FontScale(0.92),
-                ..theme::mono()
+                ..typed()
             };
             runs.push(run(code.start - from, plain.clone()));
             runs.push(run(code.len(), mono));
@@ -222,6 +222,7 @@ impl RenderOnce for Answers {
             .position(|focus| focus.is_focused(window))
             .filter(|_| window.last_input_was_keyboard());
 
+        let tight = room.tight();
         let size = theme::ui_text(TEXT_XS);
         let drawn: Vec<_> = (answers.into_iter().enumerate())
             .map(|(at, answer)| {
@@ -262,11 +263,15 @@ impl RenderOnce for Answers {
                     .accessibility_label(answer.name.clone())
                     .min_h(px(28.))
                     .max_w_full()
-                    .px(if stacked { px(11.) } else { side })
+                    .px(match stacked {
+                        true if tight => SPACE_1H,
+                        true => px(11.),
+                        false => side,
+                    })
                     .py(px(5.))
                     .flex()
                     .items_center()
-                    .when(stacked, |button| button.w_full())
+                    .when(stacked, |button| button.w_full().justify_start())
                     .rounded(theme::radius_2())
                     .bg(fill)
                     .when(!busy, |button| button.hover(move |style| style.bg(over)))

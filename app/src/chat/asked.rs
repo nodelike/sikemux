@@ -6,9 +6,9 @@ use super::*;
 
 use gpui_kit::base::ScrollbarMode;
 use gpui_kit::component::ThemeStyled;
-use gpui_kit::{point, Bounds, FocusHandle, Pixels, RenderOnce, ScrollHandle};
+use gpui_kit::{point, Bounds, FocusHandle, Font, FontFeatures, Pixels, RenderOnce, ScrollHandle};
 
-use crate::theme::{SPACE_2, SPACE_2H, SPACE_4, TEXT_SM, TEXT_XS};
+use crate::theme::{SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_SM, TEXT_XS};
 
 /// The least and most of a long text that shows before it scrolls.
 const LEAST: Pixels = px(54.);
@@ -17,7 +17,19 @@ const LINE: Pixels = px(18.);
 /// What the requests keep in the shortest pane, enough to read that one is waiting.
 pub(super) const PEEK: Pixels = px(48.);
 
+/// A sheet narrower than this gives its words some of the space around them.
+const TIGHT: Pixels = px(160.);
+
 const CONTEXT: &str = "PermissionAsked";
+
+/// The mono face with no joined characters, so a command reads as typed. A line that wraps inside
+/// a joined `://` would also start out of place.
+pub(super) fn typed() -> Font {
+    Font {
+        features: FontFeatures::disable_ligatures(),
+        ..theme::mono()
+    }
+}
 
 /// How far a key scrolls a long text, down when positive.
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +64,7 @@ pub(super) struct CardRoom {
     each: Cell<Pixels>,
     /// Part of a request is out of sight, so the scrollbar stays.
     hides: Cell<bool>,
+    tight: Cell<bool>,
     /// How much of each showed in this drawing, and how tall it is whole.
     drawn: RefCell<Vec<(Pixels, Pixels)>>,
 }
@@ -62,6 +75,7 @@ impl Default for CardRoom {
             scroll: ScrollHandle::new(),
             each: Cell::new(MOST),
             hides: Cell::default(),
+            tight: Cell::default(),
             drawn: RefCell::default(),
         }
     }
@@ -92,7 +106,27 @@ impl CardRoom {
                     .when(hides, |requests| requests.fade_edges(SPACE_2H, SPACE_2H))
                     .child(requests),
             )
-            .child(div().absolute().top_0().right_0().bottom_0().child(bar))
+            .child(
+                // In the sheet's own side space, clear of the answers.
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(-SPACE_1H)
+                    .bottom_0()
+                    .child(bar),
+            )
+    }
+
+    pub fn tight(&self) -> bool {
+        self.tight.get()
+    }
+
+    /// Takes in how wide the sheet's column is.
+    pub fn fits(&self, width: Pixels, window: &Window, cx: &mut App) {
+        let tight = width < TIGHT;
+        if self.tight.replace(tight) != tight {
+            ui::redraw_after_paint(window, cx);
+        }
     }
 
     /// Shares the height out again, once a drawing has left `rows` of it to the transcript. A
@@ -201,7 +235,11 @@ impl RenderOnce for Asked {
             .read(cx)
             .clone();
         let t = Tokens::get(cx).clone();
-        let each = room.each.get();
+        let tight = room.tight();
+        // A title has no space over it as a command has, so less of it shows and its cut falls
+        // mid-line too.
+        let over = if command { px(0.) } else { SPACE_2 };
+        let each = room.each.get() - over;
         let long = kept.whole.get() > each;
         // Room for a long title's last line to scroll clear of the fade.
         let foot = if long && !command { SPACE_2 } else { px(0.) };
@@ -215,7 +253,7 @@ impl RenderOnce for Asked {
                     let whole = shown + kept.scroll.max_offset().y - foot;
                     kept.whole.set(whole);
                     kept.at.set(kept.scroll.offset().y);
-                    room.drawn.borrow_mut().push((shown, whole));
+                    room.drawn.borrow_mut().push((shown + over, whole + over));
                     if (whole > each) != long {
                         ui::redraw_after_paint(window, cx);
                     }
@@ -238,9 +276,9 @@ impl RenderOnce for Asked {
             .text_color(t.text_primary)
             .map(|words| match command {
                 true => words
-                    .px(SPACE_2H)
+                    .px(if tight { SPACE_1H } else { SPACE_2H })
                     .py(SPACE_2)
-                    .font(theme::mono())
+                    .font(typed())
                     .text_size(theme::ui_text(TEXT_XS)),
                 false => words
                     .pb(foot)

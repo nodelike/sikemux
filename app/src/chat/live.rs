@@ -2,6 +2,8 @@
 //! permissions and questions the agent waits on, its subagents at work, its
 //! background tasks, the messages waiting their turn, and those share viewers wrote.
 
+use std::rc::Rc;
+
 use crate::stash::Piece;
 use crate::ui::Clicks;
 use gpui_kit::base::Button as BaseButton;
@@ -18,6 +20,7 @@ use sikemux_view::chat::{
     TriggerWhen, WorkflowAgent, WorkflowAgentState,
 };
 
+use super::asked::{CardRoom, PEEK};
 use super::tools::word;
 use super::Chat;
 use crate::agents::rows::AgentRow;
@@ -290,11 +293,11 @@ pub fn dock(
     let (asking, more) = (!requests.is_empty(), !parts.is_empty());
     let requests = asking.then(|| {
         let requests = chat.card_room.holds(ruled(requests, false, &t));
-        half(requests, true, !more, cx).min_h(super::asked::PEEK)
+        half(requests, true, !more, &chat.card_room, cx).min_h(PEEK)
     });
     let rest = more.then(|| {
         let rest = div().children(ruled(parts, asking, &t));
-        half(rest, !asking, true, cx)
+        half(rest, !asking, true, &chat.card_room, cx)
     });
     requests.into_iter().chain(rest).collect()
 }
@@ -312,8 +315,10 @@ fn ruled(parts: Vec<AnyElement>, follows: bool, t: &Tokens) -> impl Iterator<Ite
 }
 
 /// A half of the sheet, `first` with its top edge and `last` down to the composer.
-fn half(parts: Div, first: bool, last: bool, cx: &App) -> Div {
+fn half(parts: Div, first: bool, last: bool, room: &Rc<CardRoom>, cx: &App) -> Div {
     let t = Tokens::get(cx);
+    let inset = if room.tight() { SPACE_2 } else { SPACE_4 };
+    let room = Rc::clone(room);
     let sheet = parts
         .w_full()
         .px(SPACE_1H)
@@ -334,15 +339,25 @@ fn half(parts: Div, first: bool, last: bool, cx: &App) -> Div {
             )),
             false => sheet.bg(t.surface_composer),
         });
-    div().w_full().px(SPACE_4).flex().justify_center().child(
-        div()
-            .w_full()
-            .max_w(super::column::composer(cx))
-            .px(SPACE_4)
-            .flex()
-            .flex_col()
-            .child(sheet),
-    )
+    div()
+        .on_children_prepainted(move |bounds, window, cx| {
+            if let Some(column) = bounds.first() {
+                room.fits(column.size.width, window, cx);
+            }
+        })
+        .w_full()
+        .px(SPACE_4)
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(super::column::composer(cx))
+                .px(inset)
+                .flex()
+                .flex_col()
+                .child(sheet),
+        )
 }
 
 fn draw_group(
