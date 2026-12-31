@@ -30,7 +30,7 @@ pub(crate) use cards::save_card_picture;
 pub(crate) use versions::Standing;
 
 /// Version and timestamp stamp used to detect in-place overwrites on broad `Topic::Pages` updates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PageStamp {
     version: u64,
     versions: u64,
@@ -47,6 +47,71 @@ impl PageStamp {
     }
 }
 
+/// Per-tab reload generation and monotonic stamp tracking so out-of-order overwrite reloads
+/// cannot overwrite staged HTML with stale content or regress an open WebView backwards.
+#[derive(Default)]
+struct TabReloads {
+    stamps: HashMap<(String, String), (String, PageStamp)>,
+    generations: HashMap<(String, String), u64>,
+    next_gen: u64,
+}
+
+impl TabReloads {
+    fn retain_live(&mut self, live_tabs: &HashSet<(String, String)>) {
+        self.stamps.retain(|key, _| live_tabs.contains(key));
+        self.generations.retain(|key, _| live_tabs.contains(key));
+    }
+
+    fn begin(&mut self, agent: &str, tab_id: &str) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let gen = self.next_gen;
+        self.generations
+            .insert((agent.to_owned(), tab_id.to_owned()), gen);
+        gen
+    }
+
+    fn is_needed(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        gen: u64,
+        page_id: &str,
+        stamp: Option<PageStamp>,
+    ) -> bool {
+        let key = (agent.to_owned(), tab_id.to_owned());
+        if self.generations.get(&key).copied() != Some(gen) {
+            return false;
+        }
+        match stamp {
+            Some(stamp) => !self
+                .stamps
+                .get(&key)
+                .is_some_and(|(kept_id, kept_stamp)| kept_id == page_id && stamp <= *kept_stamp),
+            None => true,
+        }
+    }
+
+    fn commit(
+        &mut self,
+        agent: &str,
+        tab_id: &str,
+        gen: u64,
+        page_id: &str,
+        stamp: Option<PageStamp>,
+    ) -> bool {
+        if !self.is_needed(agent, tab_id, gen, page_id, stamp) {
+            return false;
+        }
+        if let Some(stamp) = stamp {
+            self.stamps.insert(
+                (agent.to_owned(), tab_id.to_owned()),
+                (page_id.to_owned(), stamp),
+            );
+        }
+        true
+    }
+}
+
 /// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
     listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
@@ -57,9 +122,7 @@ pub(crate) struct Pages {
     missing_refresh: HashSet<(Place, String, String)>,
     /// Last seen `(version, versions, shown_at)` per `(place, page_id)` for overwrite diffing.
     seen_stamps: HashMap<(Place, String), PageStamp>,
-    /// Last `(page_id, stamp)` reloaded into each open `(agent, tab_id)` so follow-up
-    /// `keep_picture` notices do not double-reload the WebView.
-    tab_reloaded_stamps: HashMap<(String, String), (String, PageStamp)>,
+    tab_reloads: TabReloads,
     /// Origin `Place` for remotely staged artifact ids so cross-host refreshes only query the
     /// host that actually owns the staged file.
     staged_places: HashMap<String, Place>,
@@ -106,7 +169,7 @@ impl Pages {
             next_gen: 0,
             missing_refresh: HashSet::new(),
             seen_stamps: HashMap::new(),
-            tab_reloaded_stamps: HashMap::new(),
+            tab_reloads: TabReloads::default(),
             staged_places: HashMap::new(),
             older: HashMap::new(),
             versions: HashMap::new(),
@@ -253,9 +316,18 @@ impl Pages {
 
     pub(super) fn record_stamp(&mut self, place: &Place, page: &ListedPage) -> bool {
         let stamp = PageStamp::of(page);
-        self.seen_stamps
-            .insert((place.clone(), page.id.clone()), stamp)
-            .is_some_and(|prev| prev != stamp)
+        let key = (place.clone(), page.id.clone());
+        match self.seen_stamps.get(&key).copied() {
+            Some(prev) if stamp <= prev => false,
+            Some(_) => {
+                self.seen_stamps.insert(key, stamp);
+                true
+            }
+            None => {
+                self.seen_stamps.insert(key, stamp);
+                false
+            }
+        }
     }
 
     fn record_stamps(&mut self, place: &Place, pages: &[ListedPage]) -> Vec<String> {
@@ -693,9 +765,7 @@ impl Workbench {
             }
             (desks.engine.clone(), files, live_tabs, tabs)
         };
-        self.pages
-            .tab_reloaded_stamps
-            .retain(|key, _| live_tabs.contains(key));
+        self.pages.tab_reloads.retain_live(&live_tabs);
         let Some(engine) = engine else {
             return;
         };
@@ -703,12 +773,13 @@ impl Workbench {
             return;
         }
         let target = Target::new(&self.asks, place.clone());
-        let mut by_page: HashMap<(String, bool), Vec<(String, String)>> = HashMap::new();
+        let mut by_page: HashMap<(String, bool), Vec<_>> = HashMap::new();
         for (agent, tab_id, page_id, is_local_unstaged) in open_tabs {
+            let gen = self.pages.tab_reloads.begin(&agent, &tab_id);
             by_page
                 .entry((page_id, is_local_unstaged))
                 .or_default()
-                .push((agent, tab_id));
+                .push((agent, tab_id, gen));
         }
         for ((page_id, is_local_unstaged), tabs) in by_page {
             let mut params = PageParams::new(&page_id).without_picture();
@@ -725,20 +796,18 @@ impl Workbench {
                 };
                 let stamp = page.page.as_ref().map(PageStamp::of);
                 let listed = page.page.clone();
+                let engine_check = engine.clone();
                 let needed = bench.update(cx, |bench, _| {
                     if let Some(listed) = &listed {
                         bench.pages.record_stamp(&place, listed);
                     }
                     tabs.into_iter()
-                        .filter(|(agent, tab_id)| match stamp {
-                            Some(stamp) => !bench
-                                .pages
-                                .tab_reloaded_stamps
-                                .get(&(agent.clone(), tab_id.clone()))
-                                .is_some_and(|(kept_id, kept_stamp)| {
-                                    kept_id == &page_id && *kept_stamp == stamp
-                                }),
-                            None => true,
+                        .filter(|(agent, tab_id, gen)| {
+                            tab_holds_page(&engine_check, agent, tab_id, &page_id)
+                                && bench
+                                    .pages
+                                    .tab_reloads
+                                    .is_needed(agent, tab_id, *gen, &page_id, stamp)
                         })
                         .collect::<Vec<_>>()
                 });
@@ -759,18 +828,16 @@ impl Workbench {
                     return;
                 };
                 let _ = bench.update(cx, |bench, _| {
-                    for (agent, tab_id) in needed {
-                        if let Some(stamp) = stamp {
-                            let key = (agent.clone(), tab_id.clone());
-                            if bench.pages.tab_reloaded_stamps.get(&key).is_some_and(
-                                |(kept_id, kept_stamp)| kept_id == &page_id && *kept_stamp == stamp,
-                            ) {
-                                continue;
-                            }
-                            bench
-                                .pages
-                                .tab_reloaded_stamps
-                                .insert(key, (page_id.clone(), stamp));
+                    for (agent, tab_id, gen) in needed {
+                        if !tab_holds_page(&engine, &agent, &tab_id, &page_id) {
+                            continue;
+                        }
+                        if !bench
+                            .pages
+                            .tab_reloads
+                            .commit(&agent, &tab_id, gen, &page_id, stamp)
+                        {
+                            continue;
                         }
                         engine.reload_tab_at(&agent, &tab_id, Some(&url));
                     }
@@ -1171,6 +1238,32 @@ fn folder_of(project: &ProjectInfo) -> String {
     project.path.to_string_lossy().into_owned()
 }
 
+fn strip_tab_holds_page(
+    strip: &sikemux_browser::BrowserSnapshot,
+    tab_id: &str,
+    page_id: &str,
+) -> bool {
+    strip
+        .tabs
+        .iter()
+        .find(|tab| tab.id == tab_id)
+        .and_then(|tab| tab.local_file.as_deref())
+        .and_then(sikemux_pages::page_id_of)
+        == Some(page_id)
+}
+
+fn tab_holds_page(
+    engine: &sikemux_browser::BrowserManager,
+    agent: &str,
+    tab_id: &str,
+    page_id: &str,
+) -> bool {
+    engine
+        .snapshot(agent)
+        .ok()
+        .is_some_and(|strip| strip_tab_holds_page(&strip, tab_id, page_id))
+}
+
 fn tab_place_matches(
     place: &Place,
     is_staged: bool,
@@ -1401,5 +1494,118 @@ mod tests {
         // Unknown staged origin falls back to the desk agent's chat place.
         assert!(tab_place_matches(&host_b, true, None, &host_b));
         assert!(!tab_place_matches(&host_a, true, None, &host_b));
+    }
+
+    #[test]
+    fn tab_reloads_rejects_superseded_generations_and_out_of_order_stamps() {
+        let mut reloads = TabReloads::default();
+        let v1 = PageStamp {
+            version: 1,
+            versions: 1,
+            shown_at: 100,
+        };
+        let v2 = PageStamp {
+            version: 2,
+            versions: 2,
+            shown_at: 200,
+        };
+        let v3 = PageStamp {
+            version: 3,
+            versions: 3,
+            shown_at: 300,
+        };
+        let v4 = PageStamp {
+            version: 4,
+            versions: 4,
+            shown_at: 400,
+        };
+
+        // Rapid overwrites v2 then v3 on the same tab: v3 finishes first and commits.
+        let gen_v2 = reloads.begin("chief", "tab-1");
+        let gen_v3 = reloads.begin("chief", "tab-1");
+        assert!(reloads.is_needed("chief", "tab-1", gen_v3, "page-a", Some(v3)));
+        assert!(reloads.commit("chief", "tab-1", gen_v3, "page-a", Some(v3)));
+
+        // Out-of-order v2 completion is rejected both before staging and on commit.
+        assert!(!reloads.is_needed("chief", "tab-1", gen_v2, "page-a", Some(v2)));
+        assert!(!reloads.commit("chief", "tab-1", gen_v2, "page-a", Some(v2)));
+
+        // Follow-up keep_picture notice for v3 does not double-reload the WebView.
+        let gen_pic = reloads.begin("chief", "tab-1");
+        assert!(!reloads.is_needed("chief", "tab-1", gen_pic, "page-a", Some(v3)));
+        assert!(!reloads.commit("chief", "tab-1", gen_pic, "page-a", Some(v3)));
+
+        // Even with a newer generation, an older stamp cannot regress the tab backwards.
+        let gen_stale_stamp = reloads.begin("chief", "tab-1");
+        assert!(!reloads.is_needed("chief", "tab-1", gen_stale_stamp, "page-a", Some(v2)));
+        assert!(!reloads.commit("chief", "tab-1", gen_stale_stamp, "page-a", Some(v2)));
+
+        // A genuinely newer v4 overwrite commits cleanly.
+        let gen_v4 = reloads.begin("chief", "tab-1");
+        assert!(reloads.is_needed("chief", "tab-1", gen_v4, "page-a", Some(v4)));
+        assert!(reloads.commit("chief", "tab-1", gen_v4, "page-a", Some(v4)));
+
+        // Once the same tab displays a different artifact id, its stamp starts fresh.
+        let gen_other = reloads.begin("chief", "tab-1");
+        assert!(reloads.is_needed("chief", "tab-1", gen_other, "page-b", Some(v1)));
+        assert!(reloads.commit("chief", "tab-1", gen_other, "page-b", Some(v1)));
+    }
+
+    #[test]
+    fn strip_tab_holds_page_detects_preview_tab_reuse_and_closure() {
+        let page_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let page_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut tab = sikemux_browser::BrowserTab {
+            id: "tab-preview".into(),
+            title: "Plan".into(),
+            url: format!("http://127.0.0.1:41234/token/{page_a}.html"),
+            active: true,
+            loading: false,
+            document_ready: true,
+            can_go_back: false,
+            can_go_forward: false,
+            favicon: None,
+            acting: false,
+            local_file: Some(std::path::PathBuf::from(format!(
+                "/tmp/pages/{page_a}.html.zst"
+            ))),
+            background: false,
+            dialog: None,
+            profile_id: None,
+            profile_override: false,
+            profile_override_by: None,
+            preview: true,
+            pinned: false,
+            artifact_group: None,
+            handoff: None,
+            person_locked: false,
+            playing_audio: false,
+        };
+        let strip = sikemux_browser::BrowserSnapshot {
+            tabs: vec![tab.clone()],
+            active_tab_id: Some("tab-preview".into()),
+        };
+        assert!(strip_tab_holds_page(&strip, "tab-preview", page_a));
+        assert!(!strip_tab_holds_page(&strip, "tab-preview", page_b));
+        assert!(!strip_tab_holds_page(&strip, "tab-closed", page_a));
+
+        // Preview tab reused to show page_b must reject late reloads for page_a.
+        tab.local_file = Some(std::path::PathBuf::from(format!(
+            "/tmp/pages/{page_b}.html.zst"
+        )));
+        let reused = sikemux_browser::BrowserSnapshot {
+            tabs: vec![tab.clone()],
+            active_tab_id: Some("tab-preview".into()),
+        };
+        assert!(!strip_tab_holds_page(&reused, "tab-preview", page_a));
+        assert!(strip_tab_holds_page(&reused, "tab-preview", page_b));
+
+        // Tab navigated to a web URL has no local_file and must reject artifact reloads.
+        tab.local_file = None;
+        let web = sikemux_browser::BrowserSnapshot {
+            tabs: vec![tab],
+            active_tab_id: Some("tab-preview".into()),
+        };
+        assert!(!strip_tab_holds_page(&web, "tab-preview", page_a));
     }
 }

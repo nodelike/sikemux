@@ -147,9 +147,11 @@ pub struct Cards {
     /// The top of each page a call links, as its tab shows it, asked of the core once (LRU bounded).
     page_pictures: HashMap<String, Option<std::sync::Arc<gpui_kit::Image>>>,
     page_pictures_order: VecDeque<String>,
-    page_pictures_loading: HashSet<String>,
+    /// In-flight `ReadPage` thumbnail loads keyed by `picture_key`, storing each load's
+    /// monotonic generation so invalidation only cancels matching keys.
+    page_pictures_loading: HashMap<String, u64>,
     page_pictures_failed: HashMap<String, Instant>,
-    page_pictures_rev: u64,
+    next_page_picture_gen: u64,
     popover_rendered: Option<Rc<prose::RenderedCall>>,
     popover_select: DocSelect,
     popover_focus: Option<FocusHandle>,
@@ -406,11 +408,43 @@ impl Cards {
         let id = picture_key(page);
         let id = id.as_str();
         !self.page_pictures.contains_key(id)
-            && !self.page_pictures_loading.contains(id)
+            && !self.page_pictures_loading.contains_key(id)
             && self
                 .page_pictures_failed
                 .get(id)
                 .is_none_or(|at| at.elapsed() >= PICTURE_RETRY_AFTER)
+    }
+
+    fn begin_page_picture_load(&mut self, id: String) -> u64 {
+        self.next_page_picture_gen = self.next_page_picture_gen.wrapping_add(1);
+        let gen = self.next_page_picture_gen;
+        self.page_pictures_loading.insert(id, gen);
+        gen
+    }
+
+    fn finish_page_picture_load(
+        &mut self,
+        id: String,
+        gen: u64,
+        picture: Option<std::sync::Arc<gpui_kit::Image>>,
+    ) -> bool {
+        if self.page_pictures_loading.get(&id).copied() != Some(gen) {
+            return false;
+        }
+        match picture {
+            Some(picture) => {
+                self.keep_page_picture(id, Some(picture));
+                true
+            }
+            None => {
+                // Picture capture may still be running after overwrite; retry on the
+                // follow-up `Topic::Pages` invalidation or after backoff instead of
+                // caching `None` permanently.
+                self.page_pictures_loading.remove(&id);
+                self.page_pictures_failed.insert(id, Instant::now());
+                false
+            }
+        }
     }
 
     fn keep_page_picture(&mut self, id: String, picture: Option<std::sync::Arc<gpui_kit::Image>>) {
@@ -448,9 +482,8 @@ impl Cards {
         );
         self.page_pictures.retain(|key, _| !matches(key));
         self.page_pictures_order.retain(|key| !matches(key));
-        self.page_pictures_loading.retain(|key| !matches(key));
+        self.page_pictures_loading.retain(|key, _| !matches(key));
         self.page_pictures_failed.retain(|key, _| !matches(key));
-        self.page_pictures_rev = self.page_pictures_rev.wrapping_add(1);
         let after = (
             self.page_pictures.len(),
             self.page_pictures_loading.len(),
@@ -466,18 +499,14 @@ impl Cards {
             return;
         }
         let id = picture_key(page);
-        let rev = self.page_pictures_rev;
-        self.page_pictures_loading.insert(id.clone());
+        let gen = self.begin_page_picture_load(id.clone());
         let answer = target.request_typed::<call::ReadPage>(
             sikemux_calls::harness::PageParams::new(&page.id).without_html(),
         );
         cx.spawn(async move |cards, cx| {
             let Ok(answer) = answer.await else {
                 let _ = cards.update(cx, |cards, _| {
-                    if cards.page_pictures_rev == rev {
-                        cards.page_pictures_loading.remove(&id);
-                        cards.page_pictures_failed.insert(id, Instant::now());
-                    }
+                    cards.finish_page_picture_load(id, gen, None);
                 });
                 return;
             };
@@ -490,21 +519,8 @@ impl Cards {
                 None => None,
             };
             let _ = cards.update(cx, |cards, cx| {
-                if cards.page_pictures_rev != rev {
-                    return;
-                }
-                match picture {
-                    Some(picture) => {
-                        cards.keep_page_picture(id, Some(picture));
-                        cx.notify();
-                    }
-                    None => {
-                        // Picture capture may still be running after overwrite; retry on the
-                        // follow-up `Topic::Pages` invalidation or after backoff instead of
-                        // caching `None` permanently.
-                        cards.page_pictures_loading.remove(&id);
-                        cards.page_pictures_failed.insert(id, Instant::now());
-                    }
+                if cards.finish_page_picture_load(id, gen, picture) {
+                    cx.notify();
                 }
             });
         })
@@ -882,12 +898,11 @@ mod tests {
             cards
                 .page_pictures_failed
                 .insert(picture_key(&page_v2), Instant::now());
-            cards.page_pictures_loading.insert(picture_key(&page_v2));
+            cards.begin_page_picture_load(picture_key(&page_v2));
             cards.keep_page_picture(picture_key(&other), None);
             cards
         });
         cx.update(|cx| {
-            let before_rev = cards.read(cx).page_pictures_rev;
             assert!(!cards.read(cx).needs_page_picture(&page_v1));
             assert!(!cards.read(cx).needs_page_picture(&page_v2));
             assert!(!cards.read(cx).needs_page_picture(&other));
@@ -897,10 +912,124 @@ mod tests {
             });
 
             let state = cards.read(cx);
-            assert_ne!(state.page_pictures_rev, before_rev);
             assert!(state.needs_page_picture(&page_v1));
             assert!(state.needs_page_picture(&page_v2));
             assert!(!state.needs_page_picture(&other));
+        });
+    }
+
+    #[gpui::test]
+    fn unrelated_in_flight_page_picture_survives_invalidation_while_stale_load_is_ignored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let page_a = CallPage {
+            id: "page-a".into(),
+            title: "Plan A".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_b = CallPage {
+            id: "page-b".into(),
+            title: "Plan B".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_c = CallPage {
+            id: "page-c".into(),
+            title: "Plan C".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let key_a = picture_key(&page_a);
+        let key_b = picture_key(&page_b);
+        let key_c = picture_key(&page_c);
+        let img_old = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![1, 2, 3],
+        ));
+        let img_fresh = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![4, 5, 6],
+        ));
+        let img_b = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![7, 8, 9],
+        ));
+
+        let cards = cx.new(|_| Cards::default());
+        cx.update(|cx| {
+            let (gen_a1, gen_b1, gen_c1) = cards.update(cx, |cards, _| {
+                (
+                    cards.begin_page_picture_load(key_a.clone()),
+                    cards.begin_page_picture_load(key_b.clone()),
+                    cards.begin_page_picture_load(key_c.clone()),
+                )
+            });
+
+            // Overwriting page-a must only invalidate page-a, leaving page-b and page-c in flight.
+            cards.update(cx, |cards, cx| {
+                cards.invalidate_page_pictures(&["page-a".to_owned()], cx);
+            });
+            {
+                let state = cards.read(cx);
+                assert!(state.needs_page_picture(&page_a));
+                assert!(!state.needs_page_picture(&page_b));
+                assert!(!state.needs_page_picture(&page_c));
+            }
+
+            // A stale completion for the invalidated page-a load must be ignored.
+            let stale_committed = cards.update(cx, |cards, _| {
+                cards.finish_page_picture_load(key_a.clone(), gen_a1, Some(img_old.clone()))
+            });
+            assert!(!stale_committed);
+            assert!(cards.read(cx).page_picture_cached(&page_a).is_none());
+            assert!(cards.read(cx).needs_page_picture(&page_a));
+
+            // Starting a fresh reload for page-a must not be clobbered by a late stale failure
+            // or stale image from gen_a1, and commits cleanly when gen_a2 completes.
+            let gen_a2 = cards.update(cx, |cards, _| cards.begin_page_picture_load(key_a.clone()));
+            assert_ne!(gen_a1, gen_a2);
+            cards.update(cx, |cards, _| {
+                assert!(!cards.finish_page_picture_load(key_a.clone(), gen_a1, None));
+                assert!(!cards.finish_page_picture_load(
+                    key_a.clone(),
+                    gen_a1,
+                    Some(img_old.clone()),
+                ));
+                assert!(cards.finish_page_picture_load(
+                    key_a.clone(),
+                    gen_a2,
+                    Some(img_fresh.clone()),
+                ));
+            });
+            assert_eq!(
+                cards
+                    .read(cx)
+                    .page_picture_cached(&page_a)
+                    .map(|img| img.bytes.clone()),
+                Some(img_fresh.bytes.clone())
+            );
+
+            // Unrelated in-flight page-b commits cleanly and page-c clears its loading entry on
+            // failure instead of staying permanently wedged.
+            cards.update(cx, |cards, _| {
+                assert!(cards.finish_page_picture_load(
+                    key_b.clone(),
+                    gen_b1,
+                    Some(img_b.clone()),
+                ));
+                assert!(!cards.finish_page_picture_load(key_c.clone(), gen_c1, None));
+            });
+            let state = cards.read(cx);
+            assert_eq!(
+                state
+                    .page_picture_cached(&page_b)
+                    .map(|img| img.bytes.clone()),
+                Some(img_b.bytes.clone())
+            );
+            assert!(!state.page_pictures_loading.contains_key(&key_b));
+            assert!(!state.page_pictures_loading.contains_key(&key_c));
+            assert!(state.page_pictures_failed.contains_key(&key_c));
         });
     }
 }
