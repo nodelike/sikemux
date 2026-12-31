@@ -466,12 +466,7 @@ fn ask(
     };
     let (card, drag) = (page.ask).draw(item.call.as_deref()?, put, &page.bench, window, cx)?;
     let t = Tokens::get(cx);
-    let framed = card
-        .p(px(ASK_PAD))
-        .rounded(theme::radius_3())
-        .border(theme::border())
-        .border_color(t.border)
-        .bg(t.surface_card);
+    let framed = crate::calls::ask_frame(t).p(px(ASK_PAD)).child(card);
     Some((framed, drag))
 }
 

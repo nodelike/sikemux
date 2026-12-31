@@ -39,6 +39,7 @@ mod prose;
 pub(crate) mod reply;
 mod updating;
 pub(crate) use actions::AskWanted;
+pub(crate) use card::ask_frame;
 use card::*;
 pub(crate) use page::{composer_column, project_of, takes_files, waiting_on_desk, Foot, Page};
 pub use popover::InChat;

@@ -1,5 +1,5 @@
-//! Desk Calls page: queue list and single-ask detail view with side arrows, hero preview,
-//! context, choice tiles, and pinned reply composer.
+//! Desk Calls page: queue list and single-ask detail view with side arrows, the shared ask card
+//! under a bigger preview, and the composer that writes to whoever asked.
 
 mod actions;
 mod chat_rows;
@@ -22,7 +22,7 @@ use gpui_transcript::DocSelect;
 
 use super::prose::{self, Prose, ProseStyles, RenderedCall};
 use super::*;
-use actions::{deck_actions, names_simulator};
+use actions::names_simulator;
 use header::{carousel_arrow, detail_header, list_header};
 use queue::queue_list;
 use snooze::snooze_dropdown;
@@ -193,6 +193,10 @@ impl Page {
         cx.notify();
     }
 
+    fn go_with(&self, id: &str, cx: &mut Context<Self>) {
+        let _ = self.bench.update(cx, |bench, cx| bench.go_with(id, cx));
+    }
+
     fn handle_key(
         &mut self,
         event: &KeyDownEvent,
@@ -200,11 +204,24 @@ impl Page {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        // What is typed in the card's own field is words, never the page's keys.
+        if self.cards.read(cx).field_focused(&open.id, window, cx) {
+            if key == "escape" {
+                self.focus.focus(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if goes(event, cx) && !open.settles_on_a_pick() {
+            self.go_with(&open.id, cx);
+            cx.stop_propagation();
+            return;
+        }
         let m = &event.keystroke.modifiers;
         if m.platform || m.control || m.alt {
             return;
         }
-        let key = event.keystroke.key.as_str();
         let composer_busy = self
             .bench
             .upgrade()
@@ -240,28 +257,30 @@ impl Page {
                 cx.stop_propagation();
             }
             "enter" => {
-                if composer_busy {
-                    let owner = reply::owner(&open.id);
-                    let _ = self
-                        .bench
-                        .update(cx, |bench, cx| bench.send(&owner, false, window, cx));
-                } else if open.tab.is_some() && self.cards.read(cx).chosen(open).is_empty() {
-                    let id = open.id.clone();
+                let nothing_held = self.cards.read(cx).answer(open, cx).is_none();
+                let id = open.id.clone();
+                if nothing_held && open.tab.is_some() {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
-                } else if names_simulator(open) && self.cards.read(cx).chosen(open).is_empty() {
-                    let id = open.id.clone();
+                } else if nothing_held && names_simulator(open) {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.open_call_front(&id, cx));
-                } else if !open.options.is_empty() {
-                    let id = open.id.clone();
-                    let _ = self
-                        .bench
-                        .update(cx, |bench, cx| bench.commit_deck_pick(&id, cx));
+                } else {
+                    self.go_with(&id, cx);
                 }
                 cx.stop_propagation();
+            }
+            "up" | "down" => {
+                let press = match key {
+                    "up" => Press::Up,
+                    _ => Press::Down,
+                };
+                let moved = (self.cards).update(cx, |cards, cx| cards.press(open, press, cx));
+                if moved {
+                    cx.stop_propagation();
+                }
             }
             "left" | "right" if !composer_busy => {
                 if let Some(id) = self.neighbour(&open.id, key == "right", cx) {
@@ -450,26 +469,36 @@ impl Render for Page {
         }
         let held = self.focus.contains_focused(window, cx)
             || bench.read(cx).typing_reply(&open.id, window, cx);
-        // A notice has no composer, so the keys the last call's composer held come to the page.
-        let notice = open.work.is_some() && !open.is_work_request();
-        if changed && notice && self.keys && !held {
+        let writes = writes_to(&open);
+        // With no composer here, the keys the last call's composer held come to the page.
+        if changed && writes.is_none() && self.keys && !held {
             self.focus.focus(window, cx);
         }
-        self.keys = held || (changed && notice && self.keys);
+        self.keys = held || (changed && writes.is_none() && self.keys);
         let styles = ProseStyles::page(&open, &rendered, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
-            Some(card) => card,
+            Some(card) => {
+                let waiting = self.cards.read(cx).waits_for_update(&open);
+                let actions = match waiting {
+                    true => Some(foot(&open, None, through, cx).pb(px(10.))),
+                    false => work::actions(&open, &this, through, &self.tight, cx),
+                };
+                ui::pinned_foot(card, div().children(actions)).into_any_element()
+            }
             None => {
                 let beside = bench.read(cx).chat_beside_desk(&self.agent);
                 let chat = story::Chat {
                     of: &self.agent,
                     beside,
                 };
-                story_card(&open, chat, through, &prose, window, cx)
+                story_card(&open, chat, through, &prose, window, cx).into_any_element()
             }
         };
-        let answering = Answering::new(&open, &this, through, &self.tight, window, cx);
+        let composer = writes.and_then(|(owner, hint)| {
+            let view = bench.update(cx, |bench, cx| bench.reply_view(&owner, hint, window, cx))?;
+            Some((owner, view))
+        });
         let key_page = this.clone();
         let key_open = open.clone();
         let shown = div()
@@ -492,7 +521,7 @@ impl Render for Page {
                     .pt(px(14.))
                     .flex()
                     .flex_col()
-                    .child(ui::pinned_foot(card, div().children(answering.actions))),
+                    .child(card),
             );
         let snooze_overlay = self.snooze_open.then(|| {
             snooze_dropdown(
@@ -521,9 +550,15 @@ impl Render for Page {
             .child(header)
             .child(body)
             .children(snooze_overlay);
-        let words = t!("Drop files to send with your answer");
-        let page = page.child(composer_row(answering.composer));
-        takes_files(page, &reply::owner(&open.id), words, &self.bench, cx)
+        let Some((owner, composer)) = composer else {
+            return page.into_any_element();
+        };
+        let page = page.child(composer_row(composer));
+        let words = match open.settles_on_a_pick() {
+            true => t!("Drop files to send with your answer"),
+            false => t!("Drop files to send with your message"),
+        };
+        takes_files(page, &owner, words, &self.bench, cx)
     }
 }
 
@@ -634,53 +669,26 @@ impl Render for Foot {
     }
 }
 
-struct Answering {
-    /// Nothing while the person writes, as the composer then holds the buttons.
-    actions: Option<gpui_kit::Div>,
-    composer: AnyElement,
-}
-
-impl Answering {
-    fn new(
-        open: &PersonCall,
-        page: &WeakEntity<Page>,
-        through: Through,
-        tight: &Rc<std::cell::Cell<bool>>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        let hint = reply_hint(open);
-        // What a teammate did with a request is only read, so it takes no words back.
-        let read_only = open.work.is_some() && !open.is_work_request();
-        let reply = (!read_only)
-            .then(|| {
-                (through.bench)
-                    .update(cx, |bench, cx| {
-                        bench.reply_view(&reply::owner(&open.id), hint, window, cx)
-                    })
-                    .ok()
-                    .flatten()
-            })
-            .flatten();
-        let waiting = through.cards.read(cx).waits_for_update(open);
-        let actions = (!waiting)
-            .then(|| work::actions(open, page, through, tight, cx))
-            .flatten()
-            .or_else(|| deck_actions(open, page, through, cx));
-        let composer = match reply {
-            Some(view) => view.into_element().isolated().into_any_element(),
-            None => div().into_any_element(),
-        };
-        Self { actions, composer }
+/// The composer under `call` and what its empty draft says: the note that goes with a teammate's
+/// request, else a message to whoever asked, which leaves the ask open as its card is what
+/// answers it. What a teammate did with a request is only read, and an asker with no chat here
+/// has nowhere to take a message.
+fn writes_to(call: &PersonCall) -> Option<(String, SharedString)> {
+    if call.is_work_request() || call.is_org_project_request() {
+        return Some((reply::owner(&call.id), request_hint(call)));
     }
+    reply::can_follow_up(call).then(|| {
+        let hint = t!("Message @{name} about this ask", name = call.asker.name);
+        (reply::note_owner(&call.id), hint.into())
+    })
 }
 
-fn composer_row(answered_with: AnyElement) -> gpui_kit::Div {
+fn composer_row(composer: Entity<crate::chat::ComposerView>) -> gpui_kit::Div {
     div()
         .flex_none()
         .w_full()
         .px(px(SIDE) - theme::SPACE_4)
-        .child(div().relative().w_full().child(answered_with))
+        .child((div().relative().w_full()).child(composer.into_element().isolated()))
 }
 
 /// The shared composer about an artifact, centred at the artifact foot's width, taking dropped
@@ -720,14 +728,12 @@ pub(crate) fn takes_files(
     .into_any_element()
 }
 
-fn reply_hint(call: &PersonCall) -> SharedString {
-    let request = call.is_work_request() || call.is_org_project_request();
-    if let (true, Some(person)) = (request, &call.from_person) {
-        let who = work::first_name(&person.name);
-        return t!("Add a note for {who} (optional)…", who = who).into();
+fn request_hint(call: &PersonCall) -> SharedString {
+    match &call.from_person {
+        Some(person) => {
+            let who = work::first_name(&person.name);
+            t!("Add a note for {who} (optional)…", who = who).into()
+        }
+        None => t!("Add a note (optional)…").into(),
     }
-    if call.asker.agent_id.is_empty() {
-        return t!("Answer in your own words…").into();
-    }
-    t!("Answer @{name}, or ask in chat…", name = call.asker.name).into()
 }

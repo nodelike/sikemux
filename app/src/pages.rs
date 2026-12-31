@@ -173,7 +173,7 @@ impl Pages {
             staged_places: HashMap::new(),
             older: HashMap::new(),
             versions: HashMap::new(),
-            search: Search::new(t!("Find an artifact"), window, cx),
+            search: Search::new(t!("Search library"), window, cx),
             on_desks: BTreeSet::new(),
             pointed: false,
             arranged: RefCell::default(),

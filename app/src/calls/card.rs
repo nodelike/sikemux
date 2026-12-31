@@ -1,6 +1,7 @@
 //! Call card rendering: asker header, tabs, links, options, notes, pictures, and settled notices.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::input::{Input, InputState};
@@ -439,37 +440,10 @@ pub(super) fn card(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let Through {
-        target,
-        cards,
-        bench,
-    } = through;
+    let Through { cards, bench, .. } = through;
     let t = Tokens::get(cx).clone();
     let grown = (room / EVIDENCE_WIDTH).max(1.);
-    let (field, chosen, sending, waiting) = {
-        let cards = cards.read(cx);
-        (
-            cards.held_field(&call.id),
-            cards.chosen(call),
-            cards.sending(&call.id),
-            cards.waits_for_update(call),
-        )
-    };
-    if field.is_none() {
-        let (cards, call) = (cards.clone(), call.clone());
-        window.defer(cx, move |window, cx| {
-            cards.update(cx, |cards, cx| {
-                if cards.held_field(&call.id).is_none() {
-                    cards.field(&call, window, cx);
-                    cx.notify();
-                }
-            });
-        });
-    }
-    let typed = field
-        .as_ref()
-        .is_some_and(|field| !field.read(cx).value().trim().is_empty());
-    let notice = is_notice(call);
+    let chosen = cards.read(cx).chosen(call);
     let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
@@ -477,11 +451,6 @@ pub(super) fn card(
         None,
         tail.map(|pill| div().ml_auto().child(pill).into_any_element()),
         cx,
-    )
-    // A pill the same colour as the card hides its padding, so its face takes the text edge.
-    .when(
-        !call.asker.agent_id.is_empty() && t.surface_card == t.surface_raised,
-        |who| who.ml(px(-5.)),
     );
     let question = prose
         .question("call", &call.id, SPACE_2, window, cx)
@@ -590,13 +559,85 @@ pub(super) fn card(
             })
         }
     };
-    let org_request = call.org_project_request.as_ref();
-    let options = drawn_options(call);
-    let mut in_pick = prose.against_in_pick(
+    let in_pick = prose.against_in_pick(
         SharedString::from(format!("call-against-{}", call.id)),
         window,
         cx,
     );
+    let block = answer_block(call, in_pick, through, window, cx);
+    let against = prose.against_row(
+        SharedString::from(format!("call-against-{}", call.id)),
+        window,
+        cx,
+    );
+    let action_open = cards.read(cx).action_open(&call.id);
+    let runs = call
+        .action
+        .as_ref()
+        .map(|action| what_runs(call, action, action_open, cards, &t));
+    let foot = foot(call, Some(&dismiss), through, cx);
+    div()
+        .p(px(10.))
+        .flex()
+        .flex_col()
+        .child(who)
+        .child(question)
+        .children(stands)
+        .children(tab_row)
+        .children(front_row)
+        .children(page)
+        .children(files)
+        .children(context)
+        .children(evidence_lines)
+        .children(against.map(|against| div().mt(SPACE_2).child(against)))
+        .map(|card| match pictures {
+            Some(pictures) => card
+                .child(div().mt(SPACE_3_PX).child(pictures))
+                .child(div().h(px(14.))),
+            None => card.child(div().h(SPACE_3_PX)),
+        })
+        .children(block)
+        .children(runs)
+        .child(foot)
+        .into_any_element()
+}
+
+/// The choices of `call` with the field for the person's own words under them, however an ask is
+/// opened. `in_pick` is the point against the chief's pick. A notice has nothing to choose.
+pub(super) fn answer_block(
+    call: &PersonCall,
+    mut in_pick: Option<prose::InPick>,
+    through: Through,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<gpui_kit::Div> {
+    let cards = through.cards;
+    let t = Tokens::get(cx).clone();
+    let (field, chosen, sending, waiting) = {
+        let cards = cards.read(cx);
+        (
+            cards.held_field(&call.id),
+            cards.chosen(call),
+            cards.sending(&call.id),
+            cards.waits_for_update(call),
+        )
+    };
+    if field.is_none() {
+        let (cards, call) = (cards.clone(), call.clone());
+        window.defer(cx, move |window, cx| {
+            cards.update(cx, |cards, cx| {
+                if cards.held_field(&call.id).is_none() {
+                    cards.field(&call, window, cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+    if is_notice(call) {
+        return None;
+    }
+    let typed = typed(call, cards, cx);
+    let options = drawn_options(call);
     let rows = options.iter().map(|option| {
         let against = match call.pick.as_ref() == Some(&option.id) {
             true => in_pick.take(),
@@ -605,7 +646,7 @@ pub(super) fn card(
         let state = (sending, waiting);
         option_row(call, option, &chosen, state, against, cards, &t)
     });
-    let hint = match call.is_work_request() || org_request.is_some() {
+    let hint = match call.is_work_request() || call.is_org_project_request() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
     };
@@ -618,17 +659,46 @@ pub(super) fn card(
             .h(px(crate::theme::dense(ROW_HEIGHT)))
             .into_any_element(),
     };
-    let block = (!notice).then(|| answers(rows, note, &t));
-    let against = prose.against_row(
-        SharedString::from(format!("call-against-{}", call.id)),
-        window,
-        cx,
-    );
-    let action_open = cards.read(cx).action_open(&call.id);
-    let runs = call
-        .action
-        .as_ref()
-        .map(|action| what_runs(call, action, action_open, cards, &t));
+    Some(answers(rows, note, &t))
+}
+
+/// Whether the card of `call` holds words of the person's own.
+fn typed(call: &PersonCall, cards: &Entity<Cards>, cx: &App) -> bool {
+    (cards.read(cx).held_field(&call.id))
+        .is_some_and(|field| !field.read(cx).value().trim().is_empty())
+}
+
+/// What answers `call` with what its card holds, under the line that says its asker is updating
+/// it. An ask's own page has nothing to `dismiss`: it is already open there, and its header
+/// snoozes it.
+pub(super) fn foot(
+    call: &PersonCall,
+    dismiss: Option<&crate::ui::list_picker::Dismiss>,
+    through: Through,
+    cx: &mut App,
+) -> gpui_kit::Div {
+    let Through {
+        target,
+        cards,
+        bench,
+    } = through;
+    let t = Tokens::get(cx).clone();
+    let on_page = dismiss.is_none();
+    let status = updating::pill(call, target, 11.5_f32.into(), bench, cx)
+        .and_then(|agent| updating::status(call, agent, dismiss, 11.5_f32.into(), bench, cx))
+        .map(|line| div().mt(px(14.)).flex().child(line));
+    let dismiss = dismiss.cloned().unwrap_or_else(|| Rc::new(|_, _| {}));
+    let (chosen, sending, waiting) = {
+        let cards = cards.read(cx);
+        (
+            cards.chosen(call),
+            cards.sending(&call.id),
+            cards.waits_for_update(call),
+        )
+    };
+    let typed = typed(call, cards, cx);
+    let notice = is_notice(call);
+    let org_request = call.org_project_request.as_ref();
     let ready = match call.settles_on_a_pick() {
         true => notice || !chosen.is_empty(),
         false => !chosen.is_empty() || typed,
@@ -651,9 +721,9 @@ pub(super) fn card(
     )
     .trail(ui::kbd("⌘↩", cx).text_color(match ready && !sending {
         true => t.on_accent.opacity(0.7),
-        false => t.text_disabled,
+        false => t.text_tertiary,
     }));
-    let open_ask = (!call.asker.agent_id.is_empty()).then(|| {
+    let open_ask = (!on_page && !call.asker.agent_id.is_empty()).then(|| {
         let (bench_ask, id) = (bench.clone(), call.id.clone());
         let dismiss = dismiss.clone();
         Button::new(
@@ -819,47 +889,18 @@ pub(super) fn card(
                 None => buttons.child(go),
             }),
     };
-    let snooze = snooze_control(call, bench, "call-card", 26., cx);
-    let agent = updating::pill(call, target, 11.5_f32.into(), bench, cx);
-    let status = agent
-        .and_then(|agent| updating::status(call, agent, Some(&dismiss), 11.5_f32.into(), bench, cx))
-        .map(|line| div().mt(px(14.)).flex().child(line));
-    let foot = div()
+    let snooze = (!on_page).then(|| snooze_control(call, bench, "call-card", 26., cx));
+    let row = div()
         .mt(match status {
             Some(_) => SPACE_2,
             None => px(14.),
         })
         .flex()
         .items_center()
-        .justify_between()
         .gap(SPACE_2)
-        .child(div().ml(px(-8.)).child(snooze))
-        .child(buttons);
-    div()
-        .p(px(10.))
-        .flex()
-        .flex_col()
-        .child(who)
-        .child(question)
-        .children(stands)
-        .children(tab_row)
-        .children(front_row)
-        .children(page)
-        .children(files)
-        .children(context)
-        .children(evidence_lines)
-        .children(against.map(|against| div().mt(SPACE_2).child(against)))
-        .map(|card| match pictures {
-            Some(pictures) => card
-                .child(div().mt(SPACE_3_PX).child(pictures))
-                .child(div().h(px(14.))),
-            None => card.child(div().h(SPACE_3_PX)),
-        })
-        .children(block)
-        .children(runs)
-        .children(status)
-        .child(foot)
-        .into_any_element()
+        .children(snooze.map(|snooze| div().ml(px(-8.)).child(snooze)))
+        .child(buttons.ml_auto());
+    div().flex().flex_col().children(status).child(row)
 }
 
 pub(super) const SPACE_3_PX: gpui_kit::Pixels = theme::SPACE_3;
@@ -898,6 +939,10 @@ pub(super) fn who(
                 .child(call.asker.name.clone())
         });
     div()
+        // A pill the same colour as the card hides its padding, so its face takes the text edge.
+        .when(has_agent && t.surface_card == t.surface_raised, |who| {
+            who.ml(px(-5.))
+        })
         .h(px(FACE))
         .flex()
         .items_center()
@@ -1020,6 +1065,15 @@ pub(super) fn option_row(
         .child(label)
         .children(pick)
         .into_any_element()
+}
+
+/// The surface an ask's card stands on where a page holds it.
+pub(crate) fn ask_frame(t: &Tokens) -> gpui_kit::Div {
+    div()
+        .rounded(theme::radius_3())
+        .border(theme::border())
+        .border_color(t.border)
+        .bg(t.surface_card)
 }
 
 /// The options as one bordered block of rows, with the note field as its last.
@@ -1172,12 +1226,14 @@ fn note_row(
                 .when(!under_options, |row| row.rounded(px(7.)))
         })
         // As wide as a radio, so its words line up with the options'.
-        .child(div().w(px(14.)).flex().flex_none().justify_center().child(
-            ui::icon(Icon::Pencil, 11.).text_color(match lit {
-                true => t.text_tertiary,
-                false => t.text_disabled,
-            }),
-        ))
+        .child(
+            div()
+                .w(px(14.))
+                .flex()
+                .flex_none()
+                .justify_center()
+                .child(ui::icon(Icon::Pencil, 11.).text_color(t.text_tertiary)),
+        )
         .child(hinted_field(field, hint, typed, t))
 }
 
@@ -1200,7 +1256,7 @@ fn hinted_field(
                 .inset_0()
                 .flex()
                 .items_center()
-                .text_color(t.text_disabled)
+                .text_color(t.text_tertiary)
                 .when(typed, |hint| hint.invisible())
                 .child(hint),
         )

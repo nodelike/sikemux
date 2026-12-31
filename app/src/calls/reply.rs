@@ -103,19 +103,11 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
-    let full_width = matches!(about, About::Call(_));
-    let ask_in_chat = match about {
-        About::Call(id) => bench
-            .call_at(id)
-            .filter(|(_, call)| !call.settles_on_a_pick())
-            .map(|(_, call)| ask_in_chat(owner, call, cx)),
-        _ => None,
-    };
+    // On an ask's own page it lines up with the card over it; Work and artifacts centre theirs.
+    let on_work = bench.composing(owner).is_some_and(|it| it.on_work);
+    let full_width = matches!(about, About::Call(_) | About::Note(_)) && !on_work;
     let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
     let mut composer = composer.slim().can_send_empty(can_send_empty);
-    if let Some(ask_in_chat) = ask_in_chat {
-        composer = composer.answers(ask_in_chat);
-    }
     if full_width {
         composer = composer.full_width();
     }
@@ -136,24 +128,12 @@ pub(crate) fn composer(
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
 }
 
-/// Whether `call` has a local agent chat that can receive an `Ask in chat` follow-up note.
+/// Whether `call` has a local agent chat that can take a message about it, leaving it open.
 pub(crate) fn can_follow_up(call: &PersonCall) -> bool {
     !call.settles_on_a_pick()
         && call.from_person.is_none()
         && !call.asker.agent_id.is_empty()
         && !call.asker.agent_id.starts_with("a2a-")
-}
-
-/// What `Ask in chat` does on the composer of `call`, when its asker has a chat to ask in.
-fn ask_in_chat(owner: &str, call: &PersonCall, cx: &mut Context<Workbench>) -> Option<Act> {
-    if call.asker.agent_id.is_empty() {
-        return None;
-    }
-    let (this, owner) = (cx.weak_entity(), owner.to_owned());
-    Some(Rc::new(move |window: &mut Window, cx: &mut App| {
-        this.update(cx, |bench, cx| bench.send(&owner, true, window, cx))
-            .ok();
-    }))
 }
 
 fn on_work_chip(t: &Tokens) -> AnyElement {
@@ -231,7 +211,8 @@ fn composer_binding(
             let sum = bench.call_at(id).map(|(_, call)| {
                 t!("Note to @{name}, ask stays open", name = call.asker.name).into()
             });
-            (Some(on_work_chip(t)), sum, false)
+            let on_work = (bench.composing(owner)).is_some_and(|composing| composing.on_work);
+            (on_work.then(|| on_work_chip(t)), sum, false)
         }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
@@ -252,22 +233,11 @@ fn composer_binding(
             let Some((_, call)) = bench.call_at(id) else {
                 return (None, None, false);
             };
-            let on_work = (bench.composing(owner)).is_some_and(|composing| composing.on_work);
-            let cards = bench.calls.clone();
-            let explicit = cards
-                .read(cx)
-                .chosen(call)
-                .into_iter()
-                .next()
-                .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
-            if call.is_work_request() || call.is_org_project_request() {
-                let armed = cards.read(cx).effective_pick(call);
-                let sum = armed
-                    .filter(|_| has_text || file_count > 0)
-                    .map(|armed| t!("Note goes with {label}", label = armed.label).into());
-                return (None, sum, explicit.is_some());
-            }
-            (on_work.then(|| on_work_chip(t)), None, explicit.is_some())
+            let cards = bench.calls.read(cx);
+            let sum = (cards.effective_pick(call))
+                .filter(|_| has_text || file_count > 0)
+                .map(|armed| t!("Note goes with {label}", label = armed.label).into());
+            (None, sum, !cards.chosen(call).is_empty())
         }
     }
 }
@@ -373,110 +343,14 @@ impl Workbench {
         })
     }
 
-    /// Whether the person's keys are in call `id`'s composer.
+    /// Whether the person's keys are in the composer on call `id`'s page.
     pub(crate) fn typing_reply(&self, id: &str, window: &Window, cx: &App) -> bool {
-        (self.chats.replies.get(&owner(id))).is_some_and(|composing| {
-            let draft = gpui_kit::Focusable::focus_handle(composing.draft.read(cx), cx);
-            draft.contains_focused(window, cx)
+        [owner(id), note_owner(id)].iter().any(|owner| {
+            self.chats.replies.get(owner).is_some_and(|composing| {
+                let draft = gpui_kit::Focusable::focus_handle(composing.draft.read(cx), cx);
+                draft.contains_focused(window, cx)
+            })
         })
-    }
-
-    /// Answers call `id` from its page.
-    pub(crate) fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composing) = self.chats.replies.get(&owner(id)) else {
-            return self.go_with(id, cx);
-        };
-        let Some((_, call)) = self.call_at(id) else {
-            return;
-        };
-        if call.settles_on_a_pick() {
-            return self.take_request_call(id, None, window, cx);
-        }
-        let call = call.clone();
-        let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
-        let words = composing.content(cx).text().trim().to_owned();
-        let words = (!words.is_empty()).then_some(words);
-        let paths = composing.outgoing(cx).0;
-        let id_owned = id.to_owned();
-        let (params, toast_msg) = match (explicit, words) {
-            (None, None) => {
-                let note = if !paths.is_empty() {
-                    t!("Pick a choice or write a line to go with the files")
-                } else {
-                    t!("Pick one above, or write a line")
-                };
-                self.notify(crate::toast::info(note), cx);
-                return;
-            }
-            (None, words) => (
-                AnswerCallParams {
-                    id: id_owned,
-                    words,
-                    paths,
-                    ..AnswerCallParams::default()
-                },
-                t!(
-                    "Sent to @{name} in your words · no pick",
-                    name = call.asker.name
-                ),
-            ),
-            (Some(option_id), note) => {
-                let label = call
-                    .options
-                    .iter()
-                    .find(|opt| opt.id == option_id)
-                    .map(short_option_label)
-                    .unwrap_or_else(|| option_id.clone());
-                let toast = if note.is_some() {
-                    t!("{label} + note · sent", label = label)
-                } else {
-                    t!("Chose {label}", label = label)
-                };
-                (
-                    AnswerCallParams {
-                        id: id_owned,
-                        option: Some(option_id),
-                        note,
-                        paths,
-                        ..AnswerCallParams::default()
-                    },
-                    toast,
-                )
-            }
-        };
-        self.emptied(&owner(id), window, cx);
-        self.commit_call_undoable(params, toast_msg, cx);
-    }
-
-    /// Commits a 1-gesture pick (or explicitly selected option) from the Story Deck CTA with 3s Undo.
-    pub(crate) fn commit_deck_pick(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((_, call)) = self.call_at(id) else {
-            return;
-        };
-        let call = call.clone();
-        if self.calls.read(cx).waits_for_update(&call) {
-            return;
-        }
-        let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
-        let picked = match explicit.as_deref() {
-            Some(opt_id) => call.options.iter().find(|opt| opt.id == opt_id),
-            None => self.calls.read(cx).effective_pick(&call),
-        };
-        let Some(opt) = picked else {
-            return;
-        };
-        let label = short_option_label(opt);
-        let toast = if explicit.is_none() {
-            t!("Went with the pick: {label}", label = label)
-        } else {
-            t!("Chose {label}", label = label)
-        };
-        let params = AnswerCallParams {
-            id: call.id.clone(),
-            option: Some(opt.id.clone()),
-            ..AnswerCallParams::default()
-        };
-        self.commit_call_undoable(params, toast, cx);
     }
 
     /// Answers a call about a teammate's request with `option`, or the one Return takes, and
@@ -717,7 +591,7 @@ mod tests {
     use sikemux_view::layout::{Pane, PaneKind, SplitDir};
     use sikemux_wire::protocol::{ChatAttachment, ChatMark};
 
-    use super::owner;
+    use super::{note_owner, owner};
     use crate::chat::sync::tests::{chatting, settle};
     use crate::core::{Ask, ChatAttached, ChatNews, Update};
     use crate::hosts::Place;
@@ -893,24 +767,26 @@ mod tests {
             "work request draft must clear on submit"
         );
 
-        // Forwarded teammate ask has a remote agent_id: Cmd+Enter submits the answer directly.
+        // A forwarded teammate ask has a remote agent_id, so its page has no composer: Cmd+Enter
+        // in the card's own field submits the answer directly.
         window.update(|_, cx| {
             bench.update(cx, |bench, cx| {
                 bench.open_in_asks("fwd-1", "worker-1", cx);
             });
         });
         settle(window);
-        let fwd_owner = owner("fwd-1");
         window.update(|window, cx| {
-            let draft = bench
-                .read(cx)
-                .composing(&fwd_owner)
-                .expect("forwarded reply composer mounted")
-                .draft
+            assert!(
+                bench.read(cx).composing(&note_owner("fwd-1")).is_none(),
+                "an asker with no chat here has nowhere to take a message"
+            );
+            let field = (bench.read(cx).calls.read(cx))
+                .held_field("fwd-1")
+                .expect("forwarded ask field mounted")
                 .clone();
-            draft.update(cx, |draft, cx| {
-                draft.focus(window, cx);
-                draft.replace("Ship it", window, cx);
+            field.update(cx, |field, cx| {
+                field.focus(window, cx);
+                field.replace("Ship it", window, cx);
             });
         });
         settle(window);
@@ -940,19 +816,20 @@ mod tests {
         assert_eq!(fwd_answered.id, "fwd-1");
         assert_eq!(fwd_answered.words.as_deref(), Some("Ship it"));
 
-        // Local agent ask still routes Cmd+Enter to Ask in chat (PromptChat) and leaves the ask open.
+        // A local agent's ask has a composer under its card: Cmd+Enter there writes to that chat
+        // (PromptChat) and leaves the ask open.
         window.update(|_, cx| {
             bench.update(cx, |bench, cx| {
                 bench.open_in_asks("ask-1", "worker-1", cx);
             });
         });
         settle(window);
-        let ask_owner = owner("ask-1");
+        let ask_owner = note_owner("ask-1");
         window.update(|window, cx| {
             let draft = bench
                 .read(cx)
                 .composing(&ask_owner)
-                .expect("agent ask reply composer mounted")
+                .expect("agent ask message composer mounted")
                 .draft
                 .clone();
             draft.update(cx, |draft, cx| {
@@ -980,7 +857,7 @@ mod tests {
         }
         assert!(
             !ask_answered,
-            "Cmd+Enter on a local agent ask keeps the ask open as Ask in chat"
+            "Cmd+Enter in the message composer keeps a local agent's ask open"
         );
         assert_eq!(follow_up_agent.as_deref(), Some("worker-1"));
     }

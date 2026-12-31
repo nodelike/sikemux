@@ -84,7 +84,7 @@ pub(super) fn rows(
                 )
                 .into(),
             ),
-            false,
+            true,
             narrow,
             pill,
             cx,

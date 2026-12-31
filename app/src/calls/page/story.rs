@@ -4,10 +4,12 @@ use sikemux_view::calls::{CallLink, CallOption};
 
 use super::super::prose::{self, Prose};
 use super::super::*;
-use super::actions::tiles;
 use super::opened::opened_by;
 use super::HERO_PREVIEW_HEIGHT;
 use crate::ui::selectable;
+
+/// The room between the card's edge and its words, as Work's own ask card has it.
+const INSET: f32 = 18.;
 
 /// The chat whose desk holds the page, and whether it is drawn beside it.
 #[derive(Clone, Copy)]
@@ -16,6 +18,8 @@ pub(super) struct Chat<'a> {
     pub beside: bool,
 }
 
+/// The card of `call` as its own page draws it: the shared choices and foot, under a bigger preview
+/// and all of its context, with a teammate's note over it.
 pub(super) fn story_card(
     call: &PersonCall,
     chat: Chat<'_>,
@@ -25,14 +29,7 @@ pub(super) fn story_card(
     cx: &mut App,
 ) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
-    let (chosen, sending, active_opt) = {
-        let cards = through.cards.read(cx);
-        (
-            cards.chosen(call),
-            cards.sending(&call.id),
-            cards.effective_pick(call).cloned(),
-        )
-    };
+    let shown = through.cards.read(cx).effective_pick(call).cloned();
     let asker = &call.asker.agent_id;
     let in_view = chat.beside && asker == chat.of;
     // A team thread's session has no chat of its own.
@@ -75,13 +72,13 @@ pub(super) fn story_card(
         .flatten()
         .map(|bench| bench.read(cx).call_place(through.target.place(), call));
     let who = who(call, through, place.as_ref(), tail, cx);
-    let has_tiles = !call.options.is_empty();
-    let question = match has_tiles {
+    let has_options = !call.options.is_empty();
+    let question = match has_options {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
         false => prose.question("call-page", &call.id, px(10.), window, cx),
     }
     .mt(px(10.));
-    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
+    let hero = hero_preview(call, shown.as_ref(), through, &t, cx);
     let link = (call.link.as_ref())
         .filter(|link| {
             !call.tab.as_ref().is_some_and(|tab| {
@@ -95,26 +92,35 @@ pub(super) fn story_card(
         window,
         cx,
     );
-    let tiles = has_tiles.then(|| {
-        div()
-            .mt(px(12.))
-            .child(tiles(call, &chosen, sending, in_pick, through, &t, cx))
-    });
-    let context = context_block(call, has_tiles, through, prose, window, &t, cx);
+    let context = context_block(call, has_options, through, prose, window, &t, cx);
+    let answers =
+        answer_block(call, in_pick, through, window, cx).map(|answers| answers.mt(px(14.)));
+    let foot = foot(call, None, through, cx).pb(px(INSET));
     let banner = forwarded_ask_banner(call, through, &t, cx);
 
-    div()
-        .flex_none()
-        .pb(px(10.))
+    let head = div()
         .flex()
         .flex_col()
-        .children(banner)
         .child(who)
         .child(question)
         .children(hero)
         .children(link)
         .children(context)
-        .children(tiles)
+        .children(answers);
+    div()
+        .flex_none()
+        .pb(px(14.))
+        .flex()
+        .flex_col()
+        .children(banner)
+        .child(
+            ask_frame(&t)
+                .px(px(INSET))
+                .pt(px(INSET - 4.))
+                .flex()
+                .flex_col()
+                .child(ui::pinned_foot(head, foot)),
+        )
 }
 
 fn forwarded_ask_banner(

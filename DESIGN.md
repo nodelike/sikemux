@@ -27,24 +27,24 @@ made for other apps.
   line on why, and the one thing to do. A search with no match and a loading line stay one line.
 - An ask reads top to bottom: who, the question, what is attached, the context, then
   the choices. Its options are bordered boxes that show their whole reason under the label. Only
-  the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. The
-  button that settles it shows `⌘↩`, and no other key is drawn.
+  the filled radio marks the chosen one; the asker's own says `pick` beside its label in quiet
+  text, never a filled tag. The button that settles it shows `⌘↩`, and no other key is drawn.
 - An ask reads the same wherever it opens: over a chat, under the bell, on its own page and inside
   its Work, one card with the choices, `Or answer in your own words…` and `Go with this`. It sits
   on the card surface (`surface_card`: white in a light theme, the raised step in a dark one) with
-  one hairline, never a tint of warn or accent.
+  one hairline, never a tint of warn or accent. Its own page only gives it more room: a banner, a
+  bigger question and the whole context.
 - An ask's `Against it:` sits inside the option that is the pick, under its reason, at the
   reason's size and ink with the label a step stronger. It stays there when another option is
   chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
   or selecting its words never chooses the option.
-- Once something is written, an ask's composer holds an outlined `Ask in chat`, which leaves the
-  ask open, and a filled `Answer`, and the buttons over it fold away.
-- While an ask's agent works a new version in, its bottom bar says so in one line, dots then the
-  agent's and the artifact's own pills, beside `Later` and `Answer anyway`. Until that is
-  pressed the old preview dims and the option titles and `Pick` go quiet, while `Open` and the
+- An ask is only answered on its card. The composer under it, on its own page and on its Work,
+  writes to the asker's chat and leaves the ask open, and its hint says so.
+- While an ask's agent works a new version in, its foot says so in one line, dots then the
+  agent's and the artifact's own pills, over `Snooze` and `Answer anyway`. Until that is
+  pressed the old preview dims and the option titles and `pick` go quiet, while `Open` and the
   reasons stay readable. The artifact's name shortens, then its pill gives way to "is updating…",
-  before the line wraps, and no banner goes on top. On a narrow desk the buttons go under the line.
-  No count, dot or bell counts the ask.
+  before the line wraps, and no banner goes on top. No count, dot or bell counts the ask.
 - An ask's row over the composer, in Asks and under the bell never changes shape while it is being
   updated: same height, bell, asker and words. The dots take the time's place at the far right, and
   `updating` goes before them, with the agent's pill after it when that agent is not the asker. In

@@ -184,9 +184,6 @@ pub struct Composer {
     header: Option<AnyElement>,
     /// Words on the send button in place of its arrow.
     send_label: Option<SharedString>,
-    /// The composer answers an ask: once something is written it shows `Answer`, beside
-    /// `Ask in chat` when the asker has a chat.
-    answers: Option<Option<Act>>,
     /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
     can_send_empty: bool,
     /// Send waits on something outside the draft, such as a title its owner asks for.
@@ -245,7 +242,6 @@ impl Composer {
             leading: None,
             header: None,
             send_label: None,
-            answers: None,
             can_send_empty: false,
             send_held: false,
             text_scale: 1.,
@@ -313,11 +309,6 @@ impl Composer {
 
     pub fn send_label(mut self, label: impl Into<SharedString>) -> Self {
         self.send_label = Some(label.into());
-        self
-    }
-
-    pub fn answers(mut self, ask_in_chat: Option<Act>) -> Self {
-        self.answers = Some(ask_in_chat);
         self
     }
 
@@ -653,10 +644,6 @@ impl RenderOnce for Composer {
             .children(self.dictation)
             .children(aux_live)
             .children(match (primary_live, self.send_label) {
-                _ if self.answers.is_some() => self
-                    .answers
-                    .filter(|_| written)
-                    .map(|ask| answer_buttons(ask, self.on_send, cx).into_any_element()),
                 (Some(live_btn), _) => Some(live_btn),
                 (None, Some(label)) => {
                     let on_send = self.on_send;
@@ -1945,46 +1932,6 @@ pub(crate) fn send(
             }
         })
         .child(mark)
-}
-
-/// `Ask in chat`, which leaves the ask open, then the filled `Answer`, which settles it.
-fn answer_buttons(ask_in_chat: Option<Act>, on_answer: Act, cx: &App) -> impl IntoElement {
-    let t = Tokens::get(cx);
-    let ink = t.surface_sunken;
-    div()
-        .ml(px(3.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(theme::SPACE_1H)
-        .children(ask_in_chat.map(|ask| {
-            ui::Button::new(
-                "composer-ask-in-chat",
-                t!("Ask in chat"),
-                ui::Variant::Outline,
-            )
-            .sized(30., 10., 12.5)
-            .on_click(move |_, window, cx| ask(window, cx))
-        }))
-        .child(
-            BaseButton::new("composer-answer")
-                .h(px(30.))
-                .pl(px(11.))
-                .pr(px(9.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .rounded(theme::radius_2())
-                .bg(t.text_primary)
-                .text_size(theme::ui_text(12.5))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(ink)
-                .hover(|style| style.opacity(0.9))
-                .on_click(move |_, window, cx| on_answer(window, cx))
-                .child(t!("Answer"))
-                .child(ui::icon(Icon::ArrowUp, 14.).text_color(ink)),
-        )
 }
 
 #[cfg(test)]
