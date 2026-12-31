@@ -10,10 +10,11 @@ use sikemux_accounts::ask_inbox::{
     AskInboxStatus, AskInboxTransitionRequest, ASK_INBOX_MAX_SLOTS_PER_REQUEST,
 };
 use sikemux_accounts::protocol::{
-    Device, DeviceList, DeviceRole, ErrorCode, ErrorDetail, Platform,
+    Channel, Device, DeviceList, DeviceRole, ErrorCode, ErrorDetail, Platform,
 };
 use sikemux_crypto::pq::PqKeyPair;
 use sikemux_crypto::random_key;
+use sikemux_crypto::wrap::{wrap as wrap_v1_unauthenticated, x25519_public};
 use sikemux_process::sync::Locked;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -24,12 +25,13 @@ use super::client::{
     AskInboxCreateOutcome,
 };
 use super::crypto::{
-    open_ask_answer, open_ask_body, seal_ask_answer, seal_create_request, unwrap_dek_for_device,
-    wrap_dek_for_recipients, AskInboxAnswerPayload, AskInboxBodyPayload, AskInboxChoice,
-    AskInboxRecipient, AskInboxScope, ASK_INBOX_PAYLOAD_VERSION,
+    ask_dek_wrap_context, open_ask_answer, open_ask_body, seal_ask_answer, seal_create_request,
+    unwrap_dek_for_device, wrap_dek_for_recipients, AskInboxAnswerPayload, AskInboxBodyPayload,
+    AskInboxChoice, AskInboxRecipient, AskInboxScope, ASK_INBOX_PAYLOAD_VERSION,
 };
 use super::sweeper::{
-    evaluate_ghost_hosts, sweep_ghost_hosts_on, GhostHostSweepPolicy, GhostHostTier,
+    evaluate_ghost_hosts, resolve_sweeper_now_ms, sweep_ghost_hosts_on, GhostHostClockSource,
+    GhostHostSweepPolicy, GhostHostTier, DEFAULT_MAX_CLOCK_DRIFT_MS,
 };
 
 fn sample_body(scope: &AskInboxScope) -> AskInboxBodyPayload {
@@ -213,6 +215,75 @@ fn e2ee_ask_body_and_answer_roundtrip_and_aad_tamper_rejection() {
 
     // Cross-server answer replay fails closed.
     assert!(open_ask_answer(&dek, "ee.other.example", &answered_item).is_err());
+
+    // P2-5: inner payload answered_by_device_id mismatch against outer item metadata fails closed.
+    let mismatched_payload = AskInboxAnswerPayload {
+        answered_by_device_id: Some(SecretKey::generate().public().to_string()),
+        ..answer_payload
+    };
+    let sealed_mismatched =
+        seal_ask_answer(&dek, &scope, 2, Some(&phone_key), &mismatched_payload).unwrap();
+    let mut mismatched_item = answered_item;
+    mismatched_item.answer_ciphertext = Some(sealed_mismatched.ciphertext);
+    mismatched_item.answer_nonce = Some(sealed_mismatched.nonce);
+    mismatched_item.answer_aad = Some(sealed_mismatched.aad);
+    assert!(open_ask_answer(&dek, "cloud", &mismatched_item).is_err());
+}
+
+#[test]
+fn rejects_unauthenticated_v1_dek_downgrade_slot() {
+    let origin = SecretKey::generate();
+    let phone = SecretKey::generate();
+    let origin_key = origin.public().to_string();
+    let phone_key = phone.public().to_string();
+
+    let scope = AskInboxScope {
+        server_id: "ee.acme.example".to_owned(),
+        user_id: "usr_downgrade".to_owned(),
+        org_id: Some("org_acme".to_owned()),
+        ask_id: "ask-v1-reject".to_owned(),
+        origin_host_id: origin_key.clone(),
+    };
+    let body = sample_body(&scope);
+    let (_, create_req) = seal_create_request(
+        &origin,
+        &scope,
+        &body,
+        &[AskInboxRecipient::ed25519(origin_key.clone())],
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Attacker / compromised server crafts an unauthenticated v1 slot for `phone`.
+    let forged_dek = random_key().unwrap();
+    let ctx_v1 = ask_dek_wrap_context(1, &scope, &phone_key).unwrap();
+    let phone_x25519 = x25519_public(&phone_key).unwrap();
+    let forged_v1 = wrap_v1_unauthenticated(&forged_dek, &phone_x25519, &ctx_v1).unwrap();
+
+    let mut downgraded_item = item_from_create("usr_downgrade", &create_req, 1, &HashMap::new());
+    downgraded_item.key_slots = vec![AskInboxKeySlot {
+        recipient_device_id: phone_key,
+        recipient_role: DeviceRole::Client,
+        envelope_version: 1,
+        wrapped_dek: forged_v1,
+        created_at: downgraded_item.created_at.clone(),
+        updated_at: downgraded_item.updated_at.clone(),
+    }];
+
+    // P0-1: unauthenticated v1 envelopes MUST fail closed.
+    let err = unwrap_dek_for_device(
+        &phone,
+        None,
+        "ee.acme.example",
+        &downgraded_item,
+        [origin_key.as_str()],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("v1"),
+        "expected explicit v1 rejection error, got: {err}"
+    );
 }
 
 #[test]
@@ -367,7 +438,7 @@ async fn start_mock_ask_server(state: Arc<Mutex<MockAskInboxState>>) -> String {
                     _ => "400 Bad Request",
                 };
                 let http = format!(
-                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status_line}\r\ndate: Sat, 10 Oct 2026 12:00:00 GMT\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     resp_body.len(),
                     resp_body
                 );
@@ -771,6 +842,7 @@ fn device_entry(
     role: DeviceRole,
     name: &str,
     platform: Platform,
+    channel: Option<Channel>,
     created_at: &str,
     last_seen_at: Option<&str>,
 ) -> Device {
@@ -779,7 +851,7 @@ fn device_entry(
         role,
         name: name.to_owned(),
         platform,
-        channel: None,
+        channel,
         created_at: created_at.to_owned(),
         last_seen_at: last_seen_at.map(str::to_owned),
     }
@@ -793,6 +865,9 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
     let phone_ios = SecretKey::generate().public().to_string();
     let revoked_host = SecretKey::generate().public().to_string();
     let dup_old_mac = SecretKey::generate().public().to_string();
+    let diff_channel_mac = SecretKey::generate().public().to_string();
+    let recent_same_name_mac = SecretKey::generate().public().to_string();
+    let malformed_created_mac = SecretKey::generate().public().to_string();
     let shared_studio_a = SecretKey::generate().public().to_string();
     let shared_studio_b = SecretKey::generate().public().to_string();
     let stale_laptop = SecretKey::generate().public().to_string();
@@ -809,6 +884,7 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Work MacBook",
             Platform::Macos,
+            Some(Channel::Stable),
             "2026-10-05T00:00:00Z",
             Some("2026-10-10T11:55:00Z"),
         ),
@@ -817,6 +893,7 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Home Studio",
             Platform::Macos,
+            Some(Channel::Stable),
             "2026-09-01T00:00:00Z",
             Some("2026-10-10T10:00:00Z"),
         ),
@@ -825,15 +902,17 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Build Shed",
             Platform::Linux,
+            Some(Channel::Stable),
             "2026-08-01T00:00:00Z",
             Some("2026-09-20T00:00:00Z"),
         ),
-        // Old client device (45 days): standing phone MUST NEVER be retired by ghost-host sweeper.
+        // Old client device (45 days): standing phone MUST NEVER be classified as ghost host.
         device_entry(
             &phone_ios,
             DeviceRole::Client,
             "iPhone 16 Pro",
             Platform::Ios,
+            None,
             "2026-07-01T00:00:00Z",
             Some("2026-08-25T00:00:00Z"),
         ),
@@ -842,17 +921,53 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Revoked Box",
             Platform::Linux,
+            Some(Channel::Stable),
             "2026-10-01T00:00:00Z",
             Some("2026-10-10T11:00:00Z"),
         ),
-        // Tier 1 duplicate ghost: same name + platform as `own_key`, older created_at, offline 48h.
+        // Tier 1 duplicate ghost: exact same (name, platform, channel) as `own_key`, older
+        // created_at, offline >= 7d (9 days).
         device_entry(
             &dup_old_mac,
             DeviceRole::Host,
             "  work   macbook ",
             Platform::Macos,
+            Some(Channel::Stable),
+            "2026-09-10T00:00:00Z",
+            Some("2026-10-01T10:00:00Z"),
+        ),
+        // Different channel (`Nightly` vs `Stable`) with same name/platform, offline 9 days:
+        // MUST NOT collide as Tier 1 duplicate (classified as Tier 2 stale instead).
+        device_entry(
+            &diff_channel_mac,
+            DeviceRole::Host,
+            "Work MacBook",
+            Platform::Macos,
+            Some(Channel::Nightly),
+            "2026-09-10T00:00:00Z",
+            Some("2026-10-01T10:00:00Z"),
+        ),
+        // Same (name, platform, channel) offline only 48h (< 7d duplicate_grace_ms):
+        // excluded from DEK slots via Tier 2, NOT prematurely flagged as Tier 1 duplicate.
+        device_entry(
+            &recent_same_name_mac,
+            DeviceRole::Host,
+            "Work MacBook",
+            Platform::Macos,
+            Some(Channel::Stable),
             "2026-09-10T00:00:00Z",
             Some("2026-10-08T10:00:00Z"),
+        ),
+        // Malformed created_at on same-name host offline 9 days: MUST NOT fail open as created=0
+        // Tier 1 duplicate (falls through to Tier 2 stale based on valid last_seen_at).
+        device_entry(
+            &malformed_created_mac,
+            DeviceRole::Host,
+            "Work MacBook",
+            Platform::Macos,
+            Some(Channel::Stable),
+            "not-a-valid-timestamp",
+            Some("2026-10-01T10:00:00Z"),
         ),
         // Two active hosts sharing a name: multi-host setup must preserve BOTH.
         device_entry(
@@ -860,6 +975,7 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Shared Studio",
             Platform::Macos,
+            Some(Channel::Stable),
             "2026-09-01T00:00:00Z",
             Some("2026-10-10T11:30:00Z"),
         ),
@@ -868,33 +984,37 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "Shared Studio",
             Platform::Macos,
+            Some(Channel::Stable),
             "2026-10-01T00:00:00Z",
             Some("2026-10-10T11:45:00Z"),
         ),
-        // Tier 2 stale offline host (5 days): skip slots, do NOT revoke.
+        // Tier 2 stale offline host (5 days): skip slots, do NOT flag for retirement.
         device_entry(
             &stale_laptop,
             DeviceRole::Host,
             "Travel Laptop",
             Platform::Macos,
+            Some(Channel::Stable),
             "2026-09-01T00:00:00Z",
             Some("2026-10-05T10:00:00Z"),
         ),
-        // Tier 3 abandoned ghost host (35 days offline): skip slots + auto-retire.
+        // Tier 3 abandoned ghost host (35 days offline): skip slots + advisory retire list.
         device_entry(
             &abandoned_host,
             DeviceRole::Host,
             "Old VM",
             Platform::Linux,
+            Some(Channel::Stable),
             "2026-07-01T00:00:00Z",
             Some("2026-09-05T00:00:00Z"),
         ),
-        // Tier 3 never-seen ghost host (created 10 days ago, never checked in): skip slots + retire.
+        // Tier 3 never-seen ghost host (created 10 days ago, never checked in): skip slots + advisory retire.
         device_entry(
             &never_seen_ghost,
             DeviceRole::Host,
             "Failed Setup",
             Platform::Linux,
+            Some(Channel::Dev),
             "2026-09-30T00:00:00Z",
             None,
         ),
@@ -904,6 +1024,7 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             DeviceRole::Host,
             "New Shed",
             Platform::Linux,
+            Some(Channel::Stable),
             "2026-10-10T10:00:00Z",
             None,
         ),
@@ -916,9 +1037,10 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
         &own_key,
         &live_hosts,
         &revoked,
-        now_ms,
+        Some(now_ms),
         GhostHostSweepPolicy::default(),
     );
+    assert!(!plan.degraded);
 
     let tier_of = |key: &str| {
         plan.decisions
@@ -942,6 +1064,15 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             superseded_by: own_key.clone()
         }
     );
+    assert_eq!(tier_of(&diff_channel_mac), GhostHostTier::Tier2StaleOffline);
+    assert_eq!(
+        tier_of(&recent_same_name_mac),
+        GhostHostTier::Tier2StaleOffline
+    );
+    assert_eq!(
+        tier_of(&malformed_created_mac),
+        GhostHostTier::Tier2StaleOffline
+    );
     assert_eq!(tier_of(&stale_laptop), GhostHostTier::Tier2StaleOffline);
     assert_eq!(tier_of(&abandoned_host), GhostHostTier::Tier3AbandonedGhost);
     assert_eq!(
@@ -949,7 +1080,6 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
         GhostHostTier::Tier3AbandonedGhost
     );
 
-    // Retire list contains ONLY Tier 1 duplicate + Tier 3 abandoned hosts (never own, active, phone, or Tier 2 stale).
     assert_eq!(
         plan.retire_hosts,
         vec![
@@ -958,7 +1088,10 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             never_seen_ghost.clone()
         ]
     );
-    assert_eq!(plan.stale_hosts, vec![stale_laptop.clone()]);
+    assert!(plan.stale_hosts.contains(&stale_laptop));
+    assert!(plan.stale_hosts.contains(&diff_channel_mac));
+    assert!(plan.stale_hosts.contains(&recent_same_name_mac));
+    assert!(plan.stale_hosts.contains(&malformed_created_mac));
 
     // DEK slots include own host first, standing client, and active hosts; strictly skip revoked/ghost/stale hosts.
     assert_eq!(plan.slot_recipient_keys.first(), Some(&own_key));
@@ -971,6 +1104,9 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
     for excluded in [
         &revoked_host,
         &dup_old_mac,
+        &diff_channel_mac,
+        &recent_same_name_mac,
+        &malformed_created_mac,
         &stale_laptop,
         &abandoned_host,
         &never_seen_ghost,
@@ -980,10 +1116,51 @@ fn three_tier_ghost_host_sweeper_classifier_and_slot_hygiene() {
             "excluded host {excluded} must not receive a wrapped DEK slot"
         );
     }
+
+    // P1-4: missing own_host_key in device roster MUST fail closed.
+    let without_own: Vec<Device> = devices
+        .iter()
+        .filter(|d| d.key != own_key)
+        .cloned()
+        .collect();
+    let degraded_roster = evaluate_ghost_hosts(
+        &without_own,
+        &own_key,
+        &live_hosts,
+        &revoked,
+        Some(now_ms),
+        GhostHostSweepPolicy::default(),
+    );
+    assert!(degraded_roster.degraded);
+    assert!(degraded_roster.retire_hosts.is_empty());
+    assert!(degraded_roster.stale_hosts.is_empty());
+    assert!(degraded_roster.revoked_devices.contains(&revoked_host));
+
+    // P1-4: missing server clock MUST fail closed (no unchecked local wall clock).
+    let (missing_ts, missing_src) = resolve_sweeper_now_ms(None, None, now_ms);
+    assert_eq!(missing_ts, None);
+    assert_eq!(missing_src, GhostHostClockSource::UnavailableFailClosed);
+    let degraded_clock = evaluate_ghost_hosts(
+        &devices,
+        &own_key,
+        &live_hosts,
+        &revoked,
+        missing_ts,
+        GhostHostSweepPolicy::default(),
+    );
+    assert!(degraded_clock.degraded);
+    assert!(degraded_clock.retire_hosts.is_empty());
+    assert!(degraded_clock.stale_hosts.is_empty());
+
+    // P1-4: forward-skewed local wall clock (+60 days) is clamped to cached server_time + drift cap.
+    let skewed_local = now_ms + 60 * 24 * 60 * 60 * 1000;
+    let (bounded_ts, bounded_src) = resolve_sweeper_now_ms(None, Some(now_ms), skewed_local);
+    assert_eq!(bounded_src, GhostHostClockSource::ServerBoundedLocal);
+    assert_eq!(bounded_ts, Some(now_ms + DEFAULT_MAX_CLOCK_DRIFT_MS));
 }
 
 #[tokio::test]
-async fn local_wire_sweep_ghost_hosts_retires_only_ghosts() {
+async fn local_wire_sweep_ghost_hosts_is_non_destructive_and_uses_server_date() {
     let own_secret = SecretKey::generate();
     let own_key = own_secret.public().to_string();
     let active_key = SecretKey::generate().public().to_string();
@@ -991,7 +1168,7 @@ async fn local_wire_sweep_ghost_hosts_retires_only_ghosts() {
     let stale_key = SecretKey::generate().public().to_string();
     let ghost_key = SecretKey::generate().public().to_string();
 
-    // Use dynamic timestamps relative to current wall clock via RFC3339 offsets.
+    // Mock server sends HTTP Date: Sat, 10 Oct 2026 12:00:00 GMT.
     let mock_state = Arc::new(Mutex::new(MockAskInboxState {
         user_id: "user_sweep".to_owned(),
         devices: vec![
@@ -1000,40 +1177,45 @@ async fn local_wire_sweep_ghost_hosts_retires_only_ghosts() {
                 DeviceRole::Host,
                 "My Mac",
                 Platform::Macos,
+                Some(Channel::Stable),
                 "2026-01-01T00:00:00Z",
-                Some("2099-01-01T00:00:00Z"),
+                Some("2026-10-10T11:55:00Z"),
             ),
             device_entry(
                 &active_key,
                 DeviceRole::Host,
                 "Second Mac",
                 Platform::Macos,
+                Some(Channel::Stable),
                 "2026-01-01T00:00:00Z",
-                Some("2099-01-01T00:00:00Z"),
+                Some("2026-10-10T11:00:00Z"),
             ),
             device_entry(
                 &phone_key,
                 DeviceRole::Client,
                 "Phone",
                 Platform::Ios,
-                "2020-01-01T00:00:00Z",
-                Some("2020-01-02T00:00:00Z"),
+                None,
+                "2025-01-01T00:00:00Z",
+                Some("2025-01-02T00:00:00Z"),
             ),
             device_entry(
                 &stale_key,
                 DeviceRole::Host,
                 "Live Peer",
                 Platform::Linux,
-                "2020-01-01T00:00:00Z",
-                Some("2020-01-02T00:00:00Z"),
+                Some(Channel::Stable),
+                "2025-01-01T00:00:00Z",
+                Some("2025-01-02T00:00:00Z"),
             ),
             device_entry(
                 &ghost_key,
                 DeviceRole::Host,
                 "Ghost VM",
                 Platform::Linux,
-                "2020-01-01T00:00:00Z",
-                Some("2020-01-02T00:00:00Z"),
+                Some(Channel::Stable),
+                "2025-01-01T00:00:00Z",
+                Some("2025-01-02T00:00:00Z"),
             ),
         ],
         ..Default::default()
@@ -1046,14 +1228,24 @@ async fn local_wire_sweep_ghost_hosts_retires_only_ghosts() {
         .remote
         .stand_in(own_secret, Some("user_sweep"), Vec::new());
 
-    // `stale_key` is live-linked so it MUST NOT be retired even though its last_seen is old.
+    // `stale_key` is live-linked so it MUST stay Active even though its last_seen is old.
     let live_hosts = HashSet::from([stale_key.clone()]);
-    let report = sweep_ghost_hosts_on(&server, &live_hosts, GhostHostSweepPolicy::default())
+    let report = sweep_ghost_hosts_on(&server, &live_hosts, None, GhostHostSweepPolicy::default())
         .await
         .unwrap();
 
-    assert_eq!(report.retired, vec![ghost_key.clone()]);
-    assert!(report.failed_retirements.is_empty());
-    let deleted = mock_state.locked().deleted_devices.clone();
-    assert_eq!(deleted, vec![ghost_key]);
+    assert_eq!(report.clock_source, GhostHostClockSource::ServerTime);
+    assert!(!report.plan.degraded);
+    assert_eq!(report.plan.retire_hosts, vec![ghost_key.clone()]);
+    assert!(!report.plan.slot_recipient_keys.contains(&ghost_key));
+    assert!(report.plan.slot_recipient_keys.contains(&own_key));
+    assert!(report.plan.slot_recipient_keys.contains(&active_key));
+    assert!(report.plan.slot_recipient_keys.contains(&phone_key));
+    assert!(report.plan.slot_recipient_keys.contains(&stale_key));
+
+    // P0-2: background sweeper MUST NEVER call destructive DELETE /v1/devices/:key!
+    assert!(
+        mock_state.locked().deleted_devices.is_empty(),
+        "background sweeper must never call DELETE /v1/devices/:key"
+    );
 }

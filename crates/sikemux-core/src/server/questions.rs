@@ -1436,17 +1436,29 @@ pub(crate) fn ask_for_dialog(
 /// Closes the question on `agent_id`'s dialog `only`, or on all its dialogs,
 /// when they no longer wait.
 pub(crate) fn withdraw_dialogs(core: &Core, agent_id: &str, only: Option<&str>) {
-    let questions = &core.harness().questions;
-    let mut state = questions.state.locked();
-    let before = state.open.len();
-    state.open.retain(|question| {
-        let dialog = question.dialog.as_deref();
-        question.agent_id != agent_id
-            || dialog.is_none()
-            || only.is_some_and(|only| dialog != Some(only))
-    });
-    if state.open.len() != before {
-        questions.changed(&mut state);
+    let removed_ids: Vec<String> = {
+        let questions = &core.harness().questions;
+        let mut state = questions.state.locked();
+        let mut removed = Vec::new();
+        state.open.retain(|question| {
+            let dialog = question.dialog.as_deref();
+            let keep = question.agent_id != agent_id
+                || dialog.is_none()
+                || only.is_some_and(|only| dialog != Some(only));
+            if !keep {
+                removed.push(question.id.clone());
+            }
+            keep
+        });
+        if !removed.is_empty() {
+            questions.changed(&mut state);
+        }
+        removed
+    };
+    if let Some(core_arc) = core.arc() {
+        for id in removed_ids {
+            crate::server::ask_inbox::on_local_withdrawn(&core_arc, id);
+        }
     }
 }
 
@@ -1870,6 +1882,7 @@ pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_
         removed
     };
     for question in closed {
+        crate::server::ask_inbox::on_local_withdrawn(core, question.id.clone());
         if let Some(lead) = question.lead_id() {
             messages::withdraw(core, lead, &question.id);
         }

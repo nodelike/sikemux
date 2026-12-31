@@ -1,14 +1,14 @@
 //! Typed HTTP client for `/v1/ask-inbox` endpoints, strictly scoped to a single
 //! `ServerContext` (zero Cloud fallbacks for EE orgs).
 
-use reqwest::{Method, StatusCode};
+use reqwest::{header, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sikemux_accounts::ask_inbox::{
-    ask_inbox_item_path, ask_inbox_keys_path, find_forbidden_plaintext_fields, is_device_key,
-    AskInboxCloseReason, AskInboxConflictError, AskInboxCreateRequest, AskInboxItem,
-    AskInboxKeysUpsertRequest, AskInboxKeysUpsertResponse, AskInboxListQuery, AskInboxListResponse,
-    AskInboxStatus, AskInboxTransitionRequest,
+    ask_inbox_item_path, ask_inbox_keys_path, find_forbidden_plaintext_fields, AskInboxCloseReason,
+    AskInboxConflictError, AskInboxCreateRequest, AskInboxItem, AskInboxKeysUpsertRequest,
+    AskInboxKeysUpsertResponse, AskInboxListQuery, AskInboxListResponse, AskInboxStatus,
+    AskInboxTransitionRequest,
 };
 use sikemux_accounts::protocol::{ApiError, DeviceList};
 
@@ -151,17 +151,75 @@ fn map_error_response(status: StatusCode, body: &str) -> AskInboxClientError {
     }
 }
 
-async fn send_json<T: DeserializeOwned>(
+fn parse_http_date_ms(header_value: &str) -> Option<u64> {
+    // IMF-fixdate (RFC 7231): "Thu, 31 Dec 2026 04:00:00 GMT"
+    let mut parts = header_value.split_whitespace();
+    let _dow = parts.next()?;
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if parts.next().is_some() || !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let month: i64 = match month_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut hms = time_str.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant's days-from-civil algorithm (epoch 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(secs).ok()?.checked_mul(1000)
+}
+
+async fn send_json_with_date<T: DeserializeOwned>(
     server: &ServerContext,
     method: Method,
     path: &str,
     upload: Option<Upload>,
-) -> Result<(StatusCode, T), AskInboxClientError> {
+) -> Result<(StatusCode, T, Option<u64>), AskInboxClientError> {
     ensure_signed_in(server)?;
     let response = host_send_any_on(server, method, path, upload)
         .await
         .map_err(|error| AskInboxClientError::Transport(error.to_string()))?;
     let status = response.status();
+    let date_ms = response
+        .headers()
+        .get(header::DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_http_date_ms);
     let bytes = response
         .bytes()
         .await
@@ -173,6 +231,16 @@ async fn send_json<T: DeserializeOwned>(
     let parsed: T = sikemux_base::json::from_slice(&bytes).map_err(|error| {
         AskInboxClientError::Protocol(format!("invalid JSON in response to {path}: {error}"))
     })?;
+    Ok((status, parsed, date_ms))
+}
+
+async fn send_json<T: DeserializeOwned>(
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    upload: Option<Upload>,
+) -> Result<(StatusCode, T), AskInboxClientError> {
+    let (status, parsed, _) = send_json_with_date(server, method, path, upload).await?;
     Ok((status, parsed))
 }
 
@@ -364,32 +432,26 @@ pub async fn unsnooze_cas(
     transition(server, ask_id, &request).await
 }
 
-/// `GET /v1/devices`: lists all standing hosts and clients on `server`.
-pub async fn list_devices(server: &ServerContext) -> Result<DeviceList, AskInboxClientError> {
-    let (_, list) = send_json(server, Method::GET, "/v1/devices", None).await?;
-    Ok(list)
+/// `/v1/devices` response paired with the server's HTTP `Date` timestamp (if sent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceListWithTime {
+    pub list: DeviceList,
+    pub server_time_ms: Option<u64>,
 }
 
-/// `DELETE /v1/devices/:key`: revokes a ghost host on `server` (which also triggers server-side
-/// Tier 1 ask expiration and DEK slot cleanup in one transaction).
-pub async fn delete_device(
+/// `GET /v1/devices`: lists all standing hosts and clients on `server` along with HTTP `Date`.
+pub async fn list_devices_with_time(
     server: &ServerContext,
-    device_key: &str,
-) -> Result<(), AskInboxClientError> {
-    if !is_device_key(device_key) {
-        return Err(AskInboxClientError::InvalidInput(
-            "invalid device key for deletion".to_owned(),
-        ));
-    }
-    ensure_signed_in(server)?;
-    let path = format!("/v1/devices/{device_key}");
-    let response = host_send_any_on(server, Method::DELETE, &path, None)
-        .await
-        .map_err(|error| AskInboxClientError::Transport(error.to_string()))?;
-    let status = response.status();
-    if status.is_success() || status == StatusCode::NOT_FOUND {
-        return Ok(());
-    }
-    let body = response.text().await.unwrap_or_default();
-    Err(map_error_response(status, &body))
+) -> Result<DeviceListWithTime, AskInboxClientError> {
+    let (_, list, server_time_ms) =
+        send_json_with_date(server, Method::GET, "/v1/devices", None).await?;
+    Ok(DeviceListWithTime {
+        list,
+        server_time_ms,
+    })
+}
+
+/// `GET /v1/devices`: lists all standing hosts and clients on `server`.
+pub async fn list_devices(server: &ServerContext) -> Result<DeviceList, AskInboxClientError> {
+    Ok(list_devices_with_time(server).await?.list)
 }

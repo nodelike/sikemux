@@ -234,6 +234,13 @@ impl Vault {
     }
 }
 
+pub async fn host_pq_keypair(
+    core: &Core,
+    host: &iroh::SecretKey,
+) -> Option<sikemux_crypto::pq::PqKeyPair> {
+    ensure_host_pq_key(core, host).await
+}
+
 pub(super) async fn ensure_host_pq_key(
     core: &Core,
     host: &iroh::SecretKey,

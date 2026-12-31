@@ -17,9 +17,10 @@ use sikemux_accounts::ask_inbox::{
     AskInboxItem, AskInboxKeySlotInput, ASK_INBOX_AES_GCM_NONCE_BYTES, ASK_INBOX_AES_GCM_TAG_BYTES,
     ASK_INBOX_MAX_CIPHERTEXT_CHARS, ASK_INBOX_MAX_SLOTS_PER_REQUEST,
 };
+use sikemux_crypto::object::ObjectDek;
 use sikemux_crypto::pq::{PqKeyPair, PqPublicKey};
 use sikemux_crypto::wrap::{
-    is_v3_envelope, unwrap, unwrap_from_holder, unwrap_from_holder_v3, wrap_from, wrap_from_v3,
+    is_v3_envelope, unwrap_from_holder, unwrap_from_holder_v3, wrap_from, wrap_from_v3,
     x25519_public,
 };
 use sikemux_crypto::{open_bytes, random_key, seal_bytes, Key};
@@ -27,6 +28,26 @@ use sikemux_crypto::{open_bytes, random_key, seal_bytes, Key};
 use crate::server::vault::seal::host_secret;
 
 pub const ASK_INBOX_PAYLOAD_VERSION: u8 = 1;
+
+/// Zeroizing 32-byte ask DEK wrapper (scrubbed on drop via `sikemux-crypto`'s `Zeroizing<Key>`).
+#[derive(Clone)]
+pub struct AskDek(ObjectDek);
+
+impl AskDek {
+    pub fn from_bytes(bytes: Key) -> Self {
+        Self(ObjectDek::from_bytes(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &Key {
+        self.0.as_bytes()
+    }
+}
+
+impl std::fmt::Debug for AskDek {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AskDek([REDACTED])")
+    }
+}
 
 /// Cryptographic scope for a person-scoped ask on a single `ServerContext`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -360,6 +381,7 @@ pub fn open_ask_answer(
     if payload.ask_id != item.ask_id
         || payload.server_id != server_id
         || payload.org_id != item.org_id
+        || payload.answered_by_device_id != item.answered_by_device_id
     {
         return Err("decrypted ask answer headers do not match item envelope".to_owned());
     }
@@ -458,10 +480,15 @@ pub fn unwrap_dek_for_device<'a>(
     let ctx = ask_dek_wrap_context(slot.envelope_version, &scope, &my_device_id)?;
     let my_secret = host_secret(recipient_host);
     let senders: Vec<&str> = allowed_senders.into_iter().collect();
+    if senders.is_empty() {
+        return Err("no allowed sender keys supplied for ask DEK authentication".to_owned());
+    }
 
     match slot.envelope_version {
-        1 => unwrap(&slot.wrapped_dek, &my_secret, &ctx)
-            .ok_or_else(|| "failed to unwrap v1 ask DEK".to_owned()),
+        1 => Err(
+            "unauthenticated v1 ask DEK slots are rejected; sender-authenticated v2 or v3 required"
+                .to_owned(),
+        ),
         2 => unwrap_from_holder(&slot.wrapped_dek, &my_secret, &ctx, senders)
             .ok_or_else(|| "failed to authenticate or unwrap v2 ask DEK".to_owned()),
         3 => {

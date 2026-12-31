@@ -14,7 +14,8 @@ use sikemux_accounts::protocol::{
 };
 use sikemux_process::sync::Locked;
 use sikemux_remote::server::ask_inbox::{
-    open_ask_body, seal_ask_answer, unwrap_dek_for_device, AskInboxAnswerPayload, AskInboxScope,
+    open_ask_answer, open_ask_body, seal_ask_answer, unwrap_dek_for_device,
+    wrap_dek_for_recipients, AskInboxAnswerPayload, AskInboxRecipient, AskInboxScope,
     ASK_INBOX_PAYLOAD_VERSION,
 };
 use sikemux_remote::server::registry::ServerEntry;
@@ -31,8 +32,9 @@ use crate::server::workspace::{
 use crate::server::{Core, ServerCore};
 
 use super::{
-    apply_remote_item, on_device_added, on_local_answered, publish_snapshot, reconcile_conflict,
-    resolve_ask_target, sync_server, ReconcileOutcome,
+    apply_remote_item, on_device_added, on_local_answered, on_local_withdrawn, publish_snapshot,
+    push_local_answer, push_local_withdraw, reconcile_conflict, resolve_ask_target,
+    sync_open_questions, sync_server, ReconcileOutcome,
 };
 
 #[derive(Default)]
@@ -41,6 +43,9 @@ struct MockPlaneState {
     devices: Vec<Device>,
     items: HashMap<String, AskInboxItem>,
     requests: Vec<(String, String, String)>,
+    /// Optional scripted list pages `(server_time, next_cursor)` for pagination tests.
+    scripted_list_pages: Vec<(String, Option<String>)>,
+    list_call_index: usize,
 }
 
 async fn start_mock_plane(state: Arc<Mutex<MockPlaneState>>) -> String {
@@ -89,7 +94,7 @@ async fn start_mock_plane(state: Arc<Mutex<MockPlaneState>>) -> String {
                     _ => "400 Bad Request",
                 };
                 let http = format!(
-                    "HTTP/1.1 {status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status_line}\r\ndate: Sat, 10 Oct 2026 12:00:00 GMT\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                     resp.len(),
                     resp
                 );
@@ -203,9 +208,29 @@ fn handle_plane_request(
     }
     if method == "GET" && path == "/v1/ask-inbox" {
         let filter_dev = query_map.get("deviceId").cloned();
+        let status_param = query_map.get("status").map(String::as_str);
+        let has_since = query_map.contains_key("since");
+        // Mirror `server/api/src/ask-inbox/store.ts:824-828`: when both `status` and `since`
+        // are omitted, default to active-only (`open`, `snoozed`), excluding terminal asks.
+        let active_only = status_param.is_none() && !has_since;
+
+        let (server_time, next_cursor) = if !s.scripted_list_pages.is_empty() {
+            let idx = s.list_call_index;
+            s.list_call_index += 1;
+            s.scripted_list_pages.get(idx).cloned().unwrap_or_else(|| {
+                (
+                    "2026-10-10T12:59:00.000Z".to_owned(),
+                    Some("still-more".to_owned()),
+                )
+            })
+        } else {
+            ("2026-10-10T12:10:00.000Z".to_owned(), None)
+        };
+
         let items = s
             .items
             .values()
+            .filter(|item| !active_only || item.status.is_active())
             .cloned()
             .map(|mut item| {
                 if let Some(ref dev) = filter_dev {
@@ -219,8 +244,8 @@ fn handle_plane_request(
             200,
             serde_json::to_string(&AskInboxListResponse {
                 items,
-                next_cursor: None,
-                server_time: "2026-10-10T12:10:00.000Z".to_owned(),
+                next_cursor,
+                server_time,
             })
             .unwrap(),
         );
@@ -566,7 +591,9 @@ async fn atomic_cas_409_simultaneous_answer_converges_without_duplicate_or_ghost
         .expect("ask should publish");
     assert_eq!(published.version, 1);
     assert_eq!(
-        core.harness().ask_inbox.tracked_version("ask-cas-1"),
+        core.harness()
+            .ask_inbox
+            .tracked_version(&server.server_id, "ask-cas-1"),
         Some(1)
     );
 
@@ -634,8 +661,16 @@ async fn atomic_cas_409_simultaneous_answer_converges_without_duplicate_or_ghost
         .await
         .unwrap();
     assert_eq!(first_reconcile, ReconcileOutcome::DeliveredAnswer);
-    assert!(core.harness().ask_inbox.is_settled("ask-cas-1"));
-    assert_eq!(core.harness().ask_inbox.tracked_version("ask-cas-1"), None);
+    assert!(core
+        .harness()
+        .ask_inbox
+        .is_settled(&server.server_id, "ask-cas-1"));
+    assert_eq!(
+        core.harness()
+            .ask_inbox
+            .tracked_version(&server.server_id, "ask-cas-1"),
+        None
+    );
     assert!(
         core.harness().questions.for_person().is_empty(),
         "winning remote answer must close the local open question"
@@ -669,7 +704,7 @@ async fn atomic_cas_409_simultaneous_answer_converges_without_duplicate_or_ghost
         "settled ask must never be re-published"
     );
 
-    // Reverse race: local host answers first, then server reports simultaneous phone win via 409.
+    // Reverse race: local host answers first, PATCH confirms terminal Answered, then replay is AlreadySettled.
     let snap2 = PersonAskSnapshot {
         id: "ask-cas-2".to_owned(),
         ..snap.clone()
@@ -681,8 +716,22 @@ async fn atomic_cas_409_simultaneous_answer_converges_without_duplicate_or_ghost
         Some("Wait".to_owned()),
         Some("Hold locally".to_owned()),
     );
-    assert!(core.harness().ask_inbox.is_settled("ask-cas-2"));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if core
+                .harness()
+                .ask_inbox
+                .is_settled(&server.server_id, "ask-cas-2")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("local answer CAS should settle ask-cas-2");
     let server_item2 = plane_state.locked().items.get("ask-cas-2").unwrap().clone();
+    assert_eq!(server_item2.status, AskInboxStatus::Answered);
     assert_eq!(
         apply_remote_item(&core, &server, &server_item2).await,
         ReconcileOutcome::AlreadySettled
@@ -694,9 +743,11 @@ async fn reconnect_sync_and_device_added_key_topup_end_to_end() {
     let host_key = SecretKey::generate();
     let phone_a = SecretKey::generate();
     let phone_b = SecretKey::generate();
+    let phone_c = SecretKey::generate();
     let host_id = host_key.public().to_string();
     let phone_a_id = phone_a.public().to_string();
     let phone_b_id = phone_b.public().to_string();
+    let phone_c_id = phone_c.public().to_string();
 
     let plane_state = Arc::new(Mutex::new(MockPlaneState {
         user_id: "usr_sync".to_owned(),
@@ -771,6 +822,29 @@ async fn reconnect_sync_and_device_added_key_topup_end_to_end() {
     let decrypted = open_ask_body(&phone_b_dek, server.server_id.as_str(), &item).unwrap();
     assert_eq!(decrypted.question, "Approve $500 cloud spend?");
 
+    // P2-1: Phone C is registered on `/v1/devices` without triggering `device.added` on this host.
+    // `sync_server` reconciles missing DEK slots so Phone C can also decrypt the active ask.
+    plane_state
+        .locked()
+        .devices
+        .push(client_device(&phone_c_id, "Phone C"));
+    let _ = sync_server(&core, &server).await.unwrap();
+    let item_after_sync = plane_state
+        .locked()
+        .items
+        .get("ask-sync-1")
+        .unwrap()
+        .clone();
+    let phone_c_dek = unwrap_dek_for_device(
+        &phone_c,
+        None,
+        server.server_id.as_str(),
+        &item_after_sync,
+        [host_id.as_str()],
+    )
+    .expect("P2-1: sync_server must top up missing DEK slots for newly paired standing devices");
+    assert_eq!(phone_c_dek, phone_b_dek);
+
     // Server marks ask expired (e.g. TTL expired while host slept) -> reconnect sync_server settles it.
     {
         let mut s = plane_state.locked();
@@ -784,6 +858,597 @@ async fn reconnect_sync_and_device_added_key_topup_end_to_end() {
         outcomes,
         vec![("ask-sync-1".to_owned(), ReconcileOutcome::ClosedLocal)]
     );
-    assert!(core.harness().ask_inbox.is_settled("ask-sync-1"));
+    assert!(core
+        .harness()
+        .ask_inbox
+        .is_settled(&server.server_id, "ask-sync-1"));
     assert!(core.harness().questions.for_person().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_cloud_event_cannot_mutate_or_close_ee_org_ask() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let ee_proj = tmp.path().join("ee-proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ee_proj).unwrap();
+
+    let cloud_host = SecretKey::generate();
+    let ee_host = SecretKey::generate();
+    let phone = SecretKey::generate();
+    let cloud_host_id = cloud_host.public().to_string();
+    let ee_host_id = ee_host.public().to_string();
+    let phone_id = phone.public().to_string();
+
+    let cloud_state = Arc::new(Mutex::new(MockPlaneState {
+        user_id: "usr_cloud".to_owned(),
+        devices: vec![
+            host_device(&cloud_host_id, "Cloud Host"),
+            client_device(&phone_id, "Phone"),
+        ],
+        ..Default::default()
+    }));
+    let ee_state = Arc::new(Mutex::new(MockPlaneState {
+        user_id: "usr_ee".to_owned(),
+        devices: vec![
+            host_device(&ee_host_id, "EE Host"),
+            client_device(&phone_id, "Phone"),
+        ],
+        ..Default::default()
+    }));
+    let cloud_api = start_mock_plane(cloud_state).await;
+    let ee_api = start_mock_plane(ee_state.clone()).await;
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let cloud_server = core.servers().personal_default();
+    cloud_server.remote.set_accounts_api(&cloud_api);
+    cloud_server
+        .remote
+        .stand_in(cloud_host.clone(), Some("usr_cloud"), Vec::new());
+
+    let ee_entry = ServerEntry::from_origin(&ee_api, None, None, false).unwrap();
+    let ee_server = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee_server
+        .remote
+        .stand_in(ee_host, Some("usr_ee"), Vec::new());
+    let ee_org = ee_server.canonical_org_id("org_acme");
+
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "sp-acme".into(),
+                name: "Acme".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(ee_org),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let ee_added = workspace::add_project(&core, AddProjectParams::at(ee_proj.clone()))
+        .await
+        .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(ee_added.id, Some("sp-acme".into())),
+    )
+    .unwrap();
+    let ee_proj_str = ee_proj.to_string_lossy().into_owned();
+
+    core.harness().questions.push_test_person_dialog(
+        "ask-shared-id",
+        "agent-ee",
+        &ee_proj_str,
+        "Approve EE production deploy?",
+        Vec::new(),
+    );
+    let snap = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-shared-id")
+        .unwrap();
+    let ee_target = resolve_ask_target(&core, "agent-ee", &ee_proj_str).unwrap();
+    let published_ee = publish_snapshot(&core, &ee_target, &snap)
+        .await
+        .unwrap()
+        .expect("EE ask should publish");
+
+    // Malicious / spoofed Cloud event carrying the exact same ask_id with status=Withdrawn.
+    let mut evil_cloud_withdrawn = published_ee.clone();
+    evil_cloud_withdrawn.user_id = "usr_cloud".to_owned();
+    evil_cloud_withdrawn.org_id = None;
+    evil_cloud_withdrawn.origin_host_id = cloud_host_id.clone();
+    evil_cloud_withdrawn.version = 2;
+    evil_cloud_withdrawn.status = AskInboxStatus::Withdrawn;
+
+    assert_eq!(
+        apply_remote_item(&core, &cloud_server, &evil_cloud_withdrawn).await,
+        ReconcileOutcome::IgnoredScopeMismatch
+    );
+    // Local EE open question and EE tracked state MUST remain untouched!
+    assert!(core.harness().questions.is_open("ask-shared-id"));
+    assert!(!core
+        .harness()
+        .ask_inbox
+        .is_settled(&ee_server.server_id, "ask-shared-id"));
+    assert_eq!(
+        core.harness()
+            .ask_inbox
+            .tracked_version(&ee_server.server_id, "ask-shared-id"),
+        Some(1)
+    );
+
+    // Spoofed item on EE server with wrong org_id or wrong origin_host_id MUST also be ignored.
+    let mut wrong_org = published_ee.clone();
+    wrong_org.org_id = Some("org_evil".to_owned());
+    wrong_org.version = 2;
+    wrong_org.status = AskInboxStatus::Withdrawn;
+    assert_eq!(
+        apply_remote_item(&core, &ee_server, &wrong_org).await,
+        ReconcileOutcome::IgnoredScopeMismatch
+    );
+
+    let mut wrong_origin = published_ee;
+    wrong_origin.origin_host_id = SecretKey::generate().public().to_string();
+    wrong_origin.version = 2;
+    wrong_origin.status = AskInboxStatus::Withdrawn;
+    assert_eq!(
+        apply_remote_item(&core, &ee_server, &wrong_origin).await,
+        ReconcileOutcome::IgnoredScopeMismatch
+    );
+    assert!(core.harness().questions.is_open("ask-shared-id"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn initial_sync_catches_offline_terminal_answers_and_respects_pagination_cursors() {
+    let host_key = SecretKey::generate();
+    let phone_key = SecretKey::generate();
+    let host_id = host_key.public().to_string();
+    let phone_id = phone_key.public().to_string();
+
+    let plane_state = Arc::new(Mutex::new(MockPlaneState {
+        user_id: "usr_p1_1".to_owned(),
+        devices: vec![
+            host_device(&host_id, "Host Mac"),
+            client_device(&phone_id, "Phone"),
+        ],
+        scripted_list_pages: vec![
+            (
+                "2026-10-10T12:10:00.000Z".to_owned(),
+                Some("page-2".to_owned()),
+            ),
+            ("2026-10-10T12:15:00.000Z".to_owned(), None),
+        ],
+        ..Default::default()
+    }));
+    let api = start_mock_plane(plane_state.clone()).await;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let server = core.servers().personal_default();
+    server.remote.set_accounts_api(&api);
+    server
+        .remote
+        .stand_in(host_key, Some("usr_p1_1"), Vec::new());
+
+    core.harness().questions.push_test_person_dialog(
+        "ask-offline-1",
+        "agent-off",
+        "/tmp/off-proj",
+        "Deploy hotfix?",
+        Vec::new(),
+    );
+    let snap = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-offline-1")
+        .unwrap();
+    let target = resolve_ask_target(&core, "agent-off", "/tmp/off-proj").unwrap();
+    let published = publish_snapshot(&core, &target, &snap)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Phone answers while host is offline (server now holds terminal Answered item).
+    let phone_dek = unwrap_dek_for_device(
+        &phone_key,
+        None,
+        server.server_id.as_str(),
+        &published,
+        [host_id.as_str()],
+    )
+    .unwrap();
+    let scope = AskInboxScope {
+        server_id: server.server_id.as_str().to_owned(),
+        user_id: "usr_p1_1".to_owned(),
+        org_id: None,
+        ask_id: "ask-offline-1".to_owned(),
+        origin_host_id: host_id.clone(),
+    };
+    let ans = AskInboxAnswerPayload {
+        v: ASK_INBOX_PAYLOAD_VERSION,
+        ask_id: "ask-offline-1".to_owned(),
+        server_id: server.server_id.as_str().to_owned(),
+        org_id: None,
+        choice: None,
+        answer: Some("Yes, deploy now".to_owned()),
+        answered_by_device_id: Some(phone_id.clone()),
+        answered_at_ms: 1_760_000_050_000,
+    };
+    let sealed_ans = seal_ask_answer(&phone_dek, &scope, 2, Some(&phone_id), &ans).unwrap();
+    {
+        let mut s = plane_state.locked();
+        let item = s.items.get_mut("ask-offline-1").unwrap();
+        item.version = 2;
+        item.status = AskInboxStatus::Answered;
+        item.close_reason = Some(AskInboxCloseReason::UserAnswered);
+        item.answer_ciphertext = Some(sealed_ans.ciphertext);
+        item.answer_nonce = Some(sealed_ans.nonce);
+        item.answer_aad = Some(sealed_ans.aad);
+        item.answered_by_device_id = Some(phone_id);
+        item.answered_at = Some("2026-10-10T12:05:00.000Z".to_owned());
+    }
+
+    // Initial sync (`since == None`) MUST send `status=all` so offline Answered item is delivered,
+    // and MUST store `first_page_server_time` (12:10, NOT page 2's 12:15).
+    let outcomes = sync_server(&core, &server).await.unwrap();
+    assert!(outcomes.contains(&(
+        "ask-offline-1".to_owned(),
+        ReconcileOutcome::DeliveredAnswer
+    )));
+    assert!(core.harness().questions.for_person().is_empty());
+    assert_eq!(
+        core.harness().ask_inbox.since_cursor(&server.server_id),
+        Some("2026-10-10T12:10:00.000Z".to_owned())
+    );
+    let first_get = plane_state
+        .locked()
+        .requests
+        .iter()
+        .find(|(m, p, _)| m == "GET" && p.starts_with("/v1/ask-inbox"))
+        .map(|(_, p, _)| p.clone())
+        .unwrap();
+    assert!(
+        first_get.contains("status=all"),
+        "initial sync must pass status=all, got {first_get}"
+    );
+
+    // Pagination cap guard: if server keeps returning nextCursor past 20 pages, do NOT advance `since`.
+    {
+        let mut s = plane_state.locked();
+        s.list_call_index = 0;
+        s.scripted_list_pages = (0..25)
+            .map(|i| {
+                (
+                    format!("2026-10-10T13:{i:02}:00.000Z"),
+                    Some(format!("cursor-{i}")),
+                )
+            })
+            .collect();
+    }
+    let _ = sync_server(&core, &server).await.unwrap();
+    assert_eq!(
+        core.harness().ask_inbox.since_cursor(&server.server_id),
+        Some("2026-10-10T12:10:00.000Z".to_owned()),
+        "since_by_server must NOT advance when 20-page pagination cap terminates with nextCursor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_rehydrates_tracked_ask_including_v3_hybrid_and_supports_post_restart_cas() {
+    let host_key = SecretKey::generate();
+    let phone_key = SecretKey::generate();
+    let host_id = host_key.public().to_string();
+    let phone_id = phone_key.public().to_string();
+
+    let plane_state = Arc::new(Mutex::new(MockPlaneState {
+        user_id: "usr_restart".to_owned(),
+        devices: vec![
+            host_device(&host_id, "Host Mac"),
+            client_device(&phone_id, "Phone"),
+        ],
+        ..Default::default()
+    }));
+    let api = start_mock_plane(plane_state.clone()).await;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let server = core.servers().personal_default();
+    server.remote.set_accounts_api(&api);
+    server
+        .remote
+        .stand_in(host_key.clone(), Some("usr_restart"), Vec::new());
+
+    core.harness().questions.push_test_person_dialog(
+        "ask-restart-1",
+        "agent-restart",
+        "/tmp/restart-proj",
+        "Approve restart persistence?",
+        Vec::new(),
+    );
+    let snap = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-restart-1")
+        .unwrap();
+    let target = resolve_ask_target(&core, "agent-restart", "/tmp/restart-proj").unwrap();
+    let published = publish_snapshot(&core, &target, &snap)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Upgrade host's own key slot on the mock server to a v3 hybrid ML-KEM-768 slot using the
+    // core's real host PQ keypair to prove P2-4 v3 hybrid unwrap works on restart rehydration!
+    let host_pq = sikemux_remote::server::vault::host_pq_keypair(&core, &host_key)
+        .await
+        .expect("in-memory core should provide host PQ keypair");
+    let raw_dek = unwrap_dek_for_device(
+        &host_key,
+        None,
+        server.server_id.as_str(),
+        &published,
+        [host_id.as_str()],
+    )
+    .unwrap();
+    let scope = AskInboxScope {
+        server_id: server.server_id.as_str().to_owned(),
+        user_id: "usr_restart".to_owned(),
+        org_id: None,
+        ask_id: "ask-restart-1".to_owned(),
+        origin_host_id: host_id.clone(),
+    };
+    let v3_slots = wrap_dek_for_recipients(
+        &raw_dek,
+        &host_key,
+        &scope,
+        &[AskInboxRecipient::hybrid(
+            host_id.clone(),
+            host_pq.public().clone(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(v3_slots.first().unwrap().envelope_version, 3);
+    {
+        let mut s = plane_state.locked();
+        let item = s.items.get_mut("ask-restart-1").unwrap();
+        item.key_slots
+            .retain(|slot| slot.recipient_device_id != host_id);
+        item.key_slots.push(AskInboxKeySlot {
+            recipient_device_id: host_id.clone(),
+            recipient_role: DeviceRole::Host,
+            envelope_version: 3,
+            wrapped_dek: v3_slots.first().unwrap().wrapped_dek.clone(),
+            created_at: item.created_at.clone(),
+            updated_at: item.updated_at.clone(),
+        });
+    }
+
+    // Simulate a core restart: wipe in-memory `ask_inbox` state while `questions.open` persists.
+    *core.harness().ask_inbox.state.locked() = Default::default();
+    assert_eq!(
+        core.harness()
+            .ask_inbox
+            .tracked_version(&server.server_id, "ask-restart-1"),
+        None
+    );
+
+    // Sync rehydrates `tracked` by unwrapping the v3 hybrid slot and hashing the decrypted body.
+    let outcomes = sync_server(&core, &server).await.unwrap();
+    assert_eq!(
+        outcomes,
+        vec![("ask-restart-1".to_owned(), ReconcileOutcome::ActiveSynced)]
+    );
+    assert_eq!(
+        core.harness()
+            .ask_inbox
+            .tracked_version(&server.server_id, "ask-restart-1"),
+        Some(1)
+    );
+
+    // Because `payload_hash` matches the persisted open question, `sync_open_questions` does ZERO writes.
+    let writes_before = plane_state
+        .locked()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| (m == "POST" || m == "PATCH") && p.starts_with("/v1/ask-inbox"))
+        .count();
+    sync_open_questions(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let writes_after = plane_state
+        .locked()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| (m == "POST" || m == "PATCH") && p.starts_with("/v1/ask-inbox"))
+        .count();
+    assert_eq!(
+        writes_before, writes_after,
+        "rehydrated unchanged ask must not thrash POST/PATCH"
+    );
+
+    // Post-restart local answer works cleanly via CAS v1 -> v2.
+    let tracked = core
+        .harness()
+        .ask_inbox
+        .state
+        .locked()
+        .tracked
+        .get(&(server.server_id.clone(), "ask-restart-1".to_owned()))
+        .cloned()
+        .unwrap();
+    push_local_answer(
+        &core,
+        &tracked,
+        None,
+        Some("Answered after restart".to_owned()),
+    )
+    .await
+    .unwrap();
+    let updated = plane_state
+        .locked()
+        .items
+        .get("ask-restart-1")
+        .unwrap()
+        .clone();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.status, AskInboxStatus::Answered);
+    let opened = open_ask_answer(&raw_dek, server.server_id.as_str(), &updated).unwrap();
+    assert_eq!(opened.answer.as_deref(), Some("Answered after restart"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_terminal_409_snooze_wake_retries_cas_for_answer_and_withdraw_and_in_flight_publish() {
+    let host_key = SecretKey::generate();
+    let phone_key = SecretKey::generate();
+    let host_id = host_key.public().to_string();
+    let phone_id = phone_key.public().to_string();
+
+    let plane_state = Arc::new(Mutex::new(MockPlaneState {
+        user_id: "usr_retry".to_owned(),
+        devices: vec![
+            host_device(&host_id, "Host Mac"),
+            client_device(&phone_id, "Phone"),
+        ],
+        ..Default::default()
+    }));
+    let api = start_mock_plane(plane_state.clone()).await;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let server = core.servers().personal_default();
+    server.remote.set_accounts_api(&api);
+    server
+        .remote
+        .stand_in(host_key, Some("usr_retry"), Vec::new());
+
+    // 1. P1-3 Answer retry across non-terminal 409 (server woke snoozed ask v1 -> v2 Open).
+    core.harness().questions.push_test_person_dialog(
+        "ask-retry-ans",
+        "agent-r1",
+        "/tmp/r1",
+        "Retry answer after snooze wake?",
+        Vec::new(),
+    );
+    let snap1 = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-retry-ans")
+        .unwrap();
+    let target = resolve_ask_target(&core, "agent-r1", "/tmp/r1").unwrap();
+    publish_snapshot(&core, &target, &snap1).await.unwrap();
+    let tracked1 = core
+        .harness()
+        .ask_inbox
+        .state
+        .locked()
+        .tracked
+        .get(&(server.server_id.clone(), "ask-retry-ans".to_owned()))
+        .cloned()
+        .unwrap();
+    // Server bumps v1 -> v2 (still Open after snooze wake).
+    plane_state
+        .locked()
+        .items
+        .get_mut("ask-retry-ans")
+        .unwrap()
+        .version = 2;
+
+    push_local_answer(
+        &core,
+        &tracked1,
+        None,
+        Some("Answer survives 409".to_owned()),
+    )
+    .await
+    .unwrap();
+    let item1 = plane_state
+        .locked()
+        .items
+        .get("ask-retry-ans")
+        .unwrap()
+        .clone();
+    assert_eq!(item1.version, 3);
+    assert_eq!(item1.status, AskInboxStatus::Answered);
+    let decrypted1 =
+        open_ask_answer(tracked1.dek.as_bytes(), server.server_id.as_str(), &item1).unwrap();
+    assert_eq!(decrypted1.answer.as_deref(), Some("Answer survives 409"));
+    assert!(core
+        .harness()
+        .ask_inbox
+        .is_settled(&server.server_id, "ask-retry-ans"));
+
+    // 2. P1-3 Withdraw retry across non-terminal 409 (server bumped v1 -> v2 Open).
+    core.harness().questions.push_test_person_dialog(
+        "ask-retry-wd",
+        "agent-r2",
+        "/tmp/r2",
+        "Retry withdraw after snooze wake?",
+        Vec::new(),
+    );
+    let snap2 = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-retry-wd")
+        .unwrap();
+    publish_snapshot(&core, &target, &snap2).await.unwrap();
+    let tracked2 = core
+        .harness()
+        .ask_inbox
+        .state
+        .locked()
+        .tracked
+        .get(&(server.server_id.clone(), "ask-retry-wd".to_owned()))
+        .cloned()
+        .unwrap();
+    plane_state
+        .locked()
+        .items
+        .get_mut("ask-retry-wd")
+        .unwrap()
+        .version = 2;
+
+    push_local_withdraw(&core, &tracked2).await.unwrap();
+    let item2 = plane_state
+        .locked()
+        .items
+        .get("ask-retry-wd")
+        .unwrap()
+        .clone();
+    assert_eq!(item2.version, 3);
+    assert_eq!(item2.status, AskInboxStatus::Withdrawn);
+
+    // 3. P2-2: Withdraw recorded while initial POST is marked in-flight immediately pushes withdraw
+    //    once `publish_snapshot` completes so no orphan open ask stays on the server.
+    core.harness().questions.push_test_person_dialog(
+        "ask-inflight-wd",
+        "agent-r3",
+        "/tmp/r3",
+        "Withdrawn while POST in flight?",
+        Vec::new(),
+    );
+    let snap3 = core
+        .harness()
+        .questions
+        .open_person_snapshot("ask-inflight-wd")
+        .unwrap();
+    core.harness()
+        .ask_inbox
+        .state
+        .locked()
+        .in_flight_publish
+        .insert((server.server_id.clone(), "ask-inflight-wd".to_owned()));
+    on_local_withdrawn(&core, "ask-inflight-wd".to_owned());
+    publish_snapshot(&core, &target, &snap3).await.unwrap();
+    let item3 = plane_state
+        .locked()
+        .items
+        .get("ask-inflight-wd")
+        .unwrap()
+        .clone();
+    assert_eq!(item3.version, 2);
+    assert_eq!(item3.status, AskInboxStatus::Withdrawn);
+    assert!(core
+        .harness()
+        .ask_inbox
+        .is_settled(&server.server_id, "ask-inflight-wd"));
 }

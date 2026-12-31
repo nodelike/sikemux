@@ -952,27 +952,40 @@ impl Questions {
         }
     }
 
+    fn snapshot_person_question(question: &Question) -> Option<PersonAskSnapshot> {
+        (question.listed_for_devices() && question.from_host.is_none()).then(|| PersonAskSnapshot {
+            id: question.id.clone(),
+            agent_id: question.agent_id.clone(),
+            name: question.name.clone(),
+            project: question.project.clone(),
+            work_id: question.work_id.clone(),
+            header: question.header.clone(),
+            text: question.text.clone(),
+            choices: question.choices.clone(),
+            pages: question.pages().map(|page| page.id.clone()).collect(),
+            link: question.link.clone(),
+            at: question.at,
+        })
+    }
+
     /// Snapshots open local person-facing questions for E2EE `/v1/ask-inbox` publication.
     pub(crate) fn open_person_snapshots(&self) -> Vec<PersonAskSnapshot> {
         let state = self.state.locked();
         state
             .open
             .iter()
-            .filter(|question| question.listed_for_devices() && question.from_host.is_none())
-            .map(|question| PersonAskSnapshot {
-                id: question.id.clone(),
-                agent_id: question.agent_id.clone(),
-                name: question.name.clone(),
-                project: question.project.clone(),
-                work_id: question.work_id.clone(),
-                header: question.header.clone(),
-                text: question.text.clone(),
-                choices: question.choices.clone(),
-                pages: question.pages().map(|page| page.id.clone()).collect(),
-                link: question.link.clone(),
-                at: question.at,
-            })
+            .filter_map(Self::snapshot_person_question)
             .collect()
+    }
+
+    /// Snapshots a single open local person-facing question by `ask_id`, if present.
+    pub(crate) fn open_person_snapshot(&self, ask_id: &str) -> Option<PersonAskSnapshot> {
+        let state = self.state.locked();
+        state
+            .open
+            .iter()
+            .find(|question| question.id == ask_id)
+            .and_then(Self::snapshot_person_question)
     }
 
     /// Matches a remote choice label (or 0-based index) against an open question.
