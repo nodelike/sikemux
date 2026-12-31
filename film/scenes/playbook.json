@@ -1,0 +1,29 @@
+[
+  {
+    "when": "gift note",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__decide",
+        "call": "decision.keep",
+        "input": {
+          "text": "Keep one price list for every country and round at the end.",
+          "why": "Rounding each line first put totals a cent off."
+        },
+        "ms": 200
+      },
+      {
+        "tool": "mcp__sikemux-tools__decide",
+        "call": "decision.keep",
+        "input": {
+          "text": "Ship the gift note before the holiday sale.",
+          "why": "Most gift orders come in the last two weeks of the year.",
+          "person": true
+        },
+        "ms": 200
+      },
+      {
+        "say": "Noted both decisions. The gift note goes first."
+      }
+    ]
+  }
+]

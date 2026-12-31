@@ -9,7 +9,8 @@ use sikemux_calls::triggers::{HoldTriggerParams, TriggerParams};
 use sikemux_view::chat::TriggerWhen;
 use sikemux_view::playbook::{Playbook, RunsAlone};
 
-use super::layout::{match_row, setting_row};
+use super::layout::{gutter_group, match_row, nothing_matches, setting_row};
+use super::PlaybookTab;
 use crate::icons::Icon;
 use crate::playbook::{new_trigger, said};
 use crate::theme::{self, Tokens, SPACE_2, TEXT_XS};
@@ -17,7 +18,7 @@ use crate::toast;
 use crate::ui::IconButton;
 use crate::workbench::Workbench;
 
-pub(in crate::playbook) const WEEKDAYS: [&str; 7] = [
+pub(super) const WEEKDAYS: [&str; 7] = [
     n!("Sunday"),
     n!("Monday"),
     n!("Tuesday"),
@@ -27,7 +28,60 @@ pub(in crate::playbook) const WEEKDAYS: [&str; 7] = [
     n!("Saturday"),
 ];
 
-pub(super) fn automation_group(
+pub(super) fn filter_count(playbook: Option<&Playbook>, query: &str) -> usize {
+    (playbook.into_iter())
+        .flat_map(|playbook| &playbook.automation)
+        .filter(|line| match line {
+            RunsAlone::Trigger { title, when, .. } => format!("{} {}", title, schedule(when))
+                .to_lowercase()
+                .contains(query),
+            _ => false,
+        })
+        .count()
+}
+
+/// The Schedules tab: the work that starts by itself, and the sheet that adds one.
+pub(super) fn page(
+    bench: &Workbench,
+    settings: &PlaybookTab,
+    playbook: Option<&Playbook>,
+    folder: &str,
+    query: &str,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> Vec<AnyElement> {
+    let without_code = super::settings::without_code(bench, folder);
+    let narrow = !settings.wide_rows();
+    let Some((count, action, rows)) =
+        group(playbook, folder, without_code, query, narrow, this, cx)
+    else {
+        return vec![nothing_matches(t!("Schedules"), query, cx)];
+    };
+    let list = gutter_group(
+        t!("Schedules"),
+        count,
+        t!("Work that starts by itself, on a clock or an event."),
+        action,
+        rows,
+        settings.wide_gutter(),
+        true,
+        cx,
+    );
+    let form =
+        (settings.new_trigger.as_ref()).map(|form| new_trigger::sheet(form, folder, this, cx));
+    vec![div()
+        .w_full()
+        .min_w_0()
+        .relative()
+        .when(form.is_some(), |wrap| wrap.min_h(px(600.)))
+        .flex()
+        .flex_col()
+        .child(list)
+        .children(form)
+        .into_any_element()]
+}
+
+fn group(
     playbook: Option<&Playbook>,
     folder: &str,
     without_code: bool,
@@ -55,7 +109,7 @@ pub(super) fn automation_group(
             };
             match_row(
                 query,
-                &format!("{} {} automation trigger", title, schedule(when)),
+                &format!("{} {} schedule automation trigger", title, schedule(when)),
             )
         })
         .collect();
@@ -202,7 +256,7 @@ fn address_chip(id: u64, url: &str, this: &Entity<Workbench>) -> AnyElement {
     .into_any_element()
 }
 
-pub(in crate::playbook) fn sentence(when: &TriggerWhen, title: &str) -> String {
+pub(super) fn sentence(when: &TriggerWhen, title: &str) -> String {
     let what = {
         let mut letters = title.trim().chars();
         let first = letters.next().unwrap_or_default();
@@ -222,7 +276,7 @@ pub(in crate::playbook) fn sentence(when: &TriggerWhen, title: &str) -> String {
     )
 }
 
-pub(super) fn schedule(when: &TriggerWhen) -> String {
+fn schedule(when: &TriggerWhen) -> String {
     match when {
         TriggerWhen::Once { at } => t!(
             "On {day} at {time}",

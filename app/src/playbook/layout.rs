@@ -8,6 +8,7 @@ use gpui_kit::{
 use crate::playbook::section_head;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS,
+    TEXT_XS_H,
 };
 use crate::ui;
 
@@ -317,4 +318,18 @@ pub(crate) fn quiet_word_pill(text: &str, cx: &App) -> AnyElement {
 
 pub(super) fn match_row(query: &str, hay: &str) -> bool {
     query.is_empty() || hay.to_lowercase().contains(query)
+}
+
+/// What a tab says when nothing in it matches the filter.
+pub(super) fn nothing_matches(tab: &str, query: &str, cx: &App) -> AnyElement {
+    div()
+        .py(px(24.))
+        .text_size(theme::ui_text(TEXT_XS_H))
+        .text_color(Tokens::get(cx).text_tertiary)
+        .child(t!(
+            "Nothing in {tab} matches “{query}”.",
+            tab = tab,
+            query = query
+        ))
+        .into_any_element()
 }

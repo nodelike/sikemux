@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tasks": [
+    { "id": "storefront", "label": "Storefront", "command": "node src/storefront.js" },
+    { "id": "mail", "label": "Mail preview", "command": "node src/mail.js" },
+    { "id": "prices", "label": "Import prices", "command": "node src/prices.js" }
+  ]
+}

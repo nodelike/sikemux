@@ -49,15 +49,16 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::Files => kind_of(Icon::File, t!("Files"), WhenSaved, false),
         PaneKind::Git => kind_of(Icon::Git, t!("Changes"), Always, true),
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
-        PaneKind::ProjectSettings => kind_of(Icon::Home, t!("Home"), Never, true),
+        PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
-        PaneKind::Stash => kind_of(Icon::Stash, t!("Stash"), Never, true),
+        PaneKind::Stash => kind_of(Icon::Stash, t!("Saved for later"), Never, true),
         PaneKind::Unknown => kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true),
     }
 }
 
 /// A surface of each project on the side rail, in the order it lists them.
 pub struct Surface {
+    pub id: &'static str,
     pub kind: PaneKind,
     pub label: &'static str,
     pub command: CommandId,
@@ -65,16 +66,19 @@ pub struct Surface {
 
 pub const SURFACES: [Surface; 3] = [
     Surface {
+        id: "surface-files",
         kind: PaneKind::Files,
         label: n!("Files"),
         command: actions::FocusFiles::ID,
     },
     Surface {
+        id: "surface-agents",
         kind: PaneKind::Agent,
         label: n!("Agents"),
         command: actions::FocusAgents::ID,
     },
     Surface {
+        id: "surface-changes",
         kind: PaneKind::Git,
         label: n!("Changes"),
         command: actions::FocusGit::ID,
@@ -82,16 +86,14 @@ pub const SURFACES: [Surface; 3] = [
 ];
 
 /// The tab rail's pages in the order they sit, left to right.
-pub const PAGES: [TabRailPage; 5] = [
+pub const PAGES: [TabRailPage; 4] = [
     TabRailPage::Agents,
     TabRailPage::Terminals,
     TabRailPage::Files,
     TabRailPage::Pages,
-    TabRailPage::Mods,
 ];
 
-/// The kind whose views a tab rail page lists; none for the artifacts and the mods,
-/// which open on the desk.
+/// The kind whose views a tab rail page lists; none for the artifacts, which open on the desk.
 pub fn listed_on(page: TabRailPage) -> Option<PaneKind> {
     Some(match page {
         TabRailPage::Agents => PaneKind::Agent,
@@ -174,20 +176,25 @@ pub fn draw(
         PaneKind::Desk => crate::desk::pane(bench, drawn, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
-        PaneKind::Stash => crate::stash::pane(bench, cx),
-        PaneKind::Unknown => ui::pane(cx)
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(crate::theme::ui_text(TEXT_XS))
-                    .text_color(Tokens::get(cx).text_tertiary)
-                    .child(t!("This tab needs a newer Sikemux.")),
-            )
-            .into_any_element(),
+        PaneKind::Stash => only_words(t!("What you saved is in Work, under Saved for later."), cx),
+        PaneKind::Unknown => only_words(t!("This tab needs a newer Sikemux."), cx),
     }
+}
+
+/// A tab with nothing of its own to draw, which says why.
+fn only_words(words: &'static str, cx: &App) -> AnyElement {
+    ui::pane(cx)
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(crate::theme::ui_text(TEXT_XS))
+                .text_color(Tokens::get(cx).text_tertiary)
+                .child(words),
+        )
+        .into_any_element()
 }
 
 /// Puts the keys in a view of `kind` showing `target`, or else in the window.

@@ -1,5 +1,4 @@
-# What an org project's rows open: folding its twins in the rail into it, a new name, and getting
-# the code this host has no copy of.
+# What an org project's rows open: a new name, and getting the code this host has no copy of.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -14,19 +13,7 @@ project payments line-shop https://acme.invalid/payments.git
 settle 4
 org-catalog org-projects.json vendor-reviews=viewer
 settle 5
-click 92,305
-settle 3
-click "Merge all 2…"
-settle 3
-snap org-projects-merge
-prefer themeId aura-day
-settle 1
-snap org-projects-merge-light
-prefer themeId aura-noir
-settle 1
-key escape
-settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 click "Rename project…"
 settle 2
@@ -40,9 +27,9 @@ key escape
 settle 1
 click "Mobile app"
 settle 2
-click 92,280
+key cmd-alt-6
 settle 3
-click 692,69
+click "Settings"
 settle 3
 click "Get the code…"
 settle 3

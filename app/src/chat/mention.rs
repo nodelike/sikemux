@@ -294,8 +294,6 @@ pub struct Menu {
     selected: usize,
     /// What the menu says while it has no choices, where that depends on more than the trigger.
     empty: Option<SharedString>,
-    /// The Stash's tray, opened by its button rather than by a word typed in the draft.
-    pinned: bool,
     /// The stash items that were new when the tray opened.
     fresh: Rc<[String]>,
     /// Where the menu's rows are scrolled, so the keys keep the picked one in sight.
@@ -317,7 +315,7 @@ pub struct Tray<'a> {
 impl Menu {
     /// Whether the caret is still at the end of the word the menu was made for.
     pub fn answers(&self, draft: &TextareaState) -> bool {
-        self.pinned || writing(draft).as_ref() == Some(&self.typed)
+        writing(draft).as_ref() == Some(&self.typed)
     }
 
     /// Updates an open Stash menu's choices, total count, fresh badges, and selection clamp.
@@ -413,8 +411,7 @@ impl Workbench {
         let draft = composing.draft.read(cx);
         let typed = writing(draft).filter(|typed| names(agent, typed.trigger));
         let kept = composing.menu.as_ref().map(|menu| &menu.typed);
-        let pinned = composing.menu.as_ref().is_some_and(|menu| menu.pinned);
-        if typed.as_ref() == kept && !pinned {
+        if typed.as_ref() == kept {
             return;
         }
         let menu = typed.map(|typed| self.menu(agent, typed, cx));
@@ -531,36 +528,10 @@ impl Workbench {
             total,
             selected: 0,
             empty,
-            pinned: false,
             fresh,
             scroll: ScrollHandle::new(),
             _ranking: ranking,
         }
-    }
-
-    /// Opens the Stash's tray over the draft of `agent`'s chat, with the keys in the draft so the
-    /// arrows, Return and Escape work in it, or closes it.
-    pub fn toggle_stash_tray(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composing) = self.composing_mut(agent) else {
-            return;
-        };
-        composing.draft.read(cx).focus_handle(cx).focus(window, cx);
-        if composing.menu.as_ref().is_some_and(|menu| menu.pinned) {
-            composing.menu = None;
-            return self.redraw_composer(agent, cx);
-        }
-        let start = composing.draft.read(cx).cursor();
-        let typed = Typed {
-            trigger: '&',
-            start,
-            needle: String::new(),
-        };
-        let mut menu = self.menu(agent, typed, cx);
-        menu.pinned = true;
-        if let Some(composing) = self.composing_mut(agent) {
-            composing.menu = Some(menu);
-        }
-        self.redraw_composer(agent, cx);
     }
 
     fn tracked_of(&self, agent: &str) -> Option<&Tracked> {
@@ -1144,10 +1115,6 @@ impl Workbench {
             }
             return self.redraw_composer(agent, cx);
         }
-        if let Some(id) = stashed.clone().filter(|_| menu.pinned) {
-            self.add_from_stash(agent, vec![id], window, cx);
-            return self.redraw_composer(agent, cx);
-        }
         if let (Choice::Tracked(item), Some(project)) = (&choice, &project) {
             let id = tracked_id(item);
             let answer =
@@ -1446,7 +1413,7 @@ const SCOPES: [(char, Icon, &str); 6] = [
     ('#', Icon::Issue, n!("Issues")),
     ('!', Icon::PullRequest, n!("Pull requests")),
     ('+', Icon::File, n!("Files")),
-    ('&', Icon::Stash, n!("Stash")),
+    ('&', Icon::Stash, n!("Saved for later")),
 ];
 
 /// Whether `owner`'s draft names things with `trigger`. A composer outside a chat names
@@ -2191,7 +2158,6 @@ mod stash_tray_tests {
             total: 10,
             selected: 2,
             empty: None,
-            pinned: true,
             fresh: vec!["s1".to_owned(), "s2".to_owned()].into(),
             scroll: ScrollHandle::new(),
             _ranking: None,

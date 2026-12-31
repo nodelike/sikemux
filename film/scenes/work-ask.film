@@ -1,5 +1,6 @@
 # The open ask on a piece of Work: one written in Markdown under a title of its own, wide and
-# beside the chat, then one whose title is the Work's. Shot in Dark, then Light.
+# beside the chat, with an option chosen and with an answer in the person's own words, then one
+# whose title is the Work's. Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -26,32 +27,58 @@ settle 3
 click "Store console redesign"
 settle 3
 snap work-ask-dark
+click 389,492
+move 620,560 0.2
+move 620,640 0.2
+settle 1
+snap work-ask-chosen-dark
+click 389,492
+click 520,600
+type "Option A, but keep the particles off the tables"
+settle 1
+snap work-ask-own-words-dark
+key cmd-a
+key backspace
+settle 1
 key cmd-k
 settle 3
 snap work-ask-narrow-dark
 key cmd-k
 settle 3
-click "Work"
+key cmd-alt-7
 settle 2
 click "Annual plan price to $96"
 settle 3
 snap work-ask-same-title-dark
-click "Work"
+key cmd-alt-7
 settle 2
 prefer themeId aura-day
 settle 3
 click "Store console redesign"
 settle 3
 snap work-ask-light
+click 389,492
+move 620,560 0.2
+move 620,640 0.2
+settle 1
+snap work-ask-chosen-light
+click 389,492
+click 520,600
+type "Option A, but keep the particles off the tables"
+settle 1
+snap work-ask-own-words-light
+key cmd-a
+key backspace
+settle 1
 key cmd-k
 settle 3
 snap work-ask-narrow-light
 key cmd-k
 settle 3
-click "Work"
+key cmd-alt-7
 settle 2
 click "Annual plan price to $96"
 settle 3
 snap work-ask-same-title-light
-click "Work"
+key cmd-alt-7
 settle 2

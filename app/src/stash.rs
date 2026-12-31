@@ -1,12 +1,10 @@
-//! The account's Stash: what the person shared into Sikemux from other apps, kept on their
-//! account for every device. It has a pane of its own; an item goes into
-//! a chat's draft from the pane, by dragging it onto the chat, from the chip over a composer when
-//! items are new, or with `&` in the draft. The chat's core puts it there.
+//! What the person saved for later: prompts kept from a composer, and links, words and files
+//! shared from other apps, on their account for every device. It lists under Work, and `&` in a
+//! draft puts an item in the chat, which the chat's core does.
 
 use crate::chat::{AGENT, FILE, TRACKED};
 use crate::ui::Clicks;
 use crate::updates::bytes;
-use sikemux_view::layout::OpenTab;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, Bounds, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, WeakEntity, Window,
+    IntoElement, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled, StyledImage,
+    Window,
 };
 use serde_json::json;
 use sikemux_accounts::protocol::StashItem;
@@ -33,13 +31,12 @@ use crate::core::Target;
 use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    SPACE_5, SPACE_6, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_3H, TEXT_2XS, TEXT_2XS_H,
+    TEXT_3XS_H, TEXT_XS,
 };
-use crate::ui::{self, Button, IconButton, Variant};
+use crate::ui;
 use crate::workbench::Workbench;
 use sikemux_view::chat::SentContext;
-use sikemux_view::layout::PaneKind;
 use sikemux_wire::protocol::ChatContext;
 
 pub(crate) const PENDING_ID_PREFIX: &str = "pending:";
@@ -55,14 +52,7 @@ fn next_pending_id() -> String {
 }
 
 /// How long a stashed prompt can be put back from its composer.
-const HOW_TO_SHARE: &str = "https://docs.sikemux.com/getting-started/stash";
 const UNDO_FOR: std::time::Duration = std::time::Duration::from_secs(10);
-/// The narrowest a card gets before the grid drops a column, and the gap between cards.
-const MIN_CARD: f32 = 260.;
-const GAP: f32 = 14.;
-const PREVIEW: f32 = 132.;
-/// How wide a card's picture is decoded, enough for the widest a card stretches to.
-const PICTURE: f32 = 440.;
 /// A tray row's square, and how tall the tray's rows grow before they scroll.
 const THUMB: f32 = 44.;
 const TRAY_TALL: f32 = 380.;
@@ -72,11 +62,6 @@ const WORDS: f32 = 13.;
 const LINE: f32 = 19.;
 const WORDS_LAID: usize = 48;
 const PILL_WIDEST: f32 = 260.;
-
-#[derive(Clone)]
-pub struct DraggedStash {
-    pub id: String,
-}
 
 /// The stash as the core last read it.
 pub struct Stash<'a> {
@@ -96,18 +81,6 @@ impl<'a> Stash<'a> {
     /// The items stashed since the person last looked, on any device.
     pub fn new_items(&self) -> Vec<&'a ShownStashItem> {
         self.items.iter().filter(|shown| shown.fresh).collect()
-    }
-
-    /// How many items are new and still unused, for the count on the composer's button.
-    pub fn fresh_count(&self) -> usize {
-        match self.signed_in {
-            true => self
-                .new_items()
-                .iter()
-                .filter(|shown| shown.item.taken_at.is_none())
-                .count(),
-            false => 0,
-        }
     }
 
     /// When the newest item was stashed, as the server wrote it.
@@ -479,7 +452,7 @@ impl Workbench {
                                     bench.redraw_composer(&agent_for_update, cx);
                                 }
                             }
-                            let words = format!("Couldn't add that from your Stash: {error}");
+                            let words = format!("Couldn't add that: {error}");
                             bench.notify(crate::toast::error(words), cx);
                         }
                     })
@@ -585,7 +558,7 @@ impl Workbench {
                         }
                         bench.redraw_composer(&agent, cx);
                         bench.parts.redraw(&bench.parts.stage, cx);
-                        let words = format!("Couldn't stash this prompt: {error}");
+                        let words = format!("Couldn't save this prompt: {error}");
                         bench.notify(crate::toast::error(words), cx)
                     }
                 })
@@ -689,7 +662,7 @@ impl Workbench {
                     Err(error) => {
                         bench.reads.rollback_remove_stash(&removed_id);
                         bench.refresh_stash_trays(cx);
-                        let words = format!("Couldn't remove that from your Stash: {error}");
+                        let words = format!("Couldn't remove that: {error}");
                         bench.notify(crate::toast::error(words), cx);
                     }
                 })
@@ -748,25 +721,11 @@ impl Workbench {
                 .request_typed::<call::SeeStash>(SeeParams { at: at.clone() }),
         );
     }
-
-    /// Opens the Stash's pane in the strip in front, and marks the stash seen.
-    pub fn open_stash(&mut self) {
-        if let Some(strip) = self.strip() {
-            self.open_in_front(OpenTab::new(strip.at(), PaneKind::Stash, "stash"));
-        }
-        self.see_stash();
-    }
-
-    pub fn stash_in_front(&self) -> bool {
-        self.tab()
-            .and_then(|tab| crate::tabs::first_view(&tab.pane))
-            .is_some_and(|(kind, _)| kind == PaneKind::Stash)
-    }
 }
 
-/// Docked on a chat's composer, opened by its Stash button or by `&`: the newest items first, one
-/// row each, the new ones tagged, to attach with a click or the keys; everything new at once; the
-/// whole Stash; and stashing the prompt being written.
+/// Docked on a chat's composer, opened by typing `&`: what was saved for later, newest first, one
+/// row each, the new ones tagged, to attach with a click or the keys; everything new at once; and
+/// saving the prompt being written.
 pub fn tray(
     bench: &Workbench,
     agent: &str,
@@ -802,15 +761,6 @@ pub fn tray(
             bench.dismiss_menu(&agent, cx);
         }))
     });
-    let open = {
-        let agent = agent.to_owned();
-        link("stash-tray-open", t!("Open Stash ↗").to_owned()).clicks(cx.listener(
-            move |bench, _, _, cx| {
-                bench.dismiss_menu(&agent, cx);
-                bench.open_stash();
-            },
-        ))
-    };
     let head = div()
         .px(SPACE_1H)
         .pb(SPACE_2)
@@ -819,7 +769,7 @@ pub fn tray(
         .gap(SPACE_2)
         .child(ui::icon(Icon::Stash, 13.).text_color(t.text_tertiary))
         .child(
-            ui::text(t!("STASH"), TEXT_3XS_H, FontWeight::SEMIBOLD)
+            ui::text(t!("SAVED FOR LATER"), TEXT_3XS_H, FontWeight::SEMIBOLD)
                 .letter_spacing(0.1)
                 .text_color(t.text_tertiary),
         )
@@ -840,13 +790,12 @@ pub fn tray(
             )
         })
         .child(div().flex_1())
-        .children(add_new)
-        .child(open);
+        .children(add_new);
     let body = if tray.items.is_empty() {
         let words = match (stash.signed_in, tray.needle.is_empty()) {
             (false, _) => t!("Sign in to Sikemux to keep what you share from your phone here."),
-            (true, true) => t!("Nothing in your Stash yet. Share a link, a picture or a file to Sikemux from any app on your phone."),
-            (true, false) => t!("Nothing in your Stash matches."),
+            (true, true) => t!("Nothing saved yet. Share a link, a picture or a file to Sikemux from any app on your phone."),
+            (true, false) => t!("Nothing saved matches."),
         };
         div()
             .py(SPACE_3H)
@@ -883,9 +832,9 @@ pub fn tray(
                 .composing(&agent)
                 .is_some_and(|composing| composing.has_stashable(cx));
         let label = if stashing {
-            t!("Stashing…")
+            t!("Saving…")
         } else {
-            t!("Stash this prompt")
+            t!("Save this prompt for later")
         };
         div()
             .id("stash-tray-prompt")
@@ -1537,539 +1486,6 @@ fn favicon_small(bench: &Workbench, page: Page, t: &Tokens) -> AnyElement {
                 .unwrap_or_else(|| div().into_any_element())
         })
         .into_any_element()
-}
-
-/// A prompt's opening words over a row of its files' thumbnails.
-fn prompt_preview(
-    bench: &Workbench,
-    item: &StashItem,
-    inset: f32,
-    size: f32,
-    thumb: f32,
-    t: &Tokens,
-    cx: &App,
-) -> AnyElement {
-    let files = item.attachments.as_deref().unwrap_or_default();
-    div()
-        .size_full()
-        .p(px(inset))
-        .flex()
-        .flex_col()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .text_size(theme::ui_text(size))
-                .line_height(theme::ui_text(size * 1.4))
-                .text_color(t.text_secondary)
-                .child(item.text.as_deref().unwrap_or_default().trim().to_owned()),
-        )
-        .when(!files.is_empty(), |preview| {
-            preview.child(
-                div().flex_none().flex().gap(SPACE_1).children(
-                    files
-                        .iter()
-                        .take(6)
-                        .map(|file| mark(bench, file, thumb, cx)),
-                ),
-            )
-        })
-        .into_any_element()
-}
-
-/// The Stash's pane: every item as a card with its preview, to add to a chat, open or remove,
-/// or drag onto a chat.
-pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let stash = Stash::of(bench);
-    let count = stash.items.len();
-    let head = div()
-        .flex_none()
-        .px(SPACE_6)
-        .pt(SPACE_5)
-        .pb(SPACE_3H)
-        .flex()
-        .flex_col()
-        .gap(SPACE_1)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(ui::icon(Icon::Stash, 15.).text_color(t.text_secondary))
-                .child(ui::text(t!("Stash"), 15., FontWeight::SEMIBOLD).text_color(t.text_primary))
-                .when(stash.signed_in && count > 0, |head| {
-                    head.child(
-                        ui::text(count.to_string(), TEXT_XS, FontWeight::MEDIUM)
-                            .text_color(t.text_tertiary),
-                    )
-                }),
-        )
-        .child(
-            ui::text(
-                t!("What you share to Sikemux from your phone. Add it to a chat, or drag it onto one."),
-                TEXT_XS,
-                FontWeight::NORMAL,
-            )
-            .text_color(t.text_tertiary),
-        );
-    let body = if !stash.signed_in || stash.items.is_empty() {
-        empty(stash.signed_in, cx).into_any_element()
-    } else {
-        let columns = cx.try_global::<Columns>().map_or(2, |columns| columns.0);
-        let cards: Vec<(AnyElement, f32)> = stash
-            .items
-            .iter()
-            .enumerate()
-            .map(|(at, shown)| (card(bench, at, &shown.item, cx), tall(&shown.item)))
-            .collect();
-        div()
-            .id("stash-cards")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(SPACE_6)
-            .pb(SPACE_6)
-            .child(grid(cards, columns))
-            .into_any_element()
-    };
-    ui::pane(cx)
-        .child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(head)
-                .child(div().h(px(1.)).mx(SPACE_6).mb(SPACE_4).bg(t.line))
-                .child(body),
-        )
-        .into_any_element()
-}
-
-/// How many columns the stash's grid had room for when it was last drawn.
-#[derive(Clone, Copy, PartialEq)]
-struct Columns(u16);
-
-impl gpui_kit::Global for Columns {}
-
-/// Roughly how tall a card draws, for placing it in the shortest column: a compact link's is a
-/// row, any other's has a picture.
-fn tall(item: &StashItem) -> f32 {
-    let noted = (item.note.as_deref()).is_some_and(|note| !note.trim().is_empty());
-    match (compact(item), noted) {
-        (true, true) => 128.,
-        (true, false) => 106.,
-        (false, _) if matches!(item.kind, StashKind::Text | StashKind::Prompt) => 352.,
-        (false, _) => 372.,
-    }
-}
-
-/// Whether the item is a link with no picture, which draws as a row.
-fn compact(item: &StashItem) -> bool {
-    item.kind == StashKind::Link && image_url(item.preview.as_ref()).is_none()
-}
-
-/// The cards in as many columns as fit, each column as wide as the others and each card going
-/// under the shortest column so far, so short cards stack rather than leave gaps.
-fn grid(cards: Vec<(AnyElement, f32)>, columns: u16) -> impl IntoElement {
-    let mut stacks: Vec<(f32, Vec<AnyElement>)> =
-        (0..columns.max(1)).map(|_| (0., Vec::new())).collect();
-    for (card, tall) in cards {
-        if let Some(shortest) = stacks.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0)) {
-            shortest.0 += tall + GAP;
-            shortest.1.push(card);
-        }
-    }
-    div()
-        .w_full()
-        .on_children_prepainted(|bounds, window, cx| {
-            let Some(width) = bounds.first().map(|bounds| f32::from(bounds.size.width)) else {
-                return;
-            };
-            let fit = Columns(((width + GAP) / (MIN_CARD + GAP)).floor().max(1.) as u16);
-            if cx.try_global::<Columns>() != Some(&fit) {
-                cx.set_global(fit);
-                crate::ui::redraw_after_paint(window, cx);
-            }
-        })
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .gap(px(GAP))
-                .children(stacks.into_iter().map(|(_, cards)| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(GAP))
-                        .children(cards)
-                })),
-        )
-}
-
-fn empty(signed_in: bool, cx: &mut Context<Workbench>) -> ui::EmptyState {
-    let state = match signed_in {
-        true => ui::EmptyState::new(Icon::Stash, t!("Nothing saved yet"))
-            .why(t!("Share a link or file and it lands here."))
-            .action(
-                Button::new("stash-how-to", t!("How to share"), Variant::Outline)
-                    .on_click(|_, _, cx| cx.open_url(HOW_TO_SHARE)),
-            ),
-        false => ui::EmptyState::new(Icon::Stash, t!("Your Stash is on your account"))
-            .why(t!(
-                "Sign in to Sikemux to keep what you share from your phone here."
-            ))
-            .action(
-                Button::new("stash-sign-in", t!("Sign in"), Variant::Outline).on_click(
-                    cx.listener(|bench, _, window, cx| {
-                        bench.open_settings(crate::settings::Page::Account, window, cx)
-                    }),
-                ),
-            ),
-    };
-    state.filling()
-}
-
-/// One item: its preview over its title, where it is from and its note, then what to do with it.
-fn card(bench: &Workbench, at: usize, item: &StashItem, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let id = item.id.clone();
-    let note = (item.note.as_deref())
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .map(|note| format!("“{note}”"));
-    let dragged = DraggedStash { id: id.clone() };
-    let label: SharedString = title(item).into();
-    let ghost = label.clone();
-    let compact = compact(item);
-    let words = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(SPACE_0)
-        .when(
-            !matches!(item.kind, StashKind::Text | StashKind::Prompt),
-            |words| {
-                words.child(
-                    ui::text(label, TEXT_XS_H, FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .truncate(),
-                )
-            },
-        )
-        .child(
-            ui::text(place(item), TEXT_3XS_H, FontWeight::NORMAL)
-                .text_color(t.text_tertiary)
-                .truncate(),
-        );
-    let body = match compact {
-        true => div()
-            .px(SPACE_3)
-            .pt(SPACE_3)
-            .flex()
-            .items_center()
-            .gap(SPACE_2H)
-            .child(favicon(bench, item, &t, cx))
-            .child(words.children(note.map(|note| {
-                ui::text(note, TEXT_2XS_H, FontWeight::NORMAL)
-                    .pt(px(3.))
-                    .text_color(t.text_secondary)
-                    .truncate()
-            }))),
-        false => div().px(SPACE_3).pt(SPACE_2H).child(
-            words.child(
-                ui::text(note.unwrap_or_default(), TEXT_2XS_H, FontWeight::NORMAL)
-                    .h(px(19.))
-                    .pt(px(3.))
-                    .text_color(t.text_secondary)
-                    .truncate(),
-            ),
-        ),
-    };
-    div()
-        .id(("stash-card", at))
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .rounded(theme::radius_3())
-        .overflow_hidden()
-        .border(crate::theme::border())
-        .border_color(t.line)
-        .bg(t.surface_raised)
-        .hover(move |card| card.border_color(t.border_strong))
-        .on_drag(dragged, move |_: &DraggedStash, _: Point<Pixels>, _, cx| {
-            crate::drag::ghost(ghost.clone(), cx)
-        })
-        .when(!compact, |card| card.child(preview(bench, item, &t, cx)))
-        .child(body)
-        .child(actions(bench, at, item, &id, cx))
-        .into_any_element()
-}
-
-/// A link's site in a small tile: its icon when the site has one, else a globe.
-fn favicon(bench: &Workbench, item: &StashItem, t: &Tokens, cx: &App) -> AnyElement {
-    let tile = div()
-        .size(px(32.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::radius_2())
-        .overflow_hidden()
-        .bg(t.surface_sunken)
-        .border(crate::theme::border())
-        .border_color(t.line);
-    let icon = item.url.as_deref().and_then(|url| {
-        let url = url::Url::parse(url).ok()?;
-        Some(format!(
-            "{}://{}/favicon.ico",
-            url.scheme(),
-            url.host_str()?
-        ))
-    });
-    match icon {
-        Some(icon) => {
-            let fallback = std::cell::RefCell::new(Some(glyph(item, 15., cx)));
-            let shown = Picture::Remote(Remote::new(icon, bench.asks.clone()));
-            tile.child(
-                img(shown.source_at(px(18.)))
-                    .size(px(18.))
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(move || {
-                        fallback
-                            .borrow_mut()
-                            .take()
-                            .unwrap_or_else(|| div().into_any_element())
-                    }),
-            )
-            .into_any_element()
-        }
-        None => tile.child(glyph(item, 15., cx)).into_any_element(),
-    }
-}
-
-/// The top of a card: a photo or a page's picture filling it, a text's opening lines, or a
-/// file's glyph.
-fn preview(bench: &Workbench, item: &StashItem, t: &Tokens, cx: &App) -> AnyElement {
-    let frame = div()
-        .h(px(PREVIEW))
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .bg(t.surface_sunken)
-        .border_b(crate::theme::border())
-        .border_color(t.line);
-    let plain = |cx: &App| {
-        let site = match item.kind {
-            StashKind::Link => item.url.as_deref().and_then(site_of),
-            StashKind::File | StashKind::Video | StashKind::Image => (item.name.as_deref())
-                .and_then(|name| name.rsplit_once('.'))
-                .map(|(_, extension)| extension.to_uppercase()),
-            _ => None,
-        };
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(SPACE_2)
-            .child(glyph(item, 26., cx))
-            .children(site.map(|site| {
-                ui::text(site, TEXT_3XS_H, FontWeight::MEDIUM)
-                    .letter_spacing(0.04)
-                    .text_color(Tokens::get(cx).text_tertiary)
-            }))
-            .into_any_element()
-    };
-    if item.kind == StashKind::Prompt {
-        return frame
-            .child(prompt_preview(bench, item, 12., 12., 30., t, cx))
-            .into_any_element();
-    }
-    if item.kind == StashKind::Text {
-        let text = item.text.as_deref().unwrap_or_default().trim().to_owned();
-        return frame
-            .items_start()
-            .justify_start()
-            .p(SPACE_3)
-            .child(
-                div()
-                    .h_full()
-                    .overflow_hidden()
-                    .text_size(theme::ui_text(TEXT_XS))
-                    .line_height(theme::ui_text(17.))
-                    .text_color(t.text_secondary)
-                    .child(text),
-            )
-            .into_any_element();
-    }
-    match picture(bench, item) {
-        Some(shown) => {
-            let fallback = std::cell::RefCell::new(Some(plain(cx)));
-            frame
-                .child(
-                    img(shown.source_at(px(PICTURE)))
-                        .w_full()
-                        .h(px(PREVIEW))
-                        .object_fit(ObjectFit::Cover)
-                        .with_fallback(move || {
-                            fallback
-                                .borrow_mut()
-                                .take()
-                                .unwrap_or_else(|| div().into_any_element())
-                        }),
-                )
-                .into_any_element()
-        }
-        None => frame.child(plain(cx)).into_any_element(),
-    }
-}
-
-/// Add to chat, into the chat in front or one picked from the open chats; Open; Remove.
-fn actions(
-    bench: &Workbench,
-    at: usize,
-    item: &StashItem,
-    id: &str,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
-    let agents: Vec<(String, String)> = bench.shown().map_or_else(Vec::new, |view| {
-        view.workspace
-            .agents
-            .iter()
-            .map(|agent| {
-                let name = agent.name.clone().unwrap_or_else(|| agent.title.clone());
-                (agent.id.clone(), name)
-            })
-            .collect()
-    });
-    let focused = bench
-        .focused_agent()
-        .and_then(|focused| agents.iter().find(|(agent, _)| agent == focused))
-        .cloned();
-    let this = cx.entity().downgrade();
-    let chooser = move |agents: Vec<(String, String)>, id: String| {
-        let this = this.clone();
-        move |mut menu: gpui_kit::component::menu::PopupMenu,
-              _: &mut Window,
-              _: &mut Context<gpui_kit::component::menu::PopupMenu>| {
-            for (agent, name) in &agents {
-                let (agent, id, this) = (agent.clone(), id.clone(), this.clone());
-                menu = menu.item(
-                    gpui_kit::component::menu::PopupMenuItem::new(name.clone()).on_click(
-                        move |_, window, cx| {
-                            this.update(cx, |bench, cx| {
-                                bench.add_from_stash(&agent, vec![id.clone()], window, cx)
-                            })
-                            .ok();
-                        },
-                    ),
-                );
-            }
-            menu
-        }
-    };
-    let button = || {
-        ui::Button::new(("stash-add", at), t!("Add to chat"), ui::Variant::Outline).icon(Icon::Plus)
-    };
-    let add =
-        match focused {
-            Some((agent, name)) => {
-                let others: Vec<(String, String)> = agents
-                    .iter()
-                    .filter(|(other, _)| *other != agent)
-                    .cloned()
-                    .collect();
-                let picker = (!others.is_empty()).then(|| {
-                    ui::menu_button(
-                        ("stash-pick", at),
-                        gpui_kit::Anchor::TopLeft,
-                        IconButton::new(
-                            ("stash-pick-face", at),
-                            Icon::Chevron,
-                            t!("Add to another chat"),
-                        )
-                        .small()
-                        .turned(std::f32::consts::FRAC_PI_2),
-                        chooser(others, id.to_owned()),
-                    )
-                });
-                let id = id.to_owned();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_0)
-                    .child(button().tooltip(t!("Add to {name}", name = name)).on_click(
-                        cx.listener(move |bench, _, window, cx| {
-                            bench.add_from_stash(&agent, vec![id.clone()], window, cx)
-                        }),
-                    ))
-                    .children(picker)
-                    .into_any_element()
-            }
-            None if !agents.is_empty() => ui::menu_button(
-                ("stash-choose", at),
-                gpui_kit::Anchor::TopLeft,
-                button(),
-                chooser(agents, id.to_owned()),
-            )
-            .into_any_element(),
-            None => button()
-                .disabled(true)
-                .tooltip(t!("Open a chat to add this to it"))
-                .into_any_element(),
-        };
-    let (opened, removed) = (item.clone(), id.to_owned());
-    let open_label = match item.kind {
-        StashKind::Link => t!("Open in browser"),
-        StashKind::Text | StashKind::Prompt => t!("Copy"),
-        _ => t!("Open"),
-    };
-    let open_icon = match item.kind {
-        StashKind::Text | StashKind::Prompt => Icon::Copy,
-        StashKind::Link => Icon::Globe,
-        _ => Icon::Eye,
-    };
-    div()
-        .px(SPACE_2)
-        .pt(SPACE_2H)
-        .pb(SPACE_2)
-        .flex()
-        .items_center()
-        .gap(SPACE_0)
-        .child(add)
-        .child(div().flex_1())
-        .child(
-            IconButton::new(("stash-open", at), open_icon, open_label)
-                .small()
-                .on_click(cx.listener(move |bench, _, _, cx| bench.open_stash_item(&opened, cx))),
-        )
-        .child(
-            IconButton::new(("stash-remove", at), Icon::Trash, t!("Remove from Stash"))
-                .small()
-                .on_click(
-                    cx.listener(move |bench, _, _, cx| bench.remove_from_stash(&removed, cx)),
-                ),
-        )
-}
-
-/// Takes stash items dropped on `agent`'s chat into its draft.
-pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
-    let agent = agent.to_owned();
-    pane.on_drop(move |dropped: &DraggedStash, window: &mut Window, cx| {
-        this.update(cx, |bench, cx| {
-            bench.add_from_stash(&agent, vec![dropped.id.clone()], window, cx)
-        })
-        .ok();
-    })
 }
 
 #[cfg(test)]

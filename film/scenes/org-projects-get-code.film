@@ -12,7 +12,7 @@ click "Mobile app"
 settle 2
 key cmd-alt-6
 settle 3
-click 789,68
+click "Settings"
 settle 3
 snap org-projects-code-elsewhere
 click "Get the code…"

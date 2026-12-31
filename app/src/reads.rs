@@ -69,8 +69,6 @@ pub enum Read {
     Tasks,
     /// The project in front's one list of tasks.
     TaskList,
-    /// Resumable baton handoff packets for the project in front.
-    Batons,
     Runs,
     ProjectConfig,
     Ports,
@@ -100,8 +98,7 @@ pub enum Read {
     VaultApprovals,
     /// Pending agent-drafted bug reports awaiting explicit human approval.
     BugReports,
-    /// Every thought dumped and where each went, for the Thoughts page while it is in front.
-    Thoughts,
+
     /// This host's open team threads: teammates' agents working with the person's.
     TeamThreads,
     /// How far each teammate's agents may reach the person's, on this host.
@@ -138,12 +135,11 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 10] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 9] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
         Read::TaskList,
-        Read::Batons,
         Read::Runs,
         Read::ProjectConfig,
         Read::GitProjectRepo,
@@ -168,7 +164,7 @@ impl Read {
             Read::Theme => (call::Theme::METHOD, &[Topic::Preferences]),
             Read::Plugins => (call::Plugins::METHOD, &[Topic::Plugins]),
             Read::Hosts => (call::Hosts::METHOD, &[Topic::Hosts]),
-            Read::Thoughts => (call::ThoughtList::METHOD, &[Topic::Thoughts]),
+
             Read::Admissions => (call::Admissions::METHOD, &[Topic::Hosts]),
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
             Read::Trust => (call::TrustAsks::METHOD, &[Topic::Trust]),
@@ -189,7 +185,6 @@ impl Read {
             Read::Mods => (call::Mods::METHOD, &[Topic::Mods]),
             Read::Tasks => (call::Tasks::METHOD, &[Topic::Tasks, Topic::Runs]),
             Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards, Topic::Account]),
-            Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs, Topic::Tailscale]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -755,11 +750,8 @@ impl Workbench {
                 if !self.reads.keep_stash(value) {
                     return;
                 }
-                let unseen = !crate::stash::Stash::of(self).new_items().is_empty();
-                if unseen && self.stash_in_front() {
-                    self.see_stash();
-                }
                 self.refresh_stash_trays(cx);
+                self.parts.redraw_stage(cx);
             }
             Read::Drafts => {
                 let elsewhere = place != Place::This;
@@ -842,13 +834,8 @@ impl Workbench {
                 }
                 self.desks
                     .update(cx, |desks, cx| desks.redraw_call_pages(cx));
+                self.parts.redraw_set(PartSet::SIDE, cx);
                 self.parts.redraw_stage(cx);
-            }
-            Read::Batons => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).batons, value, "batons") {
-                    return;
-                }
-                self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {
@@ -876,7 +863,7 @@ impl Workbench {
                 self.place_agent_runs(&place, cx);
                 if changed {
                     self.shares_follow_runs(&place);
-                    self.show_started_runs();
+                    self.show_started_runs(cx);
                 }
                 self.parts
                     .redraw_set(PartSet::BAR | PartSet::STAGE | PartSet::AGENTS, cx);
@@ -1000,11 +987,7 @@ impl Workbench {
                     self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
                 }
             }
-            Read::Thoughts => {
-                if let Some(view) = decoded(value, "thoughts") {
-                    self.thoughts_read(view, cx);
-                }
-            }
+
             Read::TeamThreads => {
                 if keep_decoded(
                     &mut self.feeds.at_mut(&place).team_threads,

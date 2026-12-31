@@ -303,7 +303,7 @@ impl Workbench {
             .collect()
     }
 
-    /// The project's tasks to run, and the one running to restart or stop.
+    /// The project's commands to run, and the one running to restart or stop.
     fn task_rows(&self) -> Vec<Row> {
         let Some(read) = self.feeds.in_front().tasks.as_ref() else {
             return Vec::new();
@@ -332,9 +332,9 @@ impl Workbench {
         let starts_here = self.runs_processes();
         rows.extend(idle.filter(|_| starts_here).map(|task| {
             Row::new(Pick::RunTask(&task.id).key(), task.label.clone())
-                .meta(t!("Processes"))
-                .also(&t!("Run process from {cwd}", cwd = task.cwd))
-                .also("Processes")
+                .meta(t!("Commands"))
+                .also(&t!("Run command from {cwd}", cwd = task.cwd))
+                .also("Commands")
         }));
         let Some(running) = running else {
             return rows;
@@ -349,8 +349,8 @@ impl Workbench {
                     Pick::RestartTask(&running.task_id).key(),
                     t!("Restart {label}", label = label),
                 )
-                .meta(t!("Processes"))
-                .also("Processes"),
+                .meta(t!("Commands"))
+                .also("Commands"),
             );
         }
         rows.push(
@@ -358,8 +358,8 @@ impl Workbench {
                 Pick::StopTask(&running.execution_id).key(),
                 t!("Stop {label}", label = label),
             )
-            .meta(t!("Processes"))
-            .also("Processes"),
+            .meta(t!("Commands"))
+            .also("Commands"),
         );
         rows
     }

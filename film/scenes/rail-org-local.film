@@ -17,7 +17,7 @@ settle 2
 key ctrl-2
 settle 3
 snap rail-org-local-dark
-move 90,430 0.3
+move 90,418 0.3
 settle 2
 snap rail-org-local-tip-dark
 move 700,820 0.3

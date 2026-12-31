@@ -98,8 +98,14 @@ pub(super) fn trust_group(
             cx,
         );
         rows.push(setting_row(
-            t!("Offer to delegate"),
-            Some(t!("After matching picks at {pct}% agreement", pct = match_pct).into()),
+            t!("Offer to stop asking"),
+            Some(
+                t!(
+                    "When {pct}% of your picks match the agent's",
+                    pct = match_pct
+                )
+                .into(),
+            ),
             false,
             narrow,
             pill,
@@ -175,7 +181,7 @@ fn graduation_offer_row(
                 t!("Could not add rule"),
                 move |bench, playbook, cx| {
                     bench.apply_playbook(&folder, playbook, cx);
-                    bench.notify(toast::success(t!("Added to Home rules")), cx);
+                    bench.notify(toast::success(t!("Added to the Playbook")), cx);
                 },
                 cx,
             );

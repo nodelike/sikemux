@@ -23,6 +23,9 @@ use crate::ui::{self, Clicks};
 const COLUMN: f32 = 720.;
 const SIDE_WIDE: f32 = 40.;
 const SIDE_NARROW: f32 = 16.;
+/// The room around an ask's card in its frame, and the padding the card brings of its own.
+const ASK_PAD: f32 = 8.;
+const ASK_INSET: f32 = 10.;
 /// A note longer than this reads in a quote card under its line.
 const QUOTE: usize = 120;
 /// Lines of a request shown before the rest folds away.
@@ -50,11 +53,12 @@ pub(super) fn memo(
     let activity = item.activity();
     // Each block is its own child of the scroll, so a jump can land on Activity.
     let said = page.request_of(item, cx);
-    let (words, drag) = ask_words(page, item, window, cx).unzip();
+    let (ask, drag) = ask(page, item, side, window, cx).unzip();
     let mut blocks: Vec<AnyElement> =
         vec![head(item, &activity, &faces, &this, cx).into_any_element()];
     blocks.extend(
-        stage(page, item, words, said.as_deref(), &this, cx).map(IntoElement::into_any_element),
+        ask.or_else(|| stage(page, item, said.as_deref(), &this, cx))
+            .map(IntoElement::into_any_element),
     );
     blocks.extend(
         said.and_then(|said| request(page, item, &said, side, &this, cx))
@@ -222,6 +226,7 @@ fn head(
                 .gap(SPACE_2)
                 .child(parts::state_pill(item, cx))
                 .children(parts::standing_tag(item))
+                .children(parts::trust_badge(item.production))
                 .when(!place.is_empty(), |it| {
                     it.child(
                         div()
@@ -255,20 +260,16 @@ fn head(
         )
 }
 
-/// What the Work needs now and the buttons that do it, shaped by its state alone. Work nobody
-/// has says so in the head, and there is nothing to do or open.
+/// How Work with no ask to answer stands, and the button that moves it. Work nobody has says so
+/// in the head, and there is nothing to do or open.
 fn stage(
     page: &Page,
     item: &WorkItem,
-    words: Option<Div>,
     said: Option<&[AskSaid]>,
     this: &WeakEntity<Page>,
     cx: &App,
 ) -> Option<Div> {
     match item.state {
-        WorkState::NeedsYou if item.snoozed_until.is_none() => {
-            Some(ask_card(page, item, words, this, cx))
-        }
         WorkState::WithOthers if item.unowned() => None,
         _ => Some(strip(page, item, said, this, cx)),
     }
@@ -418,237 +419,33 @@ fn request(
     )
 }
 
-/// The words of the ask waiting on the person, and the layer that follows a drag across them.
-fn ask_words(
+/// The ask waiting on the person, on the card every ask is answered from, and the layer that
+/// follows a drag across its words.
+fn ask(
     page: &mut Page,
     item: &WorkItem,
+    side: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(Div, Canvas<()>)> {
     if item.state != WorkState::NeedsYou || item.snoozed_until.is_some() {
         return None;
     }
-    let scroll = page.memo_scroll.clone();
-    (page.ask).draw(
-        item.call.as_deref()?,
-        &item.title,
-        &page.bench,
-        scroll,
-        window,
-        cx,
-    )
-}
-
-/// The question put to the person, why, what each answer means, and the answers.
-fn ask_card(
-    page: &Page,
-    item: &WorkItem,
-    words: Option<Div>,
-    this: &WeakEntity<Page>,
-    cx: &App,
-) -> Div {
+    let column = (page.pane_width.get() - side * 2.).clamp(0., COLUMN);
+    let put = crate::calls::Put {
+        title: &item.title,
+        room: column - 2. * (ASK_PAD + ASK_INSET) - 2.,
+        scroll: page.memo_scroll.clone(),
+    };
+    let (card, drag) = (page.ask).draw(item.call.as_deref()?, put, &page.bench, window, cx)?;
     let t = Tokens::get(cx);
-    let id = key_id(&item.key);
-    let words = words.unwrap_or_else(|| {
-        let context = (item.context.clone())
-            .filter(|context| *context != item.title)
-            .map(|context| parts::prose(context, 12, cx));
-        div()
-            .flex()
-            .flex_col()
-            .gap(SPACE_2)
-            .child(
-                div()
-                    .text_size(theme::ui_text(theme::TEXT_MD))
-                    .line_height(theme::ui_text(21.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(item.title.clone()),
-            )
-            .children(context)
-    });
-    let details: Vec<Div> = (item.choices.iter())
-        .filter_map(|choice| {
-            let detail = choice.detail.as_ref()?;
-            Some(
-                div()
-                    .py(SPACE_2)
-                    .flex()
-                    .gap(SPACE_4)
-                    .border_t_1()
-                    .border_color(t.line_soft)
-                    .text_size(theme::ui_text(theme::TEXT_SM))
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .flex_none()
-                            .truncate()
-                            .text_color(t.text_tertiary)
-                            .child(choice.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(t.text_primary)
-                            .child(detail.clone()),
-                    ),
-            )
-        })
-        .collect();
-    let proof_open = page.proof_open.contains(&item.key);
-    div()
-        .p(px(18.))
-        .flex()
-        .flex_col()
-        .gap(SPACE_3)
+    let framed = card
+        .p(px(ASK_PAD))
         .rounded(theme::radius_3())
-        .border_1()
-        .border_color(match item.production {
-            true => t.warn.opacity(0.35),
-            false => t.line,
-        })
-        .bg(t.surface_raised)
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .mt(px(7.))
-                        .size(px(7.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(t.warn),
-                )
-                .child(words.flex_1().min_w_0())
-                .children(parts::trust_badge(item.production)),
-        )
-        .when(!details.is_empty(), |it| it.child(div().children(details)))
-        .children(runs_line(item, cx))
-        .child(answers(item, proof_open, this, cx))
-        .when(proof_open, |it| it.child(proof(item, cx)))
-        .children(
-            source_button(page, item, &id, this).map(|btn| div().ml(px(-9.)).flex().child(btn)),
-        )
-}
-
-/// What a yes sets off outside, said before the buttons that give it.
-fn runs_line(item: &WorkItem, cx: &App) -> Option<Div> {
-    let t = Tokens::get(cx);
-    item.runs.clone().map(|runs| {
-        div()
-            .flex()
-            .items_start()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(theme::TEXT_XS_H))
-            .line_height(theme::ui_text(17.))
-            .text_color(t.warn)
-            .child(
-                ui::icon(Icon::ShieldBolt, 12.)
-                    .mt(px(2.))
-                    .flex_none()
-                    .text_color(t.warn),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(t!("Runs on yes: {what}", what = runs)),
-            )
-    })
-}
-
-/// The answers, then the quiet ones at the right: Snooze and the proof fold.
-fn answers(item: &WorkItem, proof_open: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let id = key_id(&item.key);
-    let mut row = div().flex().flex_wrap().items_center().gap(SPACE_2);
-    // With no pick, a Production gate's first choice is its yes.
-    let gate = (item.production && !item.choices.iter().any(|choice| choice.picked)).then_some(0);
-    for (at, choice) in item.choices.iter().enumerate() {
-        let variant = match choice.picked || gate == Some(at) {
-            true => ui::Variant::Primary,
-            false => ui::Variant::Outline,
-        };
-        let (this, chosen, option) = (this.clone(), item.clone(), choice.id.clone());
-        let mut tap = ui::Button::new(
-            SharedString::from(format!("{id}-pick-{at}")),
-            choice.label.clone(),
-            variant,
-        )
-        .sized(30., 14., theme::TEXT_SM)
-        .on_click(move |_, window, cx| {
-            let _ = this.update(cx, |page, cx| page.choose(&chosen, &option, window, cx));
-        });
-        if let Some(detail) = &choice.detail {
-            tap = tap.tooltip(detail.clone());
-        }
-        row = row.child(tap);
-    }
-    if item.choices.is_empty() {
-        row = row.child(
-            div()
-                .text_size(theme::ui_text(theme::TEXT_SM))
-                .text_color(t.text_tertiary)
-                .child(t!("Answer below")),
-        );
-    }
-    row = row.child(div().flex_1());
-    if let Some(call) = &item.call {
-        let (this, call) = (this.clone(), call.clone());
-        row = row.child(
-            button(&format!("{id}-snooze"), t!("Snooze"), ui::Variant::Ghost)
-                .icon(Icon::Clock)
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |page, cx| page.snooze(&call, cx));
-                }),
-        );
-    }
-    if !item.proof.is_empty() {
-        let (this, key) = (this.clone(), item.key.clone());
-        let words = t!("Proof ({count})", count = item.proof.len());
-        row = row.child(
-            button(&format!("{id}-proof"), words, ui::Variant::Ghost)
-                .icon(match proof_open {
-                    true => Icon::ChevronDown,
-                    false => Icon::ShieldCheck,
-                })
-                .pressed(proof_open)
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |page, cx| page.toggle_proof(&key, cx));
-                }),
-        );
-    }
-    row
-}
-
-/// What the asker checked before asking.
-fn proof(item: &WorkItem, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .pt(SPACE_1)
-        .flex()
-        .flex_col()
-        .gap(SPACE_1)
-        .border_t_1()
-        .border_color(t.line_soft)
-        .children(item.proof.iter().map(|fact| {
-            div()
-                .pt(SPACE_1)
-                .flex()
-                .items_start()
-                .gap(SPACE_2)
-                .text_size(theme::ui_text(theme::TEXT_XS_H))
-                .text_color(t.text_secondary)
-                .child(
-                    ui::icon(Icon::Check, 11.)
-                        .mt(px(2.))
-                        .text_color(t.text_tertiary),
-                )
-                .child(div().flex_1().min_w_0().child(fact.clone()))
-        }))
+        .border(theme::border())
+        .border_color(t.line)
+        .bg(t.surface_raised);
+    Some((framed, drag))
 }
 
 fn source_button(
@@ -698,11 +495,11 @@ fn strip(
             ui::icon(Icon::Clock, 14.)
                 .text_color(t.text_tertiary)
                 .into_any_element(),
-            t!(
-                "Snoozed until {time}",
-                time = ui::time::clock(item.snoozed_until.unwrap_or_default())
-            ),
-            item.call.clone().map(|call| {
+            match item.snoozed_until {
+                Some(until) => t!("Snoozed until {time}", time = ui::time::clock(until)),
+                None => (line.clone()).unwrap_or_else(|| t!("Waiting on you").to_owned()),
+            },
+            (item.call.clone().filter(|_| item.snoozed_until.is_some())).map(|call| {
                 let this = this.clone();
                 button(&format!("{id}-wake"), t!("Wake now"), ui::Variant::Outline)
                     .icon(Icon::Bell)

@@ -122,8 +122,8 @@ pub(crate) fn owner_draft_key(owner: &str) -> Option<String> {
         Some(crate::calls::reply::About::Page { id, .. }) => Some(page_draft_key(id)),
         Some(
             crate::calls::reply::About::Call(_)
-            | crate::calls::reply::About::Work { .. }
-            | crate::calls::reply::About::Thoughts,
+            | crate::calls::reply::About::Note(_)
+            | crate::calls::reply::About::Work { .. },
         ) => None,
     }
 }

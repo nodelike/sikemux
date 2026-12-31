@@ -24,7 +24,6 @@ use sikemux_calls::work::{
     WorkCheckExternalParams, WorkDetailParams, WorkPromoteRunParams, WorkRunNowParams,
     WorkRunsParams, WorkSetLifecycleParams, WorkSetPausedParams,
 };
-use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::now::AskSaid;
 use sikemux_view::work::{WorkLifecycle, WorkRun};
 
@@ -84,11 +83,11 @@ pub struct Page {
     /// What the list is narrowed to.
     filter: Option<list::Filter>,
     search: Entity<search::Search>,
-    proof_open: HashSet<String>,
     /// Work whose outside wait is being checked right now.
     checking: HashSet<String>,
     snoozed_open: bool,
     dropped_open: bool,
+    saved_open: bool,
     /// The memo's Activity shows only changes of hands.
     activity_handoffs: bool,
     activity_all: bool,
@@ -137,10 +136,10 @@ impl Page {
                 open: None,
                 filter: None,
                 search,
-                proof_open: HashSet::new(),
                 checking: HashSet::new(),
                 snoozed_open: false,
                 dropped_open: false,
+                saved_open: false,
                 activity_handoffs: false,
                 activity_all: false,
                 files_all: false,
@@ -419,6 +418,9 @@ impl Page {
                 crate::task_list::seen_finished(bench, &agent, id)
             });
         }
+        let waiting = (self.board(cx).find(&key)).is_some_and(|item| {
+            item.state == WorkState::NeedsYou && item.snoozed_until.is_none() && item.call.is_some()
+        });
         self.open = Some(key);
         self.request_open = false;
         self.activity_handoffs = false;
@@ -428,7 +430,10 @@ impl Page {
         self.rules_open = false;
         self.memo_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
-        self.focus.focus(window, cx);
+        match waiting {
+            true => self.ask.focus(window, cx),
+            false => self.focus.focus(window, cx),
+        }
         self.with_bench(cx, |bench, cx| bench.parts.redraw_stage(cx));
         cx.notify();
     }
@@ -452,14 +457,18 @@ impl Page {
         cx.notify();
     }
 
-    fn toggle_proof(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.proof_open.remove(key) {
-            self.proof_open.insert(key.to_owned());
+    fn on_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        if crate::calls::goes(event, cx) && self.focus.is_focused(window) {
+            let asked = (self.open.as_deref())
+                .and_then(|key| self.board(cx).find(key)?.call.clone())
+                .is_some_and(|call| {
+                    self.with_bench(cx, |bench, cx| bench.go_with(&call, cx));
+                    true
+                });
+            if asked {
+                cx.stop_propagation();
+            }
         }
-        cx.notify();
-    }
-
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" && self.open.is_some() {
             self.back(cx);
             cx.stop_propagation();
@@ -468,43 +477,6 @@ impl Page {
 
     fn with_bench(&self, cx: &mut App, act: impl FnOnce(&mut Workbench, &mut Context<Workbench>)) {
         let _ = self.bench.update(cx, act);
-    }
-
-    /// Settles call `id` with `option`, the way its own card would.
-    fn choose(&self, item: &WorkItem, option: &str, window: &mut Window, cx: &mut App) {
-        let Some(id) = &item.call else {
-            return;
-        };
-        let Some(choice) = item.choices.iter().find(|choice| choice.id == option) else {
-            return;
-        };
-        let (id, option, label) = (id.clone(), option.to_owned(), choice.label.clone());
-        let _ = self.bench.update(cx, |bench, cx| {
-            let request = bench
-                .call_at(&id)
-                .is_some_and(|(_, call)| call.settles_on_a_pick());
-            if request {
-                return bench.take_request_call(&id, Some(&option), window, cx);
-            }
-            let params = AnswerCallParams {
-                id,
-                option: Some(option),
-                ..AnswerCallParams::default()
-            };
-            bench.commit_call_undoable(params, t!("Chose {label}", label = label), cx);
-        });
-    }
-
-    fn snooze(&self, id: &str, cx: &mut App) {
-        let until = crate::calls::next_deck_until(&self.bench, cx);
-        let toast = t!(
-            "Moved to the {time} deck",
-            time = crate::ui::time::clock(until)
-        );
-        let id = id.to_owned();
-        self.with_bench(cx, |bench, cx| {
-            bench.snooze_call_deck(&id, until, toast, cx)
-        });
     }
 
     fn wake(&self, id: &str, cx: &mut App) {
@@ -622,36 +594,51 @@ impl Page {
         });
     }
 
-    /// The composer that writes about `item`, and what its empty draft says: its open ask's,
-    /// else one to whoever holds or finished it, else one to the chief. None while a teammate
-    /// has it, so words meant for them never land in an agent's chat.
+    /// The composer that writes about `item`, and what its empty draft says: a note to whoever
+    /// asked, which leaves the ask open, else one to whoever holds or finished it, else one to the
+    /// chief. An ask that settles on a pick takes its note on its own card.
     fn writes_to(&self, bench: &Workbench, item: &WorkItem) -> Option<(String, String)> {
-        if item.with_teammate() {
-            return None;
-        }
-        if let Some(id) = &item.call {
-            let (_, call) = bench.call_at(id)?;
-            let hint = match call.is_work_request() || call.is_org_project_request() {
-                true => crate::calls::reply_hint(call).into(),
-                false => t!("Answer @{name}…", name = call.asker.name),
-            };
-            return Some((reply::owner(id), hint));
+        let asked = (item.call.as_ref())
+            .and_then(|id| Some((id, bench.call_at(id)?.1)))
+            .filter(|(_, call)| reply::can_follow_up(call));
+        if let Some((id, call)) = asked {
+            return Some((reply::note_owner(id), hint(item, &call.asker.name)));
         }
         let task = item.task.filter(|_| item.dropped.is_none())?;
         let held = (item.agent.as_deref()).and_then(|agent| bench.agent_by_id(agent));
-        let unheld = held.is_none() && item.state != WorkState::Done;
         let to = held.or_else(|| {
             let project = bench.agent_by_id(&self.agent)?.project;
             let project = bench.projects().iter().find(|it| it.id == project)?;
             bench.agent_by_id(crate::agents::chief_id(project)?)
         })?;
-        let name = to.name.unwrap_or_default();
-        let hint = match unheld {
-            true => t!("Ask @{name} to take this work", name = name),
-            false => t!("Message @{name} about this work", name = name),
-        };
+        let hint = hint(item, &to.name.unwrap_or_default());
         Some((reply::work_owner(task, &to.id), hint))
     }
+}
+
+/// What an empty note about `item` says, naming the agent it goes to and any teammate on it.
+fn hint(item: &WorkItem, agent: &str) -> String {
+    let people = item.teammates();
+    match people.is_empty() {
+        true => t!("Add a note or tell @{name} what to do next…", name = agent),
+        false => t!(
+            "Reply to {people} & @{name}…",
+            people = people.join(", "),
+            name = agent
+        ),
+    }
+}
+
+/// The teammates on the Work `is` picks out, for the agent a note about it goes to.
+pub(crate) fn teammates_on(
+    bench: &Workbench,
+    agent: &str,
+    is: impl Fn(&WorkItem) -> bool,
+    cx: &App,
+) -> Vec<String> {
+    let board = board_of(bench, agent, cx);
+    let item = board.everything().find(|item| is(item));
+    item.map(WorkItem::teammates).unwrap_or_default()
 }
 
 impl Render for Page {
@@ -666,6 +653,14 @@ impl Render for Page {
             }
         }
     }
+}
+
+/// Turns the page from the Work open on it to its list.
+pub(crate) fn show_list(page: &Entity<Page>, cx: &mut App) {
+    page.update(cx, |page, cx| {
+        page.open = None;
+        cx.notify();
+    });
 }
 
 /// Where the keys go in the Work page of `agent`'s desk.
@@ -714,8 +709,8 @@ pub(crate) fn frame(page: &Entity<Page>, cx: &App) -> gpui_kit::Div {
                 None => cx.propagate(),
             }
         })
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            let _ = leaving.update(cx, |page, cx| page.on_key(event, cx));
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let _ = leaving.update(cx, |page, cx| page.on_key(event, window, cx));
         })
 }
 
@@ -846,9 +841,17 @@ pub(crate) fn more(
 
 /// The Work of `agent`'s project, read straight off the bench so its own render can ask too.
 pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
-    let Some(folder) = crate::calls::project_of(bench, agent) else {
-        return WorkBoard::default();
-    };
+    crate::calls::project_of(bench, agent)
+        .map(|folder| model::project(sources(bench, &folder, cx)))
+        .unwrap_or_default()
+}
+
+/// How many Works of the project at `folder` need the person.
+pub(crate) fn waiting(bench: &Workbench, folder: &str, cx: &App) -> usize {
+    model::waiting(&sources(bench, folder, cx))
+}
+
+fn sources<'a>(bench: &'a Workbench, folder: &str, cx: &App) -> Sources<'a> {
     let cards = bench.calls.read(cx);
     let calls = (bench.view_at(&bench.place()))
         .map(|view| {
@@ -859,12 +862,12 @@ pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
                 .collect()
         })
         .unwrap_or_default();
-    model::project(Sources {
-        tasks: crate::task_list::of_desk(bench, agent),
+    Sources {
+        tasks: crate::task_list::of_project(bench, folder),
         calls,
         pages: &bench.pages,
         today: start_of_today(),
-    })
+    }
 }
 
 fn start_of_today() -> u64 {

@@ -85,8 +85,9 @@ impl Workbench {
             Some(About::Page { agent, .. } | About::Work { agent, .. }) => {
                 return self.chat_target(agent)
             }
-            Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
-            Some(About::Thoughts) => Some(crate::hosts::Place::This),
+            Some(About::Call(call) | About::Note(call)) => {
+                self.call_at(call).map(|(place, _)| place)
+            }
             None => self.agent_by_id(agent).map(|row| row.place),
         };
         let place = place.unwrap_or_else(|| self.place());

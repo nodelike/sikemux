@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use gpui_kit::base::input::InlineTokenContext;
-use gpui_kit::base::{Button as BaseButton, Popover, Selectable};
+use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::DropdownMenu;
@@ -165,10 +165,7 @@ pub struct Composer {
     menu: Option<DockMenu>,
     /// The + picks folders as well as files.
     folders: bool,
-    /// The Stash in the + menu: how many items are new, whether its tray is open, and what
-    /// opens it.
-    stash: Option<(usize, bool, Act)>,
-    /// The Stash's tray, docked over the top edge.
+    /// What was saved for later, docked over the top edge while `&` is typed.
     tray: Option<AnyElement>,
     notice: Option<Notice>,
     /// What takes a SnapShot of another app's window into the draft.
@@ -238,7 +235,6 @@ impl Composer {
             attachments: None,
             folders: false,
             menu: None,
-            stash: None,
             tray: None,
             notice: None,
             snapshot: None,
@@ -435,12 +431,6 @@ impl Composer {
         self
     }
 
-    /// Says `notice` when the composer has nothing more pressing to say.
-    pub fn stash(mut self, fresh: usize, open: bool, toggle: Act) -> Self {
-        self.stash = Some((fresh, open, toggle));
-        self
-    }
-
     pub fn tray(mut self, tray: Option<AnyElement>) -> Self {
         self.tray = tray;
         self
@@ -551,7 +541,7 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash, thin));
+        let attach = on_add.map(|on_add| add_button(on_add, self.folders, thin));
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -1125,120 +1115,18 @@ impl Drawn {
     }
 }
 
-/// The + at the start of the bar: a menu of what can go with the message, or straight to the
-/// system's picker where there is no Stash. New Stash items show as a count on it.
-fn add_button(
-    on_add: Act,
-    folders: bool,
-    stash: Option<(usize, bool, Act)>,
-    thin: bool,
-) -> AnyElement {
-    let Some((fresh, open, toggle)) = stash else {
-        return IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
-            .glyph(17.)
-            .width(31.)
-            .quiet(!thin)
-            .on_click(move |_, window, cx| on_add(window, cx))
-            .into_any_element();
+/// The + at the start of the bar, which opens the system's picker.
+fn add_button(on_add: Act, folders: bool, thin: bool) -> AnyElement {
+    let label = match folders {
+        true => t!("Add files or a folder"),
+        false => t!("Add files"),
     };
-    let button = AddButton {
-        button: IconButton::new("composer-attach", Icon::Plus, t!("Add"))
-            .glyph(17.)
-            .width(31.)
-            .quiet(!thin)
-            .pressed(open),
-        fresh: if open { 0 } else { fresh },
-    };
-    let menu = ui::menu_button(
-        "composer-add",
-        Anchor::BottomLeft,
-        button,
-        move |popup, _, cx| {
-            let (on_add, toggle) = (on_add.clone(), toggle.clone());
-            let (label, icon) = if folders {
-                (t!("Choose files or folder"), Icon::Folder)
-            } else {
-                (t!("Choose files"), Icon::File)
-            };
-            popup
-                .min_w(px(232.))
-                .item(
-                    ui::MenuRow::new(label)
-                        .icon(icon)
-                        .item(cx)
-                        .on_click(move |_, window, cx| on_add(window, cx)),
-                )
-                .item(
-                    ui::MenuRow::new(t!("Stash"))
-                        .icon(Icon::Stash)
-                        .hint("&")
-                        .when(fresh > 0, |row| {
-                            row.tail(move |cx| fresh_count(fresh, 16., cx))
-                        })
-                        .item(cx)
-                        .on_click(move |_, window, cx| toggle(window, cx)),
-                )
-        },
-    );
-    div().flex_none().child(menu).into_any_element()
-}
-
-/// The + with the count of new Stash items, which moves to the menu's Stash row while that is open.
-#[derive(IntoElement)]
-struct AddButton {
-    button: IconButton,
-    fresh: usize,
-}
-
-impl Selectable for AddButton {
-    fn selected(mut self, selected: bool) -> Self {
-        self.button = self.button.selected(selected);
-        if selected {
-            self.fresh = 0;
-        }
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.button.is_selected()
-    }
-}
-
-impl RenderOnce for AddButton {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        div()
-            .relative()
-            .child(self.button)
-            .when(self.fresh > 0, |add| {
-                add.child(
-                    div()
-                        .absolute()
-                        .top(px(-1.))
-                        .right(px(-2.))
-                        .child(fresh_count(self.fresh, 14., cx)),
-                )
-            })
-    }
-}
-
-/// How many Stash items are new, in an accent pill.
-fn fresh_count(fresh: usize, tall: f32, cx: &App) -> gpui_kit::Div {
-    let t = Tokens::get(cx);
-    div()
-        .h(px(tall))
-        .min_w(px(tall))
-        .px(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(t.accent)
-        .text_size(theme::ui_text(tall * 0.66))
-        .line_height(gpui_kit::relative(1.))
-        .font_weight(FontWeight::BOLD)
-        .font_features(theme::tabular())
-        .text_color(t.on_accent)
-        .child(fresh.to_string())
+    IconButton::new("composer-attach", Icon::Plus, label)
+        .glyph(17.)
+        .width(31.)
+        .quiet(!thin)
+        .on_click(move |_, window, cx| on_add(window, cx))
+        .into_any_element()
 }
 
 /// How much of the bar fits at the composer's width. The model's name shortens first; past

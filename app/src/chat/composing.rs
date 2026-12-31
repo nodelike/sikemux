@@ -507,7 +507,7 @@ fn sent_notice(composing: &Composing, owner: &str, this: &WeakEntity<Workbench>)
         .map(|refusal| Notice::Refused(refusal, None))
         .or_else(|| match &composing.stash {
             StashState::Idle => None,
-            StashState::Stashing => Some(Notice::Waiting(t!("Stashing…").into())),
+            StashState::Stashing => Some(Notice::Waiting(t!("Saving…").into())),
             StashState::Stashed { id, .. } => {
                 let (this, owner, id) = (this.clone(), owner.to_owned(), id.clone());
                 let undo: Act = Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -517,7 +517,7 @@ fn sent_notice(composing: &Composing, owner: &str, this: &WeakEntity<Workbench>)
                     .ok();
                 });
                 Some(Notice::Done(
-                    t!("Stashed").into(),
+                    t!("Saved for later").into(),
                     (t!("Undo").into(), undo),
                 ))
             }
@@ -646,8 +646,8 @@ pub fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
     })
 }
 
-/// The Stash on `owner`'s bar and its tray over the draft while it is open, and whether it is.
-pub fn with_stash(
+/// What was saved for later, over `owner`'s draft while `&` is typed in it, and whether it is.
+pub fn with_saved(
     bench: &Workbench,
     owner: &str,
     composer: Composer,
@@ -659,15 +659,7 @@ pub fn with_stash(
     });
     let tray = tray.map(|tray| crate::stash::tray(bench, owner, &tray, cx));
     let open = tray.is_some();
-    let toggle: Act = {
-        let (this, owner) = (cx.weak_entity(), owner.to_owned());
-        Rc::new(move |window: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.toggle_stash_tray(&owner, window, cx))
-                .ok();
-        })
-    };
-    let fresh = crate::stash::Stash::of(bench).fresh_count();
-    (composer.stash(fresh, open, toggle).tray(tray), open)
+    (composer.tray(tray), open)
 }
 
 /// Why `agent`'s models could not be read, in the person's words, with the account to sign in
@@ -796,7 +788,7 @@ pub(super) fn composer(
         })
         .live_call(call_active, on_live_call)
         .suggested(composing.suggested.is_some());
-    let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
+    let (mut composer, tray_open) = with_saved(bench, &agent.id, composer, cx);
     let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
@@ -1521,7 +1513,7 @@ impl Workbench {
                 self.voice.clone(),
                 crate::chat::dictate(owner, cx.weak_entity()),
             );
-            let slim = About::slim(owner);
+            let slim = About::of(owner).is_some();
             cx.new(|cx| crate::voice::MicButton::new(voice, toggle, slim, cx))
         };
         let bench = cx.weak_entity();
@@ -1814,12 +1806,12 @@ impl Workbench {
                         .call_at(call)
                         .is_some_and(|(_, call)| crate::calls::reply::can_follow_up(call)) =>
             {
-                return self.follow_up(call, window, cx);
+                return self.follow_up(call, agent, window, cx);
             }
             Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
-            Some(About::Thoughts) => return self.dump_thought(window, cx),
+            Some(About::Note(call)) => return self.follow_up(call, agent, window, cx),
             None => {}
         }
         let preparing = self

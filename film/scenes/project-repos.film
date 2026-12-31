@@ -15,7 +15,7 @@ core removeProject {"path":"$project"}
 core newProject {"name":"Finance"}
 core activateProject {"project":"storefront"}
 settle 6
-click 100,255
+key cmd-alt-3
 settle 8
 snap project-repos-changes
 click 390,68
@@ -26,11 +26,11 @@ key escape
 settle 1
 key cmd-alt-6
 settle 2
-click 751,69
+click "Settings"
 move 700,860
 settle 2
 snap project-repos-settings
-click 74,393
+click "Finance"
 settle 3
 move 700,860
 settle 1
@@ -40,7 +40,7 @@ settle 3
 snap project-repos-none-changes
 key cmd-alt-6
 settle 2
-click 673,69
+click "Settings"
 move 700,860
 settle 2
 snap project-repos-none-settings

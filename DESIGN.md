@@ -27,8 +27,11 @@ made for other apps.
   line on why, and the one thing to do. A search with no match and a loading line stay one line.
 - An ask reads top to bottom: who, the question, what is attached, the context, then
   the choices. Its options are bordered boxes that show their whole reason under the label. Only
-  the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. No ask shows
-  its keys.
+  the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. The
+  button that settles it shows `⌘↩`, and no other key is drawn.
+- An ask reads the same wherever it opens: over a chat, under the bell, on its own page and inside
+  its Work, one card with the choices, `Or answer in your own words…` and `Go with this`. It sits
+  on the raised surface with one hairline, never a tint of warn or accent.
 - An ask's `Against it:` sits inside the option that is the pick, under its reason, at the
   reason's size and ink with the label a step stronger. It stays there when another option is
   chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
@@ -89,7 +92,10 @@ made for other apps.
   how it stands: on a live call, making sound, its turn's mark, asleep until a time, or what it
   runs in the background, the first that holds. Its hover card says the rest, such as how long it
   has waited.
-- The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
+- The left rail is PROJECTS. An open project's rows are Work, Files, Agents, Changes, Library and
+  Playbook: Work wears the count of what needs the person in warn ink and nothing at zero, Files
+  shows only with a folder and Changes only with a repository. Files and Agents turn the right rail
+  to that page; the others open on the desk. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
 - A phone's drawer lists every project once, in the Mac rail's own order and never grouped by
@@ -204,7 +210,8 @@ made for other apps.
   label over a hairline, then hairline rows.
 - Each kind of setting has one home. Settings is you and this host, including
   Notifications & limits (quiet hours, question batches, what agents may use and send).
-  Project Home is one project: its rules, memory, decisions and project settings; a
+  A project's Playbook is one project: Rules & Memory, Decisions, Team & Safety, Schedules and
+  Settings, all in one column width, with the tabs on a line of their own in a narrow pane; a
   host-wide setting shows there only as one row with Open in Settings. Devices is the only
   list of hosts and phones; Account says how many and offers Manage in Devices.
 - Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
@@ -223,10 +230,12 @@ made for other apps.
   A search works inside the picked chip and starts the list from its top, every chip stays put
   and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
   never denies Work that is there.
+- What was saved for later, from a phone or a chat, is one quiet folded row at the end of Work's
+  All list. It opens in place, each line offering Add to chat and Remove, and is gone when empty.
 - A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
-  it or not, and names who gets the words beside `+` and in the empty draft: `Answer @Nami` on
-  an open ask, else `Note to` its holder, whoever finished it, or @Chief when nobody has it.
-  Work a teammate has, and dropped Work, show none.
+  it or not. Its empty draft names who reads it: `Add a note or tell @Nami what to do next…`, or
+  `Reply to Ankit & @Nami…` once a teammate is on it, never "everyone". An open ask is answered in
+  its own card above, so the composer only ever sends a note. Dropped Work shows none.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
@@ -263,7 +272,7 @@ made for other apps.
   Files and Changes, each offering **Clone** and **Link folder…** on hover.
 - Finder and `+` rows name the repository only when there are several to tell apart. A few
   artifacts join the files of such a project; one with no folder searches its Library alone.
-- Home's branch chip counts instead with several repositories: `3/13 repos · 2 changed`.
+- The Playbook's branch chip counts instead with several repositories: `3/13 repos · 2 changed`.
 - New project asks only for a name on one small sheet. No code, a new repository or existing ones,
   and the folder, wait behind Attach a folder or code. Settings keeps a project's repositories as rows under General. Main is a star,
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
@@ -301,15 +310,9 @@ made for other apps.
   one person answers. Both name a request by what it is for, such as `Create Gift cards`.
 - Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
   and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
-- When repositories of a project are also projects in the rail, one 35px line under the tiles
-  says how many and offers to merge them; pointing at it lights their rows, and × keeps them
-  apart for good. Merging counts what comes along first, and its toast offers Undo.
-- Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
-  line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
-  standing buttons, filter chips or counts; what else can be done shows on hover. Every menu
-  there opens under a spaced-capital heading that says what picking does (`ROUTE TO`,
-  `SEND NOTE TO`), never a bare list of projects. The page stands in the chat's column under
-  the chat's own composer, takes files dropped anywhere on it, and shows sent ones as a chat does.
+- When repositories of a project are also projects in the rail, one 35px line above them in
+  Settings says how many and offers to merge them; pointing at it lights their rows, and ×
+  keeps them apart for good. Merging counts what comes along first, and its toast offers Undo.
 - Chat transcript text is reading text at full ink; don't mute it.
 - On phones the transcript fades out over 20 under the header and above the composer, and only on
   a side with more to scroll to.
@@ -406,8 +409,10 @@ made for other apps.
   another try or another project. When HyperOS blocks the lock screen tile, one dismissible
   banner above home says so and leads to Voice settings.
 - The composer's box has a neutral edge: `--border` at rest, `--border-strong` while it is
-  written or spoken in, never the accent, YOLO included. Its one `+` opens a menu of what can go
-  with the message, files or a folder and the Stash, and wears the count of new Stash items.
+  written or spoken in, never the accent, YOLO included. Its one `+` adds
+  files or a folder; typing `&` lists what was saved for later.
+- What a project can run is a Command, never a task or process: the desk's `+` lists them under
+  Commands, and the Playbook's Settings adds, changes and stops them.
 - The line under the composer is words, not chips: one size, one grey, set apart by space, with
   no pill, fill or hairline, each brightening on hover. On the left the host, only when more than
   one is linked, then the project until the first message, then the branch; on the right who

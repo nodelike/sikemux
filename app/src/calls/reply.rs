@@ -1,7 +1,8 @@
 //! The composers outside a chat, each the chat's own, one line tall: the one a call is answered
 //! with on its page, which sends the call's answer in place of a message, or with ⌘⏎ a note to
-//! its asker that leaves the call open; and the one over an artifact on a desk, which writes such
-//! a note about the call linking it, else to the desk's agent about it.
+//! its asker that leaves the call open; the one under a call's card on the Work page, which only
+//! writes such notes; and the one over an artifact on a desk, which writes one about the call
+//! linking it, else to the desk's agent about it.
 
 use std::rc::Rc;
 
@@ -26,12 +27,15 @@ use crate::ui;
 use crate::workbench::Workbench;
 
 const CALL: &str = "call:";
+const NOTE: &str = "note:";
 const PAGE: &str = "page:";
 const WORK: &str = "work:";
 
 /// What a composer outside a chat writes about.
 pub(crate) enum About<'a> {
     Call(&'a str),
+    /// A call whose own card takes the answer, so what is written here leaves it open.
+    Note(&'a str),
     /// Artifact `id` on the desk of `agent`.
     Page {
         id: &'a str,
@@ -42,18 +46,16 @@ pub(crate) enum About<'a> {
         task: &'a str,
         agent: &'a str,
     },
-    /// The Thoughts page's composer, which writes to no agent: the core picks who gets it.
-    Thoughts,
 }
 
 impl<'a> About<'a> {
     /// What the composer named `owner` writes about, when it is none of a chat's.
     pub(crate) fn of(owner: &'a str) -> Option<Self> {
-        if owner == crate::thoughts::OWNER {
-            return Some(Self::Thoughts);
-        }
         if let Some(call) = owner.strip_prefix(CALL) {
             return Some(Self::Call(call));
+        }
+        if let Some(call) = owner.strip_prefix(NOTE) {
+            return Some(Self::Note(call));
         }
         if let Some(work) = owner.strip_prefix(WORK) {
             let (task, agent) = work.split_once(':')?;
@@ -62,16 +64,16 @@ impl<'a> About<'a> {
         let (id, agent) = owner.strip_prefix(PAGE)?.split_once(':')?;
         Some(Self::Page { id, agent })
     }
-
-    /// Whether `owner` is written to in a slim composer, as all but a chat and a Thought are.
-    pub(crate) fn slim(owner: &'a str) -> bool {
-        Self::of(owner).is_some_and(|about| !matches!(about, About::Thoughts))
-    }
 }
 
 /// What names the composer call `id` is answered with.
 pub(crate) fn owner(id: &str) -> String {
     format!("{CALL}{id}")
+}
+
+/// What names the composer that writes notes on call `id`.
+pub(crate) fn note_owner(id: &str) -> String {
+    format!("{NOTE}{id}")
 }
 
 /// What names the composer over artifact `id` on the desk of `agent`.
@@ -101,10 +103,6 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
-    if matches!(about, About::Thoughts) {
-        let composer = crate::thoughts::composer(bench, composer, cx);
-        return Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element());
-    }
     let full_width = matches!(about, About::Call(_));
     let ask_in_chat = match about {
         About::Call(id) => bench
@@ -224,11 +222,16 @@ fn composer_binding(
         None => (false, 0),
     };
     match about {
-        About::Thoughts => (None, None, false),
         About::Work { agent, .. } => {
             let name = (bench.agent_by_id(agent).and_then(|row| row.name)).unwrap_or_default();
             let sum = t!("Note to @{name}", name = name);
             (Some(on_work_chip(t)), Some(sum.into()), false)
+        }
+        About::Note(id) => {
+            let sum = bench.call_at(id).map(|(_, call)| {
+                t!("Note to @{name}, ask stays open", name = call.asker.name).into()
+            });
+            (Some(on_work_chip(t)), sum, false)
         }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
@@ -271,6 +274,17 @@ fn composer_binding(
 
 /// What tells the asker of `call` that the message is about it and leaves it open, carried as
 /// context so the transcript shows a chip instead of the call id.
+/// Tells the agent a note goes to which teammates share the Work, as they only hear it from there.
+fn also_on_it(teammates: &[String]) -> String {
+    match teammates.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nAlso on this work: {}. Pass on anything here meant for them.",
+            teammates.join(", ")
+        ),
+    }
+}
+
 fn call_context(call: &PersonCall) -> ChatContext {
     let about = super::prose::plain_name(call).replace(['\r', '\n'], " ");
     let about = if about.trim().is_empty() {
@@ -343,11 +357,11 @@ impl Workbench {
     /// whose desk its artifact is on.
     pub(crate) fn written_to<'a>(&'a self, owner: &'a str) -> &'a str {
         match About::of(owner) {
-            Some(About::Call(id)) => self
+            Some(About::Call(id) | About::Note(id)) => self
                 .call_at(id)
                 .map_or(owner, |(_, call)| call.asker.agent_id.as_str()),
             Some(About::Page { agent, .. } | About::Work { agent, .. }) => agent,
-            Some(About::Thoughts) | None => owner,
+            None => owner,
         }
     }
 
@@ -517,25 +531,35 @@ impl Workbench {
         self.commit_call_undoable(params, toast, cx);
     }
 
-    /// Sends what call `id`'s composer holds to its asker's chat as a note on the call, and
-    /// leaves the call open.
-    pub(crate) fn follow_up(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let owner = owner(id);
+    /// Sends what the composer named `owner` holds to the chat of call `id`'s asker as a note on
+    /// the call, and leaves the call open.
+    pub(crate) fn follow_up(
+        &mut self,
+        id: &str,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(composing), Some((place, call))) =
-            (self.chats.replies.get(&owner), self.call_at(id))
+            (self.chats.replies.get(owner), self.call_at(id))
         else {
             return;
         };
-        if !can_follow_up(call) {
-            return self.reply(id, window, cx);
-        }
         let words = composing.content(cx).text().trim().to_owned();
         let (paths, mut context) = composing.outgoing(cx);
         if words.is_empty() && paths.is_empty() {
             return;
         }
-        context.push(call_context(call));
         let asker = call.asker.clone();
+        let mut about = call_context(call);
+        let with = crate::work::teammates_on(
+            self,
+            &asker.agent_id,
+            |item| item.call.as_deref() == Some(id),
+            cx,
+        );
+        about.text.push_str(&also_on_it(&with));
+        context.push(about);
         let params = PromptChatParams {
             paths,
             context,
@@ -543,7 +567,7 @@ impl Workbench {
             ..PromptChatParams::new(asker.agent_id, words)
         };
         let to = crate::core::Target::new(&self.asks, place);
-        self.send_aside(&owner, params, to, asker.name, window, cx);
+        self.send_aside(owner, params, to, asker.name, window, cx);
     }
 
     /// Sends what the composer named `owner` holds, its artifact attached: as a note on the call
@@ -622,9 +646,18 @@ impl Workbench {
             })
             .map(|row| row.title.clone())
             .unwrap_or_default();
+        let with = crate::work::teammates_on(
+            self,
+            agent,
+            |item| item.task.is_some_and(|id| id.to_string() == task),
+            cx,
+        );
         context.push(ChatContext {
             uri: format!("{FOR_AGENT_URI}work/{task}"),
-            text: format!("Written about task {task} \"{title}\" on the person's Work page."),
+            text: format!(
+                "Written about task {task} \"{title}\" on the person's Work page.{}",
+                also_on_it(&with)
+            ),
             title,
         });
         let name = (self.agent_by_id(agent).and_then(|row| row.name)).unwrap_or_default();

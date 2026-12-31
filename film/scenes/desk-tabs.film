@@ -3,6 +3,7 @@ stage 1440 900
 window 1440 900
 prefer themeId aura-noir
 prefer starAsked true
+prefer keptRunningNoticeShown true
 replies desk-tabs.json
 project storefront shop-site
 chat Kai

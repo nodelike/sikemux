@@ -102,7 +102,7 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                 .children(empty)
                 .when(!processes.is_empty(), |page| {
                     page.child(
-                        ui::Group::new(t!("Processes"), "")
+                        ui::Group::new(t!("Commands"), "")
                             .first()
                             .children(processes),
                     )

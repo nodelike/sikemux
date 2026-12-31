@@ -94,84 +94,6 @@ struct DerivedTree {
     multi_project: bool,
     pinned_teams: HashMap<String, Vec<tree::Placed>>,
     held_ids: HashSet<String>,
-    active: Vec<AgentRow>,
-}
-
-pub(crate) struct ProjectAgents {
-    pub open: Vec<AgentRow>,
-    pub(super) trees: Vec<FeedTree>,
-    pub(super) snoozed: Vec<tree::Placed>,
-    pub(super) teams: bool,
-}
-
-impl ProjectAgents {
-    pub fn is_empty(&self) -> bool {
-        self.open.is_empty()
-    }
-}
-
-fn agent_matches_query(agent: &AgentRow, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    agent.title.to_lowercase().contains(query)
-        || agent
-            .name
-            .as_deref()
-            .is_some_and(|name| name.to_lowercase().contains(query))
-        || agent.provider.to_lowercase().contains(query)
-        || (agent.chief && super::rows::chief_role().to_lowercase().contains(query))
-}
-
-pub(crate) fn project_agents(
-    bench: &Workbench,
-    project: &ProjectInfo,
-    query: &str,
-) -> ProjectAgents {
-    let place = bench.place();
-    let folded = bench.folded_all_of(&place, &project.id);
-    let scope_copies = match &folded {
-        Some(folded) => (folded.copies.iter())
-            .map(|copy| (copy.place.clone(), copy.project.clone()))
-            .collect(),
-        None => vec![(place.clone(), project.id.clone())],
-    };
-    let mut listed = match &folded {
-        Some(folded) => bench.agents_of_folded(folded),
-        None => bench.agents_at(&place, &project.id),
-    };
-    if project.space_home {
-        let roots: Vec<&str> = chief_id(project).into_iter().collect();
-        super::rows::collect_led_descendants(&mut listed, &roots, bench.all_project_agents());
-    }
-    if !query.is_empty() {
-        listed.retain(|agent| agent_matches_query(agent, query));
-    }
-    let teams = query.is_empty();
-    let projects = if teams || listed.iter().any(|agent| agent.chief) {
-        vec![project.clone()]
-    } else {
-        Vec::new()
-    };
-    let derived = derive_trees(
-        bench,
-        TreeInput {
-            listed,
-            pins: &[],
-            projects,
-            scope_copies,
-            all_projects: false,
-            teams,
-        },
-    );
-    let mut open = derived.active;
-    open.extend(derived.snoozed.iter().map(|placed| placed.row.clone()));
-    ProjectAgents {
-        open,
-        trees: derived.trees,
-        snoozed: derived.snoozed,
-        teams,
-    }
 }
 
 pub(super) fn derive_agents(
@@ -361,7 +283,7 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
     }
     let multi_project = input.all_projects && distinct_projects.len() > 1;
     let folded = &bench.rails.folded_teams;
-    let mut ranked_entries: Vec<(TreeSortKey, FeedTree, Vec<AgentRow>)> =
+    let mut ranked_entries: Vec<(TreeSortKey, FeedTree)> =
         Vec::with_capacity(heads.len() + own_rows.len());
     let mut seq = 0usize;
     for (project, chief) in heads {
@@ -392,11 +314,6 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         } else {
             tree::tree(&team, 1, folded)
         };
-        let mut entry_rows = Vec::with_capacity(usize::from(chief.is_some()) + team.len());
-        if let Some(chief_row) = &chief {
-            entry_rows.push(chief_row.clone());
-        }
-        entry_rows.extend(team);
         let section = HeadSection {
             project,
             chief,
@@ -413,7 +330,6 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
                 seq,
             },
             FeedTree::Chief(Box::new(section)),
-            entry_rows,
         ));
         seq += 1;
     }
@@ -429,19 +345,13 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
                 seq,
             },
             FeedTree::Own(placed_own),
-            own_tree,
         ));
         seq += 1;
     }
     if input.all_projects {
-        sikemux_base::sort::by_key(&mut ranked_entries, |(key, _, _)| *key);
+        sikemux_base::sort::by_key(&mut ranked_entries, |(key, _)| *key);
     }
-    let mut trees = Vec::with_capacity(ranked_entries.len());
-    let mut active = Vec::new();
-    for (_, tree, entry_rows) in ranked_entries {
-        trees.push(tree);
-        active.extend(entry_rows);
-    }
+    let trees = (ranked_entries.into_iter()).map(|(_, tree)| tree).collect();
     let mut pinned_teams = HashMap::new();
     for pin in input.pins {
         if let Some(id) = pin.agent_id.as_deref() {
@@ -466,7 +376,6 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         multi_project,
         pinned_teams,
         held_ids,
-        active,
     }
 }
 

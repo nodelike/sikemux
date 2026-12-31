@@ -1,29 +1,21 @@
-mod automation;
 mod general;
-mod layout;
 mod repos;
 mod setup;
 mod trust;
 mod work;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
-use sikemux_view::playbook::{Playbook, RunsAlone};
+use sikemux_view::playbook::Playbook;
 use sikemux_view::workspace::ProjectInfo;
 
-use self::automation::{automation_group, schedule};
 use self::general::{general_group, remove_footer};
-use self::layout::gutter_group;
 use self::setup::checkouts_setup_group;
 use self::trust::trust_group;
 use self::work::work_landing_group;
-use super::{new_trigger, PlaybookTab};
-use crate::theme::{self, Tokens, TEXT_XS_H};
+use super::layout::{self, gutter_group, nothing_matches};
+use super::{commands, PlaybookTab};
 use crate::ui::{Button, Variant};
 use crate::workbench::Workbench;
-
-pub(super) use automation::{sentence, WEEKDAYS};
-pub(crate) use layout::{clickable_pill, quiet_word_pill};
 
 pub(super) fn filter_count(
     bench: &Workbench,
@@ -73,14 +65,6 @@ pub(super) fn filter_count(
         }
     }
     if let Some(playbook) = playbook {
-        for line in &playbook.automation {
-            if let RunsAlone::Trigger { title, when, .. } = line {
-                let hay = format!("{} {}", title, schedule(when)).to_lowercase();
-                if hay.contains(query) {
-                    hits += 1;
-                }
-            }
-        }
         for candidate in &playbook.graduation_candidates {
             let hay = format!(
                 "{} {} {}",
@@ -92,11 +76,11 @@ pub(super) fn filter_count(
             }
         }
     }
-    hits
+    hits + commands::filter_count(bench, folder, query)
 }
 
 /// Whether the project in `folder` has no repository at all, so nothing here should talk of one.
-fn without_code(bench: &Workbench, folder: &str) -> bool {
+pub(super) fn without_code(bench: &Workbench, folder: &str) -> bool {
     (bench.project_at(folder))
         .is_some_and(|project| project.repos.is_empty() && project.cloning.is_none())
 }
@@ -110,7 +94,6 @@ pub(super) fn page(
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
-    let t = Tokens::get(cx).clone();
     let wide = settings.wide_gutter();
     let narrow_rows = !settings.wide_rows();
     let mut groups: Vec<AnyElement> = Vec::new();
@@ -122,7 +105,7 @@ pub(super) fn page(
             t!("General"),
             None,
             if without_code {
-                t!("Its name and who can see it.")
+                t!("What it's called.")
             } else {
                 t!("What it's called and where it lives on this host.")
             },
@@ -147,6 +130,19 @@ pub(super) fn page(
             } else {
                 t!("The code this project works on, if any.")
             },
+            group.action,
+            group.rows,
+            wide,
+            groups.is_empty(),
+            cx,
+        ));
+    }
+
+    if let Some(group) = commands::group(bench, settings, folder, query, this, cx) {
+        groups.push(gutter_group(
+            t!("Commands"),
+            group.count,
+            t!("What you start from the desk's + menu: a server, a build, a script."),
             group.action,
             group.rows,
             wide,
@@ -214,21 +210,6 @@ pub(super) fn page(
         ));
     }
 
-    if let Some((auto_count, auto_action, auto_rows)) =
-        automation_group(playbook, folder, without_code, query, narrow_rows, this, cx)
-    {
-        groups.push(gutter_group(
-            t!("Automation"),
-            auto_count,
-            t!("Work that starts by itself, on a clock or an event."),
-            auto_action,
-            auto_rows,
-            wide,
-            groups.is_empty(),
-            cx,
-        ));
-    }
-
     if let Some(host_rows) = host_wide_group(query, narrow_rows, this, cx) {
         groups.push(gutter_group(
             t!("Same for every project"),
@@ -248,30 +229,18 @@ pub(super) fn page(
         groups.push(remove_el);
     }
 
-    if groups.is_empty() && !query.is_empty() {
-        return vec![div()
-            .py(px(24.))
-            .text_size(theme::ui_text(TEXT_XS_H))
-            .text_color(t.text_tertiary)
-            .child(t!("Nothing in Settings matches “{query}”.", query = query))
-            .into_any_element()];
+    if let Some(project) = (bench.project_at(folder)).filter(|_| query.is_empty()) {
+        let line = crate::run_place::kept_line(bench, project, cx);
+        groups.splice(
+            0..0,
+            line.map(|line| div().mb(px(14.)).child(line).into_any_element()),
+        );
     }
 
-    let form = settings
-        .new_trigger
-        .as_ref()
-        .map(|form| new_trigger::sheet(form, folder, this, cx));
-
-    vec![div()
-        .w_full()
-        .min_w_0()
-        .relative()
-        .when(form.is_some(), |wrap| wrap.min_h(px(600.)))
-        .flex()
-        .flex_col()
-        .children(groups)
-        .children(form)
-        .into_any_element()]
+    if groups.is_empty() && !query.is_empty() {
+        groups.push(nothing_matches(t!("Settings"), query, cx));
+    }
+    groups
 }
 
 /// Host-wide rows that live in Settings, linked from here rather than repeated.

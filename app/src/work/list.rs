@@ -11,14 +11,17 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ListOffset, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
+use sikemux_calls::stash::ShownStashItem;
 
 use super::model::{Lifecycle, With, WorkBoard, WorkItem, WorkState};
 use super::parts::{self, Me};
 use super::search;
 use super::Page;
 use crate::icons::Icon;
+use crate::stash::{self, Stash};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
+use crate::workbench::Workbench;
 
 const COLUMN: f32 = 880.;
 const SIDE_WIDE: f32 = 24.;
@@ -60,6 +63,8 @@ pub(super) enum Line {
     Snoozed(String),
     DroppedFold,
     Dropped(String),
+    SavedFold,
+    Saved(String),
     Teammates,
 }
 
@@ -73,9 +78,14 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
     let teammates = (page.bench.upgrade()).is_some_and(|bench| {
         crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx).is_some()
     });
+    let saved = (page.bench.upgrade()).map_or_else(Vec::new, |bench| {
+        (saved_items(bench.read(cx)))
+            .map(|shown| shown.item.id.clone())
+            .collect()
+    });
     let lines = match &found {
         Some(found) => found_lines(page.filter, found),
-        None => lines(page, &board, teammates),
+        None => lines(page, &board, saved, teammates),
     };
     ui::relist(&page.list, &page.lines, &lines);
     page.lines = lines;
@@ -117,9 +127,9 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
         .into_any_element()
 }
 
-/// What needs the person, then the feed in the order the board keeps it, then today's drops:
-/// one run of rows with no headers between them.
-fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
+/// What needs the person, then the feed in the order the board keeps it, then today's drops and
+/// what the person `saved`: one run of rows with no headers between them.
+fn lines(page: &Page, board: &WorkBoard, saved: Vec<String>, teammates: bool) -> Vec<Line> {
     let wanted = |item: &&WorkItem| holds(page.filter, item);
     let drops = matches!(page.filter, None | Some(Filter::State(WorkState::Done)));
     let work = |item: &WorkItem| Line::Work(item.key.clone());
@@ -143,6 +153,11 @@ fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
         lines.push(Line::DroppedFold);
         let open = board.dropped.iter().filter(|_| page.dropped_open);
         lines.extend(open.map(|item| Line::Dropped(item.key.clone())));
+    }
+    if !saved.is_empty() && page.filter.is_none() {
+        lines.push(Line::SavedFold);
+        let open = saved.into_iter().filter(|_| page.saved_open);
+        lines.extend(open.map(Line::Saved));
     }
     lines.extend(teammates.then_some(Line::Teammates));
     lines
@@ -189,6 +204,8 @@ fn draw(
         Line::Snoozed(key) => snoozed(among(&board.snoozed, key)?, narrow, me, this, cx),
         Line::DroppedFold => dropped_fold(page, board, narrow, this).into_any_element(),
         Line::Dropped(key) => dropped(among(&board.dropped, key)?, narrow, me, this, cx),
+        Line::SavedFold => saved_fold(page, narrow, this, cx)?.into_any_element(),
+        Line::Saved(id) => saved(page, id, narrow, cx)?,
         Line::Teammates => {
             let bench = page.bench.upgrade()?;
             let block =
@@ -676,4 +693,121 @@ fn dropped(
         .into_any_element()
     });
     row(item, narrow, me, this, undo, cx)
+}
+
+/// What the person saved from here, their phone or another app, less what is still being sent.
+fn saved_items(bench: &Workbench) -> impl Iterator<Item = &ShownStashItem> {
+    let kept = Stash::of(bench).items;
+    kept.iter()
+        .filter(|shown| !stash::is_pending_id(&shown.item.id))
+}
+
+/// What waits to be read or handed to an agent, folded under the Work until opened.
+fn saved_fold(page: &Page, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
+    let bench = page.bench.upgrade()?;
+    let count = saved_items(bench.read(cx)).count();
+    let this = this.clone();
+    let toggle = fold(
+        "work-saved",
+        t!("{count} saved for later", count = count),
+        Icon::Bookmark,
+        page.saved_open,
+    )
+    .on_click(move |_, _, cx| {
+        let _ = this.update(cx, |page, cx| {
+            page.saved_open = !page.saved_open;
+            if page.saved_open {
+                let _ = page.bench.update(cx, |bench, _| bench.see_stash());
+            }
+            cx.notify();
+        });
+    });
+    Some(fold_line(toggle, narrow))
+}
+
+/// One saved thing: a click opens it, and it can go in the chat's draft or be removed.
+fn saved(page: &Page, id: &str, narrow: bool, cx: &App) -> Option<AnyElement> {
+    let t = Tokens::get(cx);
+    let bench = page.bench.upgrade()?;
+    let bench = bench.read(cx);
+    let item = &saved_items(bench).find(|shown| shown.item.id == id)?.item;
+    let add = {
+        let (bench, agent, id) = (page.bench.clone(), page.agent.clone(), id.to_owned());
+        button(
+            &format!("saved-{id}-add"),
+            t!("Add to chat"),
+            ui::Variant::Ghost,
+        )
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = bench.update(cx, |bench, cx| {
+                bench.add_from_stash(&agent, vec![id.clone()], window, cx);
+            });
+        })
+    };
+    let remove = {
+        let (bench, id) = (page.bench.clone(), id.to_owned());
+        ui::IconButton::new(
+            SharedString::from(format!("saved-{id}-remove")),
+            Icon::Close,
+            t!("Remove"),
+        )
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = bench.update(cx, |bench, cx| bench.remove_from_stash(&id, cx));
+        })
+    };
+    let row = div()
+        .id(SharedString::from(format!("saved-{id}")))
+        .role(Role::Button)
+        .aria_label(SharedString::from(stash::title(item)))
+        .test_support()
+        .h(px(44.))
+        .px(match narrow {
+            true => SPACE_4,
+            false => SPACE_3,
+        })
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .border_b_1()
+        .border_color(t.line_soft)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|it| it.bg(t.surface_hover))
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .clicks({
+            let (bench, item) = (page.bench.clone(), item.clone());
+            move |_, _, cx| {
+                let _ = bench.update(cx, |bench, cx| bench.open_stash_item(&item, cx));
+            }
+        })
+        .child(
+            div()
+                .w(px(16.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(stash::mark(bench, item, 16., cx)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_primary)
+                .child(stash::title(item)),
+        )
+        .when(!narrow, |it| {
+            it.child(
+                div()
+                    .flex_none()
+                    .text_size(theme::ui_text(theme::TEXT_XS_H))
+                    .text_color(t.text_tertiary)
+                    .child(stash::place(item)),
+            )
+        })
+        .child(div().flex_none().child(add))
+        .child(div().flex_none().child(remove));
+    Some(row.into_any_element())
 }

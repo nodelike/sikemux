@@ -13,9 +13,11 @@ org-catalog org-projects.json vendor-reviews=viewer
 settle 6
 click "returns-portal"
 settle 3
-click 92,305
+key cmd-alt-6
 settle 4
 click 930,67
+settle 2
+click "Team & Safety"
 settle 2
 snap org-narrow-strip
 prefer themeId aura-day
@@ -23,11 +25,11 @@ settle 1
 snap org-narrow-strip-light
 prefer themeId aura-noir
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 move "Acme"
 settle 2
-move 340,418
+move 340,381
 click "Browse Acme projects"
 settle 4
 snap org-narrow-directory

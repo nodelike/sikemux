@@ -22,7 +22,7 @@ title "Fix the rounding in cart totals"
 core newProject {"name":"Finance"}
 core activateProject {"project":"storefront"}
 settle 6
-click 100,255
+key cmd-alt-3
 settle 3
 click 971,868
 move 700,800
@@ -31,7 +31,7 @@ snap repos-one-dark
 core setPreference {"key":"themeId","value":"aura-day"}
 settle 2
 snap repos-one-light
-click 74,393
+click "Finance"
 settle 3
 key cmd-alt-3
 settle 3

@@ -91,14 +91,6 @@
         "other": "Ctrl+Alt+KeyS"
     },
     {
-        "id": "palette.mods",
-        "label": "Open mod…",
-        "detail": "Open a panel you or an agent made, or ask an agent for a new one",
-        "category": "Workspace",
-        "mac": null,
-        "other": null
-    },
-    {
         "id": "session.close",
         "label": "Close project",
         "detail": "Close the project, host or terminal in front, asking first if agents would stop",
@@ -597,8 +589,8 @@
     },
     {
         "id": "window.playbook",
-        "label": "Home",
-        "detail": "Open the project's Home: its rules, landing and what runs with nobody asking",
+        "label": "Playbook",
+        "detail": "Open the project's Playbook: its rules and memory, decisions, team, schedules and settings",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit6",
         "other": "Ctrl+Alt+Digit6"
@@ -610,14 +602,6 @@
         "category": "Navigation",
         "mac": "Meta+Alt+Digit8",
         "other": "Ctrl+Alt+Digit8"
-    },
-    {
-        "id": "window.mods",
-        "label": "Mods",
-        "detail": "Open the mods that show in the project on the right rail, to open one or ask an agent for a new one",
-        "category": "Navigation",
-        "mac": "Meta+Alt+Digit9",
-        "other": "Ctrl+Alt+Digit9"
     },
     {
         "id": "window.tasks",
@@ -634,14 +618,6 @@
         "category": "Navigation",
         "mac": "Meta+Shift+KeyH",
         "other": "Ctrl+Shift+KeyH"
-    },
-    {
-        "id": "window.thoughts",
-        "label": "Thoughts",
-        "detail": "Open Thoughts: drop a thought and it goes to the right @Chief, with a line saying where it went",
-        "category": "Navigation",
-        "mac": null,
-        "other": null
     },
     {
         "id": "swarm.freeze",

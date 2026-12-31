@@ -153,7 +153,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             if editing {
                 t!("Save")
             } else {
-                t!("Add process")
+                t!("Add command")
             }
             .into(),
             Some(t.accent),
@@ -161,9 +161,9 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             cx,
         ));
     let title = if editing {
-        t!("Edit process")
+        t!("Edit command")
     } else {
-        t!("Add a process")
+        t!("Add a command")
     };
     let tile = if editing { Icon::Pencil } else { Icon::Plus };
     Some(dialog::marked_sheet(tile, title.into(), body, foot, save, close, cx).into_any_element())
@@ -214,7 +214,7 @@ fn save_task(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
                 window.push_notification(toast::success(saved), cx);
             }
             Err(error) => window.push_notification(
-                toast::error(t!("Could not save the process: {error}", error = error)),
+                toast::error(t!("Could not save the command: {error}", error = error)),
                 cx,
             ),
         });

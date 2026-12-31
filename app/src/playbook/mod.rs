@@ -26,15 +26,18 @@ use sikemux_view::playbook::Playbook;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::workspace::ProjectInfo;
 
+mod commands;
 mod decisions;
+mod layout;
 mod memory;
 mod new_trigger;
-mod overview;
 pub(crate) mod said;
+mod schedules;
 mod settings;
 mod shared;
+mod team;
 
-pub(crate) use settings::{clickable_pill, quiet_word_pill};
+pub(crate) use layout::{clickable_pill, quiet_word_pill};
 
 pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
 pub(crate) use memory::{
@@ -53,25 +56,28 @@ use crate::ui::{self, Field, IconButton};
 use crate::workbench::Workbench;
 
 const COLUMN_WIDTH: f32 = 768.;
-const WIDE_SETTINGS_WIDTH: f32 = 860.;
+const WIDE_COLUMN: f32 = 860.;
 const PAD_X: f32 = 32.;
 const GUTTER_BREAKPOINT: f32 = 780.;
-const STATS_BREAKPOINT: f32 = 540.;
 const ROWS_BREAKPOINT: f32 = 500.;
+/// Wide enough for the name, the branch, every tab and the filter on one line.
+const STRIP_BREAKPOINT: f32 = 920.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
     #[default]
-    Overview,
     Memory,
     Decisions,
+    Team,
+    Schedules,
     Settings,
 }
 
-const TABS: [(Tab, &str); 4] = [
-    (Tab::Overview, n!("Overview")),
-    (Tab::Memory, n!("Memory")),
+const TABS: [(Tab, &str); 5] = [
+    (Tab::Memory, n!("Rules & Memory")),
     (Tab::Decisions, n!("Decisions")),
+    (Tab::Team, n!("Team & Safety")),
+    (Tab::Schedules, n!("Schedules")),
     (Tab::Settings, n!("Settings")),
 ];
 
@@ -80,7 +86,6 @@ pub struct PlaybookTab {
     pane_width: Rc<Cell<f32>>,
     scroll: ScrollHandle,
     filter: Entity<InputState>,
-    snoozed_open: bool,
     mem_scope: MemoryScope,
     mem_pinned_only: bool,
     mem_stale_only: bool,
@@ -116,12 +121,21 @@ impl PlaybookTab {
         self.pane_width.get() > GUTTER_BREAKPOINT
     }
 
-    fn wide_stats(&self) -> bool {
-        self.pane_width.get() > STATS_BREAKPOINT
+    /// How wide the tabs and what is under them may grow.
+    fn column(&self) -> f32 {
+        let width = match self.wide_gutter() {
+            true => WIDE_COLUMN,
+            false => COLUMN_WIDTH,
+        };
+        width + PAD_X * 2.
     }
 
     fn wide_rows(&self) -> bool {
         self.pane_width.get() > ROWS_BREAKPOINT
+    }
+
+    fn one_line_strip(&self) -> bool {
+        self.pane_width.get() > STRIP_BREAKPOINT
     }
 }
 
@@ -176,7 +190,7 @@ impl Workbench {
     ) {
         self.ensure_playbook_tab(folder, window, cx);
         if let Some(settings) = self.project_settings.get_mut(folder) {
-            settings.tab = Tab::Settings;
+            settings.tab = Tab::Schedules;
         }
         self.open_project_settings(id);
         self.parts.redraw_stage(cx);
@@ -552,7 +566,7 @@ impl Workbench {
 
         let (space, spaces) = space_choice(self, folder, window, cx);
         let tab = (self.playbook_opens_on.take_if(|(opens, _)| opens == folder))
-            .map_or(Tab::Overview, |(_, tab)| tab);
+            .map_or_else(Tab::default, |(_, tab)| tab);
         self.project_settings.insert(
             folder.to_owned(),
             PlaybookTab {
@@ -560,7 +574,6 @@ impl Workbench {
                 pane_width: Rc::new(Cell::new(960.)),
                 scroll: ScrollHandle::new(),
                 filter,
-                snoozed_open: false,
                 mem_scope: MemoryScope::Project,
                 mem_pinned_only: false,
                 mem_stale_only: false,
@@ -802,18 +815,7 @@ pub fn pane(
     let playbook = bench.playbook_of(folder);
     let query_raw = settings.filter.read(cx).value().to_string();
     let query = query_raw.trim().to_lowercase();
-    let (active_asks, _) = overview::project_asks(bench, folder, cx);
-    let has_waiting_asks = overview::waiting(&active_asks) > 0;
-
-    let header = top_strip(
-        bench,
-        settings,
-        folder,
-        has_waiting_asks,
-        !query.is_empty(),
-        &this,
-        cx,
-    );
+    let header = top_strip(bench, settings, folder, !query.is_empty(), &this, cx);
 
     let also_bar = (!query.is_empty())
         .then(|| {
@@ -823,9 +825,10 @@ pub fn pane(
                     continue;
                 }
                 let n = match tab {
-                    Tab::Overview => overview::filter_count(bench, folder, &query, cx),
                     Tab::Memory => memory::filter_count(settings, playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
+                    Tab::Team => team::filter_count(bench, folder, &query, cx),
+                    Tab::Schedules => schedules::filter_count(playbook, &query),
                     Tab::Settings => {
                         settings::filter_count(bench, settings, playbook, folder, &query, cx)
                     }
@@ -880,21 +883,21 @@ pub fn pane(
         .flatten();
 
     let content = match settings.tab {
-        Tab::Overview => overview::page(bench, settings, playbook, folder, &query, &this, cx),
         Tab::Memory => memory::page(settings, playbook, folder, &query, &this, cx),
         Tab::Decisions => decisions::page(bench, settings, playbook, folder, &query, &this, cx),
+        Tab::Team => team::page(bench, settings, folder, &query, &this, cx),
+        Tab::Schedules => schedules::page(bench, settings, playbook, folder, &query, &this, cx),
         Tab::Settings => settings::page(bench, settings, playbook, folder, &query, &this, cx),
     };
+
+    let access = (bench.project_at(folder))
+        .filter(|_| query.is_empty())
+        .and_then(|project| crate::org_projects::access_line(bench, project, &this, cx))
+        .map(|line| div().mb(px(14.)).child(line));
 
     let inspector = (settings.tab == Tab::Memory)
         .then(|| memory::inspector(settings, playbook, folder, &this, cx))
         .flatten();
-
-    let col_max = if settings.tab == Tab::Settings && settings.wide_gutter() {
-        WIDE_SETTINGS_WIDTH + PAD_X * 2.
-    } else {
-        COLUMN_WIDTH + PAD_X * 2.
-    };
 
     let main_scroll = div()
         .id(SharedString::from(format!("home-scroll-{folder}")))
@@ -907,7 +910,7 @@ pub fn pane(
         .child(
             div()
                 .w_full()
-                .max_w(px(col_max))
+                .max_w(px(settings.column()))
                 .mx_auto()
                 .px(px(PAD_X))
                 .pt(px(26.))
@@ -915,6 +918,7 @@ pub fn pane(
                 .flex()
                 .flex_col()
                 .children(also_bar)
+                .children(access)
                 .children(content),
         );
 
@@ -924,9 +928,9 @@ pub fn pane(
             let next: f32 = bounds.size.width.into();
             let prev = width_cell.get();
             if next > 1. && (next - prev).abs() > 2. {
-                let crossed = (prev > GUTTER_BREAKPOINT) != (next > GUTTER_BREAKPOINT)
-                    || (prev > STATS_BREAKPOINT) != (next > STATS_BREAKPOINT)
-                    || (prev > ROWS_BREAKPOINT) != (next > ROWS_BREAKPOINT);
+                let crossed = [GUTTER_BREAKPOINT, ROWS_BREAKPOINT, STRIP_BREAKPOINT]
+                    .into_iter()
+                    .any(|at| (prev > at) != (next > at));
                 width_cell.set(next);
                 if crossed {
                     window.refresh();
@@ -965,7 +969,6 @@ fn top_strip(
     bench: &Workbench,
     settings: &PlaybookTab,
     folder: &str,
-    has_waiting_asks: bool,
     has_query: bool,
     this: &Entity<Workbench>,
     cx: &App,
@@ -1016,7 +1019,7 @@ fn top_strip(
             .px(px(7.))
             .rounded(theme::radius_2())
             .flex()
-            .flex_none()
+            .min_w_0()
             .items_center()
             .gap(px(5.))
             .font_family(theme::mono_font())
@@ -1031,15 +1034,21 @@ fn top_strip(
                 crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
             })
             .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
-            .child(div().text_color(t.text_secondary).child(held))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_secondary)
+                    .child(held),
+            )
             .children(moved)
     });
 
     let tabs = TABS.into_iter().map(|(tab, label)| {
         let active = settings.tab == tab;
-        let show_dot = tab == Tab::Overview && has_waiting_asks;
         let (this_tab, folder_tab) = (this.clone(), folder.to_owned());
         BaseButton::new(SharedString::from(format!("home-tab-{tab:?}")))
+            .accessibility_label(crate::i18n::tr(label))
             .relative()
             .h(px(26.))
             .px(px(10.))
@@ -1063,17 +1072,6 @@ fn top_strip(
                 this_tab.update(cx, |bench, cx| bench.set_playbook_tab(&folder, tab, cx));
             })
             .child(crate::i18n::tr(label))
-            .when(show_dot, |btn| {
-                btn.child(
-                    div()
-                        .absolute()
-                        .top(px(4.))
-                        .right(px(3.))
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(t.warn),
-                )
-            })
     });
 
     let clear_btn = has_query.then(|| {
@@ -1085,71 +1083,78 @@ fn top_strip(
             })
     });
 
-    let col_max = if settings.tab == Tab::Settings && settings.wide_gutter() {
-        WIDE_SETTINGS_WIDTH + PAD_X * 2.
+    let tabs = div().flex().items_center().gap(px(2.)).children(tabs);
+    let name = div()
+        .flex_none()
+        .max_w(px(180.))
+        .truncate()
+        .text_size(theme::ui_text(TEXT_SM))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_primary)
+        .child(project_name);
+    let filter_width = match (settings.wide_rows(), has_query) {
+        (true, true) => 196.,
+        (true, false) | (false, true) => 148.,
+        (false, false) => 108.,
+    };
+    let filter = div()
+        .w(px(filter_width))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Field::new(&settings.filter).small()),
+        )
+        .children(clear_btn);
+    let gap = || div().flex_1().min_w(px(8.));
+    let row = || div().h(px(44.)).flex().items_center().gap(SPACE_1H);
+
+    let rows = if settings.one_line_strip() {
+        let rule = div()
+            .w(theme::border())
+            .h(px(14.))
+            .mx(SPACE_1)
+            .flex_none()
+            .bg(t.line);
+        vec![row()
+            .child(name)
+            .children(access)
+            .children(git_pill)
+            .child(rule)
+            .child(tabs.flex_none())
+            .child(gap())
+            .child(filter)]
     } else {
-        COLUMN_WIDTH + PAD_X * 2.
+        // The tabs start where the name does, past their own padding.
+        vec![
+            row()
+                .child(name)
+                .children(access)
+                .children(git_pill)
+                .child(gap())
+                .child(filter),
+            tabs.flex_wrap().ml(px(-10.)).pb(px(8.)),
+        ]
     };
 
     div()
-        .h(px(44.))
         .flex_none()
         .w_full()
         .border_b(theme::border())
         .border_color(t.line_soft)
         .child(
             div()
-                .h_full()
                 .w_full()
-                .max_w(px(col_max))
+                .max_w(px(settings.column()))
                 .mx_auto()
                 .px(px(PAD_X))
                 .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme::ui_text(TEXT_SM))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .whitespace_nowrap()
-                        .child(project_name),
-                )
-                .children(access)
-                .children(git_pill)
-                .child(
-                    div()
-                        .w(theme::border())
-                        .h(px(14.))
-                        .mx(SPACE_1)
-                        .flex_none()
-                        .bg(t.line),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .min_w_0()
-                        .children(tabs),
-                )
-                .child(div().flex_1().min_w(px(8.)))
-                .child(
-                    div()
-                        .w(px(if has_query { 196. } else { 148. }))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Field::new(&settings.filter).small()),
-                        )
-                        .children(clear_btn),
-                ),
+                .flex_col()
+                .children(rows),
         )
         .into_any_element()
 }

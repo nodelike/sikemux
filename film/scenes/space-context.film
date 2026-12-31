@@ -24,12 +24,12 @@ snap space-context-settings
 click "Open in Playbook"
 settle 4
 snap space-context-memory
-click 982,170
+click 982,205
 settle 2
 snap space-context-preview
-click 982,170
+click 982,205
 settle 1
-click 540,439
+click 540,474
 settle 1
 type "Notes from the field, published as a book"
 settle 1

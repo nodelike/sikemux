@@ -5,45 +5,25 @@ use gpui_kit::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 
-use crate::agents::derive::{DerivedAgents, FeedTree, Fold, HeadSection, ProjectAgents};
+use crate::agents::derive::{DerivedAgents, FeedTree, Fold, HeadSection};
 use crate::agents::menu::AgentMenu;
 use crate::agents::recent_row::pin_chat;
 use crate::agents::rows::{self, AgentRow};
-use crate::agents::{folding, tree, SNOOZED};
+use crate::agents::tree;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::motion;
 use crate::rail::Rail;
-use crate::theme::{self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS};
-use crate::ui::{self, Clicks, Group, IconButton, Row};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS};
+use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::Workbench;
 
 const INDENT: f32 = 18.;
 const AGENT_ROW: &str = "agent-row";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RowSurface {
-    Rail,
-    Home,
-}
-
-impl RowSurface {
-    fn key(self, base: String) -> String {
-        match self {
-            Self::Rail => base,
-            Self::Home => format!("home-{base}"),
-        }
-    }
-
-    fn id(self, base: String) -> SharedString {
-        SharedString::from(self.key(base))
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct RowDraw {
-    pub(super) surface: RowSurface,
     pub(super) glided: bool,
     pub(super) show_project: bool,
 }
@@ -105,46 +85,6 @@ fn draw_trees(
     DrawnTrees { rows, shown }
 }
 
-pub(crate) fn project_agents_list(
-    bench: &Workbench,
-    agents: &ProjectAgents,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let draw = RowDraw {
-        surface: RowSurface::Home,
-        glided: false,
-        show_project: false,
-    };
-    let drawn = draw_trees(draw, bench, &agents.trees, agents.teams, cx);
-    let rows: Vec<AnyElement> = drawn.rows.into_iter().map(|(_, row)| row).collect();
-    let snoozed: Vec<AnyElement> = agents
-        .snoozed
-        .iter()
-        .map(|placed| agent_row(draw, bench, &placed.row, &placed.hang, None, cx))
-        .collect();
-    let has_rows = !rows.is_empty();
-    div()
-        .id("home-agents-list")
-        .flex()
-        .flex_col()
-        .when(has_rows, |wrap| {
-            wrap.child(div().flex().flex_col().gap(SPACE_0).children(rows))
-        })
-        .when(!snoozed.is_empty(), |wrap| {
-            let group = folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx);
-            let group = match has_rows {
-                true => group,
-                false => group.first(),
-            };
-            wrap.child(
-                div()
-                    .id("home-agents-snoozed")
-                    .child(group.children(snoozed)),
-            )
-        })
-        .into_any_element()
-}
-
 pub(super) fn team_rows(
     bench: &Workbench,
     derived: &DerivedAgents,
@@ -160,7 +100,6 @@ pub(super) fn team_rows(
     let multi_project = derived.multi_project;
     let DrawnTrees { rows: drawn, shown } = draw_trees(
         RowDraw {
-            surface: RowSurface::Rail,
             glided,
             show_project: multi_project,
         },
@@ -195,7 +134,6 @@ pub(super) fn team_rows(
     for gone in left {
         let row = agent_row(
             RowDraw {
-                surface: RowSurface::Rail,
                 glided: false,
                 show_project: multi_project,
             },
@@ -279,7 +217,6 @@ impl Workbench {
 }
 
 fn fold_mark(
-    surface: RowSurface,
     id: &str,
     base: AnyElement,
     fold: Option<&Fold>,
@@ -300,7 +237,7 @@ fn fold_mark(
         )
         .child(
             div()
-                .id(surface.id(format!("team-fold:{id}")))
+                .id(SharedString::from(format!("team-fold:{id}")))
                 .absolute()
                 .inset_0()
                 .flex()
@@ -313,7 +250,7 @@ fn fold_mark(
                     bench.fold_team(&fold_id, cx);
                 }))
                 .child(motion::turn(
-                    surface.key(format!("team-chevron:{id}")),
+                    format!("team-chevron:{id}"),
                     motion::fold_angle(fold.open),
                     motion::LANE_FOLD,
                     ui::icon(Icon::Chevron, 11.).text_color(t.text_secondary),
@@ -387,13 +324,13 @@ pub(super) fn agent_row(
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     let RowDraw {
-        surface,
         glided,
         show_project,
     } = draw;
-    let in_rail = surface == RowSurface::Rail;
     let elsewhere = agent.place != bench.place();
-    let project = (in_rail && bench.rails.all_projects)
+    let project = bench
+        .rails
+        .all_projects
         .then(|| {
             bench
                 .project_on(&agent.place, &agent.project)
@@ -405,15 +342,13 @@ pub(super) fn agent_row(
                 .0
                 .to_string()
         });
-    let chosen = in_rail && bench.agent().is_some_and(|front| front.id == agent.id);
+    let chosen = bench.agent().is_some_and(|front| front.id == agent.id);
     let id = agent.id.clone();
-    let mark = fold_mark(surface, &agent.id, agent.mark(20., cx), fold.as_ref(), cx);
+    let mark = fold_mark(&agent.id, agent.mark(20., cx), fold.as_ref(), cx);
     let worker = !agent.chief
         && (bench.project_on(&agent.place, &agent.project))
             .is_some_and(|project| project.chief.is_some());
-    let number = in_rail
-        .then(|| bench.rails.numbers.badge(&agent.id, cx))
-        .flatten();
+    let number = bench.rails.numbers.badge(&agent.id, cx);
     let numbered = number.is_some();
     let away = agent.snoozed_until.is_some() || agent.settled_at.is_some();
     let mark = match away {
@@ -430,19 +365,10 @@ pub(super) fn agent_row(
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
         .map(|chat| (chat.pinned, pin_chat(&cx.entity(), chat).1));
-    let editing = in_rail
-        .then(|| {
-            bench
-                .overlays
-                .retitling
-                .as_ref()
-                .filter(|retitling| retitling.agent == agent.id && retitling.in_rail)
-                .map(|retitling| crate::home::retitle_field(retitling, 13., cx).w_full())
-        })
-        .flatten();
-    let said = in_rail
-        .then(|| (bench.chat_of(&agent.id)).and_then(|chat| bench.said_in(&chat.id)))
-        .flatten();
+    let editing = (bench.overlays.retitling.as_ref())
+        .filter(|retitling| retitling.agent == agent.id && retitling.in_rail)
+        .map(|retitling| crate::home::retitle_field(retitling, 13., cx).w_full());
+    let said = (bench.chat_of(&agent.id)).and_then(|chat| bench.said_in(&chat.id));
     let place_name = (show_project && hang.depth == 0)
         .then(|| project.clone())
         .flatten();
@@ -511,10 +437,13 @@ pub(super) fn agent_row(
         ),
     };
     let in_window = (bench.window_showing(&agent.id, cx)).map(|_| {
-        crate::fronts::in_another_window(surface.id(format!("agent-window-{}", agent.id)), cx)
+        crate::fronts::in_another_window(
+            SharedString::from(format!("agent-window-{}", agent.id)),
+            cx,
+        )
     });
     let row = Row::new(
-        surface.id(format!("agent-{}", agent.id)),
+        SharedString::from(format!("agent-{}", agent.id)),
         agent.title.clone(),
     )
     .title_view(editing)
@@ -535,26 +464,17 @@ pub(super) fn agent_row(
         let id = id.clone();
         let agent_place = agent.place.clone();
         move |bench, event: &ClickEvent, window, cx| {
-            if in_rail
-                && bench
-                    .overlays
-                    .retitling
-                    .as_ref()
-                    .is_some_and(|retitling| retitling.agent == id)
-            {
+            if (bench.overlays.retitling.as_ref()).is_some_and(|retitling| retitling.agent == id) {
                 return;
             }
-            if in_rail && event.click_count() == 2 {
+            if event.click_count() == 2 {
                 bench.retitle(&id, true, window, cx);
                 return;
             }
             if worker {
                 crate::keymap::counted("chat.openWorker", cx);
             }
-            match in_rail {
-                true => bench.open_found_agent_at(&id, agent_place.clone(), cx),
-                false => bench.open_agent_at(&id, agent_place.clone(), cx),
-            }
+            bench.open_found_agent_at(&id, agent_place.clone(), cx)
         }
     }))
     .children(live)
@@ -567,9 +487,7 @@ pub(super) fn agent_row(
     .children(counts)
     .children(number);
     let lines = hang_lines(hang, cx);
-    let card = in_rail
-        .then(|| crate::agents::card::view(bench, agent, project.as_deref(), cx))
-        .flatten();
+    let card = crate::agents::card::view(bench, agent, project.as_deref(), cx);
     let close = agent.id.clone();
     let actions = ui::hover_actions(AGENT_ROW)
         .top_0()
@@ -584,7 +502,7 @@ pub(super) fn agent_row(
                 false => t!("Pin {title}", title = agent.title),
             };
             IconButton::new(
-                surface.id(format!("pin-{}", agent.id)),
+                SharedString::from(format!("pin-{}", agent.id)),
                 if pinned { Icon::PinOff } else { Icon::Pin },
                 label,
             )
@@ -593,7 +511,7 @@ pub(super) fn agent_row(
             .on_click(move |_, window, cx| pin(window, cx))
         }))
         .child(ui::close_button(
-            surface.id(format!("close-{}", agent.id)),
+            SharedString::from(format!("close-{}", agent.id)),
             t!("End {name}", name = crate::recents::called(agent)),
             cx.listener({
                 let row = agent.clone();
@@ -617,7 +535,7 @@ pub(super) fn agent_row(
     };
     let (menu_bench, menu_row) = (cx.weak_entity(), agent.clone());
     let wrap = div()
-        .id(surface.id(format!("agent-menu-{}", agent.id)))
+        .id(SharedString::from(format!("agent-menu-{}", agent.id)))
         .group(AGENT_ROW)
         .relative();
     let label = match &agent.name {
@@ -627,21 +545,17 @@ pub(super) fn agent_row(
     let keyed_id = format!("agent-{}", agent.id);
     let row = crate::drag::chat(wrap, dragged, cx.weak_entity())
         .pl(px(INDENT * hang.depth as f32))
-        .when(in_rail, |wrap| {
-            wrap.on_hover({
-                let id = id.clone();
-                cx.listener(move |bench, inside: &bool, _, cx| {
-                    bench.rest_on_agent(&id, *inside, cx)
-                })
-            })
-            .on_mouse_move(cx.listener(move |bench, _, _, cx| bench.move_on_agent(&id, cx)))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Left,
-                cx.listener(|bench, _, _, cx| bench.close_card(cx)),
-            )
+        .on_hover({
+            let id = id.clone();
+            cx.listener(move |bench, inside: &bool, _, cx| bench.rest_on_agent(&id, *inside, cx))
         })
+        .on_mouse_move(cx.listener(move |bench, _, _, cx| bench.move_on_agent(&id, cx)))
+        .on_mouse_down(
+            gpui_kit::MouseButton::Left,
+            cx.listener(|bench, _, _, cx| bench.close_card(cx)),
+        )
         .child(row)
-        .children(called(surface, agent, cx))
+        .children(called(agent, cx))
         .when(!numbered, |wrap| wrap.child(actions))
         .children(lines)
         .when(card.is_some(), |wrap| {
@@ -654,10 +568,7 @@ pub(super) fn agent_row(
                 _ => popup,
             }
         }));
-    match in_rail {
-        true => (bench.rails.keyed(Rail::Agents)).row(keyed_id, label, row, cx),
-        false => row.into_any_element(),
-    }
+    (bench.rails.keyed(Rail::Agents)).row(keyed_id, label, row, cx)
 }
 
 fn project_place(name: String, cx: &App) -> gpui_kit::Div {
@@ -710,23 +621,15 @@ fn chief_row(
     section: &HeadSection,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let surface = draw.surface;
     let project = &section.project;
     let chief = section.chief.as_ref();
     let named = draw.show_project;
     let fold = section.fold.as_ref();
     let team_needs_you = section.team_needs_you;
     let t = Tokens::get(cx).clone();
-    let chosen = surface == RowSurface::Rail
-        && chief.is_some_and(|chief| bench.agent().is_some_and(|front| front.id == chief.id));
+    let chosen = chief.is_some_and(|chief| bench.agent().is_some_and(|front| front.id == chief.id));
     let fold_id = format!("chief:{}", project.id);
-    let mark = fold_mark(
-        surface,
-        &fold_id,
-        ui::chief_mark(20.).into_any_element(),
-        fold,
-        cx,
-    );
+    let mark = fold_mark(&fold_id, ui::chief_mark(20.).into_any_element(), fold, cx);
     let live_badge = bench
         .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
         .then(|| crate::voice::call::rail_live_badge(cx));
@@ -771,7 +674,7 @@ fn chief_row(
             ui::Variant::Ghost
         };
         ui::Button::new(
-            surface.id(format!("chief-take-over-{}", project.id)),
+            SharedString::from(format!("chief-take-over-{}", project.id)),
             t!("Take over here"),
             variant,
         )
@@ -791,11 +694,9 @@ fn chief_row(
         Some(ui::text(said, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary))
     });
     let link = ChiefLink::of(section);
-    let number = (surface == RowSurface::Rail)
-        .then(|| bench.rails.numbers.badge(&section.fold_id, cx))
-        .flatten();
+    let number = bench.rails.numbers.badge(&section.fold_id, cx);
     Row::new(
-        surface.id(format!("chief-{}", project.id)),
+        SharedString::from(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
     )
     .mark(22., mark)
@@ -825,7 +726,7 @@ fn host_tip(bench: &Workbench, agent: &AgentRow) -> Option<SharedString> {
     Some(said.into())
 }
 
-fn called(surface: RowSurface, agent: &AgentRow, cx: &App) -> Option<AnyElement> {
+fn called(agent: &AgentRow, cx: &App) -> Option<AnyElement> {
     let called_at = agent.called_at?;
     let lit = Hsla {
         a: 0.09,
@@ -834,7 +735,7 @@ fn called(surface: RowSurface, agent: &AgentRow, cx: &App) -> Option<AnyElement>
     let clear = Hsla { a: 0., ..lit };
     Some(
         motion::replay(
-            surface.key(format!("called:{}", agent.id)),
+            format!("called:{}", agent.id),
             called_at,
             motion::CALLED,
             move |through| {

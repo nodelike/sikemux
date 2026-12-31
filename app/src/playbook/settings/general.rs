@@ -118,15 +118,6 @@ pub(super) fn general_group(
         ));
     }
 
-    let on_orgs = "organization shared publish link archive disconnect keep local";
-    let org_row = (project.filter(|_| match_row(query, on_orgs)))
-        .and_then(|project| crate::org_sharing::setting(bench, project, this));
-    if let Some((standing, control)) = org_row {
-        let label = t!("Organization");
-        let standing = Some(standing);
-        rows.push(setting_row(label, standing, true, narrow, control, cx));
-    }
-
     if let Some(project) = project.filter(|_| match_row(query, "browser profile default")) {
         let pinned_profile_id = project
             .browser_profile

@@ -48,19 +48,18 @@ pub(crate) mod tags;
 pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
-pub(crate) use agent_row::{counts, project_agents_list};
+pub(crate) use agent_row::counts;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
-pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
+pub(crate) use derive::{chief_id, DerivedAgents};
 pub(crate) use sections::Sections;
 
-use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
+use agent_row::{agent_row, team_rows, RowDraw};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};
 use derive::{derive_agents, tree_key, Fold};
 use recent_row::{older_when_seen, other_hosts_line, recent_row};
 
 const PINNED: &str = "pinned";
 const OPEN: &str = "open";
-const BATONS: &str = "batons";
 /// Recent starts folded, so its key is kept once the person opens it.
 pub(crate) const RECENT: &str = "recent-open";
 const SNOOZED: &str = "snoozed";
@@ -112,8 +111,7 @@ fn page_panel(bench: &Workbench, page: TabRailPage, cx: &mut Context<Workbench>)
             .into_any_element(),
         TabRailPage::Terminals => terminals_page(bench, cx),
         TabRailPage::Pages => crate::pages::list::page(bench, cx),
-        TabRailPage::Mods => crate::mods::list::page(bench, cx),
-        TabRailPage::Agents => agents_page(bench, cx),
+        TabRailPage::Agents | TabRailPage::Mods => agents_page(bench, cx),
     }
 }
 
@@ -153,7 +151,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .map(|placed| {
                 agent_row(
                     RowDraw {
-                        surface: RowSurface::Rail,
                         glided: false,
                         show_project: derived.multi_project,
                     },
@@ -189,7 +186,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                             });
                             agent_row(
                                 RowDraw {
-                                    surface: RowSurface::Rail,
                                     glided: false,
                                     show_project: derived.multi_project,
                                 },
@@ -213,11 +209,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         (unseen, snoozed, copy, rows, pinned)
     };
     let tagged = bench.rails.tag.is_some();
-    let batons = if !tagged {
-        crate::batons::rail_rows(bench, cx)
-    } else {
-        Vec::new()
-    };
     let mut recent: Vec<_> = project
         .map(|project| bench.recent_of(&project.id))
         .unwrap_or_default()
@@ -235,7 +226,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let quiet = rows.is_empty() && snoozed.is_empty();
     let blocked = bench.no_chat_reason();
     let press = (blocked.is_none()).then(|| (actions::NewChat::ID, t!("to start one")));
-    let empty = (quiet && pinned.is_empty() && batons.is_empty() && recent.is_empty()).then(|| {
+    let empty = (quiet && pinned.is_empty() && recent.is_empty()).then(|| {
         let shown = (project.zip(other_host(bench)))
             .filter(|_| bench.filter_text().is_empty())
             .map(|(project, host)| match bench.rails.all_projects {
@@ -312,24 +303,14 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let tail_first = !all
         .iter()
         .any(|section| section.open && section.key != RECENT);
-    let batons_first = tail_first && snoozed.is_empty();
-    let tail = (!snoozed.is_empty() || !batons.is_empty()).then(|| {
+    let tail = (!snoozed.is_empty()).then(|| {
         div()
             .flex_none()
-            .when(!snoozed.is_empty(), |tail| {
-                tail.child(
-                    folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
-                        .when(tail_first, Group::first)
-                        .children(snoozed),
-                )
-            })
-            .when(!batons.is_empty(), |tail| {
-                tail.child(
-                    folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
-                        .when(batons_first, Group::first)
-                        .children(batons),
-                )
-            })
+            .child(
+                folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
+                    .when(tail_first, Group::first)
+                    .children(snoozed),
+            )
             .into_any_element()
     });
     page_body()

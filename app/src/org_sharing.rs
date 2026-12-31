@@ -267,7 +267,7 @@ pub(crate) fn setting(
     let items = menu(bench, &bench.place(), project, this.downgrade())?;
     let org = crate::org_projects::org_of(bench, project).map(|(_, name)| name);
     let standing = match (org, Access::of(project)) {
-        (None, _) => t!("Only on this computer.").to_owned(),
+        (None, _) => t!("Only you see it.").to_owned(),
         (Some(org), Access::Archived) => t!("Archived in {org}. Read-only.", org = org),
         (Some(org), Access::Gone) => t!("{org} no longer shares it with you.", org = org),
         (Some(org), Access::View) => t!("Shared with {org}. You can view it.", org = org),

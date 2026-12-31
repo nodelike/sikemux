@@ -1,5 +1,5 @@
-# The side rail's workspaces: host pills on top, two workspaces to swipe between, the dots
-# above the footer, and the footer's workspace menu.
+# The side rail's workspaces: two to swipe between, the dots above the footer, and the footer's
+# workspace menu.
 stage 1440 900
 window 1440 900
 signed-in
@@ -15,10 +15,6 @@ snap rail-workspaces
 key ctrl-2
 settle 3
 snap rail-workspaces-work
-rclick "throne"
-settle 2
-snap rail-workspaces-host-menu
-key escape
-click "Work"
+click 88,868
 settle 2
 snap rail-workspaces-footer-menu

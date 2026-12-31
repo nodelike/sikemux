@@ -867,7 +867,7 @@ impl crate::workbench::Workbench {
     }
 
     /// Opens a Core session for dictation `take`, so glossary extraction and contextual polish
-    /// run once speech finishes. It knows the agent the words are for; Thoughts has none.
+    /// run once speech finishes. It knows the agent the words are for.
     fn open_core_dictation_session(
         &self,
         take: u64,
@@ -1132,9 +1132,6 @@ impl crate::workbench::Workbench {
                     };
                     draft.replace(words, window, cx);
                 });
-                if owner == crate::thoughts::OWNER {
-                    self.thoughts.dictated = true;
-                }
                 if let Some(steer) = send_after {
                     self.send(&owner, steer, window, cx);
                 }

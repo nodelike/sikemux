@@ -12,7 +12,7 @@ mod story;
 mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
-pub(crate) use snooze::next_deck_until;
+use snooze::next_deck_until;
 pub(super) use work::{turns_down, work_files, work_stands, work_tag, ACCEPT};
 
 use std::rc::Rc;
@@ -720,7 +720,7 @@ pub(crate) fn takes_files(
     .into_any_element()
 }
 
-pub(crate) fn reply_hint(call: &PersonCall) -> SharedString {
+fn reply_hint(call: &PersonCall) -> SharedString {
     let request = call.is_work_request() || call.is_org_project_request();
     if let (true, Some(person)) = (request, &call.from_person) {
         let who = work::first_name(&person.name);

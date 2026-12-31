@@ -229,7 +229,7 @@ impl AgentMenu {
                 window,
                 cx,
                 ui::menu(move |popup, _, cx| match bench.upgrade() {
-                    Some(shown) => crate::batons::handoff_menu(
+                    Some(shown) => crate::hand_off::menu(
                         shown.read(cx),
                         &id,
                         sikemux_calls::baton::BatonReason::Manual,
@@ -384,23 +384,6 @@ impl AgentMenu {
                         )
                     })
                 }),
-            );
-        }
-        if record.is_some() && !(under_header && self.can_share) {
-            let (bench, baton_agent) = (self.bench.clone(), id.clone());
-            popup = popup.item(
-                PopupMenuItem::new(t!("Hand off baton"))
-                    .icon(Icon::HandOff)
-                    .on_click(move |_, _, cx| {
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.create_baton(
-                                &baton_agent,
-                                sikemux_calls::baton::BatonReason::Manual,
-                                false,
-                                cx,
-                            );
-                        });
-                    }),
             );
         }
         if record.is_some() {

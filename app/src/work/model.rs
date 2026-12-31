@@ -111,14 +111,6 @@ pub(crate) enum Lifecycle {
     Standing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Choice {
-    pub id: String,
-    pub label: String,
-    pub detail: Option<String>,
-    pub picked: bool,
-}
-
 /// An artifact the Work made or points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Output {
@@ -157,11 +149,6 @@ pub(crate) struct WorkItem {
     pub owner_agent: Option<String>,
     pub group: Option<String>,
     pub stage: Option<String>,
-    pub choices: Vec<Choice>,
-    /// What the asker checked, folded under the card.
-    pub proof: Vec<String>,
-    /// What runs outside on a yes.
-    pub runs: Option<String>,
     pub outputs: Vec<Output>,
     pub trail: Vec<BatonHop>,
     pub blocker: Option<ExternalBlocker>,
@@ -249,12 +236,6 @@ impl WorkItem {
         (self.internal_wait.as_ref()).is_some_and(|wait| wait.kind == InternalWaitKind::Unassigned)
     }
 
-    /// Whether a teammate, or an agent of theirs, has it now.
-    pub(crate) fn with_teammate(&self) -> bool {
-        let owner = self.owner.as_ref().and_then(Holder::side);
-        owner.is_some() && !matches!(self.state, WorkState::NeedsYou | WorkState::Done)
-    }
-
     /// Who finished it, once it is done.
     pub(crate) fn finisher(&self) -> Option<(&Holder, Option<&str>)> {
         (self.trail.last())
@@ -282,6 +263,14 @@ impl WorkItem {
             }
         }
         seen
+    }
+
+    /// The teammates on it, or whose agents are, by first name.
+    pub(crate) fn teammates(&self) -> Vec<String> {
+        (self.participants(None).iter())
+            .filter_map(Holder::side)
+            .map(|name| name.split_whitespace().next().unwrap_or(name).to_owned())
+            .collect()
     }
 
     /// Every update and change of hands, newest first.
@@ -364,11 +353,10 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
     let Some(stream) = from.tasks.and_then(|tasks| tasks.work.as_ref()) else {
         return board;
     };
-    let answered = |id: &str| !from.calls.iter().any(|call| call.id == id);
     let holders = holders(&from);
     for item in &stream.items {
         let call = (item.ask_id.as_deref()).and_then(|id| from.calls.iter().find(|c| c.id == id));
-        if item.state == WorkState::NeedsYou && item.ask_id.as_deref().is_some_and(answered) {
+        if item.state == WorkState::NeedsYou && !waits(item, &from.calls) {
             continue;
         }
         let shown = of_item(item, call.copied(), &holders, from.pages);
@@ -392,6 +380,20 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
     board.snoozed = snoozed(&from);
     board.dropped = dropped(&from);
     board
+}
+
+/// Whether `item` still needs the person: its ask, when it has one, is not answered yet.
+fn waits(item: &WorkStreamItem, calls: &[&PersonCall]) -> bool {
+    item.state == WorkState::NeedsYou
+        && (item.ask_id.as_deref()).is_none_or(|id| calls.iter().any(|call| call.id == id))
+}
+
+/// How many Works need the person, without laying out the board.
+pub(crate) fn waiting(from: &Sources) -> usize {
+    let stream = from.tasks.and_then(|tasks| tasks.work.as_ref());
+    (stream.iter().flat_map(|stream| &stream.items))
+        .filter(|item| waits(item, &from.calls))
+        .count()
 }
 
 /// The agent holding each task, read once so a long board is not searched for every Work.
@@ -465,18 +467,6 @@ fn of_item(
         },
         group: item.group.clone(),
         stage: item.stage.clone(),
-        choices: (item.quick_actions.iter())
-            .map(|action| Choice {
-                id: action.id.clone(),
-                label: action.label.clone(),
-                detail: action.detail.clone(),
-                picked: action.recommended,
-            })
-            .collect(),
-        proof: call
-            .map(proof_of)
-            .unwrap_or_else(|| item.proof_summary.iter().cloned().collect()),
-        runs: call.and_then(|call| call.action.clone()),
         outputs: (item.artifact_ids.iter())
             .map(|id| Output {
                 page: id.clone(),
@@ -575,17 +565,6 @@ fn plain(text: &str) -> String {
     }
 }
 
-fn proof_of(call: &PersonCall) -> Vec<String> {
-    let mut proof: Vec<String> = (call.evidence.iter())
-        .map(|evidence| plain(&evidence.what))
-        .collect();
-    proof.extend(
-        (call.assumption.iter()).map(|assumed| t!("Assumes {what}", what = plain(assumed))),
-    );
-    proof.extend((call.against.iter()).map(|against| t!("Against: {what}", what = plain(against))));
-    proof
-}
-
 /// Snoozed calls sit out of the core's stream until their deck; the person can wake them early.
 fn snoozed(from: &Sources) -> Vec<WorkItem> {
     let mut items: Vec<WorkItem> = (from.calls.iter())
@@ -614,9 +593,6 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 owner_agent: None,
                 group: None,
                 stage: None,
-                choices: Vec::new(),
-                proof: proof_of(call),
-                runs: call.action.clone(),
                 outputs: Vec::new(),
                 trail: vec![BatonHop {
                     who: requester,
@@ -673,9 +649,6 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 owner_agent: None,
                 group: None,
                 stage: None,
-                choices: Vec::new(),
-                proof: Vec::new(),
-                runs: None,
                 outputs: Vec::new(),
                 trail: Vec::new(),
                 blocker: None,

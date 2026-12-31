@@ -72,5 +72,13 @@
         "ms": 400
       }
     ]
+  },
+  {
+    "when": "",
+    "steps": [
+      {
+        "say": "Nothing is stuck. Open asks sit on their Work, so answer them there."
+      }
+    ]
   }
 ]

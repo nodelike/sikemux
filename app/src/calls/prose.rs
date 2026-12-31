@@ -9,7 +9,7 @@ use gpui_transcript::{Copy, DocSelect, Kind, LinkIcon, Markdown, OnLink, Pen, St
 use sikemux_view::calls::{CallOption, PersonCall};
 
 use super::{context_words, Through};
-use crate::theme::{self, Tokens, SPACE_1, SPACE_2};
+use crate::theme::{self, Tokens, SPACE_1};
 use crate::ui;
 
 pub(super) const CONTEXT: &str = "CallsProse";
@@ -312,6 +312,8 @@ pub(super) struct Prose<'a> {
     pub(super) select: DocSelect,
     pub(super) focus: FocusHandle,
     pub(super) docs: Rc<[Rc<Markdown>]>,
+    /// False where the headline would only repeat a title already drawn above.
+    headed: bool,
 }
 
 impl<'a> Prose<'a> {
@@ -331,6 +333,7 @@ impl<'a> Prose<'a> {
             select,
             focus,
             docs,
+            headed: true,
         }
     }
 
@@ -352,11 +355,10 @@ impl<'a> Prose<'a> {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui_kit::Div {
-        let headline = self.headline_only(prefix, call_id, window, cx);
-        let body = self
-            .body(prefix, call_id, window, cx)
-            .map(|body| body.mt(body_gap));
-        self.selectable(div().flex().flex_col().child(headline).children(body))
+        let headline = (self.headed).then(|| self.headline_only(prefix, call_id, window, cx));
+        let body = (self.body(prefix, call_id, window, cx))
+            .map(|body| body.mt(body_gap * f32::from(u8::from(self.headed))));
+        self.selectable(div().flex().flex_col().children(headline).children(body))
     }
 
     pub(super) fn headline_only(
@@ -515,14 +517,17 @@ impl AskProse {
         }
     }
 
-    /// The question of call `id` and why it came up, with what follows a drag across them in
-    /// `scroll`. A headline that only repeats `title`, shown above, is left out.
+    /// Gives the card the keys, so its options answer to them.
+    pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
+    }
+
+    /// The card of call `id`, answered where it stands, with what follows a drag across its words.
     pub(crate) fn draw(
         &mut self,
         id: &str,
-        title: &str,
+        put: Put,
         bench: &gpui_kit::WeakEntity<crate::workbench::Workbench>,
-        scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<(gpui_kit::Div, gpui_kit::Canvas<()>)> {
@@ -537,38 +542,40 @@ impl AskProse {
             cards: &cards,
             bench,
         };
-        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call, &[]);
+        let options = super::card::drawn_options(&call);
+        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call, options);
         if changed {
             self.select.clear();
         }
-        let headed = rendered.body.is_none() || plain_line(&rendered.headline_src) != title.trim();
+        let headed =
+            rendered.body.is_none() || plain_line(&rendered.headline_src) != put.title.trim();
         let mut styles = ProseStyles::work(&call, &rendered, through, window, cx);
         if !headed {
             Rc::make_mut(&mut styles.body).ink = Tokens::get(cx).text_primary;
         }
-        let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
-        let headline = headed.then(|| prose.headline_only("work", &call.id, window, cx));
-        let body = prose.body("work", &call.id, window, cx);
-        let context = rendered.context.as_ref().map(|context| {
-            block(prose.pen.markdown(
-                SharedString::from(format!("work-context-{}", call.id)),
-                context,
-                window,
-                cx,
-            ))
-        });
-        let words = div()
-            .key_context(CONTEXT)
-            .track_focus(&self.focus)
-            .on_action(prose.copy_action())
-            .flex()
-            .flex_col()
-            .gap(SPACE_2)
-            .children(headline)
-            .children(body)
-            .children(context);
-        Some((prose.selectable(words), prose.drag_overlay(scroll)))
+        let prose = Prose {
+            headed,
+            ..Prose::new(&rendered, styles, self.select.clone(), self.focus.clone())
+        };
+        let stays: crate::ui::list_picker::Dismiss = Rc::new(|_, _| {});
+        let card = super::card::card(&call, stays, through, &prose, put.room, window, cx);
+        let keyed = super::popover::call_keys(
+            div()
+                .key_context(POPOVER_CONTEXT)
+                .track_focus(&self.focus)
+                .on_action(prose.copy_action()),
+            &call.id,
+            bench,
+        );
+        Some((keyed.child(card), prose.drag_overlay(put.scroll)))
     }
+}
+
+/// Where a page puts an ask's card: under `title`, `room` wide, inside `scroll`.
+pub(crate) struct Put<'a> {
+    pub title: &'a str,
+    pub room: f32,
+    pub scroll: ScrollHandle,
 }
 
 pub(super) fn block(drawn: AnyElement) -> gpui_kit::Div {

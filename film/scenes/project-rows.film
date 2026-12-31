@@ -1,0 +1,53 @@
+# The left rail's rows for a project with a repository and one that is only a name, with the right
+# rail on Files, Agents and Library. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask.json
+project storefront shop-site
+core openChief {"project":"storefront"}
+settle 5
+chat Rimuru
+title "Store console"
+say "Redesign the store console"
+settle 4
+front Chief
+settle 3
+move 700,860 0.2
+settle 1
+snap project-rows-agents-dark
+click "Files"
+settle 3
+move 700,860 0.2
+settle 1
+snap project-rows-files-dark
+click "Library"
+settle 3
+move 700,860 0.2
+settle 1
+snap project-rows-library-dark
+prefer themeId aura-day
+settle 3
+snap project-rows-library-light
+click "Files"
+settle 3
+move 700,860 0.2
+settle 1
+snap project-rows-files-light
+click "Agents"
+settle 3
+move 700,860 0.2
+settle 1
+snap project-rows-agents-light
+core newProject {"name":"Finance"}
+settle 5
+click "Finance"
+settle 4
+move 700,860 0.2
+settle 1
+snap project-rows-no-code-light
+prefer themeId aura-noir
+settle 3
+snap project-rows-no-code-dark

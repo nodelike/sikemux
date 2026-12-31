@@ -222,7 +222,7 @@ impl Workbench {
             }
             return;
         }
-        if let Some(screen) = self.screen_focus(cx) {
+        if let Some(screen) = self.screen_focus() {
             screen.focus(window, cx);
             reclaim_native_keyboard(window);
             return;

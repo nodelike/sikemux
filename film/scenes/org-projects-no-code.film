@@ -18,7 +18,7 @@ settle 1
 snap org-projects-no-code-light
 prefer themeId aura-noir
 settle 1
-click 692,69
+click "Settings"
 settle 3
 snap org-projects-no-code-settings
 prefer themeId aura-day

@@ -11,7 +11,7 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::workspace::UpdateProjectParams;
 use sikemux_view::layout::PaneKind;
-use sikemux_view::prefs::{PreferenceChange, ProjectSort};
+use sikemux_view::prefs::{PreferenceChange, ProjectSort, TabRailPage};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -424,8 +424,8 @@ fn project_menu(
                     )
                 })
                 .item(
-                    ui::MenuRow::new(t!("Project Home"))
-                        .icon(Icon::Home)
+                    ui::MenuRow::new(t!("Playbook"))
+                        .icon(Icon::Book)
                         .item(cx)
                         .on_click(act(Rc::new(move |bench, _, _| {
                             bench.open_copy_settings(&home)
@@ -830,8 +830,8 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
         .flatten()
 }
 
-/// The project's surfaces, its pages and its Playbook, hung off a spine with a tick to each, the
-/// one in front lit.
+/// The project's Work, its surfaces, Library and Playbook, hung off a spine with a tick to each,
+/// the one in front lit.
 fn surfaces(
     workbench: &Workbench,
     front: Option<PaneKind>,
@@ -839,10 +839,32 @@ fn surfaces(
 ) -> impl IntoElement {
     let keyed = workbench.rails.keyed(Rail::Side);
     let bench = cx.entity().downgrade();
-    let mut rows: Vec<AnyElement> = Vec::new();
+    let paged = front.is_none_or(|kind| crate::pane_kind::page_of(kind).is_some());
+    let in_library = workbench.screen() == Some(crate::stage_screen::Screen::Library)
+        || (paged && workbench.rails.tab_open && workbench.rails.page == TabRailPage::Pages);
+    let in_work = workbench.work_in_front(cx);
     let has_repos = (workbench.project())
         .is_none_or(|project| project.has_local_repos() || project.cloning.is_some());
-    for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
+
+    let work = crate::workbench::actions::FocusTasks::ID;
+    let waiting = workbench.project().map_or(0, |project| {
+        crate::work::waiting(workbench, &project.path.to_string_lossy(), cx)
+    });
+    let row = TreeRow {
+        id: "surface-work",
+        glyph: Icon::ListTodo,
+        label: t!("Work"),
+        lit: in_work,
+        tail: false,
+        ends: match waiting {
+            0 => keymap::hint(work, cx).map(Ends::Keys),
+            waiting => Some(Ends::Waiting(waiting)),
+        },
+    };
+    let row = tree_row(row, cx).clicks(move |_, window, cx| keymap::dispatch(work, window, cx));
+    let mut rows = vec![keyed.row("surface-work", t!("Work"), row, cx)];
+
+    for surface in crate::pane_kind::SURFACES {
         let (kind, command) = (surface.kind, surface.command);
         let nothing_here = match kind {
             PaneKind::Git => !has_repos,
@@ -853,17 +875,16 @@ fn surfaces(
             continue;
         }
         let bench = bench.clone();
-        let keys = keymap::hint(command, cx);
-        let row = tree_row(
-            SharedString::from(format!("surface-{index}")),
-            crate::pane_kind::of(kind).icon,
-            surface.label,
-            Some(kind) == front,
-            false,
-            keys,
-            cx,
-        )
-        .clicks(move |_, window, cx| {
+        let label = crate::i18n::tr(surface.label);
+        let row = TreeRow {
+            id: surface.id,
+            glyph: crate::pane_kind::of(kind).icon,
+            label,
+            lit: Some(kind) == front && !(kind == PaneKind::Agent && (in_work || in_library)),
+            tail: false,
+            ends: keymap::hint(command, cx).map(Ends::Keys),
+        };
+        let row = tree_row(row, cx).clicks(move |_, window, cx| {
             if let Some(page) = crate::pane_kind::page_of(kind) {
                 let _ = bench.update(cx, |bench, cx| {
                     if bench.rails.tab_open {
@@ -873,44 +894,34 @@ fn surfaces(
             }
             keymap::dispatch(command, window, cx);
         });
-        rows.push(
-            keyed
-                .row(
-                    format!("surface-{index}"),
-                    crate::i18n::tr(surface.label),
-                    row,
-                    cx,
-                )
-                .into_any_element(),
-        );
+        rows.push(keyed.row(surface.id, label, row, cx));
     }
-    let in_library = workbench.screen() == Some(crate::stage_screen::Screen::Library);
-    let library = bench.clone();
-    let pages = tree_row(
-        "surface-library".into(),
-        Icon::Library,
-        n!("Library"),
-        in_library,
-        false,
-        None,
-        cx,
-    )
-    .clicks(move |_, _, cx| {
-        let _ = library.update(cx, |bench, cx| bench.show_library(cx));
+
+    let row = TreeRow {
+        id: "surface-library",
+        glyph: Icon::Library,
+        label: t!("Library"),
+        lit: in_library,
+        tail: false,
+        ends: None,
+    };
+    let row = tree_row(row, cx).clicks(move |_, _, cx| {
+        let _ = bench.update(cx, |bench, cx| bench.show_library(cx));
     });
-    let pages = keyed.row("surface-library", t!("Library"), pages, cx);
+    rows.push(keyed.row("surface-library", t!("Library"), row, cx));
+
     let playbook = crate::workbench::actions::FocusPlaybook::ID;
-    let playbook = tree_row(
-        "surface-playbook".into(),
-        Icon::Home,
-        n!("Home"),
-        front == Some(PaneKind::ProjectSettings),
-        true,
-        keymap::hint(playbook, cx),
-        cx,
-    )
-    .clicks(move |_, window, cx| keymap::dispatch(playbook, window, cx));
-    let playbook = keyed.row("surface-playbook", t!("Home"), playbook, cx);
+    let row = TreeRow {
+        id: "surface-playbook",
+        glyph: Icon::Book,
+        label: t!("Playbook"),
+        lit: front == Some(PaneKind::ProjectSettings),
+        tail: true,
+        ends: keymap::hint(playbook, cx).map(Ends::Keys),
+    };
+    let row = tree_row(row, cx).clicks(move |_, window, cx| keymap::dispatch(playbook, window, cx));
+    rows.push(keyed.row("surface-playbook", t!("Playbook"), row, cx));
+
     div()
         .flex()
         .flex_col()
@@ -918,8 +929,6 @@ fn surfaces(
         .py(SPACE_0)
         .pr(SPACE_1H)
         .children(rows)
-        .child(pages)
-        .child(playbook)
 }
 
 const TREE_ROW_HEIGHT: f32 = 25.;
@@ -958,19 +967,37 @@ pub(super) fn tree_branch(left: f32, row_height: f32, tail: bool, t: &Tokens) ->
     }
 }
 
+/// What stands at the far end of a tree row: its shortcut, or how many wait on the person there.
+enum Ends {
+    Keys(SharedString),
+    Waiting(usize),
+}
+
 /// One row of a project's tree; the `tail` ends the spine.
-pub(super) fn tree_row(
-    id: SharedString,
+struct TreeRow {
+    id: &'static str,
     glyph: Icon,
     label: &'static str,
     lit: bool,
     tail: bool,
-    keys: Option<SharedString>,
-    cx: &Context<Workbench>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+    ends: Option<Ends>,
+}
+
+fn tree_row(row: TreeRow, cx: &Context<Workbench>) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = Tokens::get(cx).clone();
+    let lit = row.lit;
+    let ends = row.ends.map(|ends| match ends {
+        Ends::Keys(keys) => ui::kbd(keys, cx)
+            .when(lit, |keys| keys.text_color(t.accent))
+            .when(!lit, |keys| keys.opacity(0.5))
+            .into_any_element(),
+        Ends::Waiting(count) => ui::text(count.to_string(), TEXT_XS, FontWeight::SEMIBOLD)
+            .font_features(crate::theme::tabular())
+            .text_color(t.warn)
+            .into_any_element(),
+    });
     div()
-        .id(id)
+        .id(row.id)
         .relative()
         .h(px(TREE_ROW_HEIGHT))
         .pr(SPACE_2)
@@ -982,20 +1009,12 @@ pub(super) fn tree_row(
         .when(!lit, |row| {
             row.hover(move |style| style.text_color(t.text_primary))
         })
-        .children(tree_branch(0., TREE_ROW_HEIGHT, tail, &t))
+        .children(tree_branch(0., TREE_ROW_HEIGHT, row.tail, &t))
         .child(div().w(px(TREE_BRANCH_WIDTH)).flex_none())
         .child(ui::mark_box(
             TREE_ICON_SLOT,
-            ui::icon(glyph, 13.).text_color(if lit { t.live } else { t.text_tertiary }),
+            ui::icon(row.glyph, 13.).text_color(if lit { t.live } else { t.text_tertiary }),
         ))
-        .child(ui::text(crate::i18n::tr(label), TEXT_XS_H, FontWeight::MEDIUM).letter_spacing(0.01))
-        .when_some(keys, |row, keys| {
-            let keys = ui::kbd(keys, cx).when(lit, |keys| keys.text_color(t.accent));
-            row.child(
-                div()
-                    .ml_auto()
-                    .when(!lit, |keys| keys.opacity(0.5))
-                    .child(keys),
-            )
-        })
+        .child(ui::text(row.label, TEXT_XS_H, FontWeight::MEDIUM).letter_spacing(0.01))
+        .children(ends.map(|ends| div().ml_auto().child(ends)))
 }

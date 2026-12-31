@@ -99,8 +99,7 @@ pub struct Workbench {
     pub(crate) braking: bool,
     /// Whether the card that raises a reached spending limit is open.
     pub(crate) limit_card: bool,
-    pub thoughts: crate::thoughts::Page,
-    /// Devices, the Library or Thoughts while one covers the stage in place of the tab in front.
+    /// Devices or the Library while one covers the stage in place of the tab in front.
     pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
@@ -125,8 +124,6 @@ pub struct Workbench {
     pub(crate) playbooks: HashMap<String, Option<sikemux_view::playbook::Playbook>>,
     pub(crate) pages: crate::pages::Pages,
     pub(crate) library: crate::pages::library::Library,
-    /// The search over the tab rail's mods.
-    pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
     pub(crate) picture: crate::picture::AccountPicture,
     pub servers: crate::servers::Servers,
@@ -515,7 +512,6 @@ impl Workbench {
             hosts_page: crate::hosts::page::Page::new(window, cx),
             braking: false,
             limit_card: false,
-            thoughts: crate::thoughts::Page::new(cx),
             screen: None,
             battery,
             agent_setup: Default::default(),
@@ -528,7 +524,6 @@ impl Workbench {
             playbooks: HashMap::new(),
             pages: crate::pages::Pages::new(window, cx),
             library: crate::pages::library::Library::new(window, cx),
-            mod_search: crate::agents::searched::Search::new(t!("Find a mod"), window, cx),
             ask_wanted: None,
             pairing: crate::pairing::RemotePairing::new(cx),
             shown: Default::default(),
@@ -599,6 +594,14 @@ impl Workbench {
         bench.parts.stage_follows(&bench.sims, cx);
         bench.parts.stage_follows(&bench.desks, cx);
         bench.desk_news.follow(&bench.desks, &bench.sims, cx);
+        let mut lit = false;
+        cx.observe(&bench.desks, move |bench, _, cx| {
+            let now = bench.work_in_front(cx);
+            if std::mem::replace(&mut lit, now) != now {
+                bench.parts.redraw_set(PartSet::SIDE, cx);
+            }
+        })
+        .detach();
         bench.parts.stage_follows(&bench.editors, cx);
         bench.parts.stage_follows(&bench.settings, cx);
         // The dialogs of Settings are drawn over the window, not on the stage.

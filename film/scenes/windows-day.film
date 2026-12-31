@@ -12,7 +12,7 @@ chat Cleo
 title "Search results page"
 settle 6
 snap windows-day-one
-rclick 80,176
+rclick 80,138
 settle 2
 snap windows-day-project-menu
 click "Open in New Window"

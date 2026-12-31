@@ -1,4 +1,4 @@
-# The Playbook's Automation page: the New trigger entry and its form with a prompt typed.
+# The Playbook's Schedules page: the New trigger entry and its form with a prompt typed.
 stage 1760 1000
 window 1760 1000
 prefer themeId aura-noir
@@ -7,9 +7,9 @@ chat Mira
 title "Order emails"
 core addTrigger "{\"prompt\":\"Check the nightly build\",\"when\":{\"kind\":\"every\",\"seconds\":3600},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
 settle 6
-click 101,327
+key cmd-alt-6
 settle 3
-click 400,215
+click "Schedules"
 settle 2
 snap own-trigger-entry
 click "New trigger"

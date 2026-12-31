@@ -1,4 +1,4 @@
-# A project's Overview whose one ask its agent is updating: listed, and counted nowhere, in light.
+# A project's Work whose one ask its agent is updating: listed, and counted nowhere, in light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-day
@@ -11,7 +11,7 @@ say "Ask me when prices import."
 settle 6
 front Wren
 settle 2
-click 92,305
+key cmd-alt-7
 move 900,760 0.3
 settle 2
 snap asks-overview-day-waits
@@ -19,7 +19,7 @@ click "Import the prices"
 settle 2
 say "Put the slow hours in the ask."
 settle 6
-click 92,305
+key cmd-alt-7
 move 900,760 0.3
 settle 3
 snap asks-overview-day-updating

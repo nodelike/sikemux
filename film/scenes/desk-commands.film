@@ -1,0 +1,33 @@
+# The desk's tabs and its + menu, with the project's own Commands beside what else can open there.
+# Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+project storefront commands-shop
+chat Kai
+title "Storefront"
+settle 4
+front Kai
+key cmd-shift-t
+hold 1
+settle 2
+snap desk-commands-tabs-dark
+click "Open on this desk"
+settle 1
+snap desk-commands-plus-dark
+move "Commands"
+settle 2
+snap desk-commands-menu-dark
+click "Storefront"
+settle 4
+snap desk-commands-running-dark
+prefer themeId aura-day
+settle 3
+snap desk-commands-running-light
+click "Open on this desk"
+settle 1
+move "Commands"
+settle 2
+snap desk-commands-menu-light

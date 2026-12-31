@@ -955,7 +955,7 @@ pub(super) fn trouble(
         .on_click(move |_, _, cx| cx.open_url(&url));
         buttons.push(verify.into_any_element());
     } else if held {
-        buttons.push(crate::batons::quota_banner_button(&agent.id, &this));
+        buttons.push(crate::hand_off::banner_button(&agent.id, &this));
     }
     if held || verify {
         buttons.push(match chat.resumes_at() {

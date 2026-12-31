@@ -5,14 +5,14 @@ use std::path::Path;
 
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, Entity, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui_native_view::native_view;
 use sikemux_browser::find::Step;
@@ -746,13 +746,6 @@ impl Opening {
     }
 }
 
-/// The mods a desk can open, each with its name and icon.
-fn mods_for(bench: &Workbench) -> Vec<(String, String, Icon)> {
-    (bench.mods_here())
-        .map(|info| (info.id.clone(), info.name.clone(), crate::mods::icon(info)))
-        .collect()
-}
-
 /// The + at the end of a desk's tabs, listing what can be opened on it.
 fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
     let (bench, agent) = (cx.weak_entity(), agent.to_owned());
@@ -763,12 +756,14 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             .glyph(13.)
             .width(24.)
             .height(24.),
-        move |popup, _, cx| {
+        move |popup, window, cx| {
             let Some(workbench) = bench.upgrade() else {
                 return popup;
             };
-            let here = workbench.read(cx).place() == crate::hosts::Place::This;
-            let mods = mods_for(workbench.read(cx));
+            let workbench = workbench.read(cx);
+            let here = workbench.place() == crate::hosts::Place::This;
+            let folder = workbench.watched.project.as_deref();
+            let runs = folder.is_some_and(|folder| crate::tasks::offered(workbench, folder));
             let openings = Opening::all()
                 .filter(|opening| here || matches!(opening, Opening::Browser | Opening::Terminal));
             let popup = openings.fold(popup, |popup, opening| {
@@ -784,23 +779,52 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
                         }),
                 )
             });
-            let popup = match mods.is_empty() {
-                true => popup,
-                false => popup.separator(),
-            };
-            mods.into_iter().fold(popup, |popup, (id, name, icon)| {
-                let (bench, agent) = (bench.clone(), agent.clone());
-                popup.item(
-                    ui::MenuRow::new(name)
-                        .icon(icon)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = bench
-                                .update(cx, |bench, cx| bench.open_mod_on(&agent, &id, true, cx));
-                        }),
-                )
-            })
+            if !runs {
+                return popup;
+            }
+            let (bench, agent) = (bench.clone(), agent.clone());
+            popup.separator().submenu_with_icon(
+                Some(Icon::Run.into()),
+                t!("Commands"),
+                window,
+                cx,
+                ui::menu(move |popup, _, cx| commands(&bench, &agent, popup, cx)),
+            )
         },
+    )
+}
+
+/// The project's own commands, each started with a click, then adding one.
+fn commands(bench: &WeakEntity<Workbench>, agent: &str, popup: PopupMenu, cx: &App) -> PopupMenu {
+    let Some(shown) = bench.upgrade() else {
+        return popup;
+    };
+    let shown = shown.read(cx);
+    let folder = shown.watched.project.as_deref().unwrap_or_default();
+    let mut any = false;
+    let popup = crate::tasks::own(shown, folder).fold(popup, |popup, task| {
+        any = true;
+        let (bench, agent, id) = (bench.clone(), agent.to_owned(), task.id.clone());
+        popup.item(
+            ui::MenuRow::new(task.label.clone())
+                .item(cx)
+                .on_click(move |_, _, cx| {
+                    let _ = bench.update(cx, |bench, cx| bench.start_task_on_desk(&id, &agent, cx));
+                }),
+        )
+    });
+    let popup = match any {
+        true => popup.separator(),
+        false => popup,
+    };
+    let bench = bench.clone();
+    popup.item(
+        ui::MenuRow::new(t!("Add a command…"))
+            .icon(Icon::Plus)
+            .item(cx)
+            .on_click(move |_, window, cx| {
+                let _ = bench.update(cx, |bench, cx| bench.add_task(window, cx));
+            }),
     )
 }
 
@@ -1266,7 +1290,7 @@ fn pages_desk(
                 Some(placeholder) => body.child(placeholder),
                 None => body.children(page.filter(|_| !no_pages).map(live_body)),
             })
-            .when(no_pages, |body| body.child(on_this_desk(bench, agent, cx)))
+            .when(no_pages, |body| body.child(on_this_desk(agent, cx)))
         })
         .children(foot)
         .children(find::bar(bench, agent, cx))
@@ -1824,7 +1848,7 @@ fn mod_pane(bench: &Workbench, agent: &str, id: &str, cx: &mut Context<Workbench
 }
 
 /// What an empty desk shows: the same choices as its +.
-fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
+fn on_this_desk(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
     let rows = Opening::all().map(|opening| {
         let (bench, agent) = (cx.weak_entity(), agent.to_owned());
         ui::Button::new(
@@ -1837,19 +1861,6 @@ fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl
         .wide()
         .on_click(move |_, window, cx| {
             let _ = bench.update(cx, |bench, cx| opening.open(bench, &agent, window, cx));
-        })
-    });
-    let mods = mods_for(bench).into_iter().map(|(id, name, icon)| {
-        let (bench, agent) = (cx.weak_entity(), agent.to_owned());
-        ui::Button::new(
-            SharedString::from(format!("desk-open-mod-{id}")),
-            name,
-            ui::Variant::Ghost,
-        )
-        .icon(icon)
-        .wide()
-        .on_click(move |_, _, cx| {
-            let _ = bench.update(cx, |bench, cx| bench.open_mod_on(&agent, &id, true, cx));
         })
     });
     div()
@@ -1870,13 +1881,11 @@ fn on_this_desk(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> impl
                         .pb(SPACE_1)
                         .px(SPACE_2),
                 )
-                .children(rows)
-                .children(mods),
+                .children(rows),
         )
 }
 
-/// The desk's two corner buttons: the calls waiting on the person, with their count, and the
-/// tasks. Pressing the lit one goes back to the desk's tabs, except that the lit calls button
+/// The desk's two corner buttons: the calls waiting on the person, with their count, and Work. Pressing the lit one goes back to the desk's tabs, except that the lit calls button
 /// leaves a single open call for the full list first.
 pub(super) fn kinds(
     bench: &Workbench,
@@ -1891,13 +1900,7 @@ pub(super) fn kinds(
     let mut row = div().flex().items_center().gap(px(KIND_GAP));
     for (id, icon, label, kind, count) in [
         ("desk-calls", Icon::Bell, t!("Asks"), DeskKind::Calls, calls),
-        (
-            "desk-tasks",
-            Icon::ListTodo,
-            t!("Tasks"),
-            DeskKind::Tasks,
-            0,
-        ),
+        ("desk-tasks", Icon::ListTodo, t!("Work"), DeskKind::Tasks, 0),
     ] {
         let named = match count {
             0 => label.to_owned(),

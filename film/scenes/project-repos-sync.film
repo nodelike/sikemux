@@ -44,7 +44,7 @@ core attachProjectRepo {"projectId":"storefront","path":"$project"}
 core removeProject {"path":"$project"}
 core activateProject {"project":"storefront"}
 settle 6
-click 100,255
+key cmd-alt-3
 settle 3
 click 971,868
 move 700,800

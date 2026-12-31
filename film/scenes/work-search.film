@@ -23,6 +23,8 @@ settle 1
 click "Refund wording for EU orders"
 settle 2
 click "Snooze"
+settle 1
+click "3 hours"
 settle 2
 key escape
 settle 2

@@ -1,4 +1,4 @@
-# The Playbook's Setup page: before the project is set up, proved on fresh checkouts, and with a
+# The Playbook's Settings, on its Setup row: before the project is set up, proved on fresh checkouts, and with a
 # step that fails on them.
 stage 1440 1180
 window 1440 1180
@@ -6,23 +6,21 @@ prefer themeId aura-noir
 project storefront setup-shop
 chat Wren
 settle 4
-click 875,753
-settle 2
-click 101,326
+key cmd-alt-6
 settle 3
-click 369,320
+click "Settings"
 settle 2
 snap after-not-set-up
 core setupCheck "{\"project\":\"$project\"}"
-click 381,325
+click "Decisions"
 settle 1
-click 369,320
+click "Settings"
 settle 3
 snap after-proved
 patch setup-fail.diff
 core setupCheck "{\"project\":\"$project\"}"
-click 381,325
+click "Decisions"
 settle 1
-click 369,320
+click "Settings"
 settle 3
 snap after-failed

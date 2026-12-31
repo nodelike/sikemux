@@ -431,11 +431,11 @@ impl Workbench {
         self.calls.update(cx, |cards, _| cards.keep(&open));
         let closed: Vec<String> = (self.chats.replies.keys())
             .filter(|owner| match reply::About::of(owner) {
-                Some(reply::About::Call(id)) => !open.contains(id),
+                Some(reply::About::Call(id) | reply::About::Note(id)) => !open.contains(id),
                 Some(reply::About::Page { agent, .. } | reply::About::Work { agent, .. }) => {
                     self.agent_by_id(agent).is_none()
                 }
-                Some(reply::About::Thoughts) => false,
+
                 None => true,
             })
             .cloned()
@@ -589,7 +589,8 @@ impl Workbench {
             cx.notify();
         });
         self.sync_chat_views(cx);
-        self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+        self.parts
+            .redraw_set(PartSet::BAR | PartSet::SIDE | PartSet::STAGE, cx);
         if let Some(msg) = toast_msg {
             self.notify(toast::info(msg), cx);
         }
@@ -612,7 +613,9 @@ impl Workbench {
                         });
                         if rolled_back {
                             bench.sync_chat_views(cx);
-                            bench.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+                            bench
+                                .parts
+                                .redraw_set(PartSet::BAR | PartSet::SIDE | PartSet::STAGE, cx);
                         }
                         bench.notify(toast::error(error), cx);
                     }

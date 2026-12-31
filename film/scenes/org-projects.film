@@ -15,7 +15,7 @@ project payments line-shop https://acme.invalid/payments.git
 settle 4
 org-catalog org-projects.json vendor-reviews=viewer
 settle 5
-click 92,305
+key cmd-alt-6
 settle 12
 snap org-projects-overview
 prefer themeId aura-day
@@ -23,7 +23,7 @@ settle 1
 snap org-projects-overview-light
 prefer themeId aura-noir
 settle 1
-click 753,69
+click "Settings"
 settle 3
 snap org-projects-settings
 prefer themeId aura-day
@@ -31,7 +31,7 @@ settle 1
 snap org-projects-settings-light
 prefer themeId aura-noir
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 snap org-projects-menu
 prefer themeId aura-day
@@ -43,7 +43,7 @@ key escape
 settle 1
 click "Brand refresh"
 settle 2
-click 92,280
+key cmd-alt-6
 settle 3
 snap org-projects-no-repos
 prefer themeId aura-day
@@ -53,7 +53,7 @@ prefer themeId aura-noir
 settle 1
 click "Vendor reviews"
 settle 2
-click 92,280
+key cmd-alt-6
 settle 3
 snap org-projects-read-only
 prefer themeId aura-day
@@ -63,9 +63,9 @@ prefer themeId aura-noir
 settle 1
 click "Mobile app"
 settle 2
-click 92,280
+key cmd-alt-6
 settle 3
-click 692,69
+click "Settings"
 settle 3
 snap org-projects-not-cloned
 prefer themeId aura-day
@@ -73,9 +73,9 @@ settle 1
 snap org-projects-not-cloned-light
 prefer themeId aura-noir
 settle 1
-click 92,280
+key cmd-alt-6
 settle 1
-click 478,69
+click "Settings"
 settle 2
 org-catalog org-projects.json mobile-app=archived brand-refresh=gone vendor-reviews=viewer
 settle 3
@@ -87,7 +87,7 @@ prefer themeId aura-noir
 settle 1
 click "Brand refresh"
 settle 2
-click 92,335
+key cmd-alt-6
 settle 3
 snap org-projects-not-shared
 prefer themeId aura-day

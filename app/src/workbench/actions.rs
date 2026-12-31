@@ -115,16 +115,12 @@ commands! {
     FocusFiles = "window.files" opens |bench, _, cx| bench.focus_files(cx);
     FocusAgents = "window.agents" opens Workbench::focus_agents;
     FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
-    /// Where a thought is dropped and the core sends it to the right chief.
-    FocusThoughts = "window.thoughts" opens |bench, _, cx| bench.open_thoughts(cx);
     /// Stops every agent on every host, or lets them work again.
     ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
     /// The pages agents showed in the project in front, on the tab rail.
     FocusPages = "window.pages" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Pages, cx);
-    /// The mods that show in the project in front, on the tab rail.
-    FocusMods = "window.mods" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Mods, cx);
-    /// The project's tasks on the nearest agent's desk.
+    /// The project's Work on the nearest agent's desk.
     FocusTasks = "window.tasks" opens |bench, _, cx| bench.front_tasks(cx);
     /// Moves the keys to the next of the window's areas: the rails and the view in front.
     NextArea = "window.nextArea" acts |bench, window, cx| bench.step_area(1, window, cx);
@@ -155,7 +151,6 @@ commands! {
     OpenPlace = "session.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Both, window, cx)
     };
-    OpenMod = "palette.mods" acts |bench, window, cx| bench.toggle_mods_palette(window, cx);
     SwitchTheme = "theme.switch" acts |bench, window, cx| bench.toggle_theme_palette(window, cx);
     OpenFile = "palette.files" (OverModals) acts |bench, window, cx| {
         bench.toggle_finder(window, cx);
@@ -317,7 +312,6 @@ pub(crate) fn install(asks: Asks, cx: &mut App) {
     crate::hosts::page::install(cx);
     crate::pages::library::install(cx);
     crate::work::install(cx);
-    crate::thoughts::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

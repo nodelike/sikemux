@@ -3,6 +3,7 @@
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
+prefer keptRunningNoticeShown true
 prefer starAsked true
 replies pages.json
 project storefront shop
@@ -16,6 +17,11 @@ settle 2
 key cmd-alt-8
 settle 3
 snap pages-library
+prefer themeId aura-day
+settle 2
+snap pages-library-light
+prefer themeId aura-noir
+settle 2
 front Wren
 settle 5
 click "Which store should the product page cache use?"

@@ -11,7 +11,7 @@ use sikemux_calls::call;
 use sikemux_calls::triggers::{AddTriggerParams, TriggerOn, TriggerWakes};
 use sikemux_view::chat::TriggerWhen;
 
-use super::settings::{sentence, WEEKDAYS};
+use super::schedules::{sentence, WEEKDAYS};
 use crate::icons::Icon;
 use crate::settings::rows;
 use crate::theme::{

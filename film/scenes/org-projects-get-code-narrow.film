@@ -20,7 +20,7 @@ settle 1
 key escape
 click 830,67
 settle 2
-click 492,68
+click "Settings"
 settle 3
 click "Get the code…"
 settle 3

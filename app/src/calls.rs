@@ -40,14 +40,11 @@ pub(crate) mod reply;
 mod updating;
 pub(crate) use actions::AskWanted;
 use card::*;
-pub(crate) use page::{
-    composer_column, next_deck_until, project_of, reply_hint, takes_files, waiting_on_desk, Foot,
-    Page,
-};
+pub(crate) use page::{composer_column, project_of, takes_files, waiting_on_desk, Foot, Page};
 pub use popover::InChat;
 use popover::*;
-pub(crate) use popover::{chip, RowOnDesk};
-pub(crate) use prose::{install, plain_line, plain_name, AskProse};
+pub(crate) use popover::{chip, goes, RowOnDesk};
+pub(crate) use prose::{install, plain_line, AskProse, Put};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.
 pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {

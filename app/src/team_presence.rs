@@ -340,8 +340,6 @@ fn row(
     let ring = t.surface_overlay;
     let member = teammate.person.member.clone();
     let group: SharedString = format!("team-row-{member}").into();
-    let (line, line_color) = line_of(teammate, &t);
-    let away = teammate.state == PresenceState::Away;
     let opening = team.clone();
     let opened_member = member.clone();
     let hover_strong = t.surface_active;
@@ -394,28 +392,7 @@ fn row(
                 cx.notify();
             });
         })
-        .child(face(teammate, ROW_FACE, read, ring, ring, cx))
-        .child(
-            ui::text(
-                teammate.person.name.clone(),
-                theme::TEXT_SM,
-                FontWeight::MEDIUM,
-            )
-            .flex_none()
-            .text_color(if away {
-                t.text_secondary
-            } else {
-                t.text_primary
-            }),
-        )
-        .child(
-            ui::text(line, theme::TEXT_XS, FontWeight::NORMAL)
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_color(line_color),
-        )
+        .children(who(teammate, ring, read, cx))
         .children(send)
         .child(
             ui::icon(Icon::Chevron, 10.)
@@ -423,6 +400,44 @@ fn row(
                 .mr(px(4.)),
         )
         .into_any_element()
+}
+
+/// A teammate as a still row: their face, their name and what they are doing.
+pub(crate) fn standing(teammate: &TeammatePresence, read: &Workbench, cx: &App) -> AnyElement {
+    div()
+        .h(px(38.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .children(who(teammate, Tokens::get(cx).surface, read, cx))
+        .into_any_element()
+}
+
+/// A row's face, name and what they are doing, `ring` being what the row is drawn on.
+fn who(teammate: &TeammatePresence, ring: Hsla, read: &Workbench, cx: &App) -> [AnyElement; 3] {
+    let t = Tokens::get(cx);
+    let (line, line_color) = line_of(teammate, t);
+    let name = ui::text(
+        teammate.person.name.clone(),
+        theme::TEXT_SM,
+        FontWeight::MEDIUM,
+    );
+    let name = match teammate.state {
+        PresenceState::Away => name.text_color(t.text_secondary),
+        _ => name.text_color(t.text_primary),
+    };
+    let line = ui::text(line, theme::TEXT_XS, FontWeight::NORMAL)
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .text_ellipsis()
+        .text_color(line_color);
+    [
+        face(teammate, ROW_FACE, read, ring, ring, cx),
+        name.flex_none().into_any_element(),
+        line.into_any_element(),
+    ]
 }
 
 /// What a teammate's row says after their name, and in what colour.

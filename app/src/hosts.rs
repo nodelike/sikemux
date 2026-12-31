@@ -93,7 +93,6 @@ pub struct Feed {
     pub team_trust: Vec<sikemux_view::peer_a2a::A2ATrustEntry>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
-    pub batons: Vec<sikemux_calls::baton::BatonPacket>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
     pub activity: Option<ActivitySummary>,
@@ -132,7 +131,6 @@ const PROJECT_FEED_CACHE_LIMIT: usize = 16;
 struct ProjectFeed {
     tasks: Option<TaskList>,
     task_list: Option<sikemux_view::task_list::ProjectTasks>,
-    batons: Vec<sikemux_calls::baton::BatonPacket>,
     runs: Vec<RunView>,
     activity: Option<ActivitySummary>,
     git_project_repo: Option<ProjectRepo>,
@@ -155,7 +153,6 @@ impl Feed {
     pub fn clear_project(&mut self) {
         self.tasks = None;
         self.task_list = None;
-        self.batons.clear();
         self.runs.clear();
         self.activity = None;
         self.git_project_repo = None;
@@ -167,7 +164,6 @@ impl Feed {
         ProjectFeed {
             tasks: self.tasks.take(),
             task_list: self.task_list.take(),
-            batons: std::mem::take(&mut self.batons),
             runs: std::mem::take(&mut self.runs),
             activity: self.activity.take(),
             git_project_repo: self.git_project_repo.take(),
@@ -179,7 +175,6 @@ impl Feed {
     fn put_project(&mut self, saved: ProjectFeed) {
         self.tasks = saved.tasks;
         self.task_list = saved.task_list;
-        self.batons = saved.batons;
         self.runs = saved.runs;
         self.activity = saved.activity;
         self.git_project_repo = saved.git_project_repo;

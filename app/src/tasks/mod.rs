@@ -1,24 +1,26 @@
-//! A project's tasks: running them, the checks that hold them back, and adding one.
+//! A project's commands, which sikemux.json calls tasks: running them, the checks that hold them
+//! back, and adding one.
 
 pub(crate) mod add_task;
 pub(crate) mod run_check;
 pub(crate) mod test_card;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use gpui_kit::{AnyElement, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::RunSelector;
-use sikemux_calls::tasks::RunView;
-use sikemux_calls::tasks::TaskView;
+use sikemux_calls::tasks::{RunView, Source, TaskView};
+use sikemux_view::workspace::ProjectInfo;
 
 use crate::workbench::Workbench;
 
 /// The runs the person started here, and the card of the last one's failed tests.
 #[derive(Default)]
 pub struct Tasks {
-    /// The runs the person started here, whose terminal opens once the run has one.
-    pub to_show: HashSet<String>,
+    /// The runs the person started here, whose terminal opens once the run has one, each with
+    /// the chat whose desk it was started from.
+    pub to_show: HashMap<String, Option<String>>,
     pub cards: test_card::RunCards,
 }
 
@@ -27,6 +29,21 @@ pub struct Tasks {
 pub(crate) fn cards(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let project = bench.watched.project.as_deref()?;
     run_check::card(bench, project, cx).or_else(|| test_card::card(bench, cx))
+}
+
+/// The commands written down for the project at `folder`, less those only found in its files.
+pub(crate) fn own<'a>(bench: &'a Workbench, folder: &str) -> impl Iterator<Item = &'a TaskView> {
+    let read =
+        (bench.feeds.in_front().tasks.as_ref()).filter(|read| read.project.as_os_str() == folder);
+    (read.into_iter().flat_map(|read| &read.tasks))
+        .filter(|task| !matches!(task.source, Source::Detected | Source::Rerun))
+}
+
+/// Whether the project at `folder` starts commands here. One with no folder of its own does only
+/// once it has a command.
+pub(crate) fn offered(bench: &Workbench, folder: &str) -> bool {
+    let kept = (bench.project_at(folder)).is_some_and(ProjectInfo::kept_by_sikemux);
+    bench.runs_processes() && (!kept || own(bench, folder).next().is_some())
 }
 
 impl Workbench {
@@ -47,7 +64,7 @@ impl Workbench {
         )
     }
 
-    /// Opens the Add a process dialog for the project in front.
+    /// Opens the Add a command dialog for the project in front.
     pub fn add_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.watched.project.clone() {
             self.overlays.adding_task =

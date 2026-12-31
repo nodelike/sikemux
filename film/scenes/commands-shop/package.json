@@ -1,0 +1,9 @@
+{
+  "name": "storefront",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node src/server.js",
+    "worker": "node src/worker.js"
+  }
+}

@@ -36,6 +36,9 @@ pub fn plain(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Selecta
 /// Whether `click` ended a drag that selected text, so a row holding the text is not also
 /// pressed by it.
 pub fn selected_by(click: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
+    // A row that keeps the click to itself also hides the button coming up, which would leave
+    // the text following the pointer.
+    TextSelection::end(window, cx);
     matches!(click, ClickEvent::Mouse(_)) && !TextSelection::selected_text(window, cx).is_empty()
 }
 

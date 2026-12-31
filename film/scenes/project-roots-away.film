@@ -29,9 +29,9 @@ core attachProjectFolder {"projectId":"storefront","path":"$project/../../team-h
 settle 5
 org-catalog org-projects.json
 settle 5
-click 110,176
+click 110,138
 settle 3
-click 92,204
+click "Files"
 settle 5
 click "Not on this host"
 settle 1

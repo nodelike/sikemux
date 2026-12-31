@@ -187,9 +187,6 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         Err(error) => return bench.notify(toast::error(error.to_string()), cx),
         Ok(None) => {}
     }
-    if let Some(repo) = crate::mod_install::link(link) {
-        return bench.offer_repo_mod(repo, cx);
-    }
     if let Some(origin) = crate::servers::link(link) {
         return bench.offer_server(origin, cx);
     }

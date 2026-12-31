@@ -1,0 +1,75 @@
+# The Playbook's five tabs for a project a team shares: Rules & Memory, Decisions, Team & Safety,
+# Schedules and Settings with its Commands. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies playbook.json
+team acme https://acme.invalid/storefront.git
+project storefront commands-shop
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Run pnpm check before every commit.\",\"goal\":null,\"sensitive\":false,\"store\":\"project\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Keep each test in test/ beside the file it covers in src/.\",\"goal\":null,\"sensitive\":false,\"store\":\"project\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"knowledge\",\"text\":\"Prices are whole cents everywhere, and src/prices.js does the rounding.\",\"about\":[],\"check\":null,\"sensitive\":false,\"store\":\"project\"}}"
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 6
+chat Wren
+title "Cart drawer"
+say "Ship the gift note before the holiday sale"
+settle 3
+trigger "Check the overnight orders" 3600
+trigger "Read the new store reviews" 86400
+settle 3
+key cmd-alt-6
+settle 4
+move 860,880 0.2
+settle 1
+snap playbook-rules-dark
+click "Decisions"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-decisions-dark
+click "Team & Safety"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-team-dark
+click "Schedules"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-schedules-dark
+click "Settings"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-settings-dark
+prefer themeId aura-day
+settle 3
+click "Rules & Memory"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-rules-light
+click "Decisions"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-decisions-light
+click "Team & Safety"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-team-light
+click "Schedules"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-schedules-light
+click "Settings"
+settle 2
+move 860,880 0.2
+settle 1
+snap playbook-settings-light

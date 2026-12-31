@@ -1,0 +1,46 @@
+# The Playbook beside a chat, where its tabs take a line of their own. Shot in Dark, then Light.
+stage 980 720
+window 980 720
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies playbook.json
+team acme https://acme.invalid/storefront.git
+project storefront commands-shop
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Run pnpm check before every commit.\",\"goal\":null,\"sensitive\":false,\"store\":\"project\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Keep each test in test/ beside the file it covers in src/.\",\"goal\":null,\"sensitive\":false,\"store\":\"project\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"knowledge\",\"text\":\"Prices are whole cents everywhere, and src/prices.js does the rounding.\",\"about\":[],\"check\":null,\"sensitive\":false,\"store\":\"project\"}}"
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 6
+chat Wren
+title "Cart drawer"
+say "Ship the gift note before the holiday sale"
+settle 3
+trigger "Check the overnight orders" 3600
+trigger "Read the new store reviews" 86400
+settle 3
+front Wren
+settle 2
+key cmd-alt-6
+settle 4
+move 500,700 0.2
+settle 1
+snap playbook-narrow-rules-dark
+click "Team & Safety"
+settle 2
+move 500,700 0.2
+settle 1
+snap playbook-narrow-team-dark
+click "Schedules"
+settle 2
+move 500,700 0.2
+settle 1
+snap playbook-narrow-schedules-dark
+prefer themeId aura-day
+settle 3
+click "Team & Safety"
+settle 2
+move 500,700 0.2
+settle 1
+snap playbook-narrow-team-light

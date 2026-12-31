@@ -11,6 +11,7 @@ use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::runs::RunStatus;
 
+use crate::desk::DeskItem;
 use crate::icons::Icon;
 use crate::theme::{Tokens, SPACE_0, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_XS};
 use crate::toast;
@@ -29,6 +30,7 @@ pub struct RunCheck {
     label: String,
     checks: Vec<Check>,
     fixing: bool,
+    desk: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,12 +48,28 @@ impl Workbench {
         }
     }
 
-    /// Starts `task` in the project at `project` once its checks pass.
-    pub fn start_task_in(&mut self, project: String, task: &str, cx: &mut Context<Self>) {
-        self.run_task(project, task.to_owned(), How::Checked, cx);
+    /// Starts `task` in the project in front once its checks pass, its terminal opening on
+    /// `agent`'s desk.
+    pub(crate) fn start_task_on_desk(&mut self, task: &str, agent: &str, cx: &mut Context<Self>) {
+        if let Some(project) = self.watched.project.clone() {
+            let desk = Some(agent.to_owned());
+            self.run_task(project, task.to_owned(), desk, How::Checked, cx);
+        }
     }
 
-    fn run_task(&mut self, project: String, task: String, how: How, cx: &mut Context<Self>) {
+    /// Starts `task` in the project at `project` once its checks pass.
+    pub fn start_task_in(&mut self, project: String, task: &str, cx: &mut Context<Self>) {
+        self.run_task(project, task.to_owned(), None, How::Checked, cx);
+    }
+
+    fn run_task(
+        &mut self,
+        project: String,
+        task: String,
+        desk: Option<String>,
+        how: How,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .overlays
             .run_check
@@ -93,16 +111,14 @@ impl Workbench {
                             label,
                             checks,
                             fixing: false,
+                            desk,
                         })
                     }
                     Ok(TaskStarted::Running { execution_id }) => {
                         bench.overlays.run_check = None;
-                        bench.tasks.to_show.insert(execution_id);
-                        bench.show_started_runs();
-                        bench.notify(
-                            toast::success(t!("Started process: {label}", label = label)),
-                            cx,
-                        );
+                        bench.tasks.to_show.insert(execution_id, desk);
+                        bench.show_started_runs(cx);
+                        bench.notify(toast::success(t!("Started {label}", label = label)), cx);
                     }
                     Err(error) => {
                         if let Some(check) = bench.overlays.run_check.as_mut() {
@@ -110,7 +126,7 @@ impl Workbench {
                         }
                         bench.notify(
                             toast::error(t!(
-                                "Start process {label}: {error}",
+                                "Could not start {label}: {error}",
                                 label = label,
                                 error = error
                             )),
@@ -124,16 +140,16 @@ impl Workbench {
         .detach();
     }
 
-    /// Opens the terminal of each run the person started here once the run has one, and
-    /// forgets a run that ended without one.
-    pub(crate) fn show_started_runs(&mut self) {
+    /// Opens the terminal of each run the person started here once the run has one, on the desk
+    /// it was started from or else in a tab, and forgets a run that ended without one.
+    pub(crate) fn show_started_runs(&mut self, cx: &mut Context<Self>) {
         if self.tasks.to_show.is_empty() {
             return;
         }
         let runs: Vec<(String, Option<u64>, bool, String, String)> =
             (self.feeds.in_front().runs.iter())
                 .map(|listed| &listed.run)
-                .filter(|run| self.tasks.to_show.contains(&run.execution_id))
+                .filter(|run| self.tasks.to_show.contains_key(&run.execution_id))
                 .map(|run| {
                     (
                         run.execution_id.clone(),
@@ -148,7 +164,19 @@ impl Workbench {
             let project = (self.projects().iter())
                 .find(|open| open.path.as_os_str() == project.as_str())
                 .map(|open| open.id.clone());
+            let desk = (self.tasks.to_show.get(&execution).cloned().flatten())
+                .filter(|agent| self.agent_place(agent).is_some());
             match (session, project) {
+                (Some(session), _) if desk.is_some() => self.put_on_desk(
+                    &desk.unwrap_or_default(),
+                    DeskItem::Terminal {
+                        place: self.place(),
+                        session,
+                        title: label,
+                    },
+                    true,
+                    cx,
+                ),
                 (Some(session), Some(project)) => self.open_in_front(
                     OpenTab::new(
                         At::project(&project),
@@ -238,9 +266,13 @@ pub fn card(bench: &Workbench, project: &str, cx: &mut Context<Workbench>) -> Op
             )
     });
     let run = |how: How| {
-        let (project, task) = (check.project.clone(), check.task.clone());
+        let (project, task, desk) = (
+            check.project.clone(),
+            check.task.clone(),
+            check.desk.clone(),
+        );
         cx.listener(move |bench: &mut Workbench, _, _, cx| {
-            bench.run_task(project.clone(), task.clone(), how, cx)
+            bench.run_task(project.clone(), task.clone(), desk.clone(), how, cx)
         })
     };
     let actions = div()

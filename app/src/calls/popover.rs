@@ -9,7 +9,7 @@ use gpui_kit::{
 use sikemux_view::calls::PersonCall;
 
 use super::card::{asker_mark, card, notice, Through};
-use super::{list, page, prose, updating, CallsOf, Cards, CARD_WIDTH};
+use super::{list, page, prose, updating, CallsOf, Cards, CARD_WIDTH, EVIDENCE_WIDTH};
 use crate::chat::Press;
 use crate::core::Target;
 use crate::icons::Icon;
@@ -352,7 +352,7 @@ pub(super) fn popover(
     let styles =
         prose::ProseStyles::popover(&open, &rendered, through, dismiss.clone(), window, cx);
     let prose = prose::Prose::new(&rendered, styles, select, focus.clone());
-    let shown = card(&open, dismiss, through, &prose, window, cx);
+    let shown = card(&open, dismiss, through, &prose, EVIDENCE_WIDTH, window, cx);
     let rest: Vec<AnyElement> = (calls.iter())
         .filter(|(_, _, call)| call.id != open.id)
         .map(|(target, named, call)| {
@@ -809,4 +809,27 @@ pub(super) fn call_keys<E: InteractiveElement>(
         .on_action(on(id, bench, |_: &PreviousChoice| Press::Up))
         .on_action(on(id, bench, |_: &NextChoice| Press::Down))
         .on_action(on(id, bench, |_: &Confirm| Press::Pick))
+        .on_key_down({
+            let (id, bench) = (id.to_owned(), bench.clone());
+            move |event, window, cx| {
+                if !goes(event, cx) {
+                    return;
+                }
+                let went = bench.update(cx, |bench, cx| {
+                    let typing = bench.calls.read(cx).field_focused(&id, window, cx);
+                    if !typing {
+                        bench.go_with(&id, cx);
+                    }
+                    !typing
+                });
+                if matches!(went, Ok(true)) {
+                    cx.stop_propagation();
+                }
+            }
+        })
+}
+
+/// Whether `event` is the key a card's own button shows, which answers with what it holds.
+pub(crate) fn goes(event: &gpui_kit::KeyDownEvent, cx: &App) -> bool {
+    event.keystroke.key == "enter" && event.keystroke.modifiers.secondary(cx)
 }

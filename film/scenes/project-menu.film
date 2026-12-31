@@ -1,5 +1,5 @@
-# Right-clicking a project in the side rail: its menu, then the Move to Workspace and Open on
-# submenus.
+# Right-clicking a project in the side rail: its menu, then the Move to Workspace and
+# Copy to host submenus.
 stage 1440 900
 window 1440 900
 signed-in
@@ -9,12 +9,12 @@ title "Host chrome mockups for rails"
 host throne
 project-on throne invoice-parser https://github.com/acme/invoice-parser
 settle 6
-rclick 90,322
+rclick 90,310
 settle 2
 snap project-menu
 move "Move to Workspace"
 settle 2
 snap project-menu-workspaces
-move "Open on"
+move "Copy to host"
 settle 2
-snap project-menu-open-on
+snap project-menu-copy-to

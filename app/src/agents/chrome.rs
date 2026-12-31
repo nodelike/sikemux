@@ -157,13 +157,6 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Pages,
             cx,
         ))
-        .child(page(
-            "page-mods",
-            Icon::Puzzle,
-            t!("Mods").into(),
-            TabRailPage::Mods,
-            cx,
-        ))
         .children(
             super::limits::button(bench, cx)
                 .map(|button| div().absolute().top(SPACE_1).right(SPACE_2).child(button)),

@@ -1,5 +1,5 @@
-//! Devices, the Library and Thoughts take the stage's place while the rails and the tab bar stay,
-//! as Settings do: none adds a tab, and closing one shows the tab that was in front again.
+//! Devices and the Library take the stage's place while the rails and the tab bar stay, as
+//! Settings do: neither adds a tab, and closing one shows the tab that was in front again.
 
 use std::cell::Cell;
 
@@ -11,7 +11,6 @@ use crate::workbench::{PartSet, Workbench};
 pub enum Screen {
     Devices,
     Library,
-    Thoughts,
 }
 
 /// The screen over the stage, and what was in front behind it when it opened.
@@ -67,17 +66,16 @@ impl Workbench {
     }
 
     /// What holds the keys while the screen is shown.
-    pub(crate) fn screen_focus(&self, cx: &gpui_kit::App) -> Option<FocusHandle> {
+    pub(crate) fn screen_focus(&self) -> Option<FocusHandle> {
         Some(match self.screen()? {
             Screen::Devices => self.hosts_page.focus.clone(),
             Screen::Library => self.library.focus.clone(),
-            Screen::Thoughts => self.thoughts_focus(cx),
         })
     }
 
     fn screen_changed(&mut self, cx: &mut Context<Self>) {
         self.watch_hosts_page();
-        self.watch_thoughts(cx);
+
         if self.screen() != Some(Screen::Library) {
             self.library.put_down();
         }
@@ -92,7 +90,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
     };
     if shown.wants_keys.take() {
         cx.defer_in(window, |bench, window, cx| {
-            if let Some(focus) = bench.screen_focus(cx) {
+            if let Some(focus) = bench.screen_focus() {
                 focus.focus(window, cx);
             }
         });
@@ -100,7 +98,6 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
     let page = match shown.screen {
         Screen::Devices => crate::hosts::page::pane(bench, cx),
         Screen::Library => crate::pages::library::pane(bench, window, cx),
-        Screen::Thoughts => crate::thoughts::pane(bench, cx),
     };
     div().flex_1().min_w_0().child(page).into_any_element()
 }

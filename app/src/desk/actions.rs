@@ -622,14 +622,6 @@ impl Workbench {
         }
     }
 
-    /// Opens the mod `id` on the desk of the agent in front, else of the one that worked last, and
-    /// shows it there.
-    pub(crate) fn open_mod(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some((_, _, agent)) = self.nearest_agent_anywhere(cx) {
-            self.open_mod_on(&agent, id, true, cx);
-        }
-    }
-
     /// Opens the mod `id` on the agent's desk, in front of what is there when `front`, bringing
     /// the desk out if it is closed.
     pub(crate) fn open_mod_on(
@@ -1059,6 +1051,17 @@ impl Workbench {
     /// Turns the agent's desk to the tasks of its project, bringing the desk out if it is closed.
     pub(crate) fn show_tasks(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.show_desk_kind(agent, DeskKind::Tasks, cx);
+    }
+
+    /// Whether the chat in front has its desk open on Work.
+    pub(crate) fn work_in_front(&self, cx: &App) -> bool {
+        self.screen().is_none()
+            && self.front_agent().is_some_and(|(_, _, agent)| {
+                self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
+                    && (self.home_of(&agent))
+                        .and_then(|(_, view)| desk_place_in(view, &agent))
+                        .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk))
+            })
     }
 
     pub(super) fn show_desk_kind(&mut self, agent: &str, kind: DeskKind, cx: &mut Context<Self>) {
@@ -1529,21 +1532,6 @@ impl Workbench {
         self.bring_latest(self.latest_here(), cx)
     }
 
-    /// The nearest agent, or with none in the project, the one of any project that worked last.
-    fn nearest_agent_anywhere(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, String, String)> {
-        if let Some(front) = self.front_agent() {
-            return Some(front);
-        }
-        let latest = self.latest_here().or_else(|| {
-            let projects = self.projects().iter();
-            self.latest_agent(projects.flat_map(|project| self.agents_of(&project.id)))
-        });
-        self.bring_latest(latest, cx)
-    }
-
     pub(crate) fn latest_here(&self) -> Option<PlacedAgent> {
         self.latest_agent(self.agents_of(&self.project()?.id))
     }
@@ -1694,8 +1682,14 @@ impl Workbench {
         }
     }
 
-    /// The nearest root agent's desk, turned to its project's tasks.
+    /// The nearest root agent's desk, turned to its project's list of Work.
     pub fn front_tasks(&mut self, cx: &mut Context<Self>) {
+        // Work sits on an agent's desk, so a project with no chat yet starts with its chief's.
+        if self.front_agent().is_none() && self.latest_here().is_none() {
+            if let Some(project) = self.project().map(|project| project.id.clone()) {
+                return self.open_chief(&project, cx);
+            }
+        }
         let Some((_, _, agent)) = self.nearest_agent(cx) else {
             return;
         };
@@ -1706,6 +1700,9 @@ impl Workbench {
             self.open_agent(&target, cx);
         }
         self.show_tasks(&target, cx);
+        if let Some(page) = self.desks.read(cx).work_pages.get(&target).cloned() {
+            crate::work::show_list(&page, cx);
+        }
     }
 }
 

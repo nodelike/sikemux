@@ -249,8 +249,7 @@ pub fn pane(
         .flex()
         .flex_col()
         .when(composing, |pane| {
-            let bench = cx.weak_entity();
-            crate::stash::takes_drops(attach::takes_drops(pane, id, bench.clone()), id, bench)
+            attach::takes_drops(pane, id, cx.weak_entity())
         })
         .when(asking, |pane| {
             question_keys(

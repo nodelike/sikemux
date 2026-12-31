@@ -14,8 +14,10 @@ org-catalog org-projects.json vendor-reviews=viewer org_acme=asks
 settle 6
 click "returns-portal"
 settle 3
-click 92,305
-settle 4
+key cmd-alt-6
+settle 3
+click "Team & Safety"
+settle 2
 snap org-ask-strip
 prefer themeId aura-day
 settle 1
@@ -30,7 +32,7 @@ settle 1
 snap org-ask-waiting-light
 prefer themeId aura-noir
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 move "Acme"
 settle 2

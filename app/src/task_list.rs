@@ -55,7 +55,11 @@ pub(crate) fn reread(bench: &Workbench) {
 
 /// The list of the project of agent `agent`'s desk, once the core has said.
 pub(crate) fn of_desk<'a>(bench: &'a Workbench, agent: &str) -> Option<&'a ProjectTasks> {
-    let folder = crate::calls::project_of(bench, agent)?;
+    of_project(bench, &crate::calls::project_of(bench, agent)?)
+}
+
+/// The tasks of the project at `folder`, while it is the one in front.
+pub(crate) fn of_project<'a>(bench: &'a Workbench, folder: &str) -> Option<&'a ProjectTasks> {
     (bench.feeds.at(&bench.place())?.task_list.as_ref()).filter(|list| list.project == folder)
 }
 

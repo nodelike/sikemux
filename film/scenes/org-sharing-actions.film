@@ -14,15 +14,17 @@ org-catalog org-projects.json vendor-reviews=viewer
 settle 6
 click "returns-portal"
 settle 3
-click 92,305
-settle 4
+key cmd-alt-6
+settle 3
+click "Team & Safety"
+settle 2
 snap org-actions-strip
 prefer themeId aura-day
 settle 1
 snap org-actions-strip-light
 prefer themeId aura-noir
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 move "Acme"
 settle 2
@@ -42,11 +44,11 @@ prefer themeId aura-noir
 settle 1
 key escape
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 move "Acme"
 settle 2
-move 340,418
+move 340,381
 click "Browse Acme projects"
 settle 4
 snap org-actions-directory
@@ -57,11 +59,11 @@ prefer themeId aura-noir
 settle 1
 key escape
 settle 1
-rclick 90,176
+rclick 90,138
 settle 1
 move "Acme"
 settle 2
-move 340,418
+move 340,381
 click "Link to a project in Acme…"
 settle 4
 snap org-actions-link
@@ -82,7 +84,7 @@ prefer themeId aura-noir
 settle 1
 key escape
 settle 1
-click 773,68
+click "Settings"
 settle 3
 snap org-actions-settings
 prefer themeId aura-day
@@ -92,9 +94,9 @@ prefer themeId aura-noir
 settle 1
 click "Storefront"
 settle 3
-click 92,333
+key cmd-alt-6
 settle 3
-click 773,68
+click "Settings"
 settle 3
 snap org-actions-org-settings
 prefer themeId aura-day

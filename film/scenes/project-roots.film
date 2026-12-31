@@ -1,4 +1,4 @@
-# A project over three repositories here, one elsewhere and a plain folder: its Home, Files,
+# A project over three repositories here, one elsewhere and a plain folder: its Playbook, Files,
 # Changes, finder and `+` menu, then a project with no repository and one with none of them here.
 stage 1440 900
 window 1440 900
@@ -30,9 +30,9 @@ core attachProjectFolder {"projectId":"storefront","path":"$project/../../team-h
 settle 5
 org-catalog org-projects.json
 settle 5
-click 110,176
+click 110,138
 settle 3
-click 92,305
+key cmd-alt-6
 settle 6
 snap project-roots-home
 prefer themeId aura-day
@@ -40,7 +40,7 @@ settle 1
 snap project-roots-home-light
 prefer themeId aura-noir
 settle 1
-click 92,204
+click "Files"
 settle 5
 snap project-roots-files
 prefer themeId aura-day
@@ -112,7 +112,7 @@ settle 1
 snap project-roots-elsewhere-light
 prefer themeId aura-noir
 settle 1
-click 92,204
+click "Files"
 settle 2
 move 900,300
 settle 1

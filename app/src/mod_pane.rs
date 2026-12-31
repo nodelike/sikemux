@@ -899,11 +899,6 @@ impl Workbench {
         showing
     }
 
-    /// The mod the desk of the agent in front shows, while that desk is in sight.
-    pub(crate) fn front_mod(&self, cx: &Context<Self>) -> Option<String> {
-        self.mods_in_sight(cx).into_iter().next().map(|(_, id)| id)
-    }
-
     fn project_folder_of(&self, agent: &str) -> Option<String> {
         let project = self.agent_by_id(agent)?.project;
         let known = self.projects().iter().find(|known| known.id == project)?;

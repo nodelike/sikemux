@@ -335,7 +335,7 @@ pub(super) fn page(
                 .text_color(t.text_tertiary)
                 .child(
                     div().flex_1().min_w_0().child(t!(
-                        "Every brief: all rules, pinned notes, up to 12 notes a task names, and its decisions."
+                        "Every agent starts with all the rules, the pinned notes, the decisions on its work, and up to 12 notes its task mentions."
                     )),
                 )
                 .child(

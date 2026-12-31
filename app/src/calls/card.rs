@@ -429,11 +429,13 @@ pub(super) fn drawn_options(call: &PersonCall) -> &[sikemux_view::calls::CallOpt
 
 /// The card of `call`: who asks, the question, its context and pictures, the options with the
 /// field under them, the point against in the pick or on its own, and the footer that answers it.
+/// `room` is how wide its insides may be; past the popover's width its pictures grow with it.
 pub(super) fn card(
     call: &PersonCall,
     dismiss: crate::ui::list_picker::Dismiss,
     through: Through,
     prose: &prose::Prose<'_>,
+    room: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -443,6 +445,7 @@ pub(super) fn card(
         bench,
     } = through;
     let t = Tokens::get(cx).clone();
+    let grown = (room / EVIDENCE_WIDTH).max(1.);
     let (field, chosen, sending, waiting) = {
         let cards = cards.read(cx);
         (
@@ -534,20 +537,20 @@ pub(super) fn card(
         .collect();
     let options_pictured = call.options.iter().any(|option| option.picture.is_some());
     let pictures = match options_pictured {
-        true => Some(strip(call, &chosen, cards, bench, &t)),
+        true => Some(strip(call, &chosen, grown, cards, bench, &t)),
         false => {
             let shown: Vec<(&str, String)> = (call.evidence.iter())
                 .filter_map(|evidence| Some((evidence.picture.as_deref()?, evidence.what.clone())))
                 .take(2)
                 .collect();
             let width = match shown.len() > 1 {
-                true => (EVIDENCE_WIDTH - 6.) / 2.,
-                false => EVIDENCE_WIDTH,
+                true => (room - 6.) / 2.,
+                false => room,
             };
             (!shown.is_empty()).then(|| {
                 div()
                     .w_full()
-                    .h(px(EVIDENCE_HEIGHT))
+                    .h(px(EVIDENCE_HEIGHT * grown))
                     .flex()
                     .gap(px(6.))
                     .children(shown.into_iter().enumerate().map(|(ix, (path, what))| {
@@ -608,7 +611,6 @@ pub(super) fn card(
         }
         None => div()
             .h(px(crate::theme::dense(ROW_HEIGHT)))
-            .bg(t.surface_sunken)
             .into_any_element(),
     };
     let block = (!notice).then(|| answers(rows, note, &t));
@@ -641,7 +643,8 @@ pub(super) fn card(
         sending,
         bench,
         Workbench::go_with,
-    );
+    )
+    .trail(ui::kbd("⌘↩", cx).text_color(t.on_accent.opacity(0.7)));
     let open_ask = (!call.asker.agent_id.is_empty()).then(|| {
         let (bench_ask, id) = (bench.clone(), call.id.clone());
         let dismiss = dismiss.clone();
@@ -822,7 +825,7 @@ pub(super) fn card(
         .items_center()
         .justify_between()
         .gap(SPACE_2)
-        .child(snooze)
+        .child(div().ml(px(-8.)).child(snooze))
         .child(buttons);
     div()
         .p(px(10.))
@@ -893,7 +896,8 @@ pub(super) fn who(
         .gap(px(7.))
         .text_size(theme::ui_text(12.))
         .text_color(t.text_tertiary)
-        .children(asker_pill)
+        // The pill's own padding would stand its face off the card's text edge.
+        .children(asker_pill.map(|pill| div().ml(px(-5.)).child(pill)))
         .children(fallback_name)
         .when_some(call.from_person.as_ref(), |who, person| {
             who.when(has_agent, |who| {
@@ -952,14 +956,18 @@ pub(super) fn option_row(
 ) -> AnyElement {
     let on = chosen.contains(&option.id);
     let select = against.as_ref().map(|against| against.select.clone());
-    let key = radio(on, t);
-    let pick = (call.pick.as_ref() == Some(&option.id)).then(|| pick_mark(t).ml_auto().pl(SPACE_2));
+    // The radio and the pick stand on the label's first line, however tall the row grows.
+    let line = theme::ui_text(13. * 1.5);
+    let key = div().h(line).flex().items_center().child(radio(on, t));
+    let pick = (call.pick.as_ref() == Some(&option.id))
+        .then(|| pick_mark(t).h(line).ml_auto().pl(SPACE_2));
     let label = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .child(div().child(selectable::plain(
+        .gap(px(2.))
+        .child(div().line_height(line).child(selectable::plain(
             SharedString::from(format!("call-label-{}-{}", call.id, option.id)),
             option.label.clone(),
         )))
@@ -973,22 +981,17 @@ pub(super) fn option_row(
                     detail,
                 ))
         }))
-        .children(against.map(|against| {
-            against.line.mt(match option.detail.is_some() {
-                true => px(4.),
-                false => px(1.),
-            })
-        }));
+        .children(against.map(|against| against.line));
     let (cards, call) = (cards.clone(), call.clone());
     let option = option.id.clone();
     let hover = t.surface_hover;
     BaseButton::new(SharedString::from(format!("call-{}-{option}", call.id)))
         .w_full()
         .min_h(px(crate::theme::dense(ROW_HEIGHT)))
-        .py(px(7.))
+        .py(px(8.))
         .px(SPACE_3_PX)
         .flex()
-        .items_center()
+        .items_start()
         .gap(px(10.))
         .text_size(theme::ui_text(13.))
         .text_color(match waiting {
@@ -1151,7 +1154,6 @@ pub(super) fn note_row(
         .flex()
         .items_center()
         .gap(px(10.))
-        .bg(t.surface_sunken)
         .when(under_options && !lit, |row| {
             row.border_t(crate::theme::border()).border_color(t.line)
         })
@@ -1161,10 +1163,13 @@ pub(super) fn note_row(
                 .when(under_options, |row| row.rounded_b(px(7.)))
                 .when(!under_options, |row| row.rounded(px(7.)))
         })
-        .child(ui::icon(Icon::Pencil, 11.).text_color(match lit {
-            true => t.text_tertiary,
-            false => t.text_disabled,
-        }))
+        // As wide as a radio, so its words line up with the options'.
+        .child(div().w(px(14.)).flex().flex_none().justify_center().child(
+            ui::icon(Icon::Pencil, 11.).text_color(match lit {
+                true => t.text_tertiary,
+                false => t.text_disabled,
+            }),
+        ))
         .child(hinted_field(field, hint, lit, t))
 }
 
@@ -1297,10 +1302,12 @@ pub(super) fn picture_label(text: String) -> gpui_kit::Div {
 }
 
 /// A taste call's pictures, one per option: the chosen option's leads, large, and the others
-/// wait beside it, smaller and dimmed; a click on one chooses it.
+/// wait beside it, smaller and dimmed; a click on one chooses it. `grown` is how much larger than
+/// in the popover they are drawn.
 pub(super) fn strip(
     call: &PersonCall,
     chosen: &[String],
+    grown: f32,
     cards: &Entity<Cards>,
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
@@ -1335,12 +1342,12 @@ pub(super) fn strip(
                 })
         });
     div()
-        .h(px(STRIP_HEIGHT))
+        .h(px(STRIP_HEIGHT * grown))
         .flex()
         .gap(SPACE_1H)
         .children(call.options.get(lead).map(|option| {
             shown(lead, option)
-                .w(px(STRIP_LEAD))
+                .w(px(STRIP_LEAD * grown))
                 .flex_none()
                 .h_full()
                 .border_color(t.border_strong)
