@@ -32,9 +32,6 @@ fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
 /// Resolves the active org autonomy policy for `org_id` directly (used by org-scoped A2A
 /// gates as well as `resolve_for_cwd`).
 pub(crate) fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
-    if let Some(override_policy) = exec_policy::env_policy_override() {
-        return Some(override_policy);
-    }
     let canonical_org = sikemux_accounts::CanonicalOrgId::parse(org_id)?;
     exec_policy::resolve_for_org(core, &canonical_org).org_policy
 }
@@ -44,9 +41,6 @@ pub(crate) fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPo
 ///
 /// Always fails closed when any org policy is unreachable, tampered, or stale.
 pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLevel> {
-    if let Some(override_policy) = exec_policy::env_policy_override() {
-        return Some(override_policy.effective_insight_sharing());
-    }
     let mut org_ids: Vec<String> = core
         .servers()
         .all_orgs()
@@ -59,10 +53,10 @@ pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLeve
         }
     }
     if org_ids.is_empty() {
-        return core
-            .host_mode()
-            .is_org_shed()
-            .then_some(InsightSharingLevel::Off);
+        if core.host_mode().is_org_shed() {
+            return Some(InsightSharingLevel::Off);
+        }
+        return exec_policy::env_policy_override().map(|policy| policy.effective_insight_sharing());
     }
     let mut strictest = InsightSharingLevel::DesignPartnerCards;
     for org_id in org_ids {
@@ -2832,5 +2826,150 @@ mod tests {
         assert!(team.remote_org_policy("agent-a").is_none());
         assert!(team.worker_spec("agent-a").is_none());
         assert!(team.remote_org_policy_for_cwd(&shared_cwd).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn env_policy_override_merges_monotonically_without_bypassing_org_a2a_fail_closed_or_insight_sharing(
+    ) {
+        // 1. Active org with `a2a_enabled: false` and `insight_sharing_level: "off"`.
+        // Setting `SIKEMUX_ORG_YOLO_MODE=disabled` must tighten YOLO without weakening A2A
+        // restrictions or insight sharing, and blank org IDs must still return `None`.
+        let (_dir, core, _project_path) = setup_org_project(
+            Some(OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("allowed".into()),
+                enforce_fail_closed: true,
+                insight_sharing_level: Some("off".into()),
+                a2a_enabled: Some(false),
+                ..OrgAutonomyPolicyRecord::default()
+            }),
+            true,
+        )
+        .await;
+
+        exec_policy::with_test_policy_env(&[("SIKEMUX_ORG_YOLO_MODE", "disabled")], || {
+            let resolved = resolve_for_org(&core, "org-acme").expect("resolved org policy");
+            assert_eq!(resolved.yolo_mode, YoloMode::Disabled);
+            assert!(!resolved.effective_a2a_enabled());
+            assert!(resolved.enforce_fail_closed);
+            assert_eq!(
+                resolved.effective_insight_sharing(),
+                InsightSharingLevel::Off
+            );
+            assert_eq!(
+                host_org_insight_sharing(&core),
+                Some(InsightSharingLevel::Off)
+            );
+            assert!(resolve_for_org(&core, "").is_none());
+            assert!(resolve_for_org(&core, "   ").is_none());
+
+            // Disconnected EE org must stay fail-closed even with env override set.
+            let disconnected = resolve_for_org(&core, "srv_0123456789abcdef/org-ee")
+                .expect("fail-closed EE policy");
+            assert!(disconnected.fail_closed_reason().is_some());
+            assert!(!disconnected.policy_reachable);
+            assert!(disconnected.enforce_fail_closed);
+            assert!(!disconnected.effective_a2a_enabled());
+            assert_eq!(
+                disconnected.effective_insight_sharing(),
+                InsightSharingLevel::Off
+            );
+        });
+
+        // 2. Unreachable fail-closed org must stay fail-closed under `SIKEMUX_ORG_YOLO_MODE=disabled`.
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(false);
+        exec_policy::with_test_policy_env(&[("SIKEMUX_ORG_YOLO_MODE", "disabled")], || {
+            let resolved = resolve_for_org(&core, "org-acme").expect("fail-closed org policy");
+            assert!(resolved.fail_closed_reason().is_some());
+            assert!(!resolved.policy_reachable);
+            assert!(resolved.enforce_fail_closed);
+            assert!(!resolved.effective_a2a_enabled());
+            assert_eq!(
+                host_org_insight_sharing(&core),
+                Some(InsightSharingLevel::Off)
+            );
+        });
+
+        // 3. Permissive org insight sharing is still tightened monotonically by env override.
+        let mut permissive_map = HashMap::new();
+        permissive_map.insert(
+            "org-acme".to_owned(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("allowed".into()),
+                enforce_fail_closed: false,
+                insight_sharing_level: Some("design_partner_cards".into()),
+                a2a_enabled: Some(true),
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        );
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(permissive_map);
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(true);
+        exec_policy::with_test_policy_env(&[("SIKEMUX_ORG_INSIGHT_SHARING_LEVEL", "off")], || {
+            assert_eq!(
+                host_org_insight_sharing(&core),
+                Some(InsightSharingLevel::Off)
+            );
+        });
+
+        // 4. Solo host (no orgs, non-OrgShed) still honors env override.
+        let solo_dir = tempfile::tempdir().unwrap();
+        let solo_data = solo_dir.path().join("data");
+        let solo_repo = solo_dir.path().join("solo");
+        std::fs::create_dir_all(&solo_data).unwrap();
+        std::fs::create_dir_all(&solo_repo).unwrap();
+        let solo_core = Core::new(Default::default(), Some(&solo_data)).unwrap();
+
+        exec_policy::with_test_policy_env(&[], || {
+            assert_eq!(host_org_insight_sharing(&solo_core), None);
+        });
+        exec_policy::with_test_policy_env(&[("SIKEMUX_ORG_INSIGHT_SHARING_LEVEL", "off")], || {
+            assert_eq!(
+                host_org_insight_sharing(&solo_core),
+                Some(InsightSharingLevel::Off)
+            );
+        });
+        exec_policy::with_test_policy_env(&[("SIKEMUX_ORG_YOLO_MODE", "disabled")], || {
+            assert_eq!(
+                host_org_insight_sharing(&solo_core),
+                Some(InsightSharingLevel::LocalOnly)
+            );
+            let solo_policy =
+                resolve_for_cwd(&solo_core, &solo_repo).expect("solo env override policy");
+            assert_eq!(solo_policy.yolo_mode, YoloMode::Disabled);
+        });
+
+        // 5. OrgShed host with no synced orgs remains pinned to Off even with permissive env.
+        let shed_dir = tempfile::tempdir().unwrap();
+        let shed_config = crate::server::ServerConfig {
+            data_dir: Some(shed_dir.path().to_owned()),
+            host_mode: crate::server::host_mode::HostMode::OrgShed,
+            ..crate::server::ServerConfig::new(PathBuf::new())
+        };
+        let shed_core =
+            Core::built(shed_config, crate::server::socket::not_listening(), 0).unwrap();
+        exec_policy::with_test_policy_env(
+            &[
+                ("SIKEMUX_ORG_YOLO_MODE", "disabled"),
+                ("SIKEMUX_ORG_INSIGHT_SHARING_LEVEL", "design_partner_cards"),
+            ],
+            || {
+                assert_eq!(
+                    host_org_insight_sharing(&shed_core),
+                    Some(InsightSharingLevel::Off)
+                );
+            },
+        );
     }
 }

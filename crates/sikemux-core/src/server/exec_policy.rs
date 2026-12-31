@@ -1171,10 +1171,49 @@ impl EffectiveExecutionPolicy {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_POLICY_ENV: std::cell::RefCell<Option<HashMap<String, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_policy_env<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<HashMap<String, String>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_POLICY_ENV.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let map: HashMap<String, String> = vars
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let prev = TEST_POLICY_ENV.with(|cell| cell.borrow_mut().replace(map));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+fn read_policy_env(key: &str) -> Option<String> {
+    if let Some(val) =
+        TEST_POLICY_ENV.with(|cell| cell.borrow().as_ref().map(|vars| vars.get(key).cloned()))
+    {
+        return val;
+    }
+    std::env::var(key).ok()
+}
+
+#[cfg(not(test))]
+fn read_policy_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
 pub(crate) fn env_policy_override() -> Option<OrgAutonomyPolicy> {
-    let raw_mode = std::env::var(ENV_YOLO_MODE).ok();
-    let fail_closed = std::env::var(ENV_FAIL_CLOSED)
-        .ok()
+    let raw_mode = read_policy_env(ENV_YOLO_MODE);
+    let fail_closed = read_policy_env(ENV_FAIL_CLOSED)
         .map(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -1182,9 +1221,9 @@ pub(crate) fn env_policy_override() -> Option<OrgAutonomyPolicy> {
             )
         })
         .unwrap_or(false);
-    let raw_shell_risk = std::env::var(ENV_MAX_SHELL_RISK).ok();
-    let raw_allowed_clis = std::env::var(ENV_ALLOWED_CLI_PROVIDERS).ok();
-    let raw_insight = std::env::var(ENV_INSIGHT_SHARING_LEVEL).ok();
+    let raw_shell_risk = read_policy_env(ENV_MAX_SHELL_RISK);
+    let raw_allowed_clis = read_policy_env(ENV_ALLOWED_CLI_PROVIDERS);
+    let raw_insight = read_policy_env(ENV_INSIGHT_SHARING_LEVEL);
 
     let mode_text = raw_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let shell_risk_text = raw_shell_risk
