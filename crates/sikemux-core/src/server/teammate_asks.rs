@@ -1292,6 +1292,12 @@ pub(crate) fn ensure_a2a_trust_call(
     } else {
         Some(A2A_ALLOW_PULL_ONLY_OPTION.to_owned())
     };
+    let clean_agent = from_agent.trim().trim_start_matches('@').trim();
+    let sender_agent = if clean_agent.is_empty() {
+        first
+    } else {
+        clean_agent
+    };
     let raise = Raise {
         project: project.to_owned(),
         asker: CallAsker {
@@ -1302,7 +1308,7 @@ pub(crate) fn ensure_a2a_trust_call(
         },
         question: format!("Allow {member_name}'s agents to message @Chief?"),
         context: Some(format!(
-            "@{from_agent} ({member_name}, {org_label}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
+            "@{sender_agent} ({member_name}, {org_label}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
         )),
         options,
         pick,

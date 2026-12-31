@@ -22,6 +22,12 @@ pub(super) fn first_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 
+fn clean_from_agent(from_agent: Option<&str>) -> Option<&str> {
+    from_agent
+        .map(|a| a.trim().trim_start_matches('@').trim())
+        .filter(|a| !a.is_empty())
+}
+
 fn face_of(person: &Teammate, size: f32, through: Through, cx: &App) -> gpui_kit::Div {
     let face = match through.bench.upgrade() {
         Some(bench) => crate::task_list::face(person, size, &bench.read(cx).asks, cx),
@@ -265,7 +271,8 @@ pub(super) fn card(
     }
     match call.work.as_ref()? {
         CallWork::Request { from_agent, .. } => {
-            let under = match (call.from_note.clone(), from_agent) {
+            let agent = clean_from_agent(from_agent.as_deref());
+            let under = match (call.from_note.clone(), agent) {
                 (Some(note), Some(agent)) => {
                     Some(t!("{note} · via @{agent}", note = note, agent = agent))
                 }
@@ -545,4 +552,20 @@ pub(super) fn actions(
             .when(!crowded, |row| row.child(div().flex_1()))
             .children(ways),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_from_agent;
+
+    #[test]
+    fn clean_from_agent_strips_leading_at_prefixes() {
+        assert_eq!(clean_from_agent(Some("Chief")), Some("Chief"));
+        assert_eq!(clean_from_agent(Some("@Chief")), Some("Chief"));
+        assert_eq!(clean_from_agent(Some("@@Chief")), Some("Chief"));
+        assert_eq!(clean_from_agent(Some("  @Chief  ")), Some("Chief"));
+        assert_eq!(clean_from_agent(Some("")), None);
+        assert_eq!(clean_from_agent(Some("@@@")), None);
+        assert_eq!(clean_from_agent(None), None);
+    }
 }

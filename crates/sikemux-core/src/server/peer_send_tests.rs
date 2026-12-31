@@ -1338,6 +1338,8 @@ fn outbox_removes_legacy_teammate_outbox_json_and_persists_work_and_retries_acro
             org_project_id: None,
             from_agent: Some("agent-1".into()),
             created_at: 1_700_000_000_000,
+            content_fingerprint: None,
+            pending_delivery: false,
         });
         core.peer().outbox.enqueue(OutboxEntry::new(
             "give-item-1".into(),
@@ -1521,6 +1523,8 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
         org_project_id: None,
         from_agent: None,
         created_at: 1_700_000_000_000,
+        content_fingerprint: None,
+        pending_delivery: false,
     });
 
     // Dispatch a typed PeerAgentMessage(WorkStatus) through peer_a2a::handle_agent_message.
@@ -1704,6 +1708,8 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
         org_project_id: None,
         from_agent: Some("agent-requester".into()),
         created_at: 1_700_000_000_000,
+        content_fingerprint: None,
+        pending_delivery: false,
     });
     let mut attacker_ticket = test_ticket_v2();
     attacker_ticket.member = "mem-attacker".into();
@@ -3000,6 +3006,8 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
         project: dir.path().to_string_lossy().into_owned(),
         from_agent: None,
         created_at: 1,
+        content_fingerprint: None,
+        pending_delivery: false,
     });
 
     let ticket = PeerTicketV2 {
@@ -3386,4 +3394,641 @@ async fn send_a2a_message_unknown_key_retries_once_and_falls_back_to_outbox() {
     );
 
     mock_server.abort();
+}
+
+#[test]
+fn work_request_tool_result_distinguishes_online_pairing_relay_and_offline_queue() {
+    use crate::server::peer_work::{
+        format_work_request_tool_result, format_work_status_tool_result,
+    };
+
+    let direct = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "11111111111111111111111111111111",
+        A2ADeliveryMethod::Direct,
+        true,
+        false,
+        None,
+    );
+    assert_eq!(direct["delivery"], "direct");
+    assert_eq!(direct["status"], "delivered");
+    assert_eq!(direct["delivered"], true);
+    assert_eq!(direct["queued"], false);
+    assert_eq!(direct["recipientOnline"], true);
+    assert!(direct.get("deduped").is_none());
+
+    let pairing = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "22222222222222222222222222222222",
+        A2ADeliveryMethod::PendingTrust,
+        true,
+        false,
+        Some("Waiting for Kishore to accept your first request."),
+    );
+    assert_eq!(pairing["delivery"], "pending_trust");
+    assert_eq!(pairing["status"], "awaiting_pairing");
+    assert_eq!(pairing["delivered"], true);
+    assert_eq!(pairing["queued"], false);
+    assert_eq!(pairing["awaitingApproval"], true);
+    assert_eq!(pairing["recipientOnline"], true);
+    let pairing_note = pairing["note"].as_str().unwrap();
+    assert!(pairing_note.contains("online host"), "{pairing_note}");
+    assert!(pairing_note.contains("pairing"), "{pairing_note}");
+    assert!(!pairing_note.contains("offline"), "{pairing_note}");
+
+    let pull_only = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "33333333333333333333333333333333",
+        A2ADeliveryMethod::QueuedPullOnly,
+        true,
+        false,
+        None,
+    );
+    assert_eq!(pull_only["delivery"], "queued_pull_only");
+    assert_eq!(pull_only["delivered"], true);
+    assert_eq!(pull_only["queued"], false);
+    assert_eq!(pull_only["recipientOnline"], true);
+
+    let online_relay = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "44444444444444444444444444444444",
+        A2ADeliveryMethod::DeadDrop,
+        true,
+        true,
+        None,
+    );
+    assert_eq!(online_relay["delivery"], "dead_drop");
+    assert_eq!(online_relay["status"], "relayed_to_online_host");
+    assert_eq!(online_relay["delivered"], true);
+    assert_eq!(online_relay["queued"], false);
+    assert_eq!(online_relay["relayed"], true);
+    assert_eq!(online_relay["recipientOnline"], true);
+    assert_eq!(online_relay["deduped"], true);
+    let online_relay_note = online_relay["note"].as_str().unwrap();
+    assert!(
+        online_relay_note.contains("online host"),
+        "{online_relay_note}"
+    );
+    assert!(
+        !online_relay_note.contains("offline"),
+        "{online_relay_note}"
+    );
+
+    let offline_relay = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "55555555555555555555555555555555",
+        A2ADeliveryMethod::DeadDrop,
+        false,
+        false,
+        None,
+    );
+    assert_eq!(offline_relay["delivery"], "dead_drop");
+    assert_eq!(offline_relay["status"], "queued_offline");
+    assert_eq!(offline_relay["delivered"], false);
+    assert_eq!(offline_relay["queued"], true);
+    assert_eq!(offline_relay["recipientOnline"], false);
+    let offline_relay_note = offline_relay["note"].as_str().unwrap();
+    assert!(
+        offline_relay_note.contains("no online host"),
+        "{offline_relay_note}"
+    );
+
+    let offline_outbox = format_work_request_tool_result(
+        "Kishore",
+        "SwishX",
+        "66666666666666666666666666666666",
+        A2ADeliveryMethod::Outbox,
+        false,
+        false,
+        None,
+    );
+    assert_eq!(offline_outbox["delivery"], "outbox");
+    assert_eq!(offline_outbox["status"], "queued_offline");
+    assert_eq!(offline_outbox["delivered"], false);
+    assert_eq!(offline_outbox["queued"], true);
+    assert_eq!(offline_outbox["recipientOnline"], false);
+
+    let status_pairing = format_work_status_tool_result(
+        "accepted",
+        "Kishore",
+        "SwishX",
+        "77777777777777777777777777777777",
+        A2ADeliveryMethod::PendingTrust,
+        true,
+        None,
+    );
+    assert_eq!(status_pairing["delivery"], "pending_trust");
+    assert_eq!(status_pairing["delivered"], true);
+    assert_eq!(status_pairing["queued"], false);
+    assert_eq!(status_pairing["awaitingApproval"], true);
+    assert_eq!(status_pairing["recipientOnline"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_a2a_pending_trust_and_dead_drop_online_vs_offline_status() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
+    use sikemux_accounts::peer::{
+        ticket_v2_message, PeerAgentMessage, PeerAgentMessageKind, ProjectBinding,
+    };
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let sender_key = iroh::SecretKey::generate();
+    let receiver_key = iroh::SecretKey::generate();
+    let signing_key = iroh::SecretKey::generate();
+    let receiver_host = receiver_key.public().to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let signing_clone = signing_key.clone();
+    let sender_pub = sender_key.public().to_string();
+    let receiver_pub = receiver_host.clone();
+
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 32768];
+            let Ok(n) = socket.read(&mut buf).await else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or("");
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("");
+            let (status, body) = if method == "POST" && path == "/v1/account/peer-tickets/v2" {
+                let now = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+                let mut ticket = PeerTicketV2 {
+                    v: 2,
+                    key_id: "prod-1".into(),
+                    from_org: "org_swishx".into(),
+                    to_org: "org_swishx".into(),
+                    project_scope: None,
+                    member: "usr_ankit".into(),
+                    member_name: "Ankit Patidar".into(),
+                    from: sender_pub.clone(),
+                    to: receiver_pub.clone(),
+                    caps: vec![CAP_A2A.into()],
+                    revocation_epoch: 0,
+                    issued_at: now - 5,
+                    expires_at: now + 300,
+                    signature: String::new(),
+                };
+                let sig = signing_clone.sign(ticket_v2_message(&ticket).as_bytes());
+                ticket.signature = hex::encode(sig.to_bytes());
+                ("200 OK", serde_json::to_string(&ticket).unwrap())
+            } else if method == "POST" && path == "/v1/account/dead-drops" {
+                (
+                    "200 OK",
+                    r#"{"queued":true,"duplicate":false,"messageId":"work:dd"}"#.to_owned(),
+                )
+            } else {
+                ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ee_entry = ServerEntry::from_origin(&format!("http://{addr}"), None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee.remote
+        .stand_in(sender_key, Some("usr_ankit"), Vec::new());
+    ee.account.stand_in(AccountInfo {
+        name: Some("Ankit Patidar".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: "org_swishx".into(),
+            name: "SwishX".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    let canonical_org = ee.canonical_org_id("org_swishx");
+    let set_kishore_online = |online: bool| {
+        peer::note_registry(
+            &core,
+            ShareRegistry {
+                orgs: vec![OrgShareList {
+                    org: canonical_org.clone(),
+                    members: vec![ShareMember {
+                        id: "usr_kishore".into(),
+                        name: "Kishore".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(online),
+                        hosts: Some(vec![receiver_host.clone()]),
+                    }],
+                    shares: vec![SharedProject {
+                        project: crate::server::shares::org_space_key_str(&canonical_org),
+                        member: "usr_kishore".into(),
+                        host: receiver_host.clone(),
+                    }],
+                    mine: Vec::new(),
+                    allowed_repos: None,
+                    pending_repo_requests: None,
+                }],
+            },
+        );
+    };
+    set_kishore_online(true);
+
+    let target = A2ATarget {
+        org: canonical_org.clone(),
+        local_project_id: None,
+        member: "usr_kishore".into(),
+        hosts: vec![receiver_host.clone()],
+        server_id: Some(ee.server_id.clone()),
+    };
+
+    let make_msg = |id: &str| PeerAgentMessage {
+        message_id: id.into(),
+        thread_id: format!("thr-{id}"),
+        kind: PeerAgentMessageKind::WorkRequest,
+        reply_to: None,
+        from_org: canonical_org.clone(),
+        from_org_slug: None,
+        from_member: "usr_ankit".into(),
+        from_member_name: "Ankit Patidar".into(),
+        from_agent: "Chief".into(),
+        from_agent_cli: None,
+        to_agent: None,
+        project: ProjectBinding::ProjectUid(crate::server::shares::org_space_key_str(
+            &canonical_org,
+        )),
+        project_name: Some("Academy".into()),
+        body: "Android 1.0.1 store release".into(),
+        work: None,
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+
+    // 1. Direct P2P returns PendingTrust -> recipient_online is true, note says host is online.
+    let pending_res = send_a2a_message_with(
+        &core,
+        &target,
+        make_msg("work:pending-1"),
+        None,
+        None,
+        true,
+        |_server, _ticket, _host, _frame| async move {
+            V2SendOutcome::PendingTrust("Waiting for Kishore to accept your first request.".into())
+        },
+    )
+    .await
+    .expect("PendingTrust should succeed cleanly");
+    assert_eq!(pending_res.delivery, A2ADeliveryMethod::PendingTrust);
+    assert!(pending_res.recipient_online);
+    let pending_note = pending_res.note.as_deref().unwrap_or("");
+    assert!(
+        is_pending_trust(pending_note),
+        "must preserve Waiting for prefix: {pending_note}"
+    );
+    assert!(
+        pending_note.contains("host is online"),
+        "PendingTrust note must indicate recipient host is online: {pending_note}"
+    );
+    assert!(!pending_note.contains("offline"), "{pending_note}");
+
+    // 2. Direct P2P times out while Kishore IS online in registry -> DeadDrop notes online relay.
+    let online_dd = send_a2a_message_with(
+        &core,
+        &target,
+        make_msg("work:dd-online"),
+        None,
+        None,
+        true,
+        |_server, _ticket, _host, _frame| async move { V2SendOutcome::Unreachable },
+    )
+    .await
+    .expect("online dead-drop should succeed");
+    assert_eq!(online_dd.delivery, A2ADeliveryMethod::DeadDrop);
+    assert!(online_dd.recipient_online);
+    let online_dd_note = online_dd.note.as_deref().unwrap_or("");
+    assert!(
+        online_dd_note.contains("online host"),
+        "online dead-drop note must not claim recipient is offline: {online_dd_note}"
+    );
+    assert!(!online_dd_note.contains("offline"), "{online_dd_note}");
+
+    // 3. Direct P2P fails while Kishore is genuinely offline -> DeadDrop notes offline queue.
+    set_kishore_online(false);
+    let offline_dd = send_a2a_message_with(
+        &core,
+        &target,
+        make_msg("work:dd-offline"),
+        None,
+        None,
+        true,
+        |_server, _ticket, _host, _frame| async move { V2SendOutcome::Unreachable },
+    )
+    .await
+    .expect("offline dead-drop should succeed");
+    assert_eq!(offline_dd.delivery, A2ADeliveryMethod::DeadDrop);
+    assert!(!offline_dd.recipient_online);
+    let offline_dd_note = offline_dd.note.as_deref().unwrap_or("");
+    assert!(
+        offline_dd_note.contains("no online host"),
+        "offline dead-drop note should state no online host: {offline_dd_note}"
+    );
+
+    mock_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_request_retry_deduplicates_outbox_and_normalizes_agent_handle_no_double_at() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::peer_work;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_accounts::peer::{
+        ticket_v2_message, AgentDeliveryStatus, PeerAgentMessage, PeerAgentMessageKind, PeerHear,
+        PeerWorkMeta, ProjectBinding,
+    };
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_view::calls::CallWork;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let proj = dir.path().join("academy");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    let sender_key = iroh::SecretKey::generate();
+    let sender_host = sender_key.public().to_string();
+    core.servers()
+        .primary()
+        .remote
+        .stand_in(sender_key, Some("usr_ankit"), Vec::new());
+    let added = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
+        .await
+        .unwrap();
+    let folder = added.path.to_string_lossy().into_owned();
+    core.servers().primary().account.stand_in(AccountInfo {
+        name: Some("Ankit Patidar".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: "org-swishx".into(),
+            name: "SwishX".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    peer::note_registry(
+        &core,
+        ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: vec![ShareMember {
+                    id: "usr_kishore".into(),
+                    name: "Kishore".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["host-kishore".into()]),
+                }],
+                shares: vec![SharedProject {
+                    project: shares::org_space_key_str("org-swishx"),
+                    member: "usr_kishore".into(),
+                    host: "host-kishore".into(),
+                }],
+                mine: Vec::new(),
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        },
+    );
+
+    // Give the sending agent a name with a leading '@' to verify sender-side normalization.
+    core.names().name_chief("agent-chief", &folder);
+    core.names().set_name("agent-chief", "@Chief");
+
+    let req = HarnessRequest {
+        id: "wr-1".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Kishore",
+            "kind": "work_request",
+            "title": "Android 1.0.1 store release of the rep app",
+            "text": "Please publish Android 1.0.1 to Play Store.",
+        }),
+        agent_id: Some("agent-chief".into()),
+        project: folder.clone(),
+    };
+
+    let first = peer_work::agent_teammate_tool(&core, &req)
+        .await
+        .expect("first work_request should enqueue");
+    let first_id = first["requestId"].as_str().unwrap().to_owned();
+    assert!(first.get("deduped").is_none());
+
+    // Retrying the exact same request while pending must reuse the same requestId and leave 1 copy.
+    let second = peer_work::agent_teammate_tool(&core, &req)
+        .await
+        .expect("retry work_request should reuse existing pending requestId");
+    assert_eq!(second["requestId"].as_str(), Some(first_id.as_str()));
+    assert_eq!(second["deduped"], true);
+
+    let queued = core
+        .peer()
+        .outbox
+        .snapshot_for(Some("org-swishx"), Some("usr_kishore"));
+    assert_eq!(
+        queued.len(),
+        1,
+        "retrying a pending work request must not create duplicate outbox entries"
+    );
+    let QueuedKind::AgentMessage { message } = &queued[0].payload else {
+        panic!("expected queued AgentMessage");
+    };
+    assert_eq!(
+        message.from_agent, "Chief",
+        "outbound PeerAgentMessage.from_agent must be stored bare without leading @"
+    );
+
+    // Receiver-side normalization: even if an older peer sends "@Chief" or "@@Chief",
+    // neither the pairing Ask card nor the Work Request Ask card may render double "@@".
+    core.peer()
+        .a2a
+        .bind_project_uid("org-swishx", "proj-academy", &folder);
+    let signing = iroh::SecretKey::generate();
+    let now_secs = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+    let mut ticket = PeerTicketV2 {
+        v: 2,
+        key_id: "prod-1".into(),
+        from_org: "org-swishx".into(),
+        to_org: "org-swishx".into(),
+        project_scope: Some("proj-academy".into()),
+        member: "usr_ankit".into(),
+        member_name: "Ankit Patidar".into(),
+        from: sender_host.clone(),
+        to: "host-kishore".into(),
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 0,
+        issued_at: now_secs - 5,
+        expires_at: now_secs + 300,
+        signature: String::new(),
+    };
+    let sig = signing.sign(ticket_v2_message(&ticket).as_bytes());
+    ticket.signature = hex::encode(sig.to_bytes());
+
+    let legacy_msg = PeerAgentMessage {
+        message_id: "work:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        thread_id: "work:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        kind: PeerAgentMessageKind::WorkRequest,
+        reply_to: None,
+        from_org: "org-swishx".into(),
+        from_org_slug: None,
+        from_member: "usr_ankit".into(),
+        from_member_name: "Ankit Patidar".into(),
+        from_agent: "@Chief".into(),
+        from_agent_cli: None,
+        to_agent: None,
+        project: ProjectBinding::ProjectUid("proj-academy".into()),
+        project_name: Some("Academy".into()),
+        body: "Android 1.0.1 store release of the rep app".into(),
+        work: Some(PeerWorkMeta {
+            request_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            title: "Android 1.0.1 store release of the rep app".into(),
+            details: "Ship 1.0.1".into(),
+            project_key: String::new(),
+            files: Vec::new(),
+            pages: Vec::new(),
+            status: None,
+            note: None,
+            sender_host: Some(sender_host.clone()),
+            org_project_id: None,
+        }),
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+
+    // First contact raises pairing Ask card without "@@Chief".
+    let pending_ack =
+        peer_work::handle_a2a_work_request(&core, &ticket, &sender_host, 1, legacy_msg.clone())
+            .await;
+    assert!(matches!(
+        pending_ack,
+        PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::PendingTrust,
+            ..
+        }
+    ));
+    let pairing_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.question.contains("Allow Ankit Patidar"))
+        .expect("pairing consent Ask should be raised");
+    let pairing_ctx = pairing_call.context.as_deref().unwrap_or("");
+    assert!(
+        pairing_ctx.starts_with("@Chief (Ankit Patidar, SwishX) wants to coordinate"),
+        "unexpected pairing context: {pairing_ctx}"
+    );
+    assert!(
+        !pairing_ctx.contains("@@"),
+        "pairing context must never contain @@: {pairing_ctx}"
+    );
+
+    // Allow Ankit and re-deliver both legacy "@@Chief" and bare "Chief" work requests.
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .allow_for_test("org-swishx", "usr_ankit");
+    let mut double_at_msg = legacy_msg.clone();
+    double_at_msg.from_agent = "@@Chief".into();
+    let ok_ack =
+        peer_work::handle_a2a_work_request(&core, &ticket, &sender_host, 2, double_at_msg).await;
+    assert!(matches!(
+        ok_ack,
+        PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::Delivered,
+            ..
+        }
+    ));
+
+    let work_call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.is_work_request())
+        .expect("work request Ask card should be raised");
+    assert!(
+        work_call.question.contains("(via @Chief)"),
+        "work request question should use single @: {}",
+        work_call.question
+    );
+    assert!(
+        !work_call.question.contains("@@"),
+        "work request question must never contain @@: {}",
+        work_call.question
+    );
+    match &work_call.work {
+        Some(CallWork::Request { from_agent, .. }) => {
+            assert_eq!(
+                from_agent.as_deref(),
+                Some("Chief"),
+                "CallWork::Request.from_agent must be stored bare so UI renders via @Chief"
+            );
+        }
+        other => panic!("expected CallWork::Request, got {other:?}"),
+    }
+
+    // Prompt builder also normalizes legacy "@Chief" and bare "Chief" identically to "@Chief".
+    let pending_legacy = PendingWorkRequest {
+        request_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        org: "org-swishx".into(),
+        member: "usr_ankit".into(),
+        member_name: "Ankit Patidar".into(),
+        sender_host,
+        title: "Android 1.0.1".into(),
+        details: String::new(),
+        target_project: folder,
+        from_agent: Some("@@Chief".into()),
+        page_ids: Vec::new(),
+        files: Vec::new(),
+        org_project_id: None,
+        created_at: epoch_ms(),
+    };
+    let prompt = peer_work::build_work_request_prompt(&pending_legacy, None, false);
+    assert!(prompt.contains("From agent: @Chief"), "{prompt}");
+    assert!(!prompt.contains("@@Chief"), "{prompt}");
 }

@@ -998,11 +998,17 @@ pub(crate) async fn try_send_peer_a2a(
     let mut out = json!({
         "to": resolved.peer_handle,
         "delivery": res.delivery.as_str(),
+        "recipientOnline": res.recipient_online,
         "threadId": ctx.thread_id,
         "messageId": message.message_id,
         "hop": ctx.hop,
         "turn": ctx.turn,
     });
+    if res.delivery == super::peer_send::A2ADeliveryMethod::PendingTrust {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("awaitingApproval".into(), true.into());
+        }
+    }
     if let (Some(note), Some(fields)) = (res.note, out.as_object_mut()) {
         fields.insert("note".into(), note.into());
     }

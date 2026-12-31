@@ -529,6 +529,22 @@ pub(crate) fn registry_online_members(core: &Core) -> HashSet<(String, String)> 
     out
 }
 
+pub(crate) fn is_member_online(core: &Core, org: &str, member: &str) -> bool {
+    if online_members(core)
+        .iter()
+        .any(|(known_org, known_member)| {
+            known_member == member && shares::orgs_equal(core, known_org, org)
+        })
+    {
+        return true;
+    }
+    registry_online_members(core)
+        .iter()
+        .any(|(known_org, known_member)| {
+            known_member == member && shares::orgs_equal(core, known_org, org)
+        })
+}
+
 pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
     let Some(registry) = core.peer().registry.locked().clone() else {
         return Vec::new();

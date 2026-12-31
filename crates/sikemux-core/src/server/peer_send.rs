@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sikemux_accounts::peer::{
     AgentDeliveryStatus, ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload,
     ForwardedPageBlob, ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
@@ -186,7 +187,42 @@ pub(crate) struct OutboundWorkRequest {
     pub(crate) org_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) from_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) content_fingerprint: Option<u64>,
+    #[serde(default)]
+    pub(crate) pending_delivery: bool,
     pub(crate) created_at: u64,
+}
+
+pub(crate) fn work_request_fingerprint(
+    title: &str,
+    details: &str,
+    project_key: &str,
+    files: &[String],
+    page_ids: &[String],
+) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(title.trim().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(details.trim().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(project_key.trim().as_bytes());
+    hasher.update([0u8]);
+    for file in files {
+        hasher.update(file.trim().as_bytes());
+        hasher.update([1u8]);
+    }
+    hasher.update([0u8]);
+    for page_id in page_ids {
+        hasher.update(page_id.trim().as_bytes());
+        hasher.update([1u8]);
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    if let Some(prefix) = digest.get(..8) {
+        bytes.copy_from_slice(prefix);
+    }
+    u64::from_le_bytes(bytes)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -462,6 +498,69 @@ impl Outbox {
             .cloned()
     }
 
+    pub(crate) fn set_outbound_work_pending(&self, request_id: &str, pending_delivery: bool) {
+        let mut stored = self.stored.locked();
+        if let Some(found) = stored
+            .outbound_work
+            .iter_mut()
+            .find(|req| req.request_id == request_id)
+        {
+            if found.pending_delivery != pending_delivery {
+                found.pending_delivery = pending_delivery;
+                self.file.save_soon(&*stored);
+            }
+        }
+    }
+
+    /// Reuses an existing `request_id` when the caller retries an identical work request that is
+    /// still sitting in the local outbox or was recently relayed without direct delivery ack.
+    pub(crate) fn find_reusable_pending_work_request(
+        &self,
+        core: &Core,
+        org: &str,
+        member: &str,
+        fingerprint: u64,
+        now: u64,
+        window_ms: u64,
+    ) -> Option<String> {
+        let stored = self.stored.locked();
+        for entry in stored.entries.iter().rev() {
+            if entry.member != member || !shares::orgs_equal(core, &entry.org, org) {
+                continue;
+            }
+            if let QueuedKind::AgentMessage { message } = &entry.payload {
+                if message.kind == sikemux_accounts::peer::PeerAgentMessageKind::WorkRequest {
+                    if let Some(work) = message.work.as_ref() {
+                        let page_ids: Vec<String> =
+                            work.pages.iter().map(|p| p.id.clone()).collect();
+                        let queued_fp = work_request_fingerprint(
+                            &work.title,
+                            &work.details,
+                            &work.project_key,
+                            &work.files,
+                            &page_ids,
+                        );
+                        if queued_fp == fingerprint {
+                            return Some(work.request_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        stored
+            .outbound_work
+            .iter()
+            .rev()
+            .find(|req| {
+                req.pending_delivery
+                    && req.member == member
+                    && shares::orgs_equal(core, &req.org, org)
+                    && req.content_fingerprint == Some(fingerprint)
+                    && now.saturating_sub(req.created_at) <= window_ms
+            })
+            .map(|req| req.request_id.clone())
+    }
+
     pub(crate) fn check_agent_rate_limit(&self, agent_id: &str) -> Result<(), String> {
         self.agent_rate
             .locked()
@@ -601,6 +700,22 @@ impl A2ADeliveryMethod {
 pub(crate) struct A2ASendResult {
     pub(crate) delivery: A2ADeliveryMethod,
     pub(crate) note: Option<String>,
+    pub(crate) recipient_online: bool,
+}
+
+fn format_pending_trust_note(reason: &str) -> String {
+    let trimmed = reason.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "Waiting for recipient to approve your first-contact pairing prompt (their host is online and showing the prompt; will deliver automatically once approved -- do not resend).".into()
+    } else if is_pending_trust(trimmed) {
+        format!(
+            "{trimmed} (their host is online and showing the pairing prompt; will deliver automatically once approved -- do not resend)."
+        )
+    } else {
+        format!(
+            "Waiting for recipient approval: {trimmed} (their host is online and showing the pairing prompt; will deliver automatically once approved -- do not resend)."
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -957,6 +1072,7 @@ where
                             "Accounts server is currently unreachable; queued in local outbox for automatic retry."
                                 .into(),
                         ),
+                        recipient_online: peer::is_member_online(core, &target.org, &target.member),
                     });
                 }
                 return Err(A2ASendError::Retryable(
@@ -984,6 +1100,7 @@ where
                     "Accounts server is currently unreachable; queued in local outbox for automatic retry."
                         .into(),
                 ),
+                recipient_online: peer::is_member_online(core, &target.org, &target.member),
             });
         }
         return Err(A2ASendError::Retryable(
@@ -1009,6 +1126,7 @@ where
                     "Peer has no connected host yet; queued in local outbox for automatic retry."
                         .into(),
                 ),
+                recipient_online: false,
             });
         }
         return Err(A2ASendError::Retryable(
@@ -1078,18 +1196,22 @@ where
         }
         match outcome {
             V2SendOutcome::Delivered => {
+                let _ = core.peer().outbox.remove_by_id(&message.message_id);
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::Direct,
                     note: None,
+                    recipient_online: true,
                 });
             }
             V2SendOutcome::QueuedPullOnly => {
+                let _ = core.peer().outbox.remove_by_id(&message.message_id);
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::QueuedPullOnly,
                     note: Some(
-                        "Peer is configured as pull-only; message was queued for their @Chief's next local turn."
+                        "Delivered to peer's online host; queued locally for their @Chief's next turn (pull-only mode)."
                             .into(),
                     ),
+                    recipient_online: true,
                 });
             }
             V2SendOutcome::PendingTrust(reason) => {
@@ -1107,7 +1229,8 @@ where
                 }
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::PendingTrust,
-                    note: Some(reason),
+                    note: Some(format_pending_trust_note(&reason)),
+                    recipient_online: true,
                 });
             }
             V2SendOutcome::Refused(reason) => {
@@ -1143,6 +1266,7 @@ where
                         "Peer host has not refreshed the server signing key yet (unknown_key); queued in local outbox for automatic retry."
                             .into(),
                     ),
+                    recipient_online: true,
                 });
             }
             return Err(A2ASendError::Retryable(reason));
@@ -1210,12 +1334,16 @@ where
             }
             if queued_any {
                 let _ = core.peer().outbox.remove_by_id(&message.message_id);
+                let recipient_online = peer::is_member_online(core, &target.org, &target.member);
+                let note = if recipient_online {
+                    "Direct P2P did not complete; delivered via encrypted relay to recipient's online host (notifies their Sikemux immediately, or holds for first-contact pairing approval -- do not resend)."
+                } else {
+                    "Recipient has no online host right now; queued in encrypted relay (72h dead-drop) for delivery when they come online."
+                };
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::DeadDrop,
-                    note: Some(
-                        "Peer host is offline or busy; sealed into an E2EE 72h dead-drop for delivery when they reconnect."
-                            .into(),
-                    ),
+                    note: Some(note.into()),
+                    recipient_online,
                 });
             }
             if let Some(reason) = last_conflict_err {
@@ -1225,6 +1353,7 @@ where
     }
 
     if enqueue_on_offline {
+        let recipient_online = peer::is_member_online(core, &target.org, &target.member);
         core.peer().outbox.enqueue(OutboxEntry::new(
             message.message_id.clone(),
             target.org.clone(),
@@ -1235,12 +1364,15 @@ where
                 message: Box::new(message),
             },
         ));
+        let note = if recipient_online {
+            "Could not reach recipient's host or relay right now; queued in local outbox for automatic retry."
+        } else {
+            "Recipient has no online host right now; queued in local outbox for delivery when they come online."
+        };
         return Ok(A2ASendResult {
             delivery: A2ADeliveryMethod::Outbox,
-            note: Some(
-                "Accounts server or peer host is currently unreachable; queued in local outbox for automatic retry."
-                    .into(),
-            ),
+            note: Some(note.into()),
+            recipient_online,
         });
     }
 
@@ -1314,10 +1446,11 @@ pub(crate) async fn send_frame_to_host(
             status: AgentDeliveryStatus::PendingTrust,
             reason,
             ..
-        }) => SendOutcome::Refused(format!(
-            "Waiting for {}",
-            reason.unwrap_or_else(|| "teammate A2A trust approval".into())
-        )),
+        }) => SendOutcome::Refused(match reason {
+            Some(r) if is_pending_trust(&r) => r,
+            Some(r) => format!("Waiting for {r}"),
+            None => "Waiting for teammate A2A trust approval".into(),
+        }),
         Ok(PeerHear::AgentMessageAck {
             status: AgentDeliveryStatus::HostBusy | AgentDeliveryStatus::RateLimited,
             ..

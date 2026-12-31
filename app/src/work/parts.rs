@@ -115,6 +115,9 @@ pub(super) fn holder_words(holder: &Holder) -> String {
 
 /// A holder as the memo says them: an agent by its own name, a teammate's as theirs.
 pub(super) fn named_words(holder: &Holder, agent: Option<&str>) -> String {
+    let agent = agent
+        .map(|a| a.trim().trim_start_matches('@').trim())
+        .filter(|a| !a.is_empty());
     match (holder, agent) {
         (Holder::Agents, Some(agent)) => format!("@{agent}"),
         (Holder::Person(person) | Holder::PersonsAgents(person), Some(agent)) => {
@@ -370,5 +373,25 @@ pub(super) fn outcome_words(outcome: RunOutcome, t: &Tokens) -> (&'static str, H
         RunOutcome::Escalated => (t!("Escalated"), t.warn),
         RunOutcome::Promoted => (t!("Promoted"), t.warn),
         RunOutcome::Failed => (t!("Failed"), t.danger),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{named_words, Holder};
+
+    #[test]
+    fn named_words_never_doubles_at_prefix() {
+        assert_eq!(named_words(&Holder::Agents, Some("Chief")), "@Chief");
+        assert_eq!(named_words(&Holder::Agents, Some("@Chief")), "@Chief");
+        assert_eq!(named_words(&Holder::Agents, Some("@@Chief")), "@Chief");
+        assert_eq!(
+            named_words(&Holder::Person("Ankit".into()), Some("@Chief")),
+            "Ankit's @Chief"
+        );
+        assert_eq!(
+            named_words(&Holder::Person("Ankit".into()), Some("Chief")),
+            "Ankit's @Chief"
+        );
     }
 }

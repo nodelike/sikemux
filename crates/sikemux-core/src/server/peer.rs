@@ -34,8 +34,8 @@ pub(crate) use directory::{
 };
 pub(crate) use read::{
     batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
-    local_folder_for_key, member_teammate, online_members, org_member, registry_online_members,
-    registry_teammates, tasks, teammate_of_host,
+    is_member_online, local_folder_for_key, member_teammate, online_members, org_member,
+    registry_online_members, registry_teammates, tasks, teammate_of_host,
 };
 pub(crate) use serve::{serve, shared_folder};
 

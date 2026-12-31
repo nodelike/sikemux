@@ -1417,7 +1417,13 @@ pub(crate) async fn drain_next_pull_message(
                 let audit_peer = if item.from_member_name.is_empty() {
                     item.peer_member.clone()
                 } else {
-                    format!("@{} ({})", item.from_agent, item.from_member_name)
+                    let clean_agent = item.from_agent.trim().trim_start_matches('@').trim();
+                    let shown_agent = if clean_agent.is_empty() {
+                        "agent"
+                    } else {
+                        clean_agent
+                    };
+                    format!("@{shown_agent} ({})", item.from_member_name)
                 };
                 record_audit_log(
                     core,
@@ -2237,12 +2243,18 @@ pub(crate) async fn handle_agent_message(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| msg.project.scope_key());
+    let clean_from_agent = msg.from_agent.trim().trim_start_matches('@').trim();
+    let shown_from_agent = if clean_from_agent.is_empty() {
+        "agent"
+    } else {
+        clean_from_agent
+    };
     let wrapped_xml = match wrap_external_agent_message(&ExternalMessageFrame {
         scope: "same-org",
         org: &ticket.from_org,
         org_slug: msg.from_org_slug.as_deref(),
         person: &ticket.member_name,
-        agent: &msg.from_agent,
+        agent: shown_from_agent,
         project: project_label,
         thread_id: &msg.thread_id,
         turn: next_turn,
@@ -2263,7 +2275,7 @@ pub(crate) async fn handle_agent_message(
         }
     };
 
-    let peer_display = format!("@{} ({})", msg.from_agent, ticket.member_name);
+    let peer_display = format!("@{shown_from_agent} ({})", ticket.member_name);
 
     if pull_only {
         let mut stored = core.peer().a2a.stored.locked();
@@ -2281,7 +2293,7 @@ pub(crate) async fn handle_agent_message(
             project_scope: msg.project.scope_key().to_owned(),
             peer_member: ticket.member.clone(),
             from_member_name: ticket.member_name.clone(),
-            from_agent: msg.from_agent.clone(),
+            from_agent: clean_from_agent.to_owned(),
             bound_folder: bound_folder.clone(),
             wrapped_xml,
             received_at: now,
