@@ -399,6 +399,14 @@ pub(crate) fn same_document_url(current: Option<&str>, expected: &str) -> bool {
     !current.is_empty() && !expected.is_empty() && current == expected
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::Tab;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub use crate::no_engine::Tab;
+#[cfg(windows)]
+pub use crate::windows::Tab;
+
 #[cfg(test)]
 mod same_document_url_tests {
     use super::same_document_url;
@@ -426,11 +434,3 @@ mod same_document_url_tests {
         ));
     }
 }
-
-#[cfg(target_os = "linux")]
-pub use crate::linux::Tab;
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub use crate::no_engine::Tab;
-#[cfg(windows)]
-pub use crate::windows::Tab;
