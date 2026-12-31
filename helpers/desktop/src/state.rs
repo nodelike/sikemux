@@ -117,6 +117,14 @@ impl AbortSignal {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn human_activity_snapshot(&self) -> HumanActivitySnapshot {
+        HumanActivitySnapshot {
+            keys: self.human.keys.load(Ordering::SeqCst),
+            clicks: self.human.clicks.load(Ordering::SeqCst),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn human_intervened(&self, since: HumanActivitySnapshot) -> bool {
         self.human.mouse_moved.load(Ordering::SeqCst)
             || self.human.keys.load(Ordering::SeqCst) != since.keys

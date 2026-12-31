@@ -2103,6 +2103,38 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
                         self.windows_present.store(true, Ordering::SeqCst);
                         Ok(json!({ "ok": true }))
                     }
+                    "desktop.isolated" => {
+                        let op = params["operation"].as_str().unwrap_or("");
+                        match op {
+                            "park" => Ok(json!({
+                                "ok": true,
+                                "sessionId": params.get("sessionId").and_then(Value::as_str).unwrap_or("default"),
+                                "displayId": 77,
+                                "windowId": 113850,
+                                "frame": { "x": 1800.0, "y": 0.0, "w": 900.0, "h": 700.0 },
+                                "originalBounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 }
+                            })),
+                            "restore" => Ok(json!({
+                                "ok": true,
+                                "windowId": 113850,
+                                "restored": true
+                            })),
+                            _ => Err(format!("unexpected isolated op: {params}")),
+                        }
+                    }
+                    "desktop.act" => {
+                        if params["kind"] == json!("activate") {
+                            Ok(json!({
+                                "ok": true,
+                                "delivery": "foreground",
+                                "windowId": 113850,
+                                "onCurrentSpace": true,
+                                "frontmost": true
+                            }))
+                        } else {
+                            Err(format!("unexpected act call: {params}"))
+                        }
+                    }
                     "desktop.ocr" => Ok(json!({
                         "windowId": 113850,
                         "width": 900,
@@ -2119,8 +2151,13 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
         }
     }
 
-    // 1. Existing off-Space window: activate: false and isolatedDesktop: true never call desktop.act("activate"),
-    //    and win.ocr() defaults accurate: true while win.ocr({ accurate: false }) opts out.
+    // 1. Existing off-Space window:
+    //    - activate: false skips both desktop.act("activate") and desktop.isolated("park").
+    //    - isolatedDesktop: true calls desktop.isolated("park") without calling desktop.act("activate")
+    //      and updates live window bounds + onCurrentSpace.
+    //    - win.park("my-desk") and win.restore("my-desk") accept string sessionId without spreading
+    //      string characters into numeric keys ("0", "1", ...), and object form still works.
+    //    - win.ocr() defaults accurate: true while win.ocr({ accurate: false }) opts out.
     let backend = InspectCallsBackend {
         calls: Mutex::new(Vec::new()),
         windows_present: AtomicBool::new(true),
@@ -2130,11 +2167,18 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
         r#"
             const w1 = await desktop.open("WhatsApp", { activate: false });
             const w2 = await desktop.open("WhatsApp", { isolatedDesktop: true });
+            const w3 = await desktop.open("WhatsApp", { isolatedDesktop: true, sessionId: "desk-1" });
+            await w1.park("my-desk");
+            await w1.park({ sessionId: "obj-desk" });
+            await w1.restore("my-desk");
             const ocrDefault = await w1.ocr();
             const ocrFast = await w1.ocr({ accurate: false });
             return {
                 id1: w1.id,
                 id2: w2.id,
+                id3: w3.id,
+                w2BoundsX: w2.bounds.x,
+                w2OnSpace: w2.onCurrentSpace,
                 defaultAcc: ocrDefault.echoAccurate,
                 fastAcc: ocrFast.echoAccurate
             };
@@ -2148,12 +2192,46 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
     assert_eq!(res["ok"], json!(true), "unexpected failure: {res}");
     assert_eq!(res["value"]["id1"], json!(113850));
     assert_eq!(res["value"]["id2"], json!(113850));
+    assert_eq!(res["value"]["id3"], json!(113850));
+    assert_eq!(res["value"]["w2BoundsX"].as_f64(), Some(1800.0));
+    assert_eq!(res["value"]["w2OnSpace"], json!(true));
     assert_eq!(res["value"]["defaultAcc"], json!(true));
     assert_eq!(res["value"]["fastAcc"], json!(false));
     let calls = backend.calls.lock().unwrap().clone();
     assert!(
         !calls.iter().any(|(m, _)| m == "desktop.act"),
         "expected zero activate calls when activate:false / isolatedDesktop:true, got: {calls:?}"
+    );
+    let isolated_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "desktop.isolated")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        isolated_calls.len(),
+        5,
+        "expected 2 open(isolatedDesktop) parks + 2 win.park + 1 win.restore, got: {isolated_calls:?}"
+    );
+    assert_eq!(isolated_calls[0]["operation"], json!("park"));
+    assert_eq!(isolated_calls[0]["windowId"], json!(113850));
+    assert_eq!(isolated_calls[0].get("sessionId"), None);
+    assert_eq!(isolated_calls[1]["operation"], json!("park"));
+    assert_eq!(isolated_calls[1]["sessionId"], json!("desk-1"));
+    assert_eq!(isolated_calls[2]["operation"], json!("park"));
+    assert_eq!(isolated_calls[2]["sessionId"], json!("my-desk"));
+    assert!(
+        isolated_calls[2].get("0").is_none(),
+        "win.park(\"my-desk\") must never spread string indices: {:?}",
+        isolated_calls[2]
+    );
+    assert_eq!(isolated_calls[3]["operation"], json!("park"));
+    assert_eq!(isolated_calls[3]["sessionId"], json!("obj-desk"));
+    assert_eq!(isolated_calls[4]["operation"], json!("restore"));
+    assert_eq!(isolated_calls[4]["sessionId"], json!("my-desk"));
+    assert!(
+        isolated_calls[4].get("0").is_none(),
+        "win.restore(\"my-desk\") must never spread string indices: {:?}",
+        isolated_calls[4]
     );
 
     // 2. Closed app with activate: false passes background: true to desktop.launch and skips activate.
@@ -2190,4 +2268,37 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
         !launch_calls.iter().any(|(m, _)| m == "desktop.act"),
         "expected zero activate calls after background launch, got: {launch_calls:?}"
     );
+
+    // 3. desktop.window(id) accepts numeric or numeric-string IDs, and win.activate() updates live metadata.
+    let act_backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(true),
+    };
+    let act_res = run_drive(
+        &act_backend,
+        r#"
+            const w = await desktop.window("113850");
+            const beforeSpace = w.onCurrentSpace;
+            const beforeFront = w.frontmost;
+            await w.activate();
+            return {
+                id: w.id,
+                beforeSpace,
+                beforeFront,
+                afterSpace: w.onCurrentSpace,
+                afterFront: w.frontmost
+            };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(act_res["ok"], json!(true), "unexpected failure: {act_res}");
+    assert_eq!(act_res["value"]["id"], json!(113850));
+    assert_eq!(act_res["value"]["beforeSpace"], json!(false));
+    assert_eq!(act_res["value"]["beforeFront"], json!(false));
+    assert_eq!(act_res["value"]["afterSpace"], json!(true));
+    assert_eq!(act_res["value"]["afterFront"], json!(true));
 }

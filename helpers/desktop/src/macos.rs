@@ -54,7 +54,8 @@ const AX_CF_RANGE: u32 = 4;
 const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.15;
 const AX_WAKE_POLL_SLICE: Duration = Duration::from_millis(50);
 const AX_WAKE_MAX_WAIT: Duration = Duration::from_millis(500);
-const ACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
+const ACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACTIVATE_AX_POLL_TIMEOUT: Duration = Duration::from_millis(120);
 const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(250);
 const MAX_CACHED_GENS_PER_WINDOW: usize = 3;
 const MAX_CACHED_WINDOWS: usize = 16;
@@ -597,7 +598,7 @@ impl Backend {
         }
         if let Some(prev_pid) = saved.prev_pid {
             if frontmost_application_pid() != Some(prev_pid) {
-                let _ = activate_pid(prev_pid);
+                let _ = activate_pid_restore(prev_pid);
             }
         }
         if self.lease_epoch.load(Ordering::SeqCst) != epoch {
@@ -1136,16 +1137,37 @@ impl Backend {
                 ),
             ));
         }
+        if is_target_identity_blocked(window.pid, &window.app, window.bundle_id.as_deref()) {
+            return Err(HelperError::new(
+                "blocked_surface",
+                format!(
+                    "Refusing to activate protected or blocked target '{}'.",
+                    window.app
+                ),
+            ));
+        }
         self.note_foreground_elevation();
-        activate_pid_and_raise(window)?;
-        let deadline = Instant::now() + ACTIVATE_WAIT_TIMEOUT;
+        let mut raised = activate_pid_and_raise(window)?;
+        let started = Instant::now();
+        let deadline = started + ACTIVATE_WAIT_TIMEOUT;
+        let mut retried_window_menu = false;
         while Instant::now() < deadline {
             let frontmost_ok = frontmost_application_pid() == Some(window.pid);
             let live = self.lookup_window_by_id(window.window_id);
             if frontmost_ok {
                 if let Some(ref w) = live {
                     if w.on_current_space {
+                        if !raised {
+                            let _ = raise_ax_window(w);
+                        }
                         return Ok(w.clone());
+                    }
+                    if !retried_window_menu
+                        && !w.minimized
+                        && started.elapsed() >= Duration::from_millis(350)
+                    {
+                        retried_window_menu = true;
+                        let _ = bring_window_to_current_space_non_disruptive(w);
                     }
                 }
             }
@@ -1155,6 +1177,10 @@ impl Backend {
         let frontmost_ok = frontmost_application_pid() == Some(window.pid);
         if let Some(w) = live {
             if frontmost_ok && w.on_current_space {
+                if !raised {
+                    raised = raise_ax_window(&w);
+                    let _ = raised;
+                }
                 return Ok(w);
             }
             if !w.on_current_space {
@@ -1178,6 +1204,73 @@ impl Backend {
                 ACTIVATE_WAIT_TIMEOUT.as_millis()
             ),
         ))
+    }
+
+    fn park_window_with_offspace_recovery(
+        &self,
+        session_id: Option<&str>,
+        window: &WindowInfo,
+        lease_scoped: bool,
+    ) -> HelperResult<Value> {
+        let lookup = |wid: u64| self.lookup_window_by_id(wid);
+        let prev_pid = frontmost_application_pid().filter(|&p| p != window.pid);
+        let prev_cursor = current_mouse_location();
+        let human_start = self.abort.human_activity_snapshot();
+        park_with_offspace_recovery_flow(
+            window,
+            || {
+                self.virtual_displays.park_window(
+                    session_id,
+                    window,
+                    &lookup,
+                    &set_window_frame_for_virtual_display,
+                    lease_scoped,
+                )
+            },
+            || {
+                if active_os_auth_surface().is_some()
+                    || is_target_identity_blocked(
+                        window.pid,
+                        &window.app,
+                        window.bundle_id.as_deref(),
+                    )
+                {
+                    return Err(HelperError::new(
+                        "blocked_surface",
+                        format!(
+                            "Refusing off-Space park recovery for '{}' due to protected/security surface.",
+                            window.app
+                        ),
+                    ));
+                }
+                self.activate_and_wait(window)
+            },
+            |live_window| {
+                self.virtual_displays.park_window(
+                    session_id,
+                    live_window,
+                    &lookup,
+                    &set_window_frame_for_virtual_display,
+                    lease_scoped,
+                )
+            },
+            || {
+                let Some(prev) = prev_pid else {
+                    return;
+                };
+                if self.abort.human_intervened(human_start) || active_os_auth_surface().is_some() {
+                    return;
+                }
+                if let (Some(cur), Some(anchor)) = (current_mouse_location(), prev_cursor) {
+                    if (cur.x - anchor.x).hypot(cur.y - anchor.y) > HUMAN_MOUSE_YIELD_PX {
+                        return;
+                    }
+                }
+                if frontmost_application_pid() != Some(prev) {
+                    let _ = activate_pid_restore(prev);
+                }
+            },
+        )
     }
 
     fn schedule_clipboard_restore(
@@ -1436,13 +1529,7 @@ impl Backend {
         let mut translated_req: Option<ActRequest> = None;
         if req.isolated_desktop && req.kind != "activate" && virtual_display_available() {
             let old_bounds = window.bounds;
-            let _ = self.virtual_displays.park_window(
-                None,
-                &window,
-                &|wid| self.lookup_window_by_id(wid),
-                &set_window_frame_for_virtual_display,
-                true,
-            )?;
+            let _ = self.park_window_with_offspace_recovery(None, &window, true)?;
             if let Some(fresh) = self.lookup_window_by_id(window.window_id) {
                 if fresh.bounds != old_bounds {
                     translated_req = Some(translate_act_request_for_frame(
@@ -2367,14 +2454,25 @@ impl Backend {
         if is_session_locked() {
             return Err(HelperError::session_locked());
         }
+        if req.operation == "park" {
+            let wid = req
+                .window_id
+                .ok_or_else(|| HelperError::invalid("isolated park requires windowId"))?;
+            let win = self
+                .lookup_window_by_id(wid)
+                .filter(|w| req.pid.is_none_or(|p| w.pid == p))
+                .ok_or_else(|| {
+                    HelperError::not_found(format!("window {wid} not found for virtual display"))
+                })?;
+            return self.park_window_with_offspace_recovery(req.session_id.as_deref(), &win, false);
+        }
         // Only apply the caller's PID filter to single-window park/restore requests;
         // session close and restore-all must be able to restore windows across every PID.
-        let filter_pid =
-            if req.operation == "park" || (req.operation == "restore" && req.window_id.is_some()) {
-                req.pid
-            } else {
-                None
-            };
+        let filter_pid = if req.operation == "restore" && req.window_id.is_some() {
+            req.pid
+        } else {
+            None
+        };
         self.virtual_displays.handle_request(
             req,
             |wid| {
@@ -2980,16 +3078,43 @@ fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
     out
 }
 
+fn cf_window_list_contains_window_id(list: &CFArray<CFType>, window_id: u32) -> bool {
+    let target = i64::from(window_id);
+    for item in list.iter() {
+        let raw = item.as_CFTypeRef();
+        if raw.is_null() {
+            continue;
+        }
+        // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+        if let Some(id) = info
+            .find(CFString::from_static_string("kCGWindowNumber"))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64())
+        {
+            if id == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_window_on_current_space(window_id: u32) -> bool {
-    // SAFETY: O(1) CoreGraphics on-screen check for a single window ID.
-    let list =
-        unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | OPTION_INCLUDING_WINDOW, window_id) };
+    if window_id == 0 {
+        return false;
+    }
+    // Check membership against the global on-screen list rather than OPTION_INCLUDING_WINDOW,
+    // which CoreGraphics returns unconditionally even when the window sits on another Space.
+    // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
+    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
     if list.is_null() {
         return false;
     }
     // SAFETY: list is a non-null retained CFArray.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
-    !list.is_empty()
+    cf_window_list_contains_window_id(&list, window_id)
 }
 
 struct ScreenScale {
@@ -3192,6 +3317,7 @@ fn window_ax_missing_error(window: &WindowInfo) -> HelperError {
 fn is_bundle_id(target: &str) -> bool {
     target.contains('.')
         && !target.starts_with('.')
+        && !target.starts_with('-')
         && !target.ends_with('.')
         && !target.contains("..")
         && target
@@ -5413,9 +5539,7 @@ fn try_ax_window_menu_list_item(pid: u32, title: &str) -> bool {
 /// frontmost focus, e.g. via the app's AX menu (`Window > Bring All to Front` or window-list entry
 /// strictly after the last `Window` menu separator).
 fn bring_window_to_current_space_non_disruptive(window: &WindowInfo) -> bool {
-    if window.pid == std::process::id()
-        || is_protected_target_owner(&window.app)
-        || is_blocked_launch_identity(&window.app, window.bundle_id.as_deref())
+    if is_target_identity_blocked(window.pid, &window.app, window.bundle_id.as_deref())
         || active_os_auth_surface().is_some()
     {
         return false;
@@ -5782,7 +5906,137 @@ fn try_ax_menu_item(pid: u32, path: &[&str]) -> bool {
     false
 }
 
-fn activate_pid(pid: u32) -> HelperResult<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivateMode {
+    Target,
+    RestorePrevious,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ActivateSequenceOutcome {
+    ns_activate_ok: bool,
+    ax_frontmost_ok: bool,
+    open_bundle_ok: bool,
+    became_ready: bool,
+}
+
+fn is_target_identity_blocked(pid: u32, app_name: &str, bundle_id: Option<&str>) -> bool {
+    if pid == std::process::id()
+        || is_protected_target_owner(app_name)
+        || is_blocked_launch_identity(app_name, bundle_id)
+    {
+        return true;
+    }
+    if let Some(live) = app_info_for_pid(pid) {
+        if is_protected_target_owner(&live.name)
+            || is_blocked_launch_identity(&live.name, live.bundle_id.as_deref())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validated_open_bundle_id(
+    app_name: &str,
+    bundle_id: Option<&str>,
+    resolved_identity: Option<(Option<&str>, Option<&str>, Option<&str>)>,
+) -> Option<String> {
+    let bid = bundle_id?.trim();
+    if bid.is_empty() || !is_bundle_id(bid) {
+        return None;
+    }
+    if is_protected_target_owner(app_name) || is_blocked_launch_identity(app_name, Some(bid)) {
+        return None;
+    }
+    if let Some((res_bid, res_name, res_stem)) = resolved_identity {
+        if let Some(rb) = res_bid {
+            if is_blocked_launch_identity("", Some(rb)) {
+                return None;
+            }
+        }
+        if let Some(rn) = res_name {
+            if is_protected_target_owner(rn) || is_blocked_launch_identity(rn, res_bid) {
+                return None;
+            }
+        }
+        if let Some(rs) = res_stem {
+            if is_protected_target_owner(rs) || is_blocked_launch_identity(rs, res_bid) {
+                return None;
+            }
+        }
+    }
+    Some(bid.to_owned())
+}
+
+fn run_activate_sequence<FNs, FAx, FReady, FOpen, FWait>(
+    mode: ActivateMode,
+    mut try_ns_activate: FNs,
+    mut try_ax_frontmost: FAx,
+    mut is_ready: FReady,
+    mut try_open_bundle: FOpen,
+    mut wait_for_ready: FWait,
+) -> ActivateSequenceOutcome
+where
+    FNs: FnMut() -> bool,
+    FAx: FnMut() -> bool,
+    FReady: FnMut() -> bool,
+    FOpen: FnMut() -> bool,
+    FWait: FnMut(&mut dyn FnMut() -> bool) -> bool,
+{
+    let mut out = ActivateSequenceOutcome {
+        ns_activate_ok: try_ns_activate(),
+        ..Default::default()
+    };
+    if is_ready() {
+        out.became_ready = true;
+        return out;
+    }
+    // macOS 14+ cooperative activation frequently ignores NSRunningApplication.activateWithOptions
+    // from background helpers even when it returns YES; escalate via AXFrontmost first.
+    out.ax_frontmost_ok = try_ax_frontmost();
+    if wait_for_ready(&mut is_ready) {
+        out.became_ready = true;
+        return out;
+    }
+    if mode == ActivateMode::Target {
+        out.open_bundle_ok = try_open_bundle();
+        if out.open_bundle_ok && is_ready() {
+            out.became_ready = true;
+        }
+    }
+    out
+}
+
+fn park_with_offspace_recovery_flow<FParkFirst, FActivate, FParkRetry, FRestore>(
+    window: &WindowInfo,
+    park_first: FParkFirst,
+    activate_target: FActivate,
+    park_retry: FParkRetry,
+    mut restore_focus: FRestore,
+) -> HelperResult<Value>
+where
+    FParkFirst: FnOnce() -> HelperResult<Value>,
+    FActivate: FnOnce() -> HelperResult<WindowInfo>,
+    FParkRetry: FnOnce(&WindowInfo) -> HelperResult<Value>,
+    FRestore: FnMut(),
+{
+    match park_first() {
+        Ok(val) => Ok(val),
+        Err(err) if err.code == "window_off_space" && !window.minimized => {
+            let activated = activate_target();
+            let result = match activated {
+                Ok(live_window) => park_retry(&live_window),
+                Err(act_err) => Err(act_err),
+            };
+            restore_focus();
+            result
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn ns_unhide_and_activate_pid(pid: u32) -> bool {
     let mut ok = false;
     autoreleasepool(|_| {
         if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
@@ -5802,7 +6056,131 @@ fn activate_pid(pid: u32) -> HelperResult<()> {
             }
         }
     });
-    if ok {
+    ok
+}
+
+fn set_pid_ax_frontmost(pid: u32) -> bool {
+    // SAFETY: AXUIElementCreateApplication returns a retained handle or null.
+    let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+    if app_raw.is_null() {
+        return false;
+    }
+    // SAFETY: wrapping retained application element.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    set_app_ax_bool(&app_el, "AXFrontmost")
+}
+
+fn try_open_bundle_for_pid(pid: u32, window: Option<&WindowInfo>) -> bool {
+    if active_os_auth_surface().is_some() {
+        return false;
+    }
+    let Some(live) = app_info_for_pid(pid) else {
+        return false;
+    };
+    if let Some(win) = window {
+        if is_protected_target_owner(&win.app)
+            || is_blocked_launch_identity(&win.app, win.bundle_id.as_deref())
+        {
+            return false;
+        }
+    }
+    let Some(raw_bid) = live.bundle_id.as_deref() else {
+        return false;
+    };
+    if let Some(expected_bid) = window.and_then(|w| w.bundle_id.as_deref()) {
+        if !raw_bid.eq_ignore_ascii_case(expected_bid) {
+            return false;
+        }
+    }
+    let resolved = resolve_macos_app_identity(raw_bid, true);
+    let resolved_refs = resolved
+        .as_ref()
+        .map(|(b, n, s)| (b.as_deref(), n.as_deref(), s.as_deref()));
+    let Some(bid) = validated_open_bundle_id(&live.name, Some(raw_bid), resolved_refs) else {
+        return false;
+    };
+    #[allow(clippy::disallowed_methods)]
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-b")
+        .arg(&bid)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    status.is_ok_and(|s| s.success())
+}
+
+fn activate_pid_with_mode(
+    pid: u32,
+    mode: ActivateMode,
+    window: Option<&WindowInfo>,
+) -> HelperResult<()> {
+    if active_os_auth_surface().is_some() {
+        return Err(HelperError::new(
+            "blocked_surface",
+            "Refusing to activate while an OS authentication/security surface is active.",
+        ));
+    }
+    match mode {
+        ActivateMode::Target => {
+            let (app_name, bundle_id) = window
+                .map(|w| (w.app.as_str(), w.bundle_id.as_deref()))
+                .unwrap_or(("", None));
+            if is_target_identity_blocked(pid, app_name, bundle_id) {
+                return Err(HelperError::new(
+                    "blocked_surface",
+                    format!("Refusing to activate protected or blocked pid {pid}."),
+                ));
+            }
+        }
+        ActivateMode::RestorePrevious => {
+            if pid == std::process::id() {
+                return Ok(());
+            }
+            if let Some(live) = app_info_for_pid(pid) {
+                if is_strict_os_auth_owner(&live.name) {
+                    return Err(HelperError::new(
+                        "blocked_surface",
+                        format!(
+                            "Refusing to restore focus to OS auth surface '{}'.",
+                            live.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let target_wid = window.and_then(|w| u32::try_from(w.window_id).ok());
+    let out = run_activate_sequence(
+        mode,
+        || ns_unhide_and_activate_pid(pid),
+        || set_pid_ax_frontmost(pid),
+        || {
+            if frontmost_application_pid() != Some(pid) {
+                return false;
+            }
+            match target_wid {
+                Some(wid) => is_window_on_current_space(wid),
+                None => true,
+            }
+        },
+        || try_open_bundle_for_pid(pid, window),
+        |check_ready| {
+            let deadline = Instant::now() + ACTIVATE_AX_POLL_TIMEOUT;
+            while Instant::now() < deadline {
+                if check_ready() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            check_ready()
+        },
+    );
+
+    if out.became_ready || out.ns_activate_ok || out.ax_frontmost_ok || out.open_bundle_ok {
         Ok(())
     } else {
         Err(HelperError::new(
@@ -5812,32 +6190,67 @@ fn activate_pid(pid: u32) -> HelperResult<()> {
     }
 }
 
-fn activate_pid_and_raise(window: &WindowInfo) -> HelperResult<()> {
+fn activate_pid_restore(pid: u32) -> HelperResult<()> {
+    activate_pid_with_mode(pid, ActivateMode::RestorePrevious, None)
+}
+
+fn raise_ax_window(window: &WindowInfo) -> bool {
+    // SAFETY: raising the specific target window via AXMain + AXRaise if accessible.
+    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    if app_raw.is_null() {
+        return false;
+    }
+    // SAFETY: wrapping retained application element.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let Some(win_el) = find_ax_window_with_recovery(&app_el, window) else {
+        return false;
+    };
+    if ax_copy_attr(&win_el, "AXMinimized")
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .is_some_and(bool::from)
+    {
+        let no = CFBoolean::false_value();
+        // SAFETY: unminimizing specific target window via AXMinimized = false.
+        unsafe {
+            let _ = AXUIElementSetAttributeValue(
+                win_el.as_CFTypeRef(),
+                CFString::from_static_string("AXMinimized").as_concrete_TypeRef(),
+                no.as_CFTypeRef(),
+            );
+        }
+    }
+    let yes = CFBoolean::true_value();
+    // SAFETY: setting AXMain and performing AXRaise on specific window handle.
+    unsafe {
+        let _ = AXUIElementSetAttributeValue(
+            win_el.as_CFTypeRef(),
+            CFString::from_static_string("AXMain").as_concrete_TypeRef(),
+            yes.as_CFTypeRef(),
+        );
+    }
+    let _ = perform_ax_action(&win_el, "AXRaise");
+    true
+}
+
+fn activate_pid_and_raise(window: &WindowInfo) -> HelperResult<bool> {
+    if active_os_auth_surface().is_some()
+        || is_target_identity_blocked(window.pid, &window.app, window.bundle_id.as_deref())
+    {
+        return Err(HelperError::new(
+            "blocked_surface",
+            format!(
+                "Refusing to activate protected or blocked target '{}'.",
+                window.app
+            ),
+        ));
+    }
     if !window.on_current_space && !window.minimized {
         let _ = bring_window_to_current_space_non_disruptive(window);
     }
-    activate_pid(window.pid)?;
-    // SAFETY: raising the specific target window via AXMain + AXRaise if accessible.
-    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
-    if !app_raw.is_null() {
-        // SAFETY: wrapping retained application element.
-        let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
-        // SAFETY: setting per-call AX timeout.
-        unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
-        if let Some(win_el) = find_ax_window_with_recovery(&app_el, window) {
-            let yes = CFBoolean::true_value();
-            // SAFETY: setting AXMain and performing AXRaise on specific window handle.
-            unsafe {
-                let _ = AXUIElementSetAttributeValue(
-                    win_el.as_CFTypeRef(),
-                    CFString::from_static_string("AXMain").as_concrete_TypeRef(),
-                    yes.as_CFTypeRef(),
-                );
-            }
-            let _ = perform_ax_action(&win_el, "AXRaise");
-        }
-    }
-    Ok(())
+    activate_pid_with_mode(window.pid, ActivateMode::Target, Some(window))?;
+    Ok(raise_ax_window(window))
 }
 
 fn post_slps_focus_without_raise(pid: i32, window_id: u64) {
@@ -7119,5 +7532,266 @@ mod tests {
         );
         assert_eq!(img.get_pixel(12, 12).0, [0, 0, 0, 255]);
         assert_eq!(img.get_pixel(2, 2).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn is_window_on_current_space_checks_global_on_screen_list_membership() {
+        let make_win_dict = |wid: i64| -> CFType {
+            let key = CFString::from_static_string("kCGWindowNumber");
+            let val = CFNumber::from(wid);
+            CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]).as_CFType()
+        };
+        let missing_key_dict = CFDictionary::from_CFType_pairs(&[(
+            CFString::from_static_string("kCGWindowOwnerName").as_CFType(),
+            CFString::from_static_string("WhatsApp").as_CFType(),
+        )])
+        .as_CFType();
+
+        let on_screen = CFArray::from_CFTypes(&[
+            make_win_dict(101),
+            missing_key_dict,
+            make_win_dict(202),
+            make_win_dict(113850),
+        ]);
+
+        assert!(cf_window_list_contains_window_id(&on_screen, 101));
+        assert!(cf_window_list_contains_window_id(&on_screen, 113850));
+        // Off-Space window absent from the global ON_SCREEN_ONLY list must report false.
+        assert!(!cf_window_list_contains_window_id(&on_screen, 999999));
+        assert!(!cf_window_list_contains_window_id(&on_screen, 0));
+
+        // Live CoreGraphics sanity checks: impossible window IDs are never on the current Space.
+        assert!(!is_window_on_current_space(0));
+        assert!(!is_window_on_current_space(u32::MAX));
+    }
+
+    #[test]
+    fn activate_sequence_escalates_past_ignored_ns_activate_and_guards_open_bundle() {
+        // 1. macOS 14+ ignores activateWithOptions (even returning YES); AXFrontmost succeeds
+        //    and makes the target ready so `open -b` is never spawned.
+        let ready = std::cell::Cell::new(false);
+        let ax_called = std::cell::Cell::new(false);
+        let open_called = std::cell::Cell::new(false);
+        let out = run_activate_sequence(
+            ActivateMode::Target,
+            || true, // NSRunningApplication.activateWithOptions returned YES, but ignored
+            || {
+                ax_called.set(true);
+                ready.set(true);
+                true
+            },
+            || ready.get(),
+            || {
+                open_called.set(true);
+                true
+            },
+            |check| check(),
+        );
+        assert!(
+            ax_called.get(),
+            "AXFrontmost must run when NS activate was ignored"
+        );
+        assert!(
+            !open_called.get(),
+            "open -b must not run once AXFrontmost succeeded"
+        );
+        assert!(out.became_ready);
+        assert!(out.ax_frontmost_ok);
+
+        // 2. Off-Space target where both NS activate and AXFrontmost fail to switch frontmost/Space:
+        //    Target mode falls back to validated `open -b`.
+        let ax_called = std::cell::Cell::new(false);
+        let open_called = std::cell::Cell::new(false);
+        let out = run_activate_sequence(
+            ActivateMode::Target,
+            || false,
+            || {
+                ax_called.set(true);
+                false
+            },
+            || open_called.get(),
+            || {
+                open_called.set(true);
+                true
+            },
+            |check| check(),
+        );
+        assert!(ax_called.get());
+        assert!(open_called.get(), "Target mode must fall back to open -b");
+        assert!(out.open_bundle_ok);
+        assert!(out.became_ready);
+
+        // 3. RestorePrevious mode tries NS activate + AXFrontmost and NEVER invokes `open -b`.
+        let ax_called = std::cell::Cell::new(false);
+        let open_called = std::cell::Cell::new(false);
+        let out = run_activate_sequence(
+            ActivateMode::RestorePrevious,
+            || false,
+            || {
+                ax_called.set(true);
+                true
+            },
+            || false,
+            || {
+                open_called.set(true);
+                true
+            },
+            |check| check(),
+        );
+        assert!(ax_called.get());
+        assert!(
+            !open_called.get(),
+            "RestorePrevious must never spawn open -b fallback"
+        );
+        assert!(!out.open_bundle_ok);
+
+        // 4. `validated_open_bundle_id` accepts only clean non-blocked bundle IDs, never paths,
+        //    flags, protected owners, or aliased blocked LaunchServices bundles.
+        assert_eq!(
+            validated_open_bundle_id(
+                "WhatsApp",
+                Some("net.whatsapp.WhatsApp"),
+                Some((
+                    Some("net.whatsapp.WhatsApp"),
+                    Some("WhatsApp"),
+                    Some("WhatsApp")
+                ))
+            ),
+            Some("net.whatsapp.WhatsApp".to_owned())
+        );
+        assert_eq!(
+            validated_open_bundle_id("Notes", Some("/Applications/Notes.app"), None),
+            None
+        );
+        assert_eq!(
+            validated_open_bundle_id("Notes", Some("-a.evil.bundle"), None),
+            None
+        );
+        assert_eq!(
+            validated_open_bundle_id("1Password", Some("com.1password.1password"), None),
+            None
+        );
+        assert_eq!(
+            validated_open_bundle_id("Sikemux", Some("com.nodelike.sikemux"), None),
+            None
+        );
+        assert_eq!(
+            validated_open_bundle_id("SecurityAgent", Some("com.apple.SecurityAgent"), None),
+            None
+        );
+        assert_eq!(
+            validated_open_bundle_id(
+                "InnocentAlias",
+                Some("com.example.alias"),
+                Some((
+                    Some("com.1password.1password"),
+                    Some("1Password"),
+                    Some("1Password")
+                ))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn park_offspace_recovery_activates_parks_and_restores_focus() {
+        let mut off_space = window("WhatsApp", Some("net.whatsapp.WhatsApp"));
+        off_space.on_current_space = false;
+
+        // 1. Off-Space `window_off_space` triggers activate -> retry park -> restore previous focus.
+        let steps = std::cell::RefCell::new(Vec::new());
+        let res = park_with_offspace_recovery_flow(
+            &off_space,
+            || {
+                steps.borrow_mut().push("park_first");
+                Err(window_ax_missing_error(&off_space))
+            },
+            || {
+                steps.borrow_mut().push("activate");
+                let mut live = off_space.clone();
+                live.on_current_space = true;
+                Ok(live)
+            },
+            |live| {
+                assert!(live.on_current_space);
+                steps.borrow_mut().push("park_retry");
+                Ok(json!({ "ok": true, "windowId": live.window_id }))
+            },
+            || steps.borrow_mut().push("restore_focus"),
+        )
+        .expect("off-Space park recovery should succeed");
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(
+            *steps.borrow(),
+            vec!["park_first", "activate", "park_retry", "restore_focus"]
+        );
+
+        // 2. Focus is STILL restored if retry park fails after activation.
+        let fail_steps = std::cell::RefCell::new(Vec::new());
+        let err = park_with_offspace_recovery_flow(
+            &off_space,
+            || {
+                fail_steps.borrow_mut().push("park_first");
+                Err(window_ax_missing_error(&off_space))
+            },
+            || {
+                fail_steps.borrow_mut().push("activate");
+                Ok(off_space.clone())
+            },
+            |_| {
+                fail_steps.borrow_mut().push("park_retry");
+                Err(HelperError::new("ax_failed", "position rejected"))
+            },
+            || fail_steps.borrow_mut().push("restore_focus"),
+        )
+        .expect_err("retry error should propagate");
+        assert_eq!(err.code, "ax_failed");
+        assert_eq!(
+            *fail_steps.borrow(),
+            vec!["park_first", "activate", "park_retry", "restore_focus"]
+        );
+
+        // 3. Blocked or non-off-Space errors NEVER activate or disrupt focus.
+        let blocked_steps = std::cell::RefCell::new(Vec::new());
+        let err = park_with_offspace_recovery_flow(
+            &off_space,
+            || {
+                blocked_steps.borrow_mut().push("park_first");
+                Err(HelperError::new("blocked_surface", "blocked"))
+            },
+            || {
+                blocked_steps.borrow_mut().push("activate");
+                Ok(off_space.clone())
+            },
+            |_| {
+                blocked_steps.borrow_mut().push("park_retry");
+                Ok(json!({ "ok": true }))
+            },
+            || blocked_steps.borrow_mut().push("restore_focus"),
+        )
+        .expect_err("blocked error should propagate without activation");
+        assert_eq!(err.code, "blocked_surface");
+        assert_eq!(*blocked_steps.borrow(), vec!["park_first"]);
+
+        // 4. Minimized off-Space windows do not trigger activation inside park recovery.
+        let mut minimized = off_space.clone();
+        minimized.minimized = true;
+        let min_steps = std::cell::RefCell::new(Vec::new());
+        let err = park_with_offspace_recovery_flow(
+            &minimized,
+            || {
+                min_steps.borrow_mut().push("park_first");
+                Err(window_ax_missing_error(&minimized))
+            },
+            || {
+                min_steps.borrow_mut().push("activate");
+                Ok(minimized.clone())
+            },
+            |_| Ok(json!({ "ok": true })),
+            || min_steps.borrow_mut().push("restore_focus"),
+        )
+        .expect_err("minimized window should not trigger activation");
+        assert_eq!(err.code, "window_off_space");
+        assert_eq!(*min_steps.borrow(), vec!["park_first"]);
     }
 }

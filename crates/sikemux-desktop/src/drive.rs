@@ -804,26 +804,43 @@ const DESKTOP_SDK_JS: &str = r##"
             setFrame(frame, opts) {
                 return act({ kind: "window_frame", frame, ...(opts || {}) });
             },
-            activate(opts) {
-                return act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
+            async activate(opts) {
+                const res = await act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
+                if (res && res.ok) {
+                    meta = {
+                        ...meta,
+                        ...(typeof res.onCurrentSpace === "boolean" ? { onCurrentSpace: res.onCurrentSpace } : {}),
+                        ...(typeof res.frontmost === "boolean" ? { frontmost: res.frontmost } : {}),
+                    };
+                }
+                return res;
             },
-            park(opts) {
-                const o = typeof opts === "string" ? { sessionId: opts } : (opts || {});
-                return invoke("desktop.isolated", {
+            async park(opts) {
+                const o = typeof opts === "string"
+                    ? (opts.trim() ? { sessionId: opts.trim() } : {})
+                    : (opts && typeof opts === "object" ? opts : {});
+                const res = await invoke("desktop.isolated", {
                     operation: "park",
                     windowId,
                     pid,
                     ...(sessionId ? { sessionId } : {}),
                     ...o,
                 });
+                if (res && res.frame && typeof res.frame === "object") {
+                    meta = { ...meta, bounds: res.frame, onCurrentSpace: true };
+                }
+                return res;
             },
             restore(opts) {
+                const o = typeof opts === "string"
+                    ? (opts.trim() ? { sessionId: opts.trim() } : {})
+                    : (opts && typeof opts === "object" ? opts : {});
                 return invoke("desktop.isolated", {
                     operation: "restore",
                     windowId,
                     pid,
                     ...(sessionId ? { sessionId } : {}),
-                    ...(opts || {}),
+                    ...o,
                 });
             },
             screenshot(opts) {
@@ -935,7 +952,10 @@ const DESKTOP_SDK_JS: &str = r##"
             if (!query) throw new Error("desktop.open requires an app name or bundleId");
             const o = opts || {};
             const sid = o.sessionId;
-            const shouldActivate = o.activate !== false && !o.isolatedDesktop && !o.isolated_desktop;
+            const isoRaw = o.isolatedDesktop !== undefined ? o.isolatedDesktop : o.isolated_desktop;
+            const isolatedDesktop = Boolean(isoRaw);
+            const parkSession = (typeof isoRaw === "string" && isoRaw.trim()) ? isoRaw.trim() : sid;
+            const shouldActivate = o.activate !== false && !isolatedDesktop;
             const timeoutMs = (typeof o.timeoutMs === "number" && Number.isFinite(o.timeoutMs))
                 ? Math.min(30000, Math.max(0, o.timeoutMs))
                 : 8000;
@@ -956,7 +976,9 @@ const DESKTOP_SDK_JS: &str = r##"
                 throw new Error(`Launched '${query}', but no window appeared within ${timeoutMs}ms.`);
             }
             const win = makeWindow(list[0], sid);
-            if (shouldActivate) {
+            if (isolatedDesktop) {
+                await win.park(parkSession ? { sessionId: parkSession } : undefined);
+            } else if (shouldActivate) {
                 await win.activate();
             }
             return win;
@@ -980,10 +1002,16 @@ const DESKTOP_SDK_JS: &str = r##"
             };
         },
         async window(windowId, opts) {
+            const id = (typeof windowId === "string" && /^\d+$/.test(windowId.trim()))
+                ? Number(windowId.trim())
+                : windowId;
+            if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+                throw new Error(`invalid windowId: ${windowId}`);
+            }
             const sid = opts && opts.sessionId;
-            const res = await invoke("desktop.windows", { windowId, ...(sid ? { sessionId: sid } : {}) });
-            const found = ((res && res.windows) || []).find((w) => w.windowId === windowId);
-            if (!found) throw new Error(`window ${windowId} not found`);
+            const res = await invoke("desktop.windows", { windowId: id, ...(sid ? { sessionId: sid } : {}) });
+            const found = ((res && res.windows) || []).find((w) => w.windowId === id);
+            if (!found) throw new Error(`window ${id} not found`);
             return makeWindow(found, sid);
         },
         clipboard: clipboardApi,
