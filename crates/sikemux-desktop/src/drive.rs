@@ -804,12 +804,13 @@ const DESKTOP_SDK_JS: &str = r##"
                 return act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
             },
             park(opts) {
+                const o = typeof opts === "string" ? { sessionId: opts } : (opts || {});
                 return invoke("desktop.isolated", {
                     operation: "park",
                     windowId,
                     pid,
                     ...(sessionId ? { sessionId } : {}),
-                    ...(opts || {}),
+                    ...o,
                 });
             },
             restore(opts) {

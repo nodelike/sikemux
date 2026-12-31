@@ -734,13 +734,27 @@ impl VirtualDisplayManager {
                 let did = created
                     .get("displayId")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
-                let rect = display_bounds(did).unwrap_or(Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: f64::from(DEFAULT_WIDTH),
-                    h: f64::from(DEFAULT_HEIGHT),
-                });
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v != 0)
+                    .ok_or_else(|| {
+                        HelperError::new(
+                            "virtual_display_failed",
+                            "virtual display session did not report a valid displayId",
+                        )
+                    })?;
+                let rect = display_bounds(did)
+                    .or_else(|| {
+                        created
+                            .get("bounds")
+                            .and_then(|b| serde_json::from_value::<Rect>(b.clone()).ok())
+                            .filter(|r| r.is_valid())
+                    })
+                    .ok_or_else(|| {
+                        HelperError::new(
+                            "virtual_display_failed",
+                            "virtual display did not report valid bounds",
+                        )
+                    })?;
                 (did, rect)
             }
         };
