@@ -125,10 +125,14 @@ impl AbortSignal {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn human_intervened(&self, since: HumanActivitySnapshot) -> bool {
-        self.human.mouse_moved.load(Ordering::SeqCst)
-            || self.human.keys.load(Ordering::SeqCst) != since.keys
+    pub fn human_key_or_click_since(&self, since: HumanActivitySnapshot) -> bool {
+        self.human.keys.load(Ordering::SeqCst) != since.keys
             || self.human.clicks.load(Ordering::SeqCst) != since.clicks
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn human_intervened(&self, since: HumanActivitySnapshot) -> bool {
+        self.human.mouse_moved.load(Ordering::SeqCst) || self.human_key_or_click_since(since)
     }
 
     pub fn snapshot(&self, agent_id: Option<&str>, lease_escape_gen: Option<u64>) -> AbortToken {

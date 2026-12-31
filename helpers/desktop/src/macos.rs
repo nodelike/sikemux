@@ -1128,6 +1128,7 @@ impl Backend {
     }
 
     fn activate_and_wait(&self, window: &WindowInfo) -> HelperResult<WindowInfo> {
+        let start_escape_gen = self.abort.escape_gen();
         if let Some(blocker) = active_os_auth_surface() {
             return Err(HelperError::new(
                 "blocked_surface",
@@ -1152,6 +1153,9 @@ impl Backend {
         let deadline = started + ACTIVATE_WAIT_TIMEOUT;
         let mut retried_window_menu = false;
         while Instant::now() < deadline {
+            if self.abort.escape_gen() != start_escape_gen {
+                return Err(HelperError::human_takeover());
+            }
             let frontmost_ok = frontmost_application_pid() == Some(window.pid);
             let live = self.lookup_window_by_id(window.window_id);
             if frontmost_ok {
@@ -1172,6 +1176,9 @@ impl Backend {
                 }
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if self.abort.escape_gen() != start_escape_gen {
+            return Err(HelperError::human_takeover());
         }
         let live = self.lookup_window_by_id(window.window_id);
         let frontmost_ok = frontmost_application_pid() == Some(window.pid);
@@ -1211,7 +1218,22 @@ impl Backend {
         session_id: Option<&str>,
         window: &WindowInfo,
         lease_scoped: bool,
+        agent_id: Option<&str>,
+        started_tok: AbortToken,
     ) -> HelperResult<Value> {
+        let escape_gen_start = self.abort.escape_gen();
+        self.abort.check(agent_id, started_tok)?;
+        if active_os_auth_surface().is_some()
+            || is_target_identity_blocked(window.pid, &window.app, window.bundle_id.as_deref())
+        {
+            return Err(HelperError::new(
+                "blocked_surface",
+                format!(
+                    "Refusing to park '{}' due to protected or active OS security surface.",
+                    window.app
+                ),
+            ));
+        }
         let lookup = |wid: u64| self.lookup_window_by_id(wid);
         let prev_pid = frontmost_application_pid().filter(|&p| p != window.pid);
         let prev_cursor = current_mouse_location();
@@ -1228,6 +1250,10 @@ impl Backend {
                 )
             },
             || {
+                self.abort.check(agent_id, started_tok)?;
+                if self.abort.escape_gen() != escape_gen_start {
+                    return Err(HelperError::human_takeover());
+                }
                 if active_os_auth_surface().is_some()
                     || is_target_identity_blocked(
                         window.pid,
@@ -1246,6 +1272,25 @@ impl Backend {
                 self.activate_and_wait(window)
             },
             |live_window| {
+                self.abort.check(agent_id, started_tok)?;
+                if self.abort.escape_gen() != escape_gen_start {
+                    return Err(HelperError::human_takeover());
+                }
+                if active_os_auth_surface().is_some()
+                    || is_target_identity_blocked(
+                        live_window.pid,
+                        &live_window.app,
+                        live_window.bundle_id.as_deref(),
+                    )
+                {
+                    return Err(HelperError::new(
+                        "blocked_surface",
+                        format!(
+                            "Refusing off-Space park retry for '{}' due to protected/security surface.",
+                            live_window.app
+                        ),
+                    ));
+                }
                 self.virtual_displays.park_window(
                     session_id,
                     live_window,
@@ -1258,7 +1303,10 @@ impl Backend {
                 let Some(prev) = prev_pid else {
                     return;
                 };
-                if self.abort.human_intervened(human_start) || active_os_auth_surface().is_some() {
+                if self.abort.human_key_or_click_since(human_start)
+                    || self.abort.escape_gen() != escape_gen_start
+                    || active_os_auth_surface().is_some()
+                {
                     return;
                 }
                 if let (Some(cur), Some(anchor)) = (current_mouse_location(), prev_cursor) {
@@ -1520,6 +1568,10 @@ impl Backend {
             return Err(missing_accessibility_error());
         }
 
+        let agent_id = req.agent_id.as_deref();
+        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
+        self.abort.check(agent_id, started_tok)?;
+
         let mut window = self.resolve_window(req.window_id, req.pid)?;
         // Invalidate any live cached AX snapshot for this window as soon as an action runs.
         self.observer_registry.mark_window_dirty(window.window_id);
@@ -1529,7 +1581,13 @@ impl Backend {
         let mut translated_req: Option<ActRequest> = None;
         if req.isolated_desktop && req.kind != "activate" && virtual_display_available() {
             let old_bounds = window.bounds;
-            let _ = self.park_window_with_offspace_recovery(None, &window, true)?;
+            let _ = self.park_window_with_offspace_recovery(
+                None,
+                &window,
+                true,
+                agent_id,
+                started_tok,
+            )?;
             if let Some(fresh) = self.lookup_window_by_id(window.window_id) {
                 if fresh.bounds != old_bounds {
                     translated_req = Some(translate_act_request_for_frame(
@@ -1543,8 +1601,6 @@ impl Backend {
         }
         let req = translated_req.as_ref().unwrap_or(req);
         let window_parked = self.virtual_displays.is_window_parked(window.window_id);
-        let agent_id = req.agent_id.as_deref();
-        let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
         let requested_delivery = req.delivery;
         let held_delivery = Arc::new(std::sync::atomic::AtomicU8::new(match requested_delivery {
@@ -2455,6 +2511,9 @@ impl Backend {
             return Err(HelperError::session_locked());
         }
         if req.operation == "park" {
+            let agent_id = req.agent_id.as_deref();
+            let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
+            self.abort.check(agent_id, started_tok)?;
             let wid = req
                 .window_id
                 .ok_or_else(|| HelperError::invalid("isolated park requires windowId"))?;
@@ -2464,7 +2523,13 @@ impl Backend {
                 .ok_or_else(|| {
                     HelperError::not_found(format!("window {wid} not found for virtual display"))
                 })?;
-            return self.park_window_with_offspace_recovery(req.session_id.as_deref(), &win, false);
+            return self.park_window_with_offspace_recovery(
+                req.session_id.as_deref(),
+                &win,
+                false,
+                agent_id,
+                started_tok,
+            );
         }
         // Only apply the caller's PID filter to single-window park/restore requests;
         // session close and restore-all must be able to restore windows across every PID.
@@ -3081,13 +3146,12 @@ fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
 fn cf_window_list_contains_window_id(list: &CFArray<CFType>, window_id: u32) -> bool {
     let target = i64::from(window_id);
     for item in list.iter() {
-        let raw = item.as_CFTypeRef();
-        if raw.is_null() {
+        let Some(dict) = item.downcast::<CFDictionary>() else {
             continue;
-        }
-        // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
+        };
+        // SAFETY: `downcast::<CFDictionary>()` verified the runtime CFTypeID is CFDictionary.
         let info: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+            unsafe { CFDictionary::wrap_under_get_rule(dict.as_concrete_TypeRef()) };
         if let Some(id) = info
             .find(CFString::from_static_string("kCGWindowNumber"))
             .and_then(|v| v.downcast::<CFNumber>())
@@ -3471,7 +3535,8 @@ fn is_strict_os_auth_owner(name: &str) -> bool {
 }
 
 fn is_coreservices_ui_agent(name: &str) -> bool {
-    name.to_lowercase().contains("coreservicesuiagent")
+    let lower = name.to_lowercase();
+    lower.contains("coreservicesuiagent") || lower.contains("coreservices.uiagent")
 }
 
 /// Only treat `CoreServicesUIAgent` as a blocking OS auth/security dialog when it owns a visible,
@@ -6008,12 +6073,38 @@ where
     out
 }
 
+struct FocusRestoreGuard<F: FnMut()> {
+    restore: F,
+    armed: bool,
+}
+
+impl<F: FnMut()> FocusRestoreGuard<F> {
+    fn new(restore: F) -> Self {
+        Self {
+            restore,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl<F: FnMut()> Drop for FocusRestoreGuard<F> {
+    fn drop(&mut self) {
+        if self.armed {
+            (self.restore)();
+        }
+    }
+}
+
 fn park_with_offspace_recovery_flow<FParkFirst, FActivate, FParkRetry, FRestore>(
     window: &WindowInfo,
     park_first: FParkFirst,
     activate_target: FActivate,
     park_retry: FParkRetry,
-    mut restore_focus: FRestore,
+    restore_focus: FRestore,
 ) -> HelperResult<Value>
 where
     FParkFirst: FnOnce() -> HelperResult<Value>,
@@ -6021,29 +6112,29 @@ where
     FParkRetry: FnOnce(&WindowInfo) -> HelperResult<Value>,
     FRestore: FnMut(),
 {
+    let mut restore_guard = FocusRestoreGuard::new(restore_focus);
     match park_first() {
         Ok(val) => Ok(val),
         Err(err) if err.code == "window_off_space" && !window.minimized => {
-            let activated = activate_target();
-            let result = match activated {
-                Ok(live_window) => park_retry(&live_window),
-                Err(act_err) => Err(act_err),
-            };
-            restore_focus();
-            result
+            restore_guard.arm();
+            let live_window = activate_target()?;
+            park_retry(&live_window)
         }
         Err(err) => Err(err),
     }
 }
 
 fn ns_unhide_and_activate_pid(pid: u32) -> bool {
+    let Some(pid_i32) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
     let mut ok = false;
     autoreleasepool(|_| {
         if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
-            // SAFETY: looking up running app by PID, unhiding and activating it.
+            // SAFETY: looking up running app by validated positive PID, unhiding and activating it.
             unsafe {
                 let app: Option<Retained<AnyObject>> =
-                    msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
+                    msg_send![cls, runningApplicationWithProcessIdentifier: pid_i32];
                 if let Some(app) = app {
                     let hidden: bool = msg_send![&*app, isHidden];
                     if hidden {
@@ -6060,8 +6151,11 @@ fn ns_unhide_and_activate_pid(pid: u32) -> bool {
 }
 
 fn set_pid_ax_frontmost(pid: u32) -> bool {
+    let Some(pid_i32) = i32::try_from(pid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
     // SAFETY: AXUIElementCreateApplication returns a retained handle or null.
-    let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+    let app_raw = unsafe { AXUIElementCreateApplication(pid_i32) };
     if app_raw.is_null() {
         return false;
     }
@@ -6073,10 +6167,13 @@ fn set_pid_ax_frontmost(pid: u32) -> bool {
 }
 
 fn try_open_bundle_for_pid(pid: u32, window: Option<&WindowInfo>) -> bool {
-    if active_os_auth_surface().is_some() {
+    if pid == std::process::id() || active_os_auth_surface().is_some() {
         return false;
     }
     let Some(live) = app_info_for_pid(pid) else {
+        return false;
+    };
+    let Some(raw_bid) = live.bundle_id.as_deref() else {
         return false;
     };
     if let Some(win) = window {
@@ -6085,11 +6182,9 @@ fn try_open_bundle_for_pid(pid: u32, window: Option<&WindowInfo>) -> bool {
         {
             return false;
         }
-    }
-    let Some(raw_bid) = live.bundle_id.as_deref() else {
-        return false;
-    };
-    if let Some(expected_bid) = window.and_then(|w| w.bundle_id.as_deref()) {
+        let Some(expected_bid) = win.bundle_id.as_deref() else {
+            return false;
+        };
         if !raw_bid.eq_ignore_ascii_case(expected_bid) {
             return false;
         }
@@ -6110,6 +6205,12 @@ fn try_open_bundle_for_pid(pid: u32, window: Option<&WindowInfo>) -> bool {
         .stderr(std::process::Stdio::null())
         .status();
     status.is_ok_and(|s| s.success())
+}
+
+fn is_restore_blocked_owner(name: &str, bundle_id: Option<&str>) -> bool {
+    is_strict_os_auth_owner(name)
+        || is_coreservices_ui_agent(name)
+        || bundle_id.is_some_and(|b| is_strict_os_auth_owner(b) || is_coreservices_ui_agent(b))
 }
 
 fn activate_pid_with_mode(
@@ -6140,7 +6241,7 @@ fn activate_pid_with_mode(
                 return Ok(());
             }
             if let Some(live) = app_info_for_pid(pid) {
-                if is_strict_os_auth_owner(&live.name) {
+                if is_restore_blocked_owner(&live.name, live.bundle_id.as_deref()) {
                     return Err(HelperError::new(
                         "blocked_surface",
                         format!(
@@ -6195,8 +6296,11 @@ fn activate_pid_restore(pid: u32) -> HelperResult<()> {
 }
 
 fn raise_ax_window(window: &WindowInfo) -> bool {
+    let Some(pid_i32) = i32::try_from(window.pid).ok().filter(|&p| p > 0) else {
+        return false;
+    };
     // SAFETY: raising the specific target window via AXMain + AXRaise if accessible.
-    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    let app_raw = unsafe { AXUIElementCreateApplication(pid_i32) };
     if app_raw.is_null() {
         return false;
     }
@@ -6207,6 +6311,8 @@ fn raise_ax_window(window: &WindowInfo) -> bool {
     let Some(win_el) = find_ax_window_with_recovery(&app_el, window) else {
         return false;
     };
+    // SAFETY: setting per-call AX messaging timeout on the resolved window element.
+    unsafe { AXUIElementSetMessagingTimeout(win_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
     if ax_copy_attr(&win_el, "AXMinimized")
         .and_then(|v| v.downcast::<CFBoolean>())
         .is_some_and(bool::from)
@@ -7549,6 +7655,7 @@ mod tests {
 
         let on_screen = CFArray::from_CFTypes(&[
             make_win_dict(101),
+            CFString::from_static_string("not-a-dict").as_CFType(),
             missing_key_dict,
             make_win_dict(202),
             make_win_dict(113850),
@@ -7793,5 +7900,153 @@ mod tests {
         .expect_err("minimized window should not trigger activation");
         assert_eq!(err.code, "window_off_space");
         assert_eq!(*min_steps.borrow(), vec!["park_first"]);
+
+        // 5. RAII FocusRestoreGuard still restores focus on unwind/panic after activation.
+        let unwind_steps = std::cell::RefCell::new(Vec::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = park_with_offspace_recovery_flow(
+                &off_space,
+                || {
+                    unwind_steps.borrow_mut().push("park_first");
+                    Err(window_ax_missing_error(&off_space))
+                },
+                || {
+                    unwind_steps.borrow_mut().push("activate");
+                    Ok(off_space.clone())
+                },
+                |_| {
+                    unwind_steps.borrow_mut().push("park_retry_panic");
+                    panic!("simulated panic during retry");
+                },
+                || unwind_steps.borrow_mut().push("restore_focus"),
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            *unwind_steps.borrow(),
+            vec![
+                "park_first",
+                "activate",
+                "park_retry_panic",
+                "restore_focus"
+            ]
+        );
+    }
+
+    #[test]
+    fn park_offspace_recovery_aborts_on_escape_without_reparking_and_hardens_guards() {
+        let mut off_space = window("WhatsApp", Some("net.whatsapp.WhatsApp"));
+        off_space.on_current_space = false;
+
+        // 1. Escape firing right after activation aborts before `park_retry` parks the window.
+        let abort = AbortSignal::default();
+        let escape_gen_start = abort.escape_gen();
+        let started_tok = abort.snapshot(Some("agent-1"), Some(escape_gen_start));
+        let parked_on_retry = std::cell::Cell::new(false);
+        let restored = std::cell::Cell::new(false);
+        let err = park_with_offspace_recovery_flow(
+            &off_space,
+            || Err(window_ax_missing_error(&off_space)),
+            || {
+                abort.check(Some("agent-1"), started_tok)?;
+                // Human hits Escape during Space switch / activation.
+                abort.trigger_escape();
+                let mut live = off_space.clone();
+                live.on_current_space = true;
+                Ok(live)
+            },
+            |_| {
+                abort.check(Some("agent-1"), started_tok)?;
+                if abort.escape_gen() != escape_gen_start {
+                    return Err(HelperError::human_takeover());
+                }
+                parked_on_retry.set(true);
+                Ok(json!({ "ok": true }))
+            },
+            || restored.set(true),
+        )
+        .expect_err("Escape during off-Space park recovery must abort");
+        assert_eq!(err.code, "human_takeover");
+        assert!(
+            !parked_on_retry.get(),
+            "window must NOT be re-parked after Escape"
+        );
+        assert!(
+            restored.get(),
+            "focus restore guard must still run after arming"
+        );
+
+        // 2. Backend::park_window_with_offspace_recovery fails closed on protected target
+        //    BEFORE attempting park_first, and also aborts immediately when already Escaped.
+        let backend = Backend::new(abort.clone());
+        let stale_tok = AbortToken {
+            escape_gen: escape_gen_start,
+            agent_gen: 0,
+        };
+        let err = backend
+            .park_window_with_offspace_recovery(None, &off_space, false, Some("agent-1"), stale_tok)
+            .expect_err("pre-Escaped token must abort before parking");
+        assert_eq!(err.code, "human_takeover");
+
+        let fresh_tok = abort.snapshot(Some("agent-1"), None);
+        let blocked_win = window("1Password", Some("com.1password.1password"));
+        let err = backend
+            .park_window_with_offspace_recovery(
+                None,
+                &blocked_win,
+                false,
+                Some("agent-1"),
+                fresh_tok,
+            )
+            .expect_err("protected target must fail closed before park_first");
+        assert_eq!(err.code, "blocked_surface");
+
+        // 3. Stale sticky mouse_moved from earlier in a lease does NOT poison
+        //    `human_key_or_click_since`, while fresh key/click DOES yield.
+        let human_abort = AbortSignal::default();
+        let _lease_start = human_abort.begin_human_watch(Some((100.0, 100.0)));
+        human_abort.note_human_mouse_move(250.0, 250.0);
+        let park_snap = human_abort.human_activity_snapshot();
+        assert!(
+            human_abort.human_intervened(park_snap),
+            "lease-level human_intervened still observes mouse_moved"
+        );
+        assert!(
+            !human_abort.human_key_or_click_since(park_snap),
+            "stale mouse_moved must not poison park focus restore"
+        );
+        human_abort.note_human_key();
+        assert!(human_abort.human_key_or_click_since(park_snap));
+
+        // 4. RestorePrevious blocks both app name and bundle ID for OS auth & CoreServicesUIAgent.
+        assert!(is_restore_blocked_owner("SecurityAgent", None));
+        assert!(is_restore_blocked_owner("CoreServicesUIAgent", None));
+        assert!(is_restore_blocked_owner(
+            "System Dialog",
+            Some("com.apple.SecurityAgent")
+        ));
+        assert!(is_restore_blocked_owner(
+            "System Dialog",
+            Some("com.apple.coreservices.uiagent")
+        ));
+        assert!(!is_restore_blocked_owner(
+            "Sikemux",
+            Some("com.nodelike.sikemux")
+        ));
+
+        // 5. PID validation & try_open_bundle_for_pid self-PID / None bundle_id guards.
+        assert!(!ns_unhide_and_activate_pid(0));
+        assert!(!ns_unhide_and_activate_pid(u32::MAX));
+        assert!(!set_pid_ax_frontmost(0));
+        assert!(!set_pid_ax_frontmost(u32::MAX));
+        let mut invalid_pid_win = window("WhatsApp", Some("net.whatsapp.WhatsApp"));
+        invalid_pid_win.pid = 0;
+        assert!(!raise_ax_window(&invalid_pid_win));
+        assert!(!try_open_bundle_for_pid(std::process::id(), None));
+        let no_bundle_win = window("WhatsApp", None);
+        assert!(!try_open_bundle_for_pid(
+            std::process::id(),
+            Some(&no_bundle_win)
+        ));
     }
 }

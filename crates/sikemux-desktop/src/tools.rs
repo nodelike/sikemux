@@ -221,7 +221,7 @@ pub(crate) async fn run_primitive(
         "screenshot" => handle_screenshot(manager, agent_id, escape_gen, params).await,
         "ocr" => handle_ocr(manager, agent_id, escape_gen, params).await,
         "wait" => handle_wait(manager, agent_id, escape_gen, params).await,
-        "isolated" => handle_isolated(manager, params).await,
+        "isolated" => handle_isolated(manager, agent_id, escape_gen, params).await,
         other => Err(format!("unknown desktop primitive '{other}'")),
     }
 }
@@ -1105,7 +1105,12 @@ async fn handle_wait(
     manager.call_helper(req).await
 }
 
-async fn handle_isolated(manager: &DesktopManager, params: &Value) -> Result<Value, String> {
+async fn handle_isolated(
+    manager: &DesktopManager,
+    agent_id: &str,
+    escape_gen: Option<u64>,
+    params: &Value,
+) -> Result<Value, String> {
     let op = params
         .get("operation")
         .and_then(Value::as_str)
@@ -1113,6 +1118,7 @@ async fn handle_isolated(manager: &DesktopManager, params: &Value) -> Result<Val
     let mut req = Map::new();
     req.insert("type".into(), json!("isolated"));
     req.insert("operation".into(), json!(op));
+    attach_abort_meta(&mut req, agent_id, escape_gen);
     // Enforce structural hard walls before parking any target window on a virtual display.
     if op == "park" {
         let window = resolve_target_window(manager, params).await?;

@@ -492,6 +492,11 @@ fn dispatch(
         }
         "isolated" => {
             let req: IsolatedRequest = parse_params(params)?;
+            if req.operation == "park" {
+                leases.ensure_warm();
+                let token = abort.snapshot(req.agent_id.as_deref(), req.escape_gen);
+                abort.check(req.agent_id.as_deref(), token)?;
+            }
             backend.isolated(&req)
         }
         "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
