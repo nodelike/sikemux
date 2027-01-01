@@ -97,6 +97,42 @@ impl Teammates {
             .map(|r| r.state)
     }
 
+    fn note_pending(
+        &self,
+        org: &str,
+        member: &str,
+        name: String,
+        picture: Option<String>,
+        preview: Option<String>,
+    ) -> bool {
+        let mut kept = self.kept.locked();
+        if kept
+            .postures
+            .values()
+            .any(|r| r.member == member && org_ids_match(&r.org, org))
+        {
+            return false;
+        }
+        let key = format!("{org}|{member}");
+        kept.postures.insert(
+            key,
+            A2ATrustRecord {
+                scope_id: org.to_owned(),
+                org: org.to_owned(),
+                org_slug: None,
+                member: member.to_owned(),
+                name,
+                picture,
+                state: A2ATrustPosture::Pending,
+                updated_at: epoch_ms(),
+                first_message_preview: preview,
+                work_intake: WorkIntakeMode::AskFirst,
+            },
+        );
+        self.file.save_soon(&*kept);
+        true
+    }
+
     pub(crate) fn is_project_paused(&self, project: &str) -> bool {
         let norm = normalize_project_key(project);
         let kept = self.kept.locked();
@@ -208,6 +244,40 @@ pub(crate) fn is_project_paused(core: &Core, project: &str) -> bool {
         .asks
         .teammates
         .is_project_paused(project)
+}
+
+pub(crate) fn note_pending_a2a(core: &Core, org: &str, member: &str, name: &str, preview: &str) {
+    let canonical = super::shares::canonical_org_id(core, org);
+    let org_id = if canonical.is_empty() {
+        org.to_owned()
+    } else {
+        canonical
+    };
+    let tm = super::peer::member_teammate(core, &org_id, member);
+    let display_name = tm
+        .as_ref()
+        .map(|t| t.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| {
+            if name.trim().is_empty() {
+                member.to_owned()
+            } else {
+                name.trim().to_owned()
+            }
+        });
+    let picture = tm.and_then(|t| t.picture);
+    let clean_preview: String = preview.trim().chars().take(160).collect();
+    let inserted = core.harness().mailbox.asks.teammates.note_pending(
+        &org_id,
+        member,
+        display_name,
+        picture,
+        (!clean_preview.is_empty()).then_some(clean_preview),
+    );
+    if inserted {
+        super::peer::changed(core);
+        core.changed(What::Read(Topic::Boards));
+    }
 }
 
 pub(crate) fn held_count(core: &Core) -> u32 {

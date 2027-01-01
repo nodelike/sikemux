@@ -30,6 +30,7 @@ use sikemux_accounts::work_ledger::{
 };
 use sikemux_accounts::{CanonicalOrgId, ServerId};
 use sikemux_calls::baton::BatonResumed;
+use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
     SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult, SendHtmlParams,
@@ -45,7 +46,7 @@ use sikemux_remote::server::cloud_state::{org_project_scope_id, org_scope_id, Cl
 use sikemux_remote::server::work_ledger::{
     HttpWorkLedgerClient, WorkLedgerApi, WorkLedgerClientError,
 };
-use sikemux_view::calls::{CallOutcome, CallResult, PersonCall};
+use sikemux_view::calls::{CallOutcome, CallPage, CallResult, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::Teammate;
 use sikemux_view::work::{BatonHop, WorkLifecycle, WorkState, WorkStreamItem, WorkTrustTier};
 use tokio::io::AsyncReadExt as _;
@@ -53,11 +54,15 @@ use tokio::io::AsyncReadExt as _;
 use crate::cli::protocol::HarnessRequest;
 use crate::server::access::Peer as ClientPeer;
 use crate::server::changed::{ChangedCore, Topic, What};
+use crate::server::chief;
+use crate::server::connection::blocking;
+use crate::server::harness::page_index;
 use crate::server::kept::Kept;
 use crate::server::memory::org_cloud_state;
+use crate::server::messages;
 use crate::server::parts::Parts;
 use crate::server::peer::{self, TeammateStatus};
-use crate::server::person_calls::{self, TeammateWorkRequest};
+use crate::server::person_calls::{self, TeammateShare, TeammateWorkRequest};
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::shares;
@@ -367,6 +372,8 @@ struct StoredLedger {
     question_bindings: BTreeMap<String, ForwardedQuestionBinding>,
     #[serde(default)]
     scope_cursors: BTreeMap<String, String>,
+    #[serde(default)]
+    reconciled_status_seqs: BTreeMap<String, u64>,
 }
 
 #[cfg(test)]
@@ -551,6 +558,27 @@ impl WorkLedger {
                 item.reconciled_a2a_seqs_above_watermark = next_above;
                 self.kept.save_soon(&*state);
             }
+        }
+    }
+
+    pub(crate) fn reconciled_status_seq(&self, work_id: &str) -> u64 {
+        self.state
+            .locked()
+            .reconciled_status_seqs
+            .get(work_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn record_reconciled_status_seq(&self, work_id: &str, seq: u64) {
+        let mut state = self.state.locked();
+        let entry = state
+            .reconciled_status_seqs
+            .entry(work_id.to_owned())
+            .or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+            self.kept.save_soon(&*state);
         }
     }
 
@@ -1486,6 +1514,116 @@ fn resolve_a2a_target_agent(
     None
 }
 
+pub(crate) async fn ensure_chief_agent_for_folder(
+    core: &Arc<Core>,
+    folder: &str,
+) -> Option<String> {
+    let norm = normalize_folder_key(folder);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(existing) = chief::chief_at(core, folder) {
+        return Some(existing);
+    }
+    let project = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| normalize_folder_key(&p.path.to_string_lossy()) == norm)?;
+    if project.space_home {
+        if let Some(space_id) = project.space {
+            return chief::open_space(core, OpenSpaceChiefParams { space: space_id })
+                .await
+                .ok()
+                .map(|opened| opened.agent_id);
+        }
+    }
+    chief::open(
+        core,
+        OpenChiefParams {
+            project: project.id,
+        },
+    )
+    .await
+    .ok()
+    .map(|opened| opened.agent_id)
+}
+
+async fn materialize_work_request_pages(
+    core: &Arc<Core>,
+    folder: &str,
+    sender_member: &str,
+    sender_name: &str,
+    deliverables: &[WorkLedgerDeliverable],
+) -> Vec<CallPage> {
+    let html_items: Vec<(String, String, String)> = deliverables
+        .iter()
+        .filter(|d| d.kind.eq_ignore_ascii_case("html"))
+        .filter_map(|d| {
+            let html = d.html.as_deref().filter(|s| !s.trim().is_empty())?;
+            if html.len() > MAX_DELIVERABLE_HTML_BYTES {
+                return None;
+            }
+            let page_id = if crate::pages::is_page_id(&d.id) {
+                d.id.clone()
+            } else {
+                use sha2::Digest as _;
+                let digest = sha2::Sha256::digest(format!("{}\n{}", d.id, d.title).as_bytes());
+                hex::encode(digest.get(..16).unwrap_or_default())
+            };
+            Some((page_id, d.title.clone(), html.to_owned()))
+        })
+        .collect();
+    if html_items.is_empty() {
+        return Vec::new();
+    }
+    let Some(data_dir) = core.config().data_dir.clone() else {
+        return Vec::new();
+    };
+    let pages_dir = data_dir.join(crate::pages::FOLDER);
+    let index = core.harness().page_index.clone();
+    let project_for_page = folder.to_owned();
+    let member_owned = sender_member.to_owned();
+    let name_owned = sender_name.to_owned();
+    blocking(move || {
+        let mut out = Vec::new();
+        for (page_id, title, html) in html_items {
+            let prepared = crate::pages::prepare(&html);
+            let sanitized = crate::pages::network_closed(&prepared, &[]);
+            if sanitized.len() > MAX_DELIVERABLE_HTML_BYTES {
+                continue;
+            }
+            if crate::pages::write_compressed_html(&pages_dir, &page_id, &sanitized).is_ok() {
+                let _ = index.add(&page_index::Shown {
+                    id: page_id.clone(),
+                    title: title.clone(),
+                    project: project_for_page.clone(),
+                    agent: format!("teammate:{member_owned}"),
+                    name: name_owned.clone(),
+                    ask: None,
+                });
+                out.push(CallPage {
+                    id: page_id,
+                    title,
+                    version: None,
+                    updated_at: None,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn parse_task_id_from_summary(summary: &str) -> Option<u64> {
+    let lower = summary.to_ascii_lowercase();
+    let idx = lower.find("task #")?;
+    let rest = summary.get(idx + 6..)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
 pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem) {
     if !scope_matches_org(core, &item.server_id, &item.scope_id, &item.body.org_id) {
         return;
@@ -1601,6 +1739,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
     }
 
     let folder = local_folder_for_item(core, item).unwrap_or_default();
+    let my_user = my_user_id_for_org(core, &item.body.org_id);
 
     // 2) Surface or settle receiver-side decisions addressed to us in our Story Deck.
     if let Some(me) = my_member.as_deref() {
@@ -1611,7 +1750,32 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
             let request_id = format!("ledger:{}:{}", item.work_id, decision.decision_id);
             match decision.state.as_str() {
                 "open" => {
-                    let _ = person_calls::raise_teammate_work_request(
+                    let full_key = format!("{}{request_id}", person_calls::TEAMMATE_WORK_REQUEST);
+                    let already_open = !person_calls::open_keyed_all(core, &full_key).is_empty();
+                    if already_open {
+                        continue;
+                    }
+                    let from_person = peer::member_teammate(
+                        core,
+                        &item.body.org_id,
+                        &decision.requested_by.member_id,
+                    )
+                    .unwrap_or_else(|| Teammate {
+                        member: decision.requested_by.member_id.clone(),
+                        name: decision.requested_by.name.clone(),
+                        picture: None,
+                        you: false,
+                    });
+                    let pages = materialize_work_request_pages(
+                        core,
+                        &folder,
+                        &from_person.member,
+                        &from_person.name,
+                        &item.body.deliverables,
+                    )
+                    .await;
+                    let saved_page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+                    let call_id = person_calls::raise_teammate_work_request(
                         core,
                         TeammateWorkRequest {
                             project: folder.clone(),
@@ -1623,19 +1787,25 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                             question: decision.question.clone(),
                             details: (!item.body.summary.is_empty())
                                 .then(|| item.body.summary.clone()),
-                            from_person: Teammate {
-                                member: decision.requested_by.member_id.clone(),
-                                name: decision.requested_by.name.clone(),
-                                picture: None,
-                                you: false,
-                            },
-                            from_note: None,
+                            from_person,
+                            from_note: item
+                                .body
+                                .project_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|name| format!("From {name}")),
                             from_agent: decision.requested_by.agent.clone(),
-                            pages: Vec::new(),
+                            pages,
                             files: item.body.files.clone(),
                             options: map_decision_options(&decision.options),
                         },
                     );
+                    if !saved_page_ids.is_empty() {
+                        core.harness()
+                            .page_index
+                            .link_calls(&saved_page_ids, &call_id);
+                        core.changed(What::Read(Topic::Pages));
+                    }
                 }
                 "reclaimed" => {
                     person_calls::settle_teammate_work_request(
@@ -1660,6 +1830,98 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 }
                 _ => {}
             }
+        }
+    }
+
+    // 2b) Surface teammate status updates on work we requested as quiet Story Deck notices.
+    if is_self_actor(
+        &item.body.created_by,
+        my_member.as_deref(),
+        my_user.as_deref(),
+    ) {
+        let mut status_hw = core.peer().ledger.reconciled_status_seq(&item.work_id);
+        let mut status_events: Vec<&SyncedWorkEvent> = item.events.iter().collect();
+        status_events.sort_by_key(|ev| ev.seq);
+        for ev in status_events {
+            if ev.seq > item.last_synced_seq {
+                break;
+            }
+            if ev.seq <= status_hw {
+                continue;
+            }
+            if ev.body.kind != WorkLedgerEventKind::StatusChanged {
+                status_hw = ev.seq;
+                core.peer()
+                    .ledger
+                    .record_reconciled_status_seq(&item.work_id, status_hw);
+                continue;
+            }
+            let Some(AuthenticatedEventActor::Member(member)) = resolve_authenticated_event_actor(
+                core,
+                &item.body.org_id,
+                &ev.actor_user_id,
+                ev.actor_device_id.as_deref(),
+            ) else {
+                status_hw = ev.seq;
+                core.peer()
+                    .ledger
+                    .record_reconciled_status_seq(&item.work_id, status_hw);
+                continue;
+            };
+            if member != ev.body.actor.member_id {
+                status_hw = ev.seq;
+                core.peer()
+                    .ledger
+                    .record_reconciled_status_seq(&item.work_id, status_hw);
+                continue;
+            }
+            let stage_and_label = match ev.body.status {
+                Some(WorkLedgerStatus::InProgress) => Some((WorkStage::Accepted, "Accepted")),
+                Some(WorkLedgerStatus::Cancelled) => Some((WorkStage::Declined, "Declined")),
+                Some(WorkLedgerStatus::Done) => Some((WorkStage::Done, "Done")),
+                _ => None,
+            };
+            if let Some((stage, label)) = stage_and_label {
+                let sender = peer::member_teammate(core, &item.body.org_id, &member)
+                    .unwrap_or_else(|| Teammate {
+                        member: member.clone(),
+                        name: ev.body.actor.name.clone(),
+                        picture: None,
+                        you: false,
+                    });
+                let task = parse_task_id_from_summary(&ev.body.summary);
+                let task_suffix = task.map_or_else(String::new, |tid| format!(" (task #{tid})"));
+                let note = ev
+                    .body
+                    .text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut question = format!(
+                    "{} updated work request \"{}\": {label}{task_suffix}.",
+                    sender.name, item.body.title
+                );
+                if let Some(note_text) = &note {
+                    question.push_str(&format!("\n\nNote: {note_text}"));
+                }
+                let _ = person_calls::raise_teammate_share(
+                    core,
+                    TeammateShare {
+                        project: folder.clone(),
+                        item_id: format!("ws:{}:{}", item.work_id, ev.seq),
+                        title: item.body.title.clone(),
+                        question,
+                        from_person: sender,
+                        from_note: note,
+                        work: Some(CallWork::Status { stage, task }),
+                    },
+                );
+            }
+            status_hw = ev.seq;
+            core.peer()
+                .ledger
+                .record_reconciled_status_seq(&item.work_id, status_hw);
         }
     }
 
@@ -1776,6 +2038,12 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                 continue;
             }
+            let body_text = ev
+                .body
+                .text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ev.body.summary);
             let posture = core
                 .harness()
                 .mailbox
@@ -1790,7 +2058,18 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                     continue;
                 }
-                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) | None => {
+                None => {
+                    super::teammate_asks::note_pending_a2a(
+                        core,
+                        &item.body.org_id,
+                        &auth_member,
+                        &ev.body.actor.name,
+                        body_text,
+                    );
+                    has_deferred = true;
+                    continue;
+                }
+                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) => {
                     has_deferred = true;
                     continue;
                 }
@@ -1802,12 +2081,6 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&item.work_id);
-            let body_text = ev
-                .body
-                .text
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&ev.body.summary);
             let effective_max_hops = match (ev.body.a2a_max_hops, org_max_hops) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -1853,15 +2126,29 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                         },
                     );
                 }
+                core.changed(What::Read(Topic::Boards));
+                core.changed(What::View);
                 continue;
             }
 
-            if let Some(target) = resolve_a2a_target_agent(
+            let mut target = resolve_a2a_target_agent(
                 core,
                 &folder,
                 effective_level,
                 ev.body.a2a_to_agent.as_deref(),
-            ) {
+            );
+            if target.is_none()
+                && !folder.is_empty()
+                && ensure_chief_agent_for_folder(core, &folder).await.is_some()
+            {
+                target = resolve_a2a_target_agent(
+                    core,
+                    &folder,
+                    effective_level,
+                    ev.body.a2a_to_agent.as_deref(),
+                );
+            }
+            if let Some(target) = target {
                 core.space().taint().mark_external_chat(
                     &target.agent_id,
                     super::space::taint::ExternalChatTaint {
@@ -1920,6 +2207,8 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                             },
                         );
                     }
+                    core.changed(What::Read(Topic::Boards));
+                    core.changed(What::View);
                 }
             } else if !folder.is_empty() {
                 core.harness().mailbox.log.append(
@@ -1951,39 +2240,126 @@ pub(crate) fn projected_items(core: &Core, folder: &str, now_ms: u64) -> Vec<Wor
     if scope_ids.is_empty() {
         return Vec::new();
     }
-    let state = core.peer().ledger.state.locked();
-    let my_member = core
+    let folder_org = core
         .workspaces()
         .projects()
         .into_iter()
         .find(|p| normalize_folder_key(&p.path.to_string_lossy()) == normalize_folder_key(folder))
         .and_then(|p| p.org_project.map(|l| l.org_id))
         .or_else(|| shares::shared_with(core, folder))
-        .and_then(|org| my_member_id_for_org(core, &org));
+        .or_else(|| shares::space_home_org(core, folder));
 
-    let mut out = Vec::new();
-    for item in state.items.values() {
-        if !scope_ids.contains(&item.scope_id) {
-            continue;
-        }
-        if state.task_bindings.contains_key(&item.work_id) {
-            continue;
-        }
-        out.push(project_single_item(item, my_member.as_deref(), now_ms));
+    let items: Vec<SyncedWorkItem> = {
+        let state = core.peer().ledger.state.locked();
+        state
+            .items
+            .values()
+            .filter(|item| {
+                scope_ids.contains(&item.scope_id)
+                    && !state.task_bindings.contains_key(&item.work_id)
+            })
+            .cloned()
+            .collect()
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let org_hint = (!item.body.org_id.trim().is_empty())
+            .then_some(item.body.org_id.as_str())
+            .or(folder_org.as_deref());
+        let my_member = org_hint.and_then(|org| my_member_id_for_org(core, org));
+        let my_user = org_hint.and_then(|org| my_user_id_for_org(core, org));
+        out.push(project_single_item_with_identity(
+            item,
+            my_member.as_deref(),
+            my_user.as_deref(),
+            now_ms,
+        ));
     }
     out
 }
 
+fn clean_actor_agent(agent: Option<&str>) -> Option<String> {
+    agent
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_self_actor(actor: &WorkActor, my_member: Option<&str>, my_user: Option<&str>) -> bool {
+    let member_id = actor.member_id.trim();
+    let user_id = actor.canonical_user_id();
+    let my_member = my_member.map(str::trim).filter(|s| !s.is_empty());
+    let my_user = my_user.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(me) = my_member {
+        if member_id == me || user_id.as_deref() == Some(me) {
+            return true;
+        }
+    }
+    if let Some(me_user) = my_user {
+        if user_id.as_deref() == Some(me_user) || member_id == me_user {
+            return true;
+        }
+    }
+    if member_id.eq_ignore_ascii_case("self") {
+        return match (user_id.as_deref(), my_user) {
+            (Some(u), Some(me_u)) => u == me_u,
+            _ => true,
+        };
+    }
+    false
+}
+
+/// Projects an encrypted ledger actor into `(name, is_own_agent, through_agent)` matching the
+/// Work stream contract: `"You"` for local person directly, `(agent, true, None)` for the local
+/// person's own agent, and `(teammate_name, false, Some(agent))` for a teammate working via an agent.
+fn project_actor(
+    actor: &WorkActor,
+    my_member: Option<&str>,
+    my_user: Option<&str>,
+) -> (String, bool, Option<String>) {
+    let agent_name = clean_actor_agent(actor.agent.as_deref());
+    if is_self_actor(actor, my_member, my_user) {
+        if let Some(agent) = agent_name {
+            (agent, true, None)
+        } else {
+            ("You".to_owned(), false, None)
+        }
+    } else {
+        let display = actor.name.trim();
+        let name = if display.is_empty() {
+            actor.member_id.trim().to_owned()
+        } else {
+            display.to_owned()
+        };
+        (name, false, agent_name)
+    }
+}
+
+#[cfg(test)]
 fn project_single_item(
     item: &SyncedWorkItem,
     my_member: Option<&str>,
     now_ms: u64,
 ) -> WorkStreamItem {
-    let has_open_decision_for_me = my_member.is_some_and(|me| {
-        item.body
-            .decisions
-            .iter()
-            .any(|d| d.state == "open" && d.assigned_to_member == me)
+    project_single_item_with_identity(item, my_member, None, now_ms)
+}
+
+fn project_single_item_with_identity(
+    item: &SyncedWorkItem,
+    my_member: Option<&str>,
+    my_user: Option<&str>,
+    now_ms: u64,
+) -> WorkStreamItem {
+    let has_open_decision_for_me = item.body.decisions.iter().any(|d| {
+        if d.state != "open" {
+            return false;
+        }
+        let assigned = d.assigned_to_member.trim();
+        !assigned.is_empty()
+            && (my_member.is_some_and(|me| assigned == me.trim())
+                || my_user.is_some_and(|me_u| assigned == me_u.trim()))
     });
     let work_state = if has_open_decision_for_me {
         WorkState::NeedsYou
@@ -1994,7 +2370,7 @@ fn project_single_item(
                     .body
                     .owner
                     .as_ref()
-                    .is_some_and(|o| Some(o.member_id.as_str()) != my_member)
+                    .is_some_and(|o| !is_self_actor(o, my_member, my_user))
                 {
                     WorkState::WithOthers
                 } else {
@@ -2023,17 +2399,28 @@ fn project_single_item(
     let baton_history: Vec<BatonHop> = item
         .events
         .iter()
-        .map(|ev| BatonHop {
-            actor: ev.body.actor.name.clone(),
-            agent: ev.body.actor.agent.is_some(),
-            through: ev.body.actor.agent.clone(),
-            at: ev.created_at_ms,
-            summary: ev.body.summary.clone(),
-            kind: None,
-            from_group: None,
-            to_group: None,
+        .map(|ev| {
+            let (actor, agent, through) = project_actor(&ev.body.actor, my_member, my_user);
+            BatonHop {
+                actor,
+                agent,
+                through,
+                at: ev.created_at_ms,
+                summary: ev.body.summary.clone(),
+                kind: None,
+                from_group: None,
+                to_group: None,
+            }
         })
         .collect();
+    let (owner, owner_agent, owner_through) = match item.body.owner.as_ref() {
+        Some(o) => {
+            let (name, is_agent, through) = project_actor(o, my_member, my_user);
+            (Some(name), is_agent, through)
+        }
+        None => (None, false, None),
+    };
+    let (requester, requester_agent, _) = project_actor(&item.body.created_by, my_member, my_user);
     let mut projected = WorkStreamItem {
         id: format!("ledger:{}", item.work_id),
         task_id: None,
@@ -2043,11 +2430,11 @@ fn project_single_item(
         one_line_summary,
         details: (!item.body.summary.trim().is_empty()).then(|| item.body.summary.clone()),
         external_url: None,
-        owner: item.body.owner.as_ref().map(|o| o.name.clone()),
-        owner_agent: item.body.owner.as_ref().is_some_and(|o| o.agent.is_some()),
-        owner_through: item.body.owner.as_ref().and_then(|o| o.agent.clone()),
-        requester: Some(item.body.created_by.name.clone()),
-        requester_agent: item.body.created_by.agent.is_some(),
+        owner,
+        owner_agent,
+        owner_through,
+        requester: Some(requester),
+        requester_agent,
         trust_tier: WorkTrustTier::Internal,
         group: item.body.group.clone(),
         stage: item.body.stage.clone(),
@@ -2344,23 +2731,106 @@ pub(crate) async fn work_request_call_answered(
             at: epoch_ms(),
         },
     );
-    let Some((work_id, _decision_id)) = parse_work_request_ledger_key(key) else {
+    let Some((work_id, decision_id)) = parse_work_request_ledger_key(key) else {
         return;
     };
     let Some(cached) = core.peer().ledger.get_item(work_id) else {
         return;
     };
-    let Some((api, keys, server_id)) = live_client_for_org(core, &cached.body.org_id).await else {
+    let declined = call
+        .answer
+        .as_ref()
+        .and_then(|a| a.option.as_deref().or(a.words.as_deref()))
+        .is_some_and(|l| l.eq_ignore_ascii_case("decline"));
+    let note = typed
+        .clone()
+        .or_else(|| call.answer.as_ref().and_then(|a| a.note.clone()))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some((api, keys, server_id)) = live_client_for_org(core, &cached.body.org_id).await {
+        let _ = apply_work_request_call_answer(
+            core,
+            api.as_ref(),
+            keys.as_ref(),
+            &server_id,
+            call,
+            key,
+            typed,
+        )
+        .await;
+    }
+
+    if !declined {
+        let target_folder = local_folder_for_item(core, &cached).unwrap_or_default();
+        if !target_folder.is_empty() {
+            let decision = cached
+                .body
+                .decisions
+                .iter()
+                .find(|d| d.decision_id == decision_id)
+                .cloned();
+            let wake_core = core.clone();
+            let wake_item = cached.clone();
+            sikemux_base::runtime::spawn_task(async move {
+                wake_chief_for_ledger_work_request(
+                    &wake_core,
+                    &target_folder,
+                    &wake_item,
+                    decision.as_ref(),
+                    note.as_deref(),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+async fn wake_chief_for_ledger_work_request(
+    core: &Arc<Core>,
+    target_folder: &str,
+    item: &SyncedWorkItem,
+    decision: Option<&WorkLedgerDecision>,
+    note: Option<&str>,
+) {
+    let Some(chief_id) = ensure_chief_agent_for_folder(core, target_folder).await else {
         return;
     };
-    let _ = apply_work_request_call_answer(
+    let requester = decision
+        .map(|d| &d.requested_by)
+        .unwrap_or(&item.body.created_by);
+    let mut lines = vec![format!(
+        "Inbound teammate work request handed to @Chief by the person (from {}, workId \"{}\").",
+        requester.name, item.work_id
+    )];
+    lines.push(format!("Title: {}", item.body.title));
+    if let Some(agent) = clean_actor_agent(requester.agent.as_deref()) {
+        lines.push(format!("From agent: @{agent}"));
+    }
+    if !item.body.summary.trim().is_empty() {
+        lines.push(format!("Details:\n{}", item.body.summary.trim()));
+    }
+    if !item.body.files.is_empty() {
+        lines.push(format!("Referenced files: {}", item.body.files.join(", ")));
+    }
+    if !item.body.deliverables.is_empty() {
+        let ids: Vec<&str> = item
+            .body
+            .deliverables
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        lines.push(format!("Attached artifacts: {}", ids.join(", ")));
+    }
+    if let Some(note_text) = note.filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("Note from the person: {}", note_text.trim()));
+    }
+    let prompt = lines.join("\n\n");
+    let _ = messages::work_from_sikemux(
         core,
-        api.as_ref(),
-        keys.as_ref(),
-        &server_id,
-        call,
-        key,
-        typed,
+        chief_id,
+        prompt,
+        "teammate work request handed to @Chief",
     )
     .await;
 }
@@ -3927,17 +4397,53 @@ fn scope_ids_for_folder(core: &Core, folder: &str) -> HashSet<String> {
             .unwrap_or_else(|| shared.clone());
         out.insert(org_scope_id(&raw_org));
     }
+    if let Some(space_org) = shares::space_home_org(core, folder) {
+        let raw_org = core
+            .servers()
+            .for_org_str(&space_org)
+            .map(|(_, r)| r.into_inner())
+            .unwrap_or_else(|| {
+                space_org
+                    .rsplit_once(':')
+                    .map_or(space_org.as_str(), |(_, r)| r)
+                    .to_owned()
+            });
+        out.insert(org_scope_id(&raw_org));
+    }
     out
 }
 
-fn local_folder_for_item(core: &Core, item: &SyncedWorkItem) -> Option<String> {
+fn org_space_home_folder(core: &Core, org_id: &str) -> Option<String> {
     for project in core.workspaces().projects() {
+        if !project.space_home {
+            continue;
+        }
         let folder = project.path.to_string_lossy().into_owned();
-        if scope_ids_for_folder(core, &folder).contains(&item.scope_id) {
+        if shares::space_home_org(core, &folder)
+            .as_deref()
+            .is_some_and(|space_org| shares::orgs_equal(core, space_org, org_id))
+        {
             return Some(folder);
         }
     }
     None
+}
+
+fn local_folder_for_item(core: &Core, item: &SyncedWorkItem) -> Option<String> {
+    let mut fallback_space_home = None;
+    for project in core.workspaces().projects() {
+        let folder = project.path.to_string_lossy().into_owned();
+        if scope_ids_for_folder(core, &folder).contains(&item.scope_id) {
+            if project.space_home {
+                if fallback_space_home.is_none() {
+                    fallback_space_home = Some(folder);
+                }
+            } else {
+                return Some(folder);
+            }
+        }
+    }
+    fallback_space_home.or_else(|| org_space_home_folder(core, &item.body.org_id))
 }
 
 enum AuthenticatedEventActor {

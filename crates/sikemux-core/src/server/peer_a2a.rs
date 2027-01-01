@@ -16,6 +16,7 @@ use sikemux_calls::peer_a2a::{
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_remote::server::chat_state::ChatParts;
 use sikemux_view::chat::{ChatMessage, ChatPart, ChatRole, NamedAgent};
 use sikemux_view::peer_a2a::{
     A2AThreadAction, A2AThreadFeed, A2AThreadState, A2AThreadSummary, A2ATrustLevel,
@@ -449,13 +450,26 @@ fn agent_running(core: &Core, agent_id: Option<&str>) -> bool {
     let Some(id) = agent_id else {
         return false;
     };
+    if core.chats().at_work(id) {
+        return true;
+    }
     crate::server::roster::listed(core).into_iter().any(|a| {
         a.agent_id == id && matches!(a.status, AgentStatus::Working | AgentStatus::Starting)
     })
 }
 
+fn agent_provider(core: &Core, agent_id: Option<&str>) -> Option<String> {
+    let id = agent_id?;
+    crate::server::roster::listed(core)
+        .into_iter()
+        .find(|a| a.agent_id == id)
+        .map(|a| a.cli)
+        .filter(|cli| !cli.is_empty())
+}
+
 fn summarize_thread(core: &Core, record: &PeerThreadRecord) -> A2AThreadSummary {
     let running = agent_running(core, record.session_agent_id.as_deref());
+    let session_provider = agent_provider(core, record.session_agent_id.as_deref());
     A2AThreadSummary {
         thread_id: record.thread_id.clone(),
         org_id: record.org_id.clone(),
@@ -476,7 +490,7 @@ fn summarize_thread(core: &Core, record: &PeerThreadRecord) -> A2AThreadSummary 
         updated_at: record.updated_at,
         session_agent_id: record.session_agent_id.clone(),
         session_face: None,
-        session_provider: None,
+        session_provider,
         running,
         session_evicted: false,
         spend_usd_cents: 0,
@@ -541,6 +555,7 @@ pub(crate) fn control_thread(
         cloned
     };
     let summary = summarize_thread(core, &updated_record);
+    core.changed(What::View);
     core.changed(What::Read(Topic::Boards));
     Ok(summary)
 }
@@ -656,6 +671,12 @@ pub(crate) async fn thread_reply(
         let Some(rec) = stored.threads.get_mut(thread_id) else {
             return Err(format!("Unknown thread `{thread_id}`"));
         };
+        if rec.state != A2AThreadState::Active {
+            return Err(match rec.state {
+                A2AThreadState::Closed => "This thread is closed.".into(),
+                _ => "Resume the thread to steer it.".into(),
+            });
+        }
         let next_turn = u16::from(rec.turns_seen) + 1;
         let max_turns = u16::from(rec.max_turns.clamp(1, HARD_MAX_TURNS));
         if next_turn > max_turns {
@@ -691,7 +712,7 @@ pub(crate) async fn thread_reply(
         to_agent: None,
         project: sikemux_accounts::peer::ProjectBinding::ProjectUid(record.scope_id.clone()),
         project_name: None,
-        body: text,
+        body: text.clone(),
         work: None,
         reply_to: None,
         hop: 1,
@@ -708,9 +729,31 @@ pub(crate) async fn thread_reply(
         None,
     )
     .await?;
-    bind_thread_session(core, &record.thread_id, Some(&sent.work_id), None);
+    let mut session_agent_id = record.session_agent_id.clone();
+    if session_agent_id.is_none() && !record.bound_folder.is_empty() {
+        session_agent_id =
+            super::work_ledger::ensure_chief_agent_for_folder(core, &record.bound_folder).await;
+    }
+    bind_thread_session(
+        core,
+        &record.thread_id,
+        Some(&sent.work_id),
+        session_agent_id.as_deref(),
+    );
+    if let Some(agent_id) = session_agent_id.as_deref() {
+        let _ = crate::server::chat::letter(core, agent_id, text, Vec::new(), true).await;
+    }
+    let refreshed = {
+        let stored = core.peer().a2a.stored.locked();
+        stored
+            .threads
+            .get(&record.thread_id)
+            .cloned()
+            .unwrap_or(record)
+    };
+    core.changed(What::View);
     core.changed(What::Read(Topic::Boards));
-    Ok(summarize_thread(core, &record))
+    Ok(summarize_thread(core, &refreshed))
 }
 
 pub(crate) fn thread_stop(

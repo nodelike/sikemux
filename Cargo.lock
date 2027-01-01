@@ -10474,6 +10474,7 @@ dependencies = [
  "sikemux-calls",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-crypto",
  "sikemux-fold",
  "sikemux-gpui",
  "sikemux-hostkit",
@@ -10482,6 +10483,7 @@ dependencies = [
  "sikemux-view",
  "sikemux-wire",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -64,9 +64,11 @@ sikemux-pages = { path = "../crates/sikemux-pages" }
 sikemux-calls = { path = "../crates/sikemux-calls" }
 sikemux-client = { path = "../crates/sikemux-client" }
 sikemux-corekit = { path = "../crates/sikemux-corekit" }
+sikemux-crypto = { path = "../crates/sikemux-crypto" }
 sikemux-fold = { path = "../crates/sikemux-fold" }
 sikemux-view = { path = "../crates/sikemux-view" }
 sikemux-wire = { path = "../crates/sikemux-wire" }
+uuid = { version = "1", features = ["v4", "v7"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 block2 = "0.6"

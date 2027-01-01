@@ -146,7 +146,7 @@ impl World {
             .then(|| Teammates::seat(work, &home, &args.claude))
             .transpose()?;
         let recorded_api = (team.is_some() && account.is_none())
-            .then(|| teammates::RecordedApi::start(work))
+            .then(|| teammates::RecordedApi::start(work, &home))
             .transpose()?;
         if let Some(api) = &recorded_api {
             key_for_server(&socket, &api.url)?;
@@ -976,10 +976,11 @@ impl World {
                     files: listed(step.text(4).unwrap_or_default()),
                     pages: page,
                 };
-                self.teammate_sends(name, |teammates, core| {
-                    self.runtime
-                        .block_on(teammates.request_work(core, name, &asked))
-                })?;
+                let (teammates, api) = (self.teammates.as_ref())
+                    .zip(self.recorded_api.as_ref())
+                    .context("only a scene on a recorded team has teammates to send work")?;
+                let (org, member) = teammates.member(name)?;
+                api.emit_work_request(org, member, name, &asked)?;
             }
             "a2a" => {
                 let said = teammates::AgentSaid {
@@ -989,14 +990,11 @@ impl World {
                     thread: step.text(3)?,
                     body: step.text(4)?,
                 };
-                let teammates = (self.teammates.as_ref())
+                let (teammates, api) = (self.teammates.as_ref())
+                    .zip(self.recorded_api.as_ref())
                     .context("only a scene on a recorded team has teammates' agents")?;
-                let name = said.name;
-                if let Err(held) =
-                    (self.runtime).block_on(teammates.agent_chat(&self.client, &said))?
-                {
-                    eprintln!("film: the core held what {name}'s agent said: {held}");
-                }
+                let (org, member) = teammates.member(said.name)?;
+                api.emit_agent_chat(org, member, &said)?;
             }
             "trust" => {
                 let name = step.text(0)?;
@@ -1020,11 +1018,11 @@ impl World {
                 let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;
                 let title = step.text(3)?;
                 let note = step.text(4).ok().map(str::to_owned);
-                self.teammate_sends(name, |teammates, core| {
-                    let said =
-                        teammates.report_work(core, name, title, status.clone(), note.clone());
-                    self.runtime.block_on(said)
-                })?;
+                let (teammates, api) = (self.teammates.as_ref())
+                    .zip(self.recorded_api.as_ref())
+                    .context("only a scene on a recorded team has teammates to send work")?;
+                let (org, member) = teammates.member(name)?;
+                api.emit_work_status(org, member, name, title, &status, note.as_deref())?;
             }
             "core" => {
                 let (_, path) = self.project()?.clone();
@@ -1069,31 +1067,6 @@ pub(super) fn session_id(seed: usize) -> String {
 }
 
 /// Claude's usage answer, with each window's `resetsInMinutes` turned into when it resets.
-impl World {
-    /// Has the teammate `name` send the core something over the peer link. The core holds a
-    /// teammate's first send until the person lets them in, so the film lets them in and they
-    /// send again.
-    fn teammate_sends(
-        &self,
-        name: &str,
-        send: impl Fn(&Teammates, &CoreClient) -> anyhow::Result<Result<(), String>>,
-    ) -> anyhow::Result<()> {
-        let teammates = (self.teammates.as_ref())
-            .context("only a scene on a recorded team has teammates to send work")?;
-        let Err(held) = send(teammates, &self.client)? else {
-            return Ok(());
-        };
-        if !held.starts_with("Waiting for") {
-            bail!("the core refused what {name} sent: {held}");
-        }
-        let (_, member) = teammates.member(name)?;
-        let let_in = json!({ "member": member, "allow": true, "name": name });
-        self.call("setTeammateAskTrust", let_in)?;
-        send(teammates, &self.client)?
-            .map_err(|held| anyhow!("the core refused what {name} sent: {held}"))
-    }
-}
-
 /// Copies a recorded team account into the world before its core starts, with its teammates'
 /// boards heard just now. A dev core keeps its host key in a file named for its socket's path,
 /// and trusts the recorded account only beside that key.

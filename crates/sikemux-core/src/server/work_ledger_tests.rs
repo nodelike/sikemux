@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -11,12 +11,13 @@ use sikemux_view::work::{WorkLifecycle, WorkState};
 use super::{
     append_canonical_event, apply_work_request_call_answer, build_html_deliverable,
     build_screenshot_deliverable, cancel_send, create_canonical_work,
-    parse_work_request_ledger_key, project_single_item, reconcile_synced_item_into_core,
-    resolve_ledger_decision_ref, scope_matches_org, send_artifact, send_chat, send_html,
-    send_screenshot, sync_item_and_events, sync_scope, update_canonical_work_cas,
-    ForwardedQuestionBinding, WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerEventBody,
-    WorkLedgerEventKind, WorkLedgerItemBody, WorkLedgerKeyProvider, WorkLedgerStatus,
-    MAX_DELIVERABLE_HTML_BYTES, MAX_DELIVERABLE_SCREENSHOT_BYTES,
+    parse_work_request_ledger_key, project_single_item, project_single_item_with_identity,
+    reconcile_synced_item_into_core, resolve_ledger_decision_ref, scope_matches_org, send_artifact,
+    send_chat, send_html, send_screenshot, sync_item_and_events, sync_scope,
+    update_canonical_work_cas, ForwardedQuestionBinding, SyncedWorkEvent, SyncedWorkItem,
+    WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerEventBody, WorkLedgerEventKind,
+    WorkLedgerItemBody, WorkLedgerKeyProvider, WorkLedgerStatus, MAX_DELIVERABLE_HTML_BYTES,
+    MAX_DELIVERABLE_SCREENSHOT_BYTES,
 };
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -2909,4 +2910,605 @@ async fn message_work_id_persists_or_errors_without_fake_delivery_and_work_verb_
     .await
     .expect("final work.read");
     assert_eq!(final_read["status"], json!("done"));
+}
+
+#[test]
+fn project_single_item_marks_teammate_via_agent_as_teammate_and_self_as_you() {
+    use sikemux_view::work::WorkWithKind;
+
+    let arjun_via_juno = WorkActor {
+        member_id: "mem_arjun".into(),
+        user_id: Some("user_arjun".into()),
+        name: "Arjun".into(),
+        agent: Some("@Juno".into()),
+    };
+    let edon_direct = WorkActor {
+        member_id: "mem_edon".into(),
+        user_id: Some("user_edon".into()),
+        name: "Edon Ramos".into(),
+        agent: None,
+    };
+    let edon_via_senku = WorkActor {
+        member_id: "mem_edon".into(),
+        user_id: Some("user_edon".into()),
+        name: "Edon Ramos".into(),
+        agent: Some("@Senku".into()),
+    };
+
+    // Case 1: Teammate (Arjun) working through an agent (Juno) owns the work; local person (Edon)
+    // created it directly.
+    let teammate_owned = SyncedWorkItem {
+        work_id: "wrk_teammate_via_agent".into(),
+        server_id: "cloud".into(),
+        scope_id: "org:org_acme".into(),
+        epoch: 1,
+        version: 2,
+        etag: "W/\"wrk_teammate_via_agent:2\"".into(),
+        last_synced_seq: 2,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_020_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Checkout redesign".into(),
+            summary: "Pick direction A or B".into(),
+            status: WorkLedgerStatus::InProgress,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: Some("Storefront".into()),
+            created_by: edon_direct.clone(),
+            owner: Some(arjun_via_juno.clone()),
+            participants: vec![edon_direct.clone(), arjun_via_juno.clone()],
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_020_000,
+        },
+        events: vec![
+            SyncedWorkEvent {
+                event_id: "evt_1".into(),
+                seq: 1,
+                epoch: 1,
+                actor_user_id: "user_edon".into(),
+                actor_device_id: None,
+                created_at_ms: 1_700_000_000_000,
+                body: WorkLedgerEventBody {
+                    schema_version: 1,
+                    kind: WorkLedgerEventKind::Created,
+                    actor: edon_direct.clone(),
+                    summary: "Created Checkout redesign".into(),
+                    text: None,
+                    status: Some(WorkLedgerStatus::Open),
+                    decision_id: None,
+                    answer_label: None,
+                    answer_note: None,
+                    deliverable: None,
+                    a2a_thread_id: None,
+                    a2a_to_agent: None,
+                    a2a_to_member: None,
+                    a2a_hop: None,
+                    a2a_turn: None,
+                    a2a_max_hops: None,
+                    a2a_max_turns: None,
+                    created_at_ms: 1_700_000_000_000,
+                },
+            },
+            SyncedWorkEvent {
+                event_id: "evt_2".into(),
+                seq: 2,
+                epoch: 1,
+                actor_user_id: "user_arjun".into(),
+                actor_device_id: None,
+                created_at_ms: 1_700_000_020_000,
+                body: WorkLedgerEventBody {
+                    schema_version: 1,
+                    kind: WorkLedgerEventKind::Comment,
+                    actor: arjun_via_juno.clone(),
+                    summary: "Comparing both layouts".into(),
+                    text: None,
+                    status: Some(WorkLedgerStatus::InProgress),
+                    decision_id: None,
+                    answer_label: None,
+                    answer_note: None,
+                    deliverable: None,
+                    a2a_thread_id: None,
+                    a2a_to_agent: None,
+                    a2a_to_member: None,
+                    a2a_hop: None,
+                    a2a_turn: None,
+                    a2a_max_hops: None,
+                    a2a_max_turns: None,
+                    created_at_ms: 1_700_000_020_000,
+                },
+            },
+        ],
+    };
+
+    let proj = project_single_item(&teammate_owned, Some("mem_edon"), 1_700_000_030_000);
+    assert_eq!(proj.state, WorkState::WithOthers);
+    // Teammate working through an agent must NOT be marked as a local agent.
+    assert_eq!(proj.owner.as_deref(), Some("Arjun"));
+    assert!(!proj.owner_agent);
+    assert_eq!(proj.owner_through.as_deref(), Some("Juno"));
+    assert_eq!(
+        proj.with.as_ref().map(|w| w.kind),
+        Some(WorkWithKind::Teammate)
+    );
+    assert_eq!(proj.with.as_ref().map(|w| w.label.as_str()), Some("Arjun"));
+    // Local person acting directly must emit canonical "You", never their display name.
+    assert_eq!(proj.requester.as_deref(), Some("You"));
+    assert!(!proj.requester_agent);
+    assert_eq!(proj.baton_history.len(), 2);
+    assert_eq!(proj.baton_history[0].actor, "You");
+    assert!(!proj.baton_history[0].agent);
+    assert_eq!(proj.baton_history[0].through, None);
+    assert_eq!(proj.baton_history[1].actor, "Arjun");
+    assert!(!proj.baton_history[1].agent);
+    assert_eq!(proj.baton_history[1].through.as_deref(), Some("Juno"));
+
+    // Case 2: Local person owns the work directly, requested by a teammate through an agent.
+    let self_owned = SyncedWorkItem {
+        work_id: "wrk_self_owned".into(),
+        body: WorkLedgerItemBody {
+            created_by: arjun_via_juno.clone(),
+            owner: Some(edon_direct.clone()),
+            status: WorkLedgerStatus::Open,
+            ..teammate_owned.body.clone()
+        },
+        events: vec![teammate_owned.events[1].clone()],
+        ..teammate_owned.clone()
+    };
+    let proj_self = project_single_item(&self_owned, Some("mem_edon"), 1_700_000_030_000);
+    assert_eq!(proj_self.state, WorkState::Running);
+    assert_eq!(proj_self.owner.as_deref(), Some("You"));
+    assert!(!proj_self.owner_agent);
+    assert_eq!(proj_self.owner_through, None);
+    assert_eq!(proj_self.requester.as_deref(), Some("Arjun"));
+    assert!(!proj_self.requester_agent);
+    assert_eq!(
+        proj_self.with.as_ref().map(|w| w.kind),
+        Some(WorkWithKind::You)
+    );
+    assert_eq!(
+        proj_self.with.as_ref().map(|w| w.label.as_str()),
+        Some("You")
+    );
+
+    // Case 3: Local person's own agent owns the work -> agent = true, bare agent name, no through.
+    let own_agent_owned = SyncedWorkItem {
+        work_id: "wrk_own_agent".into(),
+        body: WorkLedgerItemBody {
+            created_by: arjun_via_juno,
+            owner: Some(edon_via_senku.clone()),
+            status: WorkLedgerStatus::InProgress,
+            ..teammate_owned.body.clone()
+        },
+        events: vec![SyncedWorkEvent {
+            body: WorkLedgerEventBody {
+                actor: edon_via_senku,
+                ..teammate_owned.events[0].body.clone()
+            },
+            ..teammate_owned.events[0].clone()
+        }],
+        ..teammate_owned.clone()
+    };
+    let proj_agent = project_single_item_with_identity(
+        &own_agent_owned,
+        None,
+        Some("user_edon"),
+        1_700_000_030_000,
+    );
+    assert_eq!(proj_agent.state, WorkState::Running);
+    assert_eq!(proj_agent.owner.as_deref(), Some("Senku"));
+    assert!(proj_agent.owner_agent);
+    assert_eq!(proj_agent.owner_through, None);
+    assert_eq!(
+        proj_agent.with.as_ref().map(|w| w.kind),
+        Some(WorkWithKind::Agents)
+    );
+    assert_eq!(
+        proj_agent.with.as_ref().map(|w| w.label.as_str()),
+        Some("Agents")
+    );
+    assert_eq!(proj_agent.baton_history[0].actor, "Senku");
+    assert!(proj_agent.baton_history[0].agent);
+    assert_eq!(proj_agent.baton_history[0].through, None);
+
+    // Case 4: Offline "self" sentinel still resolves to "You" even after my_member is known,
+    // unless a conflicting user_id identifies a different person.
+    let offline_self = WorkActor {
+        member_id: "self".into(),
+        user_id: None,
+        name: "Edon Ramos".into(),
+        agent: None,
+    };
+    let offline_item = SyncedWorkItem {
+        work_id: "wrk_offline_self".into(),
+        body: WorkLedgerItemBody {
+            created_by: offline_self.clone(),
+            owner: Some(offline_self),
+            status: WorkLedgerStatus::Open,
+            ..teammate_owned.body.clone()
+        },
+        events: Vec::new(),
+        ..teammate_owned.clone()
+    };
+    let proj_offline = project_single_item_with_identity(
+        &offline_item,
+        Some("mem_edon"),
+        Some("user_edon"),
+        1_700_000_030_000,
+    );
+    assert_eq!(proj_offline.owner.as_deref(), Some("You"));
+    assert_eq!(proj_offline.requester.as_deref(), Some("You"));
+    assert!(!proj_offline.owner_agent);
+
+    let foreign_self = WorkActor {
+        member_id: "self".into(),
+        user_id: Some("user_arjun".into()),
+        name: "Arjun".into(),
+        agent: Some("Juno".into()),
+    };
+    let foreign_item = SyncedWorkItem {
+        work_id: "wrk_foreign_self".into(),
+        body: WorkLedgerItemBody {
+            created_by: foreign_self.clone(),
+            owner: Some(foreign_self),
+            status: WorkLedgerStatus::Open,
+            ..teammate_owned.body
+        },
+        events: Vec::new(),
+        ..teammate_owned
+    };
+    let proj_foreign = project_single_item_with_identity(
+        &foreign_item,
+        Some("mem_edon"),
+        Some("user_edon"),
+        1_700_000_030_000,
+    );
+    assert_eq!(proj_foreign.owner.as_deref(), Some("Arjun"));
+    assert!(!proj_foreign.owner_agent);
+    assert_eq!(proj_foreign.owner_through.as_deref(), Some("Juno"));
+}
+
+#[tokio::test]
+async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_notes_pending_a2a() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::{person_calls, teammate_asks, ServerCore};
+    use sikemux_calls::peer_a2a::A2ATrustListParams;
+    use sikemux_view::calls::{CallWork, WorkStage};
+    use sikemux_view::peer_a2a::A2ATrustPosture;
+    use sikemux_wire::protocol::BuildIdentity;
+    use std::collections::{BTreeSet, HashSet};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_edon".into(),
+                    name: "Edon Ramos".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_edon".into()]),
+                },
+                ShareMember {
+                    id: "mem_arjun".into(),
+                    name: "Arjun".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_arjun".into()]),
+                },
+                ShareMember {
+                    id: "mem_maya".into(),
+                    name: "Maya".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_maya".into()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    // 1) Inbound work request with an HTML deliverable materializes a real page in page_index.
+    let deliverable = build_html_deliverable(
+        "Checkout directions".into(),
+        "<html><body><h1>Checkout A vs B</h1></body></html>".into(),
+        None,
+    )
+    .expect("html deliverable");
+    let req_item = SyncedWorkItem {
+        work_id: "wk_req_html_1".into(),
+        server_id: "cloud".into(),
+        scope_id: "org:org_acme".into(),
+        epoch: 1,
+        version: 1,
+        etag: "\"wl:wk_req_html_1:1\"".into(),
+        last_synced_seq: 1,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_010_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Pick a direction for the checkout redesign".into(),
+            summary: "Compare A and B on a narrow phone.".into(),
+            status: WorkLedgerStatus::NeedsDecision,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: None,
+            created_by: WorkActor {
+                member_id: "mem_arjun".into(),
+                user_id: Some("user_arjun".into()),
+                name: "Arjun".into(),
+                agent: Some("Juno".into()),
+            },
+            owner: Some(WorkActor {
+                member_id: "mem_edon".into(),
+                user_id: Some("user_edon".into()),
+                name: "Edon Ramos".into(),
+                agent: None,
+            }),
+            participants: Vec::new(),
+            group: None,
+            stage: None,
+            files: Vec::new(),
+            decisions: vec![WorkLedgerDecision {
+                decision_id: "dec_html_1".into(),
+                question: "Arjun (via @Juno) requested: Pick a direction for the checkout redesign"
+                    .into(),
+                title: Some("Pick a direction for the checkout redesign".into()),
+                requested_by: WorkActor {
+                    member_id: "mem_arjun".into(),
+                    user_id: Some("user_arjun".into()),
+                    name: "Arjun".into(),
+                    agent: Some("Juno".into()),
+                },
+                assigned_to_member: "mem_edon".into(),
+                options: Vec::new(),
+                state: "open".into(),
+                answer_label: None,
+                answer_note: None,
+                answered_by: None,
+                opened_at_ms: 1_700_000_010_000,
+                answered_at_ms: None,
+            }],
+            deliverables: vec![deliverable],
+            created_at_ms: 1_700_000_010_000,
+            updated_at_ms: 1_700_000_010_000,
+        },
+        events: Vec::new(),
+    };
+    reconcile_synced_item_into_core(&core, &req_item).await;
+
+    let open_calls = person_calls::shown(&core);
+    let req_call = open_calls
+        .iter()
+        .find(|c| c.title.as_deref() == Some("Pick a direction for the checkout redesign"))
+        .expect("inbound work request call raised");
+    let attached = req_call
+        .page
+        .as_ref()
+        .expect("HTML deliverable attached as call.page");
+    assert!(!attached.id.is_empty());
+    assert_eq!(attached.title, "Checkout directions");
+    let indexed = core
+        .harness()
+        .page_index
+        .get(&attached.id, &HashSet::new())
+        .expect("page_index query")
+        .expect("materialized page must exist in page_index");
+    assert_eq!(indexed.title, "Checkout directions");
+    let on_disk = crate::pages::read_html(&tmp.path().join(crate::pages::FOLDER), &attached.id)
+        .expect("materialized html on disk");
+    assert!(on_disk.contains("Checkout A vs B"));
+
+    // 2) Inbound teammate StatusChanged raises one CallWork::Status notice and deduplicates on replay.
+    let status_item = SyncedWorkItem {
+        work_id: "wk_st_notice_1".into(),
+        server_id: "cloud".into(),
+        scope_id: "org:org_acme".into(),
+        epoch: 1,
+        version: 2,
+        etag: "\"wl:wk_st_notice_1:2\"".into(),
+        last_synced_seq: 2,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_020_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Compare rate limiters for the public API".into(),
+            summary: String::new(),
+            status: WorkLedgerStatus::InProgress,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: None,
+            created_by: WorkActor {
+                member_id: "mem_edon".into(),
+                user_id: Some("user_edon".into()),
+                name: "Edon Ramos".into(),
+                agent: None,
+            },
+            owner: Some(WorkActor {
+                member_id: "mem_maya".into(),
+                user_id: Some("user_maya".into()),
+                name: "Maya".into(),
+                agent: None,
+            }),
+            participants: Vec::new(),
+            group: None,
+            stage: None,
+            files: Vec::new(),
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            created_at_ms: 1_700_000_015_000,
+            updated_at_ms: 1_700_000_020_000,
+        },
+        events: vec![SyncedWorkEvent {
+            event_id: "evt_st_2".into(),
+            seq: 2,
+            epoch: 1,
+            actor_user_id: "user_maya".into(),
+            actor_device_id: Some("dev_maya".into()),
+            created_at_ms: 1_700_000_020_000,
+            body: WorkLedgerEventBody {
+                schema_version: 1,
+                kind: WorkLedgerEventKind::StatusChanged,
+                actor: WorkActor {
+                    member_id: "mem_maya".into(),
+                    user_id: Some("user_maya".into()),
+                    name: "Maya".into(),
+                    agent: None,
+                },
+                summary: "Accepted (task #14)".into(),
+                text: Some("Starting with the token bucket write-up.".into()),
+                status: Some(WorkLedgerStatus::InProgress),
+                decision_id: None,
+                answer_label: None,
+                answer_note: None,
+                deliverable: None,
+                a2a_thread_id: None,
+                a2a_to_agent: None,
+                a2a_to_member: None,
+                a2a_hop: None,
+                a2a_turn: None,
+                a2a_max_hops: None,
+                a2a_max_turns: None,
+                created_at_ms: 1_700_000_020_000,
+            },
+        }],
+    };
+    reconcile_synced_item_into_core(&core, &status_item).await;
+    reconcile_synced_item_into_core(&core, &status_item).await;
+
+    let status_calls: Vec<_> = person_calls::shown(&core)
+        .into_iter()
+        .filter(|c| c.title.as_deref() == Some("Compare rate limiters for the public API"))
+        .collect();
+    assert_eq!(
+        status_calls.len(),
+        1,
+        "re-reconciling same seq must not duplicate notice"
+    );
+    assert_eq!(
+        status_calls[0].work,
+        Some(CallWork::Status {
+            stage: WorkStage::Accepted,
+            task: Some(14),
+        })
+    );
+
+    // 3) Inbound A2aMessage from an untrusted teammate records Pending posture with preview.
+    let a2a_item = SyncedWorkItem {
+        work_id: "wk_a2a_pending_1".into(),
+        server_id: "cloud".into(),
+        scope_id: "org:org_acme".into(),
+        epoch: 1,
+        version: 1,
+        etag: "\"wl:wk_a2a_pending_1:1\"".into(),
+        last_synced_seq: 1,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_030_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Storefront cache TTL".into(),
+            summary: String::new(),
+            status: WorkLedgerStatus::Open,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: None,
+            created_by: WorkActor {
+                member_id: "mem_maya".into(),
+                user_id: Some("user_maya".into()),
+                name: "Maya".into(),
+                agent: Some("Chief".into()),
+            },
+            owner: None,
+            participants: Vec::new(),
+            group: None,
+            stage: None,
+            files: Vec::new(),
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            created_at_ms: 1_700_000_030_000,
+            updated_at_ms: 1_700_000_030_000,
+        },
+        events: vec![SyncedWorkEvent {
+            event_id: "evt_a2a_1".into(),
+            seq: 1,
+            epoch: 1,
+            actor_user_id: "user_maya".into(),
+            actor_device_id: Some("dev_maya".into()),
+            created_at_ms: 1_700_000_030_000,
+            body: WorkLedgerEventBody {
+                schema_version: 1,
+                kind: WorkLedgerEventKind::A2aMessage,
+                actor: WorkActor {
+                    member_id: "mem_maya".into(),
+                    user_id: Some("user_maya".into()),
+                    name: "Maya".into(),
+                    agent: Some("Chief".into()),
+                },
+                summary: "What cache TTL does the pricing endpoint use?".into(),
+                text: Some("What cache TTL does the pricing endpoint use?".into()),
+                status: None,
+                decision_id: None,
+                answer_label: None,
+                answer_note: None,
+                deliverable: None,
+                a2a_thread_id: Some("a2a-pending-thread-1".into()),
+                a2a_to_agent: Some("Chief".into()),
+                a2a_to_member: Some("mem_edon".into()),
+                a2a_hop: Some(1),
+                a2a_turn: Some(1),
+                a2a_max_hops: Some(5),
+                a2a_max_turns: Some(5),
+                created_at_ms: 1_700_000_030_000,
+            },
+        }],
+    };
+    reconcile_synced_item_into_core(&core, &a2a_item).await;
+
+    let trust_entries = teammate_asks::list_a2a_trust(
+        &core,
+        A2ATrustListParams {
+            org_id: Some("org_acme".into()),
+        },
+    )
+    .await
+    .expect("list_a2a_trust");
+    let maya_trust = trust_entries
+        .iter()
+        .find(|entry| entry.member == "mem_maya")
+        .expect("pending A2A entry recorded for Maya");
+    assert_eq!(maya_trust.posture, A2ATrustPosture::Pending);
+    assert!(
+        maya_trust
+            .first_message_preview
+            .as_deref()
+            .is_some_and(|p| p.contains("cache TTL")),
+        "pending posture should preserve first message preview: {:?}",
+        maya_trust.first_message_preview
+    );
 }
