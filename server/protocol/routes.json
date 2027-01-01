@@ -2016,6 +2016,36 @@
       }
     },
     {
+      "method": "patch",
+      "path": "/v1/pages/{id}/access",
+      "operationId": "updatePageAccess",
+      "summary": "Switch an existing shared page's access scope (public, org, or project) in place without changing its URL.",
+      "auth": "sessionOrHost",
+      "request": "PageAccessUpdate",
+      "responses": {
+        "200": {
+          "description": "Access updated.",
+          "body": "PageShareState"
+        },
+        "400": {
+          "description": "The page id or access payload is invalid.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Org policy forbids this access level or the caller is not permitted.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No live page with that id is manageable by this caller.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many access updates in the last minute.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "get",
       "path": "/v1/pages/{id}/state",
       "operationId": "getPageState",
@@ -4290,6 +4320,10 @@
           "description": "Caller is not an active member of the target scope.",
           "body": "ApiError"
         },
+        "409": {
+          "description": "Object is crypto-shredded or expectedVersion did not match the current server version.",
+          "body": "CloudStateObjectConflictError"
+        },
         "413": {
           "description": "Object exceeds Tier 2 plan quota or maximum object size.",
           "body": "ApiError"
@@ -4315,6 +4349,10 @@
         "404": {
           "description": "Upload ticket or uploaded R2 blob not found.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "CAS version mismatch or object already exists; includes authoritative server version and encrypted object metadata.",
+          "body": "CloudStateObjectConflictError"
         },
         "413": {
           "description": "Uploaded blob exceeds declared size or Tier 2 quota.",
@@ -4381,6 +4419,10 @@
         "404": {
           "description": "Object not found or already shredded.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "If-Match version did not match the current server version.",
+          "body": "CloudStateObjectConflictError"
         }
       }
     },
@@ -4453,6 +4495,10 @@
         "404": {
           "description": "Object or upload ticket not found.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "CAS version mismatch; includes authoritative server version and encrypted object metadata.",
+          "body": "CloudStateObjectConflictError"
         },
         "413": {
           "description": "Compacted blob exceeds Tier 2 plan quota.",
@@ -4624,6 +4670,102 @@
         },
         "403": {
           "description": "Host is not authorized for the scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/triggers/reminders",
+      "operationId": "upsertPushReminder",
+      "summary": "Mirror or update a user-facing timed trigger as a server-side push reminder",
+      "auth": "sessionOrHost",
+      "request": "PushReminderUpsert",
+      "responses": {
+        "200": {
+          "description": "The mirrored push reminder was updated or already recorded.",
+          "body": "PushReminder"
+        },
+        "201": {
+          "description": "The mirrored push reminder was created.",
+          "body": "PushReminder"
+        },
+        "400": {
+          "description": "Invalid fire time, cron expression, timezone, or payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Per-user pending push reminder limit reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/reminders/{triggerId}/ack",
+      "operationId": "ackPushReminder",
+      "summary": "Acknowledge that a host fired a mirrored reminder locally, suppressing server push fallback",
+      "auth": "sessionOrHost",
+      "request": "PushReminderAck",
+      "requestOptional": true,
+      "responses": {
+        "200": {
+          "description": "Acknowledgement outcome and optional next recurring reminder.",
+          "body": "PushReminderAckResult"
+        },
+        "400": {
+          "description": "Invalid trigger id or acknowledgement payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/reminders/{triggerId}/cancel",
+      "operationId": "cancelPushReminder",
+      "summary": "Cancel pending server-side push reminders for a trigger",
+      "auth": "sessionOrHost",
+      "request": "PushReminderCancel",
+      "requestOptional": true,
+      "responses": {
+        "200": {
+          "description": "Count of pending push reminders cancelled.",
+          "body": "PushReminderCancelResult"
+        },
+        "400": {
+          "description": "Invalid trigger id or cancel payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/triggers/reminders/{triggerId}",
+      "operationId": "deletePushReminder",
+      "summary": "Cancel all pending server-side push reminders for a trigger",
+      "auth": "sessionOrHost",
+      "responses": {
+        "204": {
+          "description": "Pending push reminders for the trigger were cancelled."
+        },
+        "400": {
+          "description": "Invalid trigger id or missing hostId for session caller.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
           "body": "ApiError"
         }
       }
@@ -4815,6 +4957,246 @@
         "503": {
           "description": "File storage is not configured on this server.",
           "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/requests/{token}/files/{uploadId}",
+      "operationId": "downloadExternalRequestThreadFile",
+      "summary": "Download an encrypted file attached anywhere in an external magic approval link thread (verified by capability token and optional passcode)",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "Raw uploaded file bytes (application/octet-stream)."
+        },
+        "403": {
+          "description": "Missing or wrong passcode.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No request or file matches that link.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request has expired, been withdrawn, or been forwarded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests or passcode attempts.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "File storage is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests/{id}/messages",
+      "operationId": "postExternalRequestMessage",
+      "summary": "Post a follow-up message or file update from the owning sender or agent into an active external request thread",
+      "auth": "sessionOrHost",
+      "request": "ExternalRequestSenderMessage",
+      "responses": {
+        "201": {
+          "description": "Sender thread message or file revision recorded.",
+          "body": "ExternalRequestSenderMessageResult"
+        },
+        "400": {
+          "description": "Invalid sender message payload or plaintext field on an E2EE request.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Not authorized for the referenced page.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No owned request has that id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Duplicate entry/upload id.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request thread has expired or been withdrawn.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Uploaded file exceeds the request's size cap.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/requests/{id}/status",
+      "operationId": "updateExternalRequestStatus",
+      "summary": "Update live agent status (working/idle) or attached page revision on an active external request thread",
+      "auth": "sessionOrHost",
+      "request": "ExternalRequestAgentStatusUpdate",
+      "responses": {
+        "200": {
+          "description": "Agent status updated.",
+          "body": "ExternalRequestAgentStatusResult"
+        },
+        "400": {
+          "description": "Invalid status update payload.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No owned request has that id.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request thread has expired or been withdrawn.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/ask-inbox",
+      "operationId": "createAskInboxItem",
+      "summary": "Create or CAS-upsert an E2EE person-scoped ask envelope with per-device wrapped DEK slots",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxCreateRequest",
+      "responses": {
+        "200": {
+          "description": "Existing ask updated via CAS upsert.",
+          "body": "AskInboxItem"
+        },
+        "201": {
+          "description": "New E2EE person-scoped ask created.",
+          "body": "AskInboxItem"
+        },
+        "400": {
+          "description": "Invalid envelope, key slots, or plaintext field rejected.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not permitted to create asks or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Expected version upsert target does not exist.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Ask already exists or CAS version mismatch.",
+          "body": "AskInboxConflictError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/ask-inbox",
+      "operationId": "listAskInboxItems",
+      "summary": "List open and updated E2EE person-scoped asks with per-device key slot isolation",
+      "auth": "sessionOrDevice",
+      "query": {
+        "status": "AskInboxStatusFilter",
+        "since": "AskInboxTimestamp",
+        "cursor": "AskInboxCursor",
+        "originHostId": "DeviceKey",
+        "orgId": "AskInboxOrgId",
+        "deviceId": "DeviceKey",
+        "limit": "AskInboxLimit"
+      },
+      "responses": {
+        "200": {
+          "description": "Paginated ask envelopes scoped to the authenticated account and device.",
+          "body": "AskInboxListResponse"
+        },
+        "400": {
+          "description": "Invalid filter, timestamp, cursor, or limit.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Denied by inboxAccess policy.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/ask-inbox/{id}",
+      "operationId": "getAskInboxItem",
+      "summary": "Fetch a single E2EE person-scoped ask envelope with per-device key slot isolation",
+      "auth": "sessionOrDevice",
+      "query": {
+        "deviceId": "DeviceKey"
+      },
+      "responses": {
+        "200": {
+          "description": "The requested ask envelope.",
+          "body": "AskInboxItem"
+        },
+        "403": {
+          "description": "Denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/ask-inbox/{id}/keys",
+      "operationId": "upsertAskInboxKeySlots",
+      "summary": "Add or rotate per-device wrapped DEK slots for an existing E2EE ask",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxKeysUpsertRequest",
+      "responses": {
+        "200": {
+          "description": "Wrapped DEK slots stored and live sync receipt broadcast.",
+          "body": "AskInboxKeysUpsertResponse"
+        },
+        "400": {
+          "description": "Invalid wrapped DEK envelope or unknown recipient device.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not hold access to wrap keys or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/ask-inbox/{id}",
+      "operationId": "transitionAskInboxItem",
+      "summary": "Atomically transition or update an E2EE ask using optimistic Postgres CAS on version",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxTransitionRequest",
+      "responses": {
+        "200": {
+          "description": "Transition committed, version incremented, and live sync receipt broadcast.",
+          "body": "AskInboxItem"
+        },
+        "400": {
+          "description": "Invalid transition payload or missing encrypted answer fields.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller cannot perform this transition or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Optimistic CAS version mismatch or ask is already terminal.",
+          "body": "AskInboxConflictError"
         }
       }
     }

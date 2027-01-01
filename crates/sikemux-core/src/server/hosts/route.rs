@@ -50,6 +50,19 @@ pub(crate) fn pin(core: &Core) {
     core.names().pin(core.hosts().team.ids());
 }
 
+fn record_closed_foreign(core: &Core, foreign: &Foreign) {
+    core.names().close_foreign(
+        crate::server::names::LineageEntry {
+            agent_id: foreign.agent_id.clone(),
+            name: Some(foreign.name.clone()),
+            lead: foreign.parent.clone(),
+            project: Some(foreign.project.clone()),
+            active_elsewhere: false,
+        },
+        &core.open_agents(),
+    );
+}
+
 /// The hosts that know `agent_id`, an agent here, as one of a team's: the one
 /// its lead runs on, and those its workers run on.
 fn watchers(core: &Core, agent_id: &str) -> HashSet<String> {
@@ -167,7 +180,7 @@ pub(super) fn tell_rows_soon(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(ROWS_GATHER).await;
         core.hosts().rows_due.store(false, Ordering::Release);
         let _ = blocking(move || {
@@ -292,6 +305,11 @@ fn tell(
 pub(super) fn remove_worker_tree(tree: &Tree) {
     if tree.workspace_sync {
         super::workspace_sync::remove_workspace_tree(tree);
+    } else if tree.read_only && tree.repo == tree.path {
+        // Unique per-agent non-git scratch dir; never delete a git repo or mirror.
+        if tree.base.is_empty() && !tree.path.join(".git").exists() && tree.path.exists() {
+            let _ = std::fs::remove_dir_all(&tree.path);
+        }
     } else {
         super::super::worktree::remove(&tree.repo, &tree.path, &tree.branch);
     }
@@ -323,6 +341,7 @@ fn tree_used_by_others(core: &Core, path: &std::path::Path, except: &str) -> boo
 /// An agent here was closed: delete its own worker worktree (including `target/`), and drop a
 /// lead on another host that has no other worker here.
 fn local_gone(core: &Core, agent_id: &str) {
+    core.hosts().team.remove_remote_org_policy(agent_id);
     if let Some(tree) = core.hosts().team.remove_tree(agent_id) {
         if !tree_used_by_others(core, &tree.path, agent_id) {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -451,27 +470,36 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
     if let Some(happened) = happened {
         core.harness()
             .note_agent(&foreign.project, happened.kind(), &foreign.agent_id);
-        if foreign.role == Role::Lead {
-            match happened {
-                Happened::Working => {
+        match happened {
+            Happened::Working => {
+                if foreign.role == Role::Lead {
                     core.harness()
                         .mailbox
                         .remote_lead_working(&foreign.agent_id);
                 }
-                Happened::Done | Happened::Stopped | Happened::Failed => {
-                    core.note_linked_turn_ended(&foreign.agent_id);
-                }
-                Happened::Gone => {
-                    if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
-                        super::super::finished::moved(core);
-                    }
-                }
-                Happened::NeedsYou => {}
             }
+            Happened::Done | Happened::Stopped | Happened::Failed => {
+                core.note_linked_turn_ended(
+                    &foreign.agent_id,
+                    matches!(happened, Happened::Stopped | Happened::Failed),
+                    foreign.role == Role::Lead,
+                );
+            }
+            Happened::Gone => {
+                super::super::questions::updating_turn_ended(core, &foreign.agent_id, true);
+                if foreign.role == Role::Lead
+                    && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
+                {
+                    super::super::finished::moved(core);
+                }
+            }
+            Happened::NeedsYou => {}
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
+            super::super::questions::updating_turn_ended(core, &foreign.agent_id, true);
             core.hosts().peers.forget(&foreign.agent_id);
+            record_closed_foreign(core, &foreign);
             core.hosts().team.close(&foreign.agent_id);
             super::super::now::asks::closing(core, &foreign.agent_id);
             pin(core);
@@ -499,7 +527,7 @@ pub(crate) fn resync(core: &Arc<Core>, host: &str) {
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let listed = {
             let core = core.clone();
             blocking(move || Ok((roster::listed(&core), said(&core)))).await
@@ -564,7 +592,7 @@ pub(crate) fn ask_after_workers(core: &Arc<Core>, host: &str) {
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let params = params_of::<asks::Workers>(&WorkersParams { workers });
         if let Err(error) = ask(&core, &host, asks::Workers::METHOD, params, None, ASK_WAIT).await {
             eprintln!(
@@ -617,7 +645,9 @@ pub(super) fn workers_here(
         }
         core.hosts().team.tree_unsent(&held.agent_id);
         let core = core.clone();
-        tokio::spawn(async move { super::spawn::send_commits(&core, &held.agent_id).await });
+        sikemux_base::runtime::spawn_task(async move {
+            super::spawn::send_commits(&core, &held.agent_id).await
+        });
     }
     Ok(Value::Null)
 }
@@ -662,8 +692,10 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     &foreign.agent_id,
                 );
                 core.hosts().peers.forget(&foreign.agent_id);
+                record_closed_foreign(core, &foreign);
                 core.hosts().team.close(&foreign.agent_id);
                 super::super::now::asks::closing(core, &foreign.agent_id);
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if foreign.role == Role::Lead
                     && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
                 {
@@ -690,7 +722,7 @@ pub(super) fn notice(core: &Core, to: String, text: String) {
     let Some(core) = core.arc() else {
         return;
     };
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let _ = messages::from_hosts(&core, to, text).await;
     });
 }
@@ -714,6 +746,7 @@ pub(super) fn out_of_reach(core: &Core, host: &str) {
     for foreign in core.hosts().team.on(host) {
         match foreign.role {
             Role::Worker => {
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if let Some(lead) = foreign.parent.clone() {
                     notice(core, lead, format!("{} has been out of reach for a few minutes, so {} cannot hear you now. What you send it waits and goes once {name} is back, and so does its report to you. Its work goes on there while {name} keeps running; carry on with your own.", name, crate::server::names::at_name(&foreign.name)));
                 }
@@ -758,6 +791,9 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
     if gone.is_empty() {
         return;
     }
+    for foreign in &gone {
+        record_closed_foreign(core, foreign);
+    }
     pin(core);
     for foreign in gone {
         core.harness()
@@ -765,6 +801,7 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
         super::super::now::asks::closing(core, &foreign.agent_id);
         match foreign.role {
             Role::Worker => {
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if let Some(lead) = foreign.parent.clone() {
                     notice(core, lead, format!("{} ran on {name}, which is no longer linked with this host ({why}), so Sikemux can no longer reach it. Its work there goes on without you, and what it has not reported or committed back since its last report stays there.", crate::server::names::at_name(&foreign.name)));
                 }
@@ -890,43 +927,56 @@ pub(super) async fn deliver_here(
     } else {
         None
     };
-    if !teammate && !answer_copy {
-        super::peers::heard_from(
-            core,
-            host,
-            &carried.from_id,
-            &carried.from_name,
-            &carried.cli,
-        );
+    let peer_record = (!teammate && !answer_copy).then(|| {
+        (
+            carried.from_id.clone(),
+            carried.from_name.clone(),
+            carried.cli.clone(),
+            carried.from_boundary.clone(),
+        )
+    });
+    let report_status =
+        (carried.kind == MessageKind::Report && !carried.cli.is_empty()).then(|| {
+            (
+                carried.cli.clone(),
+                super::machine::is_failure_report_with_auth_expired(&carried.text),
+                super::machine::is_failure_report(&carried.text),
+            )
+        });
+    let host_name = (teammate || !answer_copy).then(|| name_of(core, host));
+    let delivered = messages::from_host(core, host_name.as_deref(), carried, landed).await?;
+    if let Some((from_id, from_name, cli, boundary)) = peer_record {
+        super::peers::heard_from(core, host, &from_id, &from_name, &cli, boundary);
     }
-    if carried.kind == MessageKind::Report && !carried.cli.is_empty() {
-        if super::machine::is_failure_report_with_auth_expired(&carried.text) {
+    if let Some((cli, auth_expired, is_failure)) = report_status {
+        if auth_expired {
             core.hosts()
                 .machines
-                .mark_auth_expired(host, &carried.cli, epoch_ms());
+                .mark_auth_expired(host, &cli, epoch_ms());
             super::machine::ask_status(core, host);
-        } else if !super::machine::is_failure_report(&carried.text)
-            && core.hosts().machines.clear_auth_expired(host, &carried.cli)
-        {
+        } else if !is_failure && core.hosts().machines.clear_auth_expired(host, &cli) {
             super::machine::ask_status(core, host);
         }
     }
-    let host = (teammate || !answer_copy).then(|| name_of(core, host));
-    messages::from_host(core, host.as_deref(), carried, landed).await
+    Ok(delivered)
 }
 
 /// What `caller` reads of `agent_id`, an agent on another host.
 pub(crate) async fn read(
     core: &Arc<Core>,
     caller: &str,
+    caller_project: &str,
     agent_id: &str,
     cursor: Option<String>,
 ) -> Result<Value, String> {
     let (host, shown) = placed(core, agent_id)?;
+    let caller_boundary = (!caller.is_empty())
+        .then(|| crate::server::roster::agent_boundary_snapshot(core, caller, caller_project));
     let params = params_of::<asks::Read>(&ReadParams {
         caller: caller.to_owned(),
         agent_id: agent_id.to_owned(),
         cursor,
+        caller_boundary,
     });
     let mut answer = ask(core, &host, asks::Read::METHOD, params, None, ASK_WAIT)
         .await
@@ -946,13 +996,43 @@ pub(crate) async fn read(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReadParams {
-    caller: String,
-    agent_id: String,
-    cursor: Option<String>,
+    pub(super) caller: String,
+    pub(super) agent_id: String,
+    pub(super) cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) caller_boundary: Option<super::peers::PeerBoundary>,
 }
 
 /// What an agent on one of the person's own linked hosts reads of an agent here.
 pub(super) async fn read_here(core: &Arc<Core>, params: ReadParams) -> Result<Value, String> {
+    {
+        let core = core.clone();
+        let caller = params.caller.clone();
+        let agent_id = params.agent_id.clone();
+        let caller_boundary = params.caller_boundary.clone();
+        blocking(move || {
+            let target_project = crate::server::roster::listed(&core)
+                .into_iter()
+                .find(|agent| {
+                    agent.agent_id == agent_id
+                        && agent.reach != crate::server::roster::Reach::Remote
+                })
+                .map(|agent| agent.project)
+                .unwrap_or_else(|| crate::server::roster::project_of_agent(&core, &agent_id));
+            crate::server::roster::check_remote_space_access(
+                &core,
+                &caller,
+                caller_boundary.as_ref(),
+                &target_project,
+                &agent_id,
+                crate::server::roster::AccessMode::Read,
+            )
+            .map(|_| ())
+            .map_err(crate::server::CoreError::from)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     follow::read_here(core, params.agent_id, params.cursor).await
 }
 
@@ -980,9 +1060,11 @@ fn close_local_foreign(core: &Core, agent_ids: &[String]) {
             continue;
         }
         if let Some(worker) = core.hosts().team.close(agent_id) {
+            record_closed_foreign(core, &worker);
             core.harness()
                 .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
             super::super::now::asks::closing(core, agent_id);
+            super::super::messages::group::close_member_and_notify(core, agent_id);
             changed = true;
         }
     }
@@ -1221,6 +1303,7 @@ pub(crate) fn stop_worker(core: &Core, agent_id: &str) {
     else {
         return;
     };
+    record_closed_foreign(core, &worker);
     core.hosts().team.remove(agent_id);
     core.harness()
         .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
@@ -1414,14 +1497,15 @@ pub(crate) fn permit(core: &Core, worker: &Foreign, request_id: &str, option_id:
 
 /// A linked host passes on its person's answer to a permission request of an agent here.
 pub(super) fn permit_here(core: &Core, host: &str, params: PermitParams) -> CoreResult<Value> {
+    let server_id = super::server_for_link(core, host)
+        .map(|s| s.server_id.to_string())
+        .ok_or_else(|| CoreError::from("host is not linked on any connected server"))?;
     super::super::chat::reply_permission(
         core,
         &params.agent_id,
         &params.request_id,
         params.option_id,
-        &super::super::access::Peer::Device {
-            id: host.to_owned(),
-        },
+        &super::super::access::Peer::device(server_id, host),
     )?;
     Ok(Value::Null)
 }

@@ -10,6 +10,7 @@ import {
 import { Account } from "./Account.tsx";
 import { useAppAuth, useAuthConfig } from "./auth/context.tsx";
 import { OidcCallback } from "./auth/oidc.tsx";
+import { restorePageKeyInTarget } from "./auth/oidcPayload.ts";
 import { AccountDeleted, DELETE_INTRO } from "./DeleteAccount.tsx";
 import {
   BrokenFoldLink,
@@ -28,6 +29,7 @@ import {
   DELETE_ACCOUNT,
   HOST,
   isPagePath,
+  isRequestPath,
   isSharePath,
   PAY,
   takeReturn,
@@ -113,8 +115,14 @@ export function App() {
   }, [path, showDeleted, shellShown]);
 
   const returnTo = (to: string) => {
-    if (isSharePath(to) || isPagePath(to)) location.replace(to);
-    else go(to, { replace: true });
+    const resolved = restorePageKeyInTarget(to);
+    if (
+      isSharePath(resolved) ||
+      isPagePath(resolved) ||
+      isRequestPath(resolved)
+    )
+      location.replace(resolved);
+    else go(resolved, { replace: true });
   };
   const afterSignIn = () => returnTo(takeReturn() ?? "/");
 

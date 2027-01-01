@@ -5,7 +5,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
@@ -190,7 +189,7 @@ async fn read_message<T: for<'de> Deserialize<'de>>(recv: &mut RecvStream) -> st
     if frame.kind != FrameKind::Control {
         return Err(std::io::Error::other("unexpected frame"));
     }
-    Ok(serde_json::from_slice(&frame.payload)?)
+    Ok(sikemux_base::json::from_slice(&frame.payload)?)
 }
 
 async fn write_body_stalled(
@@ -249,74 +248,70 @@ pub(crate) async fn ask(
     limit: Duration,
     call: Option<&str>,
 ) -> Result<Value, Failed> {
-    let sent = AtomicBool::new(false);
     let ask = Ask {
         method: method.to_owned(),
         params,
         body: body.is_some(),
         call: call.map(str::to_owned),
     };
-    let open_and_header = async {
-        let (mut send, recv) = connection.open_bi().await.map_err(broken)?;
-        write_message(&mut send, &ask).await.map_err(broken)?;
-        Ok((send, recv))
+    let deadline = tokio::time::Instant::now() + limit;
+    // Only `open_bi()` failures happen strictly before any request bytes are written to the
+    // stream; once `write_message` starts, errors or timeouts must return `Failed::Unknown` so
+    // non-idempotent RPCs without a call id are never duplicated on redial.
+    let (mut send, mut recv) = match tokio::time::timeout_at(deadline, connection.open_bi()).await {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(error)) => return Err(broken(error)),
+        Err(_) => return Err(broken("the other host did not answer in time")),
     };
-    let (mut send, mut recv) = match body {
+    let unknown = |error: std::io::Error| Failed::Unknown(error.to_string());
+    match body {
         Some(path) => {
-            let (mut send, recv) = tokio::time::timeout(limit, open_and_header)
+            tokio::time::timeout_at(deadline, write_message(&mut send, &ask))
                 .await
-                .unwrap_or_else(|_| Err(broken("the other host did not answer in time")))?;
+                .map_err(|_| Failed::Unknown("the other host did not answer in time".into()))?
+                .map_err(unknown)?;
             // Stream the body with a per-chunk stall timeout so large transfers over slow links
             // keep flowing instead of timing out against the reply budget.
             write_body_stalled(&mut send, path, BODY_WRITE_STALL)
                 .await
-                .map_err(broken)?;
-            (send, recv)
-        }
-        None => {
-            let exchange = async {
-                let (mut send, mut recv) = open_and_header.await?;
-                send.finish().map_err(broken)?;
-                sent.store(true, Ordering::Relaxed);
-                let reply: Reply = read_message(&mut recv)
-                    .await
-                    .map_err(|error| Failed::Unknown(error.to_string()))?;
+                .map_err(unknown)?;
+            send.finish()
+                .map_err(|error| Failed::Unknown(error.to_string()))?;
+            let reply_exchange = async {
+                let reply: Reply = read_message(&mut recv).await.map_err(unknown)?;
                 match (reply.ok, reply.error) {
                     (_, Some(error)) => Err(refused(error, reply.refusal.as_deref())),
                     (ok, None) => Ok(ok.unwrap_or(Value::Null)),
                 }
             };
-            return tokio::time::timeout(limit, exchange)
+            tokio::time::timeout(limit, reply_exchange)
                 .await
                 .unwrap_or_else(|_| {
-                    let why = "the other host did not answer in time".to_owned();
-                    Err(match sent.load(Ordering::Relaxed) {
-                        true => Failed::Unknown(why),
-                        false => Failed::Unreachable(why),
-                    })
-                });
+                    Err(Failed::Unknown(
+                        "the other host did not answer in time".into(),
+                    ))
+                })
         }
-    };
-    send.finish().map_err(broken)?;
-    sent.store(true, Ordering::Relaxed);
-    let reply_exchange = async {
-        let reply: Reply = read_message(&mut recv)
-            .await
-            .map_err(|error| Failed::Unknown(error.to_string()))?;
-        match (reply.ok, reply.error) {
-            (_, Some(error)) => Err(refused(error, reply.refusal.as_deref())),
-            (ok, None) => Ok(ok.unwrap_or(Value::Null)),
+        None => {
+            let exchange = async {
+                write_message(&mut send, &ask).await.map_err(unknown)?;
+                send.finish()
+                    .map_err(|error| Failed::Unknown(error.to_string()))?;
+                let reply: Reply = read_message(&mut recv).await.map_err(unknown)?;
+                match (reply.ok, reply.error) {
+                    (_, Some(error)) => Err(refused(error, reply.refusal.as_deref())),
+                    (ok, None) => Ok(ok.unwrap_or(Value::Null)),
+                }
+            };
+            tokio::time::timeout_at(deadline, exchange)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Failed::Unknown(
+                        "the other host did not answer in time".into(),
+                    ))
+                })
         }
-    };
-    tokio::time::timeout(limit, reply_exchange)
-        .await
-        .unwrap_or_else(|_| {
-            let why = "the other host did not answer in time".to_owned();
-            Err(match sent.load(Ordering::Relaxed) {
-                true => Failed::Unknown(why),
-                false => Failed::Unreachable(why),
-            })
-        })
+    }
 }
 
 /// Asks for a file, which comes back on the ask's own stream for as long as its bytes keep
@@ -327,22 +322,26 @@ pub(crate) async fn pull(
     params: Value,
     stall: Duration,
 ) -> Result<Received, Failed> {
-    let asked = async {
-        let (mut send, recv) = connection.open_bi().await.map_err(broken)?;
-        let ask = Ask {
-            method: method.to_owned(),
-            params,
-            body: false,
-            call: None,
-        };
-        write_message(&mut send, &ask).await.map_err(broken)?;
-        send.finish().map_err(broken)?;
-        Ok(recv)
+    let deadline = tokio::time::Instant::now() + stall;
+    let (mut send, mut recv) = match tokio::time::timeout_at(deadline, connection.open_bi()).await {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(error)) => return Err(broken(error)),
+        Err(_) => return Err(broken("the other host did not answer in time")),
     };
-    let mut recv = tokio::time::timeout(stall, asked)
-        .await
-        .unwrap_or_else(|_| Err(broken("the other host did not answer in time")))?;
     let unknown = |error: std::io::Error| Failed::Unknown(error.to_string());
+    let ask = Ask {
+        method: method.to_owned(),
+        params,
+        body: false,
+        call: None,
+    };
+    tokio::time::timeout_at(deadline, async {
+        write_message(&mut send, &ask).await.map_err(unknown)?;
+        send.finish()
+            .map_err(|error| Failed::Unknown(error.to_string()))
+    })
+    .await
+    .map_err(|_| Failed::Unknown("the other host did not answer in time".into()))??;
     let reply: Reply = tokio::time::timeout(stall, read_message(&mut recv))
         .await
         .map_err(|_| Failed::Unknown("the other host did not answer in time".into()))?
@@ -364,15 +363,22 @@ pub(crate) async fn open_stream(
     params: Value,
     limit: Duration,
 ) -> Result<(SendStream, RecvStream), Failed> {
+    let deadline = tokio::time::Instant::now() + limit;
+    let (mut send, mut recv) = match tokio::time::timeout_at(deadline, connection.open_bi()).await {
+        Ok(Ok(streams)) => streams,
+        Ok(Err(error)) => return Err(broken(error)),
+        Err(_) => return Err(broken("the other host did not answer in time")),
+    };
     let exchange = async {
-        let (mut send, mut recv) = connection.open_bi().await.map_err(broken)?;
         let ask = Ask {
             method: method.to_owned(),
             params,
             body: false,
             call: None,
         };
-        write_message(&mut send, &ask).await.map_err(broken)?;
+        write_message(&mut send, &ask)
+            .await
+            .map_err(|error| Failed::Unknown(error.to_string()))?;
         let reply: Reply = read_message(&mut recv)
             .await
             .map_err(|error| Failed::Unknown(error.to_string()))?;
@@ -381,10 +387,10 @@ pub(crate) async fn open_stream(
         }
         Ok((send, recv))
     };
-    tokio::time::timeout(limit, exchange)
+    tokio::time::timeout_at(deadline, exchange)
         .await
         .unwrap_or_else(|_| {
-            Err(Failed::Unreachable(
+            Err(Failed::Unknown(
                 "the other host did not answer in time".into(),
             ))
         })

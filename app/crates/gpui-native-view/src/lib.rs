@@ -36,7 +36,16 @@ use gpui::{
 #[cfg(target_os = "linux")]
 pub use linux::window_x11;
 #[cfg(target_os = "macos")]
-pub use macos::{stand_in_for_offscreen, window_view, OwnedView};
+#[doc(hidden)]
+pub use macos::{
+    has_click_monitor, install_key_guards_on_class, keyboard_is_seen_in_window,
+    native_holds_keyboard_in_view, reclaim_keyboard_in_host,
+};
+#[cfg(target_os = "macos")]
+pub use macos::{
+    install_keyboard_guards, native_view_holds_keyboard, reclaim_keyboard_for_window,
+    stand_in_for_offscreen, window_view, OwnedView,
+};
 #[cfg(target_os = "macos")]
 pub use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
@@ -266,6 +275,8 @@ impl Placement {
         macos::reclaim_keyboard_on_click();
         #[cfg(target_os = "macos")]
         macos::keep_cursor_rects_off_native_views();
+        #[cfg(target_os = "macos")]
+        macos::keep_keys_with_native_views();
         Self {
             surface: surface.clone(),
             mark,

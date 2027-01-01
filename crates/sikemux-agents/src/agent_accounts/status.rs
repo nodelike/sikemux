@@ -19,6 +19,7 @@ pub use sikemux_view::agent_accounts::{
 
 use super::antigravity;
 use super::folders::{claude_config_file, link_shared, sessions_root};
+use super::last_known;
 use super::usage::codex_app_server;
 use super::{cli, key};
 use crate::agent_catalog::{self, AgentKind};
@@ -91,6 +92,9 @@ pub fn keep(provider: &str, config_path: Option<&str>, checked: &Checked, genera
             holds: true,
         },
     );
+    if let Some(Ok(account)) = &checked.account {
+        last_known::heard(provider, config_path, account);
+    }
     previous.is_none_or(|previous| previous.checked != *checked)
 }
 
@@ -106,6 +110,9 @@ pub fn remember(provider: &str, config_path: Option<&str>, status: AgentStatus) 
             },
             holds: true,
         });
+    if status.is_signed_out() {
+        kept.checked.account = None;
+    }
     kept.checked.status = status;
     kept.holds = true;
 }
@@ -133,7 +140,13 @@ pub async fn ask(
 ) -> Checked {
     let _turn = status_turn().await;
     if agent_catalog::agent(provider).is_some_and(|agent| agent.accounts) {
-        return ask_account(provider, program, config_path, providers).await;
+        let mut checked = ask_account(provider, program, config_path, providers).await;
+        if let Some(Ok(account)) = &mut checked.account {
+            if !account.signed_in {
+                last_known::fill(provider, config_path, account);
+            }
+        }
+        return checked;
     }
     Checked {
         status: check_sign_in(provider, program, config_path, providers).await,
@@ -638,12 +651,13 @@ fn parse_codex_status(result: &Value) -> AccountStatus {
         "chatgpt" => "subscription".to_owned(),
         _ => kind,
     });
+    let workspace = text_of("workspaceName").and_then(|name| advertised_name(&name));
     AccountStatus {
         signed_in: account.is_some(),
-        name: text_of("workspaceName").and_then(|name| advertised_name(&name)),
+        name: workspace.clone(),
         email: text_of("email"),
         plan: text_of("planType"),
-        organization: None,
+        organization: workspace,
         method,
         sessions: None,
     }
@@ -789,7 +803,7 @@ pub(crate) fn antigravity_email_in(gemini_dir: &Path) -> Option<String> {
     ];
     for path in token_files {
         if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(meta) = serde_json::from_slice::<AntigravityOAuthEmail>(&bytes) {
+            if let Ok(meta) = sikemux_base::json::from_slice::<AntigravityOAuthEmail>(&bytes) {
                 let email = [
                     meta.id_token_email.as_deref(),
                     meta.token
@@ -846,15 +860,35 @@ async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
         Some(folder) => sikemux_process::paths::account_dir(folder),
         None => sikemux_process::paths::home()?.join(".gemini"),
     };
-    tokio::task::spawn_blocking(move || antigravity_email_in(&gemini_dir))
+    sikemux_base::runtime::spawn_blocking(move || antigravity_email_in(&gemini_dir))
         .await
         .ok()
         .flatten()
 }
 
+fn antigravity_person(config_path: Option<&str>) -> (Option<String>, Option<String>) {
+    match antigravity::added(config_path) {
+        Ok(None) => {}
+        Ok(Some(added)) if added.signed_in() => {}
+        Ok(Some(_)) | Err(_) => return (None, None),
+    }
+    let Some(gemini_dir) = (match config_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(folder) => Some(sikemux_process::paths::account_dir(folder)),
+        None => sikemux_process::paths::home().map(|home| home.join(".gemini")),
+    }) else {
+        return (None, None);
+    };
+    let email = antigravity_email_in(&gemini_dir);
+    let name = email
+        .as_deref()
+        .and_then(crate::sessions::antigravity::cached_name);
+    (name, email)
+}
+
 /// The name and email an agent keeps in its own files, for those that tell no one else.
 pub fn person(provider: &str, config_path: Option<&str>) -> (Option<String>, Option<String>) {
     match AgentKind::from_name(provider) {
+        Some(AgentKind::Antigravity) => antigravity_person(config_path),
         Some(AgentKind::Grok) => super::plan_limits::grok_person(config_path),
         Some(AgentKind::Opencode) => (None, crate::sessions::opencode::account_email()),
         _ => (None, None),
@@ -892,7 +926,12 @@ async fn ask_account(
             let keyed = account.as_deref() == Some("apiKey");
             let (name, email) = match kind {
                 AgentKind::Antigravity if !keyed => {
-                    let email = antigravity_email(config_path).await;
+                    let email = match antigravity_email(config_path).await {
+                        Some(email) => Some(email),
+                        None => {
+                            crate::sessions::antigravity::oauth_account_email(config_path).await
+                        }
+                    };
                     let name = match &email {
                         Some(email) => {
                             crate::sessions::antigravity::account_name(config_path, email).await

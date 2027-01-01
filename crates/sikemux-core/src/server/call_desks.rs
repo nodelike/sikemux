@@ -1,6 +1,6 @@
 //! Which chats show the person each open call.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::Core;
 use crate::server::parts::Parts;
@@ -19,7 +19,7 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
     }
     let above = Above::new(core);
     let chiefs = super::chief::seated(core);
-    let chief_at: HashMap<String, &String> = (core.workspaces().projects().into_iter())
+    let chief_at: BTreeMap<String, &String> = (core.workspaces().projects().into_iter())
         .filter_map(|project| {
             let chief = chiefs.get(&project.id)?;
             Some((project.path.to_string_lossy().into_owned(), chief))
@@ -42,12 +42,18 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
                 shown_in.push(desk);
             }
         }
-        if shown_in.is_empty() && (call.from_person.is_some() || call.org_project_request.is_some())
+        if shown_in.is_empty()
+            && (call.from_person.is_some()
+                || call.org_project_request.is_some()
+                || call.asker.agent_id.is_empty())
         {
-            if let Some(chief) = chief_at.values().next() {
+            let project_tops = above.top_chats_in(&call.project);
+            if !project_tops.is_empty() {
+                shown_in = project_tops;
+            } else if let Some(chief) = chief_at.values().next() {
                 shown_in.push((*chief).clone());
-            } else if let Some(any_open) = above.open.iter().next() {
-                shown_in.push(any_open.clone());
+            } else if let Some(any_open) = above.first_open() {
+                shown_in.push(any_open);
             }
         }
         if shown_in.is_empty() && call.asker.agent_id.starts_with("a2a-") {
@@ -128,6 +134,17 @@ impl<'a> Above<'a> {
     /// The agent at the top of `chain`, when it is open.
     fn top(&self, chain: &[String]) -> Option<String> {
         chain.last().filter(|top| self.open.contains(*top)).cloned()
+    }
+
+    /// Deterministic fallback open chat (prefers top-level chats, sorted lexicographically).
+    fn first_open(&self) -> Option<String> {
+        let top = self
+            .open
+            .iter()
+            .filter(|id| self.chain(id).len() == 1)
+            .min()
+            .cloned();
+        top.or_else(|| self.open.iter().min().cloned())
     }
 }
 

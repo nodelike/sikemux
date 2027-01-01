@@ -30,7 +30,8 @@
         "shares.changed",
         "catalog.changed",
         "federation.changed",
-        "dead_drop.ready"
+        "dead_drop.ready",
+        "ask_inbox.changed"
       ]
     },
     "RevokeReason": {
@@ -65,6 +66,21 @@
           "description": "The fold that finished, on orgs.changed.",
           "type": "string",
           "pattern": "^[0-9a-f-]{36}$"
+        },
+        "askId": {
+          "description": "The person-scoped ask that changed, on ask_inbox.changed.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+        },
+        "askVersion": {
+          "description": "Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "askStatus": {
+          "description": "Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.",
+          "type": "string",
+          "pattern": "^(open|answered|withdrawn|snoozed|expired)$"
         }
       },
       "required": ["id", "type", "at"],
@@ -322,6 +338,11 @@
           "const": 4409,
           "title": "replaced",
           "description": "A newer connection for the same device took over. Reconnecting at once would push that one off."
+        },
+        {
+          "const": 4423,
+          "title": "pendingApproval",
+          "description": "The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff."
         },
         {
           "const": 4429,

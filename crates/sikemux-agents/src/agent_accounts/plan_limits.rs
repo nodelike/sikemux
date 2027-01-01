@@ -35,7 +35,7 @@ fn client() -> Result<&'static reqwest::Client, String> {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    sikemux_base::json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 enum AskOutcome {
@@ -467,7 +467,7 @@ mod tests {
         async fn serve_once(status: &'static str, body: &'static str) -> String {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 if let Ok((mut socket, _)) = listener.accept().await {
                     let mut buf = [0u8; 1024];
                     let _ = socket.read(&mut buf).await;

@@ -143,7 +143,7 @@ macro_rules! calls {
             $params: Value,
         ) -> CoreResult<Value> {
             if let Some(what) = row($method).signs {
-                $core.remote().sign(&$client.peer, what).await?;
+                sign_peer(&$core, &$client.peer, what).await?;
             }
             let (there, here) = super::hosts::route::elsewhere(&$core, $method, $params);
             let mut answered = Value::Null;
@@ -184,10 +184,10 @@ calls! { core, client, method, params;
     "pageVersions" = PageVersions: Watch, any_program => super::harness::page_versions(&core, params).await?,
     "pages" = ListPages: Watch => super::harness::library(&core, params).await?,
     "pinPage" = PinPage: Owner => super::harness::pin_page(&core, params).await?,
-    "sharePage" = SharePage: Owner, signs("Share a page through a link."), counted => super::harness::share_page(&core, params).await?,
+    "sharePage" = SharePage: Owner, signs("Share a page through a link."), counted => super::harness::share_page_for_peer(&core, &client.peer, params).await?,
     "stopPageShare" = StopPageShare: Owner => super::harness::stop_page_share(&core, params).await?,
     "deliverableInfo" = DeliverableInfo: Watch, any_program => super::harness::deliverable_info(&core, params).await?,
-    "shareDeliverable" = ShareDeliverable: Owner, signs("Share files through a public link."), counted => super::harness::share_deliverable(&core, params).await?,
+    "shareDeliverable" = ShareDeliverable: Owner, signs("Share files through a public link."), counted => super::harness::share_deliverable_for_peer(&core, &client.peer, params).await?,
     "stopDeliverableShare" = StopDeliverableShare: Owner => super::harness::stop_deliverable_share(&core, params).await?,
     "deliverableShares" = DeliverableShares: Watch => super::harness::deliverable_shares(&core, params).await?,
     "mcpApp" = ReadMcpApp: Watch, any_program => super::mcp_apps::read(&core, params).await?,
@@ -198,7 +198,7 @@ calls! { core, client, method, params;
     "hireAgent" = HireAgent: Full, counted => super::hire::hire(&core, params, None).await?,
     "startSideChat" = StartSideChat: Full, counted => super::chat::side::start(&core, params).await?,
     "promptChat" = PromptChat: Full => chat_calls::prompt_chat(&core, params).await?,
-    "onScreen" = OnScreen: Full => super::seen::on_screen(&core, client.id, params.agent_ids, params.focused, false),
+    "onScreen" = OnScreen: Full => super::seen::on_screen(&core, client, params.agent_ids, params.focused, false),
     "closedAgents" = ClosedAgents: Full => names::closed_agents(&core, params).await?,
     "agentNames": Watch, any_program => answer(names::agent_names(&core).await?),
     "agentCatalog" = AgentCatalog: Watch, any_program => super::catalog::view(),
@@ -348,7 +348,14 @@ calls! { core, client, method, params;
     "recentChats" = RecentChats: Watch => super::chat_search::recent_chats(&core, params).await?,
     "setAgentDefaults" = SetAgentDefaults: Owner => workspace::set_defaults(&core, params).await?,
     "createAgent": Owner, counted => answer(workspace::create_agent(&core, parse(params)?)?),
-    "updateAgent" = UpdateAgent: Owner => workspace::update_agent(&core, params)?,
+    "updateAgent" = UpdateAgent: Owner => {
+        let mode_changed = params.patch.permission_mode;
+        let updated = workspace::update_agent(&core, params)?;
+        if mode_changed.is_some() {
+            core.changed(What::ViewNow);
+        }
+        updated
+    },
     "moveAgentToProject" = MoveAgentToProject: Owner, counted => super::move_agent::move_agent(&core, params).await?,
     "moveAgentToFolder" = MoveAgentToFolder: Owner => super::move_agent::move_to_folder(&core, params).await?,
     "closeAgents" = CloseAgents: Owner => {
@@ -436,19 +443,36 @@ calls! { core, client, method, params;
     "openDeskTerminal" = OpenDeskTerminal: Full, counted => super::layout::open_desk_terminal(&core, params).await?,
     "closeDeskTerminal" = CloseDeskTerminal: Full => super::layout::close_desk_terminal(&core, params)?,
     "resizeSplit" = ResizeSplit: Full => super::layout::resize_split(&core, params)?,
-    "account": Watch => answer(core.account().shown()),
+    "account": Watch => {
+        let server = match &client.peer {
+            Peer::Device { server_id, .. } => core
+                .servers()
+                .for_peer(server_id)
+                .ok_or_else(|| CoreError::from(super::access::UNPAIRED))?,
+            _ => core.servers().personal_default(),
+        };
+        answer(server.account.shown())
+    },
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
-    "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
-    "accountSignOut" = AccountSignOut: Owner => {
-        super::account::sign_out(&core, &client.peer).await?;
+    "accountSignInFinish" = AccountSignInFinish: NoDevice, until(signed) => {
+        let info = super::account::sign_in_finished(&core).await?;
         let primary_id = core.servers().primary().server_id.clone();
+        core.org_catalog_sync().clear_etags_for_server(&primary_id);
+        super::triggers::push_reminders::sync_all_active_for_server_async(&core, Some(&primary_id));
+        info
+    },
+    "accountSignOut" = AccountSignOut: NoDevice => {
+        let primary_id = core.servers().primary().server_id.clone();
+        let _lifecycle = core.servers().lifecycle_lock(&primary_id).lock_owned().await;
+        super::account::sign_out(&core, &client.peer).await?;
+        core.org_catalog_sync().clear_server(&primary_id);
         super::memory::mirror::wipe_server(&core, primary_id.as_str());
     },
-    "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
-    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token, params.server).await?,
+    "accountBringSeat" = AccountBringSeat: NoDevice => super::account::start_seat_fold(&core).await?,
+    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org_for_peer(&core, &client.peer, params.token, params.server).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
@@ -495,30 +519,27 @@ calls! { core, client, method, params;
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
     },
     "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => {
-        let server = match core.workspaces().agent(&params.agent_id) {
-            Some(agent) => super::shares::server_for_project(&core, std::path::Path::new(&agent.project))?,
-            None => core.servers().primary(),
-        };
+        let server = super::shares::server_for_caller_and_peer(&core, &client.peer, Some(&params.agent_id), "")?;
         share::share_chat_for_on(&core, &server, params)?
     },
     "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,
     "shares" = Shares: Full, any_program => share::list(&core),
-    "pairing" = RemotePairing: Owner, any_program => remote::pairing(&core),
-    "admissions" = Admissions: Owner => core.remote().admissions(),
-    "deviceChallenge": Owner => answer(super::account::devices::device_challenge(&core).await?),
+    "pairing" = RemotePairing: Owner, any_program => remote::pairing_for_peer(&core, &client.peer)?,
+    "admissions" = Admissions: Owner => remote::admissions_for_peer(&core, &client.peer)?,
+    "deviceChallenge": NoDevice => answer(super::account::devices::device_challenge(&core).await?),
     "approveHostSignIn": NoDevice, signs("Let another computer sign in to your Sikemux account.") => {
         answer(super::account::devices::approve_host_sign_in(&core, parse(params)?).await?)
     },
-    "deviceJoinTicket": Owner, signs("Let a new device join your Sikemux account.") => {
+    "deviceJoinTicket": NoDevice, signs("Let a new device join your Sikemux account.") => {
         answer(super::account::devices::device_join_ticket(&core, parse(params)?).await?)
     },
     "answerPairing" = AnswerPairing: Owner, counted => {
         signs_if(&core, client, params.allow, "Let a device pair with this computer.").await?;
-        remote::answer_pairing(&core, params)?
+        remote::answer_pairing_for_peer(&core, &client.peer, params)?
     },
     "changeDevice" = ChangeDevice: Owner => {
         signs_if(&core, client, params.access == Some(DeviceAccess::Full), "Give a paired device full use of this computer.").await?;
-        remote::change_device(&core, params)?
+        remote::change_device_for_peer(&core, &client.peer, params)?
     },
     "projectFiles" = ProjectFiles: Full => {
         let project = core.workspaces().project_by_path_or_id(&params.project);
@@ -574,69 +595,69 @@ calls! { core, client, method, params;
     "addExampleMod" = AddExampleMod: Owner => super::mods::add_example(&core, params).await?,
     "previewRepoMod" = PreviewRepoMod: Owner => super::mods::github::preview(&core, params).await?,
     "installRepoMod" = InstallRepoMod: Owner, counted => super::mods::github::install(&core, params).await?,
-    "stash" = Stash: Owner => super::stash::list(&core, params.unwrap_or_default()).await?,
+    "stash" = Stash: Owner => super::stash::list(&core, &client.peer, params.unwrap_or_default()).await?,
     "stashPrompt" = StashPrompt: Owner, counted => {
-        super::stash::stash_prompt(&core, params).await?
+        super::stash::stash_prompt(&core, &client.peer, params).await?
     },
-    "seeStash" = SeeStash: Owner => super::stash::see(&core, params).await?,
-    "stashFile" = StashFile: Owner, counted => super::stash::keep(&core, params).await?,
-    "stashPicture" = StashPicture: Full => super::stash::picture(&core, params).await?,
+    "seeStash" = SeeStash: Owner => super::stash::see(&core, &client.peer, params).await?,
+    "stashFile" = StashFile: Owner, counted => super::stash::keep(&core, &client.peer, params).await?,
+    "stashPicture" = StashPicture: Full => super::stash::picture(&core, &client.peer, params).await?,
     "attachStash" = AttachStash: Owner, counted => {
-        super::stash::attach(&core, params).await?
+        super::stash::attach(&core, &client.peer, params).await?
     },
-    "removeStash" = RemoveStash: Owner => super::stash::remove(&core, params).await?,
-    "vault" = Vault: Owner => super::vault::shown::vault(&core),
-    "orgVaults" = OrgVaults: Owner => super::vault::org::shown(&core),
-    "orgModelKeyAdd" = OrgModelKeyAdd: Owner, counted => super::vault::org::add_model_key(&core, params).await?,
-    "orgModelKeyRemove" = OrgModelKeyRemove: Owner => super::vault::org::remove_entry(&core, params).await?,
-    "orgVaultRemake" = OrgVaultRemake: Owner, counted => super::vault::org::remake(&core, params).await?,
-    "orgVaultLetIn" = OrgVaultLetIn: Owner, counted => super::vault::org::let_in(&core, params).await?,
-    "org_catalog.list" = OrgCatalogList: Owner, any_program => super::org_catalog::list(&core, params).await?,
+    "removeStash" = RemoveStash: Owner => super::stash::remove(&core, &client.peer, params).await?,
+    "vault" = Vault: NoDevice => super::vault::shown::vault(&core),
+    "orgVaults" = OrgVaults: NoDevice => super::vault::org::shown(&core),
+    "orgModelKeyAdd" = OrgModelKeyAdd: NoDevice, counted => super::vault::org::add_model_key(&core, params).await?,
+    "orgModelKeyRemove" = OrgModelKeyRemove: NoDevice => super::vault::org::remove_entry(&core, params).await?,
+    "orgVaultRemake" = OrgVaultRemake: NoDevice, counted => super::vault::org::remake(&core, params).await?,
+    "orgVaultLetIn" = OrgVaultLetIn: NoDevice, counted => super::vault::org::let_in(&core, params).await?,
+    "org_catalog.list" = OrgCatalogList: NoDevice, any_program => super::org_catalog::list(&core, params).await?,
     "org_catalog.git_token" = OrgCatalogGitToken: NoDevice, any_program => super::org_catalog::git_token(&core, params).await?,
-    "org_catalog.clone_repo" = OrgCatalogCloneRepo: Owner, any_program, counted => super::org_catalog::clone_repo(&core, params).await?,
-    "org_catalog.break_glass" = OrgCatalogBreakGlass: Owner, any_program, counted => super::org_catalog::break_glass(&core, params).await?,
-    "org_catalog.rbac_settings" = OrgCatalogRbacSettings: Owner, any_program => super::org_catalog::rbac_settings(&core, params).await?,
-    "org_catalog.update_rbac_settings" = OrgCatalogUpdateRbacSettings: Owner, any_program, counted => super::org_catalog::update_rbac_settings(&core, params).await?,
-    "org_catalog.sync" = OrgCatalogSync: Owner, any_program => super::org_catalog::sync_catalog(&core, params).await?,
-    "org_catalog.link_repo" = OrgCatalogLinkRepo: Owner, any_program, counted => super::org_catalog::link_repo(&core, params).await?,
-    "org_catalog.connect_project" = OrgCatalogConnectProject: Owner, any_program, counted => super::org_catalog::connect_project(&core, params).await?,
-    "org_catalog.keep_local" = OrgCatalogKeepLocal: Owner, any_program, counted => super::org_catalog::keep_local_inner(&core, &params.project_id, params.disconnect).await?,
-    "org_catalog.publish" = OrgCatalogPublish: Owner, any_program, counted => super::project_mgmt::publish_for_person(&core, params).await?,
-    "org_catalog.archive" = OrgCatalogArchive: Owner, any_program, counted => super::org_catalog::archive(&core, params).await?,
-    "org_catalog.restore" = OrgCatalogRestore: Owner, any_program, counted => super::org_catalog::restore(&core, params).await?,
-    "org_catalog.keep_personal" = OrgCatalogKeepPersonal: Owner, any_program, counted => super::org_catalog::keep_personal(&core, params)?,
-    "org_catalog.directory" = OrgCatalogDirectory: Owner, any_program => super::org_catalog::directory(&core, params).await?,
-    "org_catalog.request" = OrgCatalogRequest: Owner, any_program, counted => super::org_catalog::request(&core, params).await?,
-    "org_catalog.requests" = OrgCatalogRequests: Owner, any_program => super::org_catalog::requests(&core, params).await?,
-    "org_catalog.cancel_request" = OrgCatalogCancelRequest: Owner, any_program, counted => super::org_catalog::cancel_request(&core, params).await?,
-    "org_catalog.scan_and_link" = OrgCatalogScanAndLink: Owner, any_program, counted => super::org_catalog::scan_and_link(&core, params).await?,
-    "org_catalog.list_org_requests" = OrgCatalogListOrgRequests: Owner, any_program => super::org_catalog::requests::list_org_requests(&core, params).await?,
-    "org_catalog.approve_request" = OrgCatalogApproveRequest: Owner, any_program, counted => super::org_catalog::requests::approve_request(&core, params).await?,
-    "org_catalog.reject_request" = OrgCatalogRejectRequest: Owner, any_program, counted => super::org_catalog::requests::reject_request(&core, params).await?,
-    "vaultRecoverySaved" = VaultRecoverySaved: Owner => super::vault::shown::recovery_saved(&core).await?,
-    "vaultShowRecovery" = VaultShowRecovery: Owner => super::vault::shown::show_recovery(&core).await?,
-    "vaultRecover" = VaultRecover: Owner => super::vault::shown::recover(&core, params).await?,
-    "vaultKeep" = VaultKeep: Owner, counted => super::vault::shown::keep(&core, params).await?,
-    "vaultKeepNew" = VaultKeepNew: Owner, counted => super::vault::shown::keep_new(&core, params).await?,
-    "vaultList" = VaultList: Owner => super::agent_vault::list(&core, params.unwrap_or_default())?,
-    "vaultGet" = VaultGet: Owner => super::agent_vault::get(&core, params).await?,
-    "vaultUpsert" = VaultUpsert: Owner, counted => super::agent_vault::upsert(&core, params)?,
-    "vaultDelete" = VaultDelete: Owner, counted => super::agent_vault::delete(&core, params)?,
-    "vaultAuditLog" = VaultAuditLog: Owner => super::agent_vault::audit_log(&core, params.unwrap_or_default())?,
-    "vaultRequests" = VaultRequests: Owner => super::agent_vault::requests(&core, params.unwrap_or_default()),
-    "vaultRequestSubmit" = VaultRequestSubmit: Owner, counted => super::agent_vault::submit_request(&core, params).await?,
-    "vaultRequestCancel" = VaultRequestCancel: Owner => super::agent_vault::cancel_request(&core, params).await?,
+    "org_catalog.clone_repo" = OrgCatalogCloneRepo: NoDevice, any_program, counted => super::org_catalog::clone_repo(&core, params).await?,
+    "org_catalog.break_glass" = OrgCatalogBreakGlass: NoDevice, any_program, counted => super::org_catalog::break_glass(&core, params).await?,
+    "org_catalog.rbac_settings" = OrgCatalogRbacSettings: NoDevice, any_program => super::org_catalog::rbac_settings(&core, params).await?,
+    "org_catalog.update_rbac_settings" = OrgCatalogUpdateRbacSettings: NoDevice, any_program, counted => super::org_catalog::update_rbac_settings(&core, params).await?,
+    "org_catalog.sync" = OrgCatalogSync: NoDevice, any_program => super::org_catalog::sync_catalog(&core, params).await?,
+    "org_catalog.link_repo" = OrgCatalogLinkRepo: NoDevice, any_program, counted => super::org_catalog::link_repo(&core, params).await?,
+    "org_catalog.connect_project" = OrgCatalogConnectProject: NoDevice, any_program, counted => super::org_catalog::connect_project(&core, params).await?,
+    "org_catalog.keep_local" = OrgCatalogKeepLocal: NoDevice, any_program, counted => super::org_catalog::keep_local_inner(&core, &params.project_id, params.disconnect).await?,
+    "org_catalog.publish" = OrgCatalogPublish: NoDevice, any_program, counted => super::project_mgmt::publish_for_person(&core, params).await?,
+    "org_catalog.archive" = OrgCatalogArchive: NoDevice, any_program, counted => super::org_catalog::archive(&core, params).await?,
+    "org_catalog.restore" = OrgCatalogRestore: NoDevice, any_program, counted => super::org_catalog::restore(&core, params).await?,
+    "org_catalog.keep_personal" = OrgCatalogKeepPersonal: NoDevice, any_program, counted => super::org_catalog::keep_personal(&core, params)?,
+    "org_catalog.directory" = OrgCatalogDirectory: NoDevice, any_program => super::org_catalog::directory(&core, params).await?,
+    "org_catalog.request" = OrgCatalogRequest: NoDevice, any_program, counted => super::org_catalog::request(&core, params).await?,
+    "org_catalog.requests" = OrgCatalogRequests: NoDevice, any_program => super::org_catalog::requests(&core, params).await?,
+    "org_catalog.cancel_request" = OrgCatalogCancelRequest: NoDevice, any_program, counted => super::org_catalog::cancel_request(&core, params).await?,
+    "org_catalog.scan_and_link" = OrgCatalogScanAndLink: NoDevice, any_program, counted => super::org_catalog::scan_and_link(&core, params).await?,
+    "org_catalog.list_org_requests" = OrgCatalogListOrgRequests: NoDevice, any_program => super::org_catalog::requests::list_org_requests(&core, params).await?,
+    "org_catalog.approve_request" = OrgCatalogApproveRequest: NoDevice, any_program, counted => super::org_catalog::requests::approve_request(&core, params).await?,
+    "org_catalog.reject_request" = OrgCatalogRejectRequest: NoDevice, any_program, counted => super::org_catalog::requests::reject_request(&core, params).await?,
+    "vaultRecoverySaved" = VaultRecoverySaved: NoDevice => super::vault::shown::recovery_saved(&core).await?,
+    "vaultShowRecovery" = VaultShowRecovery: NoDevice => super::vault::shown::show_recovery(&core).await?,
+    "vaultRecover" = VaultRecover: NoDevice => super::vault::shown::recover(&core, params).await?,
+    "vaultKeep" = VaultKeep: NoDevice, counted => super::vault::shown::keep(&core, params).await?,
+    "vaultKeepNew" = VaultKeepNew: NoDevice, counted => super::vault::shown::keep_new(&core, params).await?,
+    "vaultList" = VaultList: NoDevice => super::agent_vault::list(&core, params.unwrap_or_default())?,
+    "vaultGet" = VaultGet: NoDevice => super::agent_vault::get(&core, params).await?,
+    "vaultUpsert" = VaultUpsert: NoDevice, counted => super::agent_vault::upsert(&core, params)?,
+    "vaultDelete" = VaultDelete: NoDevice, counted => super::agent_vault::delete(&core, params)?,
+    "vaultAuditLog" = VaultAuditLog: NoDevice => super::agent_vault::audit_log(&core, params.unwrap_or_default())?,
+    "vaultRequests" = VaultRequests: NoDevice => super::agent_vault::requests(&core, params.unwrap_or_default()),
+    "vaultRequestSubmit" = VaultRequestSubmit: NoDevice, counted => super::agent_vault::submit_request(&core, params).await?,
+    "vaultRequestCancel" = VaultRequestCancel: NoDevice => super::agent_vault::cancel_request(&core, params).await?,
     "vaultApprovals" = VaultApprovals: Owner => super::agent_vault::approvals(&core, params.unwrap_or_default()),
     "vaultApprovalAnswer" = VaultApprovalAnswer: Owner, counted => super::agent_vault::answer_approval(&core, &client.peer, params).await?,
     "vaultResolveBrowser" = VaultResolveBrowser: NoDevice => super::agent_vault::resolve_for_browser(&core, params).await?,
-    "vaultStageDocument" = VaultStageDocument: Owner => super::agent_vault::stage_document(&core, params).await?,
+    "vaultStageDocument" = VaultStageDocument: NoDevice => super::agent_vault::stage_document(&core, params).await?,
     "vaultLoginMatch" = VaultLoginMatch: Owner => super::agent_vault::login_match(&core, params)?,
     "vaultLoginUpdate" = VaultLoginUpdate: Owner => super::agent_vault::login_update(&core, params)?,
     "vaultNeverList" = VaultNeverList: Owner => super::agent_vault::never_list(&core)?,
     "vaultNeverSet" = VaultNeverSet: Owner => super::agent_vault::never_set(&core, params)?,
     "bugReportDiagnose" = BugReportDiagnose: Full, any_program => super::bug_reports::diagnose(&core, params.unwrap_or_default()),
     "bugReportsPending" = BugReportsPending: Full, any_program => super::bug_reports::list_pending(&core, params.unwrap_or_default()),
-    "bugReportSubmit" = BugReportSubmit: Owner, counted => super::bug_reports::submit(&core, params).await?,
+    "bugReportSubmit" = BugReportSubmit: NoDevice, counted => super::bug_reports::submit(&core, params).await?,
     "bugReportCancel" = BugReportCancel: Owner => super::bug_reports::cancel(&core, params).await?,
     "swarmSafety" = SwarmSafety: Watch, any_program => super::swarm_safety::view(&core),
     "freezeAll" = FreezeAll: Full => super::swarm_safety::freeze_all(&core, params.unwrap_or_default()).await,
@@ -687,25 +708,23 @@ calls! { core, client, method, params;
     "hostStats" = HostStats: Watch => super::host_stats::read(&core, params),
     "hostDiagnosis" = HostDiagnosis: Watch => super::diagnosis::diagnose(&core, params),
     "appIcon" = AppIcon: Watch => super::host_stats::apps::icon(&core, params).await?,
-    "checkSshHost" = CheckSshHost: Owner => super::hosts::install::check_ssh_host(&core, params)?,
-    "installHost" = InstallHost: Owner => super::hosts::install::install_host(&core, params).await?,
-    "hostSetup" = HostSetup: Owner => super::hosts::install::host_setup(&core, params).await?,
-    "dismissHostSetup" = DismissHostSetup: Owner => super::hosts::install::dismiss_host_setup(&core, params)?,
-    "linkHost": Owner, signs("Link another computer to this one."), counted => answer(super::hosts::link_host(&core, parse(params)?).await?),
-    "openOnHost" = OpenOnHost: Owner, counted => super::hosts::open::open_on(&core, params).await?,
-    "moveChatToHost" = MoveChatToHost: Owner, counted => super::hosts::chat_move::move_chat(&core, params).await?,
-    "sendSession" = SendSession: Owner, counted => super::hosts::transfer::send_session(&core, params).await?,
-    "requireApproval" = RequireApproval: Owner => remote::ApprovalSetting {
-        require_approval: core.remote().requires_approval(),
-    },
+    "checkSshHost" = CheckSshHost: NoDevice => super::hosts::install::check_ssh_host(&core, params)?,
+    "installHost" = InstallHost: NoDevice => super::hosts::install::install_host(&core, params).await?,
+    "hostSetup" = HostSetup: NoDevice => super::hosts::install::host_setup(&core, params).await?,
+    "dismissHostSetup" = DismissHostSetup: NoDevice => super::hosts::install::dismiss_host_setup(&core, params)?,
+    "linkHost": NoDevice, signs("Link another computer to this one."), counted => answer(super::hosts::link_host(&core, parse(params)?).await?),
+    "openOnHost" = OpenOnHost: NoDevice, counted => super::hosts::open::open_on(&core, params).await?,
+    "moveChatToHost" = MoveChatToHost: NoDevice, counted => super::hosts::chat_move::move_chat(&core, params).await?,
+    "sendSession" = SendSession: NoDevice, counted => super::hosts::transfer::send_session(&core, params).await?,
+    "requireApproval" = RequireApproval: Owner => remote::require_approval_for_peer(&core, &client.peer)?,
     "setRequireApproval" = SetRequireApproval: Owner => {
         signs_if(&core, client, !params.require_approval, "Let devices pair with this computer without asking you.").await?;
-        remote::set_require_approval(&core, params)?
+        remote::set_require_approval_for_peer(&core, &client.peer, params)?
     },
-    "tailnetOnly": Owner => answer(remote::TailnetOnlySetting {
-        tailnet_only: core.remote().tailnet_only(),
+    "tailnetOnly": NoDevice => answer(remote::TailnetOnlySetting {
+        tailnet_only: core.servers().personal_default().remote.tailnet_only(),
     }),
-    "setTailnetOnly": Owner => {
+    "setTailnetOnly": NoDevice => {
         let params: remote::TailnetOnlySetting = parse(params)?;
         signs_if(&core, client, !params.tailnet_only, "Let devices reach this host outside your tailnet.").await?;
         answer(remote::set_tailnet_only(&core, params).await?)
@@ -723,7 +742,9 @@ calls! { core, client, method, params;
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "answerCallsBatch" = AnswerCallsBatch: Full, counted => super::approvals::answer_batch(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
+        let call_id = params.id.clone();
         person_calls::snooze(&core, &client.peer, params)?;
+        super::ask_inbox::on_call_snoozed(&core, &call_id);
         core.settling().notify();
         core.harness().questions.wake.now();
     },
@@ -756,7 +777,7 @@ calls! { core, client, method, params;
     "pinLooksRight" = PinLooksRight: Full, counted => super::pins::looks_right(&core, params).await?,
     "pinAfter" = PinAfter: Full => super::pins::after(&core, params).await?,
     "pinPicture" = PinPicture: Watch => super::pins::picture(&core, params).await?,
-    "checkDesktopAction" = CheckDesktopAction: Owner => super::desktop_holds::check(&core, params).await?,
+    "checkDesktopAction" = CheckDesktopAction: Owner => { let _ = params; None::<String> },
     "agentMessages": Watch, any_program => answer(messages::agent_messages(&core, parse(params)?).await?),
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
@@ -1027,25 +1048,25 @@ calls! { core, client, method, params;
     "whatsNew" = WhatsNew: Watch => super::about::whats_new(&core),
     "cliInstall" = CliInstall: Watch => super::cli_install::status().await?,
     "installCli" = InstallCli: Owner, counted => super::cli_install::install().await?,
-    "renameAccountDevice" = RenameAccountDevice: Owner => super::account::devices::rename_device(&core, params).await?,
-    "removeAccountDevice" = RemoveAccountDevice: Owner => super::account::devices::remove_device(&core, params).await?,
-    "accountPhones" = AccountPhones: Owner => super::account::devices::phones(&core).await?,
+    "renameAccountDevice" = RenameAccountDevice: NoDevice => super::account::devices::rename_device(&core, params).await?,
+    "removeAccountDevice" = RemoveAccountDevice: NoDevice => super::account::devices::remove_device(&core, params).await?,
+    "accountPhones" = AccountPhones: NoDevice => super::account::devices::phones(&core).await?,
     "servers.list" = ServersList: Watch => super::servers_calls::list(&core),
-    "servers.discover" = ServersDiscover: Owner => super::servers_calls::discover(&core, params).await?,
-    "servers.add" = ServersAdd: Owner => super::servers_calls::add(&core, params).await?,
-    "servers.sign_in" = ServersSignIn: Owner, signs("Sign this computer in to a Sikemux server.") => {
+    "servers.discover" = ServersDiscover: NoDevice => super::servers_calls::discover(&core, params).await?,
+    "servers.add" = ServersAdd: NoDevice => super::servers_calls::add(&core, params).await?,
+    "servers.sign_in" = ServersSignIn: NoDevice, signs("Sign this computer in to a Sikemux server.") => {
         super::servers_calls::sign_in(&core, params, client.peer.clone()).await?
     },
-    "servers.sign_in_finish" = ServersSignInFinish: Owner, until(signed) => {
+    "servers.sign_in_finish" = ServersSignInFinish: NoDevice, until(signed) => {
         super::servers_calls::sign_in_finish(&core, params).await?
     },
-    "servers.sign_in_cancel" = ServersSignInCancel: Owner => {
+    "servers.sign_in_cancel" = ServersSignInCancel: NoDevice => {
         super::servers_calls::sign_in_cancel(&core, params)?
     },
-    "servers.sign_out" = ServersSignOut: Owner => {
+    "servers.sign_out" = ServersSignOut: NoDevice => {
         super::servers_calls::sign_out(&core, params, &client.peer).await?
     },
-    "servers.remove" = ServersRemove: Owner => {
+    "servers.remove" = ServersRemove: NoDevice => {
         super::servers_calls::remove(&core, params, &client.peer).await?
     },
     "showFiles" = ShowFiles: Watch => super::open_files::show(&core, client.id, params)?,
@@ -1235,6 +1256,71 @@ calls! { core, client, method, params;
         .await?;
         answer(report)
     },
+    "mcpExportTokenMint": Owner, signs("Mint a scoped read-only MCP export token.") => {
+        let p: super::mcp_export::MintExportTokenRequest = parse(params)?;
+        let minted = core
+            .mcp_export()
+            .mint_token(p)
+            .map_err(CoreError::from)?;
+        answer(minted)
+    },
+    "mcpExportTokenList": Owner => {
+        let tokens = core.mcp_export().list_tokens();
+        answer(json!({ "tokens": tokens }))
+    },
+    "mcpExportTokenRevoke": Owner, signs("Revoke an MCP export token.") => {
+        let p: McpExportTokenRevokeParams = parse(params)?;
+        let revoked = core
+            .mcp_export()
+            .revoke_token(&p.id)
+            .map_err(CoreError::from)?;
+        answer(revoked)
+    },
+    "saasIngestStatus": Watch, any_program => {
+        answer(core.saas_ingest().status(&core))
+    },
+    "saasIngestConfigSet": Owner, signs("Configure passive SaaS research ingestion.") => {
+        let p: super::saas_ingest::types::SaasIngestConfig = parse(params)?;
+        let saved = core
+            .saas_ingest()
+            .set_config(p)
+            .map_err(CoreError::from)?;
+        answer(saved)
+    },
+    "saasIngestSync": Owner => {
+        let p: SaasIngestSyncParams =
+            parse(if params.is_null() { json!({}) } else { params })?;
+        let connector = match p.connector.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                super::saas_ingest::types::SaasConnectorKind::parse(raw).ok_or_else(|| {
+                    CoreError::from(format!("unknown SaaS connector `{raw}`"))
+                })?,
+            ),
+            _ => None,
+        };
+        let reports = core
+            .saas_ingest()
+            .sync_all(&core, connector, p.account_id.as_deref(), p.force)
+            .await;
+        answer(json!({ "reports": reports }))
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpExportTokenRevokeParams {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaasIngestSyncParams {
+    #[serde(default)]
+    connector: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -1559,10 +1645,29 @@ pub(crate) async fn record_write(
     }
 }
 
+/// Signs for `peer` on the server that owns it (fail-closed if a remote device's server is missing).
+pub(crate) async fn sign_peer(core: &Core, peer: &Peer, what: &str) -> CoreResult<()> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let Some(server) = core.servers().for_peer(server_id) else {
+                return Err(super::access::UNPAIRED.into());
+            };
+            server.remote.sign(peer, what).await
+        }
+        _ => {
+            core.servers()
+                .personal_default()
+                .remote
+                .sign(peer, what)
+                .await
+        }
+    }
+}
+
 /// A call that signs for the person only with some values, such as letting a device in.
 async fn signs_if(core: &Core, client: &ClientConn, signing: bool, what: &str) -> CoreResult<()> {
     if signing {
-        core.remote().sign(&client.peer, what).await?;
+        sign_peer(core, &client.peer, what).await?;
     }
     Ok(())
 }
@@ -1615,9 +1720,7 @@ mod tests {
 
     #[test]
     fn remote_harness_install_and_sign_in_are_strictly_owner_only() {
-        let peer = Peer::Device {
-            id: "teammate-or-device".into(),
-        };
+        let peer = Peer::device("cloud", "teammate-or-device");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,
@@ -1677,9 +1780,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let unpaired = Peer::Device {
-            id: "unpaired".into(),
-        };
+        let unpaired = Peer::device("cloud", "unpaired");
         for method in ["hosts", "themes"] {
             let entry = row(method);
             let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
@@ -1724,9 +1825,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let peer = Peer::Device {
-            id: "device-a".into(),
-        };
+        let peer = Peer::device("cloud", "device-a");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,
@@ -1797,9 +1896,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let peer = Peer::Device {
-            id: "device-a".into(),
-        };
+        let peer = Peer::device("cloud", "device-a");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,

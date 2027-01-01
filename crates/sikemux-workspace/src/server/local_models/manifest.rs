@@ -374,7 +374,7 @@ pub fn parse_manifest_file(path: &Path) -> Result<Manifest, String> {
 
 pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<Manifest, String> {
     let mut manifest: Manifest =
-        serde_json::from_slice(bytes).map_err(|error| format!("invalid JSON: {error}"))?;
+        sikemux_base::json::from_slice(bytes).map_err(|error| format!("invalid JSON: {error}"))?;
     validate_manifest(&mut manifest)?;
     Ok(manifest)
 }

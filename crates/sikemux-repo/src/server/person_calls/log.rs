@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sikemux_view::calls::{CallAnswer, CallAsker, CallForwarded, CallOutcome, PersonCall};
+use sikemux_view::calls::{
+    CallAnswer, CallAsker, CallForwarded, CallOutcome, CallUpdating, PersonCall,
+};
 use sikemux_view::teammates::Teammate;
 
 use super::{Also, Source};
@@ -55,7 +57,38 @@ pub enum Entry {
     Left { id: String, source: Source, at: u64 },
     /// Its asker changed what it asks while it was open.
     #[serde(rename_all = "camelCase")]
-    Edited { id: String, call: Box<PersonCall> },
+    Edited {
+        id: String,
+        call: Box<PersonCall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u64>,
+    },
+    /// Live updating status changed (replied, updating, updated, stopped without update, or cleared).
+    #[serde(rename_all = "camelCase")]
+    Updating {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updating: Option<CallUpdating>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replied_version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updated_at: Option<u64>,
+        #[serde(default)]
+        wake_snooze: bool,
+        at: u64,
+    },
+    /// A linked artifact on this open call got a new version.
+    #[serde(rename_all = "camelCase")]
+    PageUpdated {
+        id: String,
+        page_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<CallAsker>,
+        at: u64,
+    },
     /// The person snoozed it until `until`, or unsnoozed it with none.
     #[serde(rename_all = "camelCase")]
     Snoozed {
@@ -93,6 +126,8 @@ impl Entry {
             | Entry::Reopened { id, .. }
             | Entry::Left { id, .. }
             | Entry::Started { id, .. }
+            | Entry::Updating { id, .. }
+            | Entry::PageUpdated { id, .. }
             | Entry::Snoozed { id, .. }
             | Entry::Forwarded { id, .. }
             | Entry::Reclaimed { id, .. }
@@ -189,7 +224,7 @@ impl CallLog {
             };
             entries.extend(
                 (bytes.split(|byte| *byte == b'\n'))
-                    .filter_map(|line| serde_json::from_slice::<Entry>(line).ok()),
+                    .filter_map(|line| sikemux_base::json::from_slice::<Entry>(line).ok()),
             );
         }
         Some(entries)

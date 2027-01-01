@@ -12,8 +12,8 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, cloud, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger,
-    Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
+    check, cloud, dedupe, on_mod, park, push_reminders, rundeck, Due, Firing, FiringGuard, Late,
+    ReplicatedTrigger, Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -153,39 +153,78 @@ impl Triggers {
     /// while old-org scoped triggers and cached org mirrors are removed.
     pub(crate) fn purge_org_project(
         &self,
+        core: &Core,
         folder: &str,
         org_id: &str,
         org_project_id: &str,
         preserve_local_triggers: bool,
     ) -> usize {
-        let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
-        let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
+        let canonical_org = crate::server::shares::canonical_org_id(core, org_id);
+        let project_key =
+            crate::server::shares::org_project_key_str(&canonical_org, org_project_id);
         let folder_path = std::path::Path::new(folder);
         let removed = self.change(|saved| {
-            let before = saved.triggers.len();
-            saved.triggers.retain(|trigger| {
-                let matches_folder = !preserve_local_triggers
-                    && !folder.is_empty()
-                    && (trigger.board.as_deref() == Some(folder)
-                        || trigger.work_project.as_deref() == Some(folder)
-                        || trigger
-                            .paused
-                            .as_ref()
-                            .is_some_and(|paused| paused.project == folder_path));
-                let matches_scope = trigger.scope_id.as_deref().is_some_and(|scope| {
-                    scope == org_project_id || scope == identity || scope == project_key
+            let (removed, kept) = std::mem::take(&mut saved.triggers)
+                .into_iter()
+                .partition::<Vec<_>, _>(|trigger| {
+                    let trigger_on_folder = !folder.is_empty()
+                        && (trigger.board.as_deref() == Some(folder)
+                            || trigger.work_project.as_deref() == Some(folder)
+                            || trigger
+                                .paused
+                                .as_ref()
+                                .is_some_and(|paused| paused.project == folder_path));
+                    let matches_folder = !preserve_local_triggers && trigger_on_folder;
+                    let matches_scope = trigger.scope_id.as_deref().is_some_and(|scope| {
+                        if let Some(rest) = scope
+                            .strip_prefix("project:")
+                            .or_else(|| scope.strip_prefix("orgproj:"))
+                        {
+                            return rest
+                                .rsplit_once(':')
+                                .is_some_and(|(scope_org, scope_proj)| {
+                                    scope_proj == org_project_id
+                                        && crate::server::shares::orgs_equal(
+                                            core,
+                                            scope_org,
+                                            &canonical_org,
+                                        )
+                                });
+                        }
+                        if scope == org_project_id || scope == project_key {
+                            // Unscoped legacy scope_id: require same folder or matching folder org
+                            // so colliding project IDs/keys on another server are never purged.
+                            if trigger_on_folder {
+                                return true;
+                            }
+                            return trigger
+                                .project_folder()
+                                .and_then(|proj| crate::server::shares::boundary_org_id(core, proj))
+                                .is_some_and(|trigger_org| {
+                                    crate::server::shares::orgs_equal(
+                                        core,
+                                        &trigger_org,
+                                        &canonical_org,
+                                    )
+                                });
+                        }
+                        false
+                    });
+                    matches_folder || matches_scope
                 });
-                !(matches_folder || matches_scope)
-            });
-            before.saturating_sub(saved.triggers.len())
+            saved.triggers = kept;
+            removed
         });
+        for trigger in &removed {
+            push_reminders::sync_cancel_for_org_async(core, trigger, Some(org_id));
+        }
         if !folder.is_empty() {
             let mut mirrored = self.mirrored.locked();
             if mirrored.remove(folder).is_some() {
                 self.mirrored_kept.save(&*mirrored);
             }
         }
-        removed
+        removed.len()
     }
 
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
@@ -267,9 +306,9 @@ impl Triggers {
         })
     }
 
-    pub(crate) fn pause_for_work(&self, project: &str, work_id: u64, now: u64) -> u32 {
-        self.change(|state| {
-            let mut paused: u32 = 0;
+    pub(crate) fn pause_for_work(&self, core: &Core, project: &str, work_id: u64, now: u64) -> u32 {
+        let paused = self.change(|state| {
+            let mut paused = Vec::new();
             for trigger in &mut state.triggers {
                 if !trigger.wait_chaser
                     && trigger.work_project.as_deref() == Some(project)
@@ -277,11 +316,15 @@ impl Triggers {
                     && trigger.stopped.is_none()
                 {
                     trigger.stopped = Some(now);
-                    paused = paused.saturating_add(1);
+                    paused.push(trigger.clone());
                 }
             }
             paused
-        })
+        });
+        for trigger in &paused {
+            push_reminders::sync_cancel_async(core, trigger);
+        }
+        paused.len() as u32
     }
 
     fn shown_where(&self, keep: impl Fn(&Trigger) -> bool) -> Vec<ChatTrigger> {
@@ -292,7 +335,7 @@ impl Triggers {
             .filter(|trigger| keep(trigger))
             .map(Trigger::shown)
             .collect();
-        shown.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+        sikemux_base::sort::by_key(&mut shown, |trigger| trigger.next_at.unwrap_or(u64::MAX));
         shown
     }
 
@@ -523,7 +566,7 @@ impl Triggers {
             }
         }
         for (_, triggers) in &mut held {
-            triggers.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+            sikemux_base::sort::by_key(triggers, |trigger| trigger.next_at.unwrap_or(u64::MAX));
         }
         held
     }
@@ -553,6 +596,7 @@ impl Triggers {
         let mut firing = Vec::new();
         let mut looking = Vec::new();
         let mut moved = Vec::new();
+        let mut acked_reminders = Vec::new();
         let mut changed = false;
         state.triggers.retain_mut(|trigger| {
             let Some(due) = trigger.next_at.filter(|due| *due <= now) else {
@@ -615,6 +659,9 @@ impl Triggers {
                 next_after(&trigger.when, due, now)
             };
             let last = next.is_none();
+            if push_reminders::is_candidate(trigger) {
+                acked_reminders.push((trigger.clone(), due, next));
+            }
             if trigger.check.is_some() {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
@@ -664,6 +711,7 @@ impl Triggers {
             looking,
             moved,
             next,
+            acked_reminders,
         }
     }
 

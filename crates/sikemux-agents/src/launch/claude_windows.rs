@@ -32,7 +32,7 @@ fn known() -> &'static Mutex<Windows> {
         let read = PLACE
             .get()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok());
         Mutex::new(read.unwrap_or_default())
     })
 }
@@ -43,7 +43,7 @@ fn names() -> &'static Mutex<Names> {
         let read = NAMES_PLACE
             .get()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok());
         Mutex::new(read.unwrap_or_default())
     })
 }
@@ -67,7 +67,7 @@ pub fn learn(account: &Path, model: &str, size: u64) {
     if models.insert(model.to_owned(), size) == Some(size) {
         return;
     }
-    if let (Some(path), Ok(bytes)) = (PLACE.get(), serde_json::to_vec_pretty(&*known)) {
+    if let (Some(path), Ok(bytes)) = (PLACE.get(), sikemux_base::json::to_vec_pretty(&*known)) {
         let _ = write_atomic_unsynced(path, &bytes, true);
     }
 }
@@ -84,7 +84,10 @@ pub fn learn_name(account: &Path, name: &str, model: &str) {
         return;
     }
     known.insert(name.to_owned(), model.to_owned());
-    if let (Some(path), Ok(bytes)) = (NAMES_PLACE.get(), serde_json::to_vec_pretty(&*names)) {
+    if let (Some(path), Ok(bytes)) = (
+        NAMES_PLACE.get(),
+        sikemux_base::json::to_vec_pretty(&*names),
+    ) {
         let _ = write_atomic_unsynced(path, &bytes, true);
     }
 }

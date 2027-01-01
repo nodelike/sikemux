@@ -186,7 +186,7 @@ fn without_defaults(value: serde_json::Value) -> Option<serde_json::Value> {
                 .into_iter()
                 .filter_map(|(key, value)| Some((key, without_defaults(value)?)))
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            sikemux_base::sort::by(&mut entries, |a, b| a.0.cmp(&b.0));
             (!entries.is_empty()).then(|| Value::Object(entries.into_iter().collect()))
         }
         value => Some(value),
@@ -603,8 +603,11 @@ pub struct Inner {
     pub relink_failures: HashMap<String, (u32, u64)>,
     /// When the person was last asked about each host, by its key.
     pub asked_about: HashMap<String, u64>,
-    #[cfg(any(test, feature = "testing"))]
+    /// Per-server trusted join/peer ticket signing keys for non-Cloud servers.
+    /// Ignored for Cloud servers, which remain pinned to `TrustedKeys::for_this_build()`.
     pub join_keys: Option<TrustedKeys>,
+    #[cfg(any(test, feature = "testing"))]
+    pub test_join_keys: Option<TrustedKeys>,
     /// What a test's stand-in for the core's own window answers, so none opens.
     #[cfg(any(test, feature = "testing"))]
     pub window_answer: Option<bool>,
@@ -641,8 +644,9 @@ impl Default for Inner {
             held: None,
             relink_failures: HashMap::new(),
             asked_about: HashMap::new(),
-            #[cfg(any(test, feature = "testing"))]
             join_keys: None,
+            #[cfg(any(test, feature = "testing"))]
+            test_join_keys: None,
             #[cfg(any(test, feature = "testing"))]
             window_answer: None,
         }
@@ -695,7 +699,7 @@ fn read_file(path: &Path) -> CoreResult<(serde_json::Value, Stored)> {
 }
 
 pub fn write_stored(path: &Path, stored: &Stored) -> CoreResult<()> {
-    sikemux_process::files::write_atomic(path, &serde_json::to_vec_pretty(stored)?, true)?;
+    sikemux_process::files::write_atomic(path, &sikemux_base::json::to_vec_pretty(stored)?, true)?;
     Ok(())
 }
 
@@ -710,6 +714,11 @@ impl Remote {
 
     pub fn owner(&self) -> Option<String> {
         self.inner.locked().stored.owner.clone()
+    }
+
+    /// Keys recently revoked on this server's account.
+    pub fn revoked_keys(&self) -> HashSet<String> {
+        self.inner.locked().stored.revoked.keys().cloned().collect()
     }
 
     /// The host's remote file and key loaded, so a missing owner means signed out rather than
@@ -746,12 +755,32 @@ impl Remote {
         })
     }
 
-    /// Whether `peer` may sign for the person.
+    /// Whether `peer` may sign for the person on this server.
     pub fn may_sign(&self, peer: &Peer) -> CoreResult<()> {
-        let standing = peer.device_id().and_then(|id| self.standing_of(&id));
+        let standing = match peer {
+            Peer::Device { server_id, id } => {
+                let own_server = self.inner.locked().server_id.clone();
+                if server_id != own_server.as_str() {
+                    None
+                } else {
+                    self.standing_of(id)
+                }
+            }
+            Peer::App | Peer::Local | Peer::Share { .. } => None,
+        };
         super::access::may_sign(peer, standing)
     }
 
+    pub fn has_pending(&self, mut predicate: impl FnMut(&PendingDevice) -> bool) -> bool {
+        self.inner
+            .locked()
+            .pending
+            .iter()
+            .any(|pending| predicate(&pending.device))
+    }
+}
+
+impl Remote {
     /// `peer` signs for the person in `what`, the core's own words for the request. A core
     /// at High, as the Windows service starts it, takes this computer's word only from a window
     /// of its own, which the person's other programs cannot press.
@@ -1240,11 +1269,21 @@ impl Remote {
         self.inner.locked().window_answer = Some(yes);
     }
 
+    /// Sets per-server trusted join/peer ticket signing keys for non-Cloud servers.
+    /// Cloud servers stay strictly pinned to compile-time `TrustedKeys::for_this_build()`.
+    pub fn set_join_keys(&self, keys: Option<TrustedKeys>) {
+        let mut inner = self.inner.locked();
+        if inner.server_id.is_cloud() {
+            return;
+        }
+        inner.join_keys = keys;
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub fn trust_join_key(&self, id: &str, key: [u8; 32]) {
         let mut keys = TrustedKeys::default();
         keys.insert(id, key);
-        self.inner.locked().join_keys = Some(keys);
+        self.inner.locked().test_join_keys = Some(keys);
     }
 
     pub fn forget_pending(&self, id: &str) {
@@ -1419,7 +1458,7 @@ pub fn load(keeper: &Keeper, path: &Path) -> CoreResult<(Stored, HostKey, String
             );
             sikemux_process::files::write_atomic(
                 &held_path(path),
-                &serde_json::to_vec_pretty(&file)?,
+                &sikemux_base::json::to_vec_pretty(&file)?,
                 true,
             )?;
             stored.distrust();

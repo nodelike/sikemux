@@ -156,7 +156,7 @@ const ANDROID_RENAMED = {
 const ANDROID_GEN =
   "mobile/android/app/src/generated/java/com/nodelike/sikemux";
 const FROM_THE_WIRE = "\nuse sikemux_wire::accounts::protocol::*;\n";
-const SERVER_ONLY = new Set(["cloud-state.json"]);
+const SERVER_ONLY = new Set(["cloud-state.json", "ask-inbox.json"]);
 const CORE_ONLY = new Map([
   ["share.json", { module: "share.rs", imports: FROM_THE_WIRE }],
   [

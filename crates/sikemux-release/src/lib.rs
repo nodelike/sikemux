@@ -14,6 +14,7 @@ pub const LARGEST_FILE: u64 = 512 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Product {
     MacApp,
+    MacAppZst,
     AppImage,
     LinuxTar,
     Installer,
@@ -29,6 +30,7 @@ impl Product {
     pub fn file_for_arch(self, version: &Version, arch: &str) -> String {
         match self {
             Self::MacApp => "Sikemux.app.tar.gz".into(),
+            Self::MacAppZst => "Sikemux.app.tar.zst".into(),
             Self::AppImage => {
                 let arch = match arch {
                     "x86_64" => "amd64",
@@ -198,6 +200,26 @@ mod tests {
             .allows(&format!(
                 "timestamp:0\tfile:{file}\tversion:0.6.4-nightly.42"
             ))
+            .is_err());
+    }
+
+    #[test]
+    fn mac_zst_trusted_comment_binds_zst_filename() {
+        let update = Update {
+            product: Product::MacAppZst,
+            version: Version::parse("0.6.11").unwrap(),
+            running: Version::parse("0.6.10").unwrap(),
+            channel: Channel::Stable,
+        };
+        assert_eq!(update.file(), "Sikemux.app.tar.zst");
+        assert!(update
+            .allows("timestamp:0\tfile:Sikemux.app.tar.zst\tversion:0.6.11")
+            .is_ok());
+        assert!(update
+            .allows("timestamp:0\tfile:Sikemux.app.tar.gz\tversion:0.6.11")
+            .is_err());
+        assert!(update
+            .allows("timestamp:0\tfile:Sikemux.app.tar.zst\tversion:0.6.10")
             .is_err());
     }
 }

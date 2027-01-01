@@ -724,7 +724,9 @@ fn load_direct_cache_file(path: &std::path::Path) -> Vec<(PublicKey, Vec<SocketA
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    let Ok(stored) = serde_json::from_slice::<StoredDirectCache>(&bytes) else {
+    let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value::<StoredDirectCache>)
+    else {
         return Vec::new();
     };
     if stored.version != DIRECT_CACHE_VERSION {

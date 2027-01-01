@@ -11,6 +11,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, px, AnyElement, App, AsyncWindowContext, DispatchPhase, FocusHandle,
     FontWeight, Global, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent,
@@ -85,6 +86,7 @@ impl Global for Apps {}
 
 struct Shown {
     label: SharedString,
+    focus: FocusHandle,
     height: Rc<Cell<f32>>,
     /// Where the card was last drawn in sight, and when it last moved there.
     sight: Rc<Sight>,
@@ -216,11 +218,17 @@ pub(super) fn app(
     if !turns.iter().any(|known| known.ptr_eq(&turn)) {
         turns.push(turn);
     }
+    let focus = apps(cx)
+        .shown
+        .get(&app.id)
+        .map(|shown| shown.focus.clone())
+        .unwrap_or_else(|| cx.focus_handle());
     let shown = apps(cx)
         .shown
         .entry(app.id.clone())
         .or_insert_with(|| Shown {
             label: label(title),
+            focus: focus.clone(),
             height: Rc::new(Cell::new(DEFAULT_HEIGHT)),
             sight: Rc::default(),
             still: None,
@@ -245,6 +253,7 @@ pub(super) fn app(
     let body: AnyElement = match (surface, still, failed) {
         (Some(surface), _, _) => {
             native_view(SharedString::from(format!("app-{}", app.id)), &surface)
+                .track_focus(&focus)
                 .size_full()
                 .into_any_element()
         }
@@ -279,6 +288,7 @@ pub(super) fn app(
         .inset_0()
     };
     div()
+        .key_context("McpApp")
         .w_full()
         .flex()
         .flex_col()
@@ -401,9 +411,11 @@ pub(super) fn expanded(agent: &str, cx: &mut App) -> Option<AnyElement> {
         expanded.focus.clone(),
     );
     let surface = apps(cx).view_of(&id).map(|view| view.surface);
+    let has_surface = surface.is_some();
     let t = Tokens::get(cx);
     let body = match surface {
         Some(surface) => native_view(SharedString::from(format!("app-{id}")), &surface)
+            .track_focus(&focus)
             .size_full()
             .into_any_element(),
         None => div().size_full().into_any_element(),
@@ -411,7 +423,8 @@ pub(super) fn expanded(agent: &str, cx: &mut App) -> Option<AnyElement> {
     Some(
         div()
             .id("app-expanded")
-            .track_focus(&focus)
+            .key_context("McpApp")
+            .when(!has_surface, |div| div.track_focus(&focus))
             .on_key_down(|event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     collapse(cx);

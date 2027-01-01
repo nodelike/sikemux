@@ -251,9 +251,9 @@ impl Card {
                 self.arrivals.push(arrival);
             }
         }
-        self.commits.sort_by_key(|commit| commit.at);
-        self.recordings.sort_by_key(|recording| recording.at);
-        self.arrivals.sort_by_key(|arrival| arrival.at);
+        sikemux_base::sort::by_key(&mut self.commits, |commit| commit.at);
+        sikemux_base::sort::by_key(&mut self.recordings, |recording| recording.at);
+        sikemux_base::sort::by_key(&mut self.arrivals, |arrival| arrival.at);
         self.checked = self.checked.take().or(other.checked);
         self.add_subject_keys(&other.subject_keys);
         self.goal.merge(other.goal);

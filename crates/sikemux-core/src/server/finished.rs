@@ -86,7 +86,7 @@ fn settle(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let turns = super::turn_state::all(&core);
         let (finished, next) = read(&core, &turns);
         if !finished.is_empty() {

@@ -196,9 +196,10 @@ pub struct Composer {
     send_held: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
-    /// What the agent predicts the person sends next, which the empty draft says with Tab
-    /// beside it.
-    suggestion: Option<SharedString>,
+    /// What the empty draft says.
+    hint: SharedString,
+    /// The hint is what the agent predicts the person sends next, so Tab is shown beside it.
+    suggested: bool,
     /// Stands one line tall until more is written and lets nothing behind it show through, as
     /// under a page or in a modal.
     slim: bool,
@@ -252,7 +253,8 @@ impl Composer {
             can_send_empty: false,
             send_held: false,
             text_scale: 1.,
-            suggestion: None,
+            hint: SharedString::default(),
+            suggested: false,
             slim: false,
             lines: 2,
             full_width: false,
@@ -283,8 +285,13 @@ impl Composer {
         self
     }
 
-    pub fn suggestion(mut self, suggestion: Option<SharedString>) -> Self {
-        self.suggestion = suggestion;
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    pub fn suggested(mut self, suggested: bool) -> Self {
+        self.suggested = suggested;
         self
     }
 
@@ -466,7 +473,7 @@ impl RenderOnce for Composer {
         // A browser page behind the box cannot be blurred, so nothing of it shows through.
         let fill = match self.slim {
             true => theme::page_ground(&t).blend(fill),
-            false => fill,
+            false => crate::see_through::chat_box(fill, &t),
         };
         let (tiles, on_add, on_paste, chip) = match self.attachments {
             Some((tiles, on_add, on_paste, chip)) => {
@@ -477,9 +484,15 @@ impl RenderOnce for Composer {
         let written = tiles.is_some() || !self.draft.read(cx).value().trim().is_empty();
         let drafted = !self.send_held && (self.can_send_empty || written);
         let text_size = px(14.5 * self.text_scale);
-        let suggestion = (self.suggestion)
-            .filter(|_| self.draft.read(cx).value().is_empty())
-            .map(|suggestion| tab_hint(suggestion, text_size, cx));
+        let thin = !self.slim && crate::see_through::chat_boxes_thin(&t);
+        let hint = self.draft.read(cx).value().is_empty().then(|| {
+            let ink = match thin {
+                true => t.text_tertiary,
+                false => t.text_disabled,
+            };
+            let words = (self.hint.clone(), ink, text_size, self.lines);
+            draft_hint(words, self.suggested, cx)
+        });
         let stopping = self.running && !drafted;
         let job = crate::motion::follow(
             ElementId::NamedInteger("composer-send-job".into(), self.draft.entity_id().as_u64()),
@@ -502,7 +515,7 @@ impl RenderOnce for Composer {
             (
                 hints.then(|| dictation.promise(cx)).flatten(),
                 dictation.words((before, after), text_size, self.lines as f32, cx),
-                dictation.controls(key, bar, cx),
+                dictation.controls(key, bar, thin, cx),
             )
         });
         let dictating = dictation.is_some();
@@ -538,7 +551,7 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash));
+        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash, thin));
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -643,7 +656,10 @@ impl RenderOnce for Composer {
             .children(self.leading)
             .child(div().flex_1())
             .children(self.aside.map(|(_, aside)| aside(labelled)))
-            .children(self.snapshot.map(|take| snapshot_button(take, cx)))
+            .children(
+                self.snapshot
+                    .map(|take| snapshot_button(take, cx).quiet(!thin)),
+            )
             .children(self.dictation)
             .children(aux_live)
             .children(match (primary_live, self.send_label) {
@@ -678,10 +694,11 @@ impl RenderOnce for Composer {
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
         let strip = self.strip.filter(|strip| dictating || !strip.is_empty());
         let has_strip = strip.is_some();
+        let fresh = strip.as_ref().is_some_and(|strip| strip.fresh);
         // While words are spoken in, the line under the box says dictation works elsewhere too.
         let context = strip.map(|strip| match dictating {
             true => crate::voice::dictation::anywhere(full_width, cx).into_any_element(),
-            false => context_line(strip, full_width, cx).into_any_element(),
+            false => context_line(strip, width.get(), full_width, cx).into_any_element(),
         });
         div()
             .w_full()
@@ -692,9 +709,8 @@ impl RenderOnce for Composer {
             .items_center()
             .on_children_prepainted(move |bounds, window, cx| {
                 let composer = bounds.first().map_or(0., |box_| box_.size.width.into());
-                if shape(composer, aside_room, crowd)
-                    != shape(width.replace(composer), aside_room, crowd)
-                {
+                let fits = |width| (shape(width, aside_room, crowd), shortens(width, fresh));
+                if fits(composer) != fits(width.replace(composer)) {
                     crate::ui::redraw_after_paint(window, cx);
                 }
                 Drawn::keep(cx, |drawn| Drawn {
@@ -740,7 +756,7 @@ impl RenderOnce for Composer {
                                     * self.text_scale
                                     * 1.75
                                     * if self.slim { 1. } else { 2.5 }))
-                                .children(suggestion.filter(|_| !dictating))
+                                .children(hint.filter(|_| !dictating))
                                 .children(words)
                                 // The draft keeps the keyboard under the words heard, unseen.
                                 .child(
@@ -748,6 +764,7 @@ impl RenderOnce for Composer {
                                         .when(dictating, |draft| draft.h_0().overflow_hidden())
                                         .child(
                                             Textarea::new(&self.draft)
+                                                .aria_label(self.hint)
                                                 .appearance(false)
                                                 .text_size(px(14.5 * self.text_scale))
                                                 .line_height(gpui_kit::relative(1.75))
@@ -780,34 +797,43 @@ impl RenderOnce for Composer {
 
 /// How far, as a share of their size, a line's letters sit below the middle of its line box,
 /// so a key centred on the line is moved down onto them.
-const GLYPHS_BELOW_MIDDLE: f32 = 0.17;
+const GLYPHS_BELOW_MIDDLE: f32 = 0.05;
 
-/// Tab's key after the suggestion the empty draft shows as its placeholder. The words are drawn
-/// again unseen where the draft draws them, inside its padding, so the key follows them.
-fn tab_hint(suggestion: SharedString, text_size: gpui_kit::Pixels, cx: &App) -> gpui_kit::Div {
+/// What the empty draft says, where its first words go, with Tab's key after a suggestion.
+fn draft_hint(
+    (words, ink, text_size, lines): (SharedString, Hsla, gpui_kit::Pixels, usize),
+    suggested: bool,
+    cx: &App,
+) -> gpui_kit::Div {
+    // Rounded as the draft's own lines are, so the first words typed land where these were.
+    let line = (text_size * 1.75).round();
     div()
         .absolute()
-        .top(px(8.))
+        .top(px(8.) + SPACE_0)
         .left(px(10.))
-        .right(px(10.))
+        // Long words run to the box's edge, and Tab's key keeps clear of it.
+        .right(px(if suggested { 10. } else { 0. }))
         .flex()
         .items_center()
         .gap_x(SPACE_1H)
         .child(
             div()
                 .min_w_0()
+                .max_h(line * lines as f32)
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(text_size)
-                .line_height(gpui_kit::relative(1.75))
-                .text_color(gpui_kit::transparent_black())
-                .child(suggestion),
+                .line_height(line)
+                .text_color(ink)
+                .child(words),
         )
-        .child(
-            ui::keycap("Tab", cx)
-                .relative()
-                .top(text_size * GLYPHS_BELOW_MIDDLE),
-        )
+        .when(suggested, |hint| {
+            hint.child(
+                ui::keycap("Tab", cx)
+                    .relative()
+                    .top(text_size * GLYPHS_BELOW_MIDDLE),
+            )
+        })
 }
 
 /// How solid the box is, letting a little of what lies behind it show through, blurred.
@@ -868,9 +894,17 @@ fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
         .child(words)
 }
 
-/// Where the chat runs, quietly under the box: its host, project and branch on the left,
-/// active triggers and its account at the right, on a row of their own when both don't fit.
-fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
+/// Where the chat runs, quietly under the box and always on one row: its host, project and
+/// branch on the left, active triggers and its account at the right. When both don't fit the
+/// names shorten, the branch first, and the counts and marks stay whole.
+fn context_line(mut strip: Strip, width: f32, full_width: bool, cx: &App) -> impl IntoElement {
+    let short = shortens(width, strip.fresh);
+    if short && strip.fresh {
+        // The project's automations are not this chat's, and the worktree mark is a branch's.
+        strip.listening = None;
+        strip.picked = None;
+        strip.branch = strip.branch.filter(|_| strip.worktree.is_none());
+    }
     let mut t = Tokens::get(cx).clone();
     let sync = strip.sync.map(|sync| host_sync(sync, &t, cx));
     if sync.is_some() {
@@ -885,7 +919,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
     } else {
         t.text_tertiary
     };
-    let place = |icon: Icon, mark: Hsla, name: SharedString, opens: bool| {
+    let place = |icon: Icon, mark: Hsla, name: Option<SharedString>, opens: bool| {
         div()
             .h(px(24.))
             .min_w_0()
@@ -895,13 +929,13 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             .gap(SPACE_1H)
             .text_size(theme::ui_text(TEXT_XS))
             .child(ui::icon(icon, 12.).flex_none().text_color(mark))
-            .child(
+            .children(name.map(|name| {
                 div()
                     .min_w_0()
                     .truncate()
                     .line_height(gpui_kit::relative(1.5))
-                    .child(name),
-            )
+                    .child(name)
+            }))
             .when(opens, |place| {
                 place.child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary))
             })
@@ -918,15 +952,23 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             Some(_) => t.host,
             None => t.text_tertiary,
         };
+        let here = strip.host.is_none();
         let name = strip.host.unwrap_or_else(|| t!("This host").into());
+        let about = name.clone();
+        // This host's icon says enough where the branch needs the room.
+        let name = (!(short && here)).then_some(name);
         let icon = crate::hosts::host_icon(strip.host_kind);
         match strip.hosts {
-            Some(menu) => {
-                menu(opener("composer-host", t!("Host")).child(place(icon, mark, name, true)))
-                    .into_any_element()
-            }
-            None => place(icon, mark, name, false)
+            Some(menu) => menu(
+                opener("composer-host", t!("Host"))
+                    .when(name.is_none(), |host| host.tooltip(ui::tooltip(about)))
+                    .child(place(icon, mark, name, true)),
+            )
+            .into_any_element(),
+            None => place(icon, mark, name.clone(), false)
+                .id("composer-host")
                 .text_color(ink)
+                .when(name.is_none(), |host| host.tooltip(ui::tooltip(about)))
                 .into_any_element(),
         }
     });
@@ -934,10 +976,10 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         Some(menu) => menu(
             opener("composer-project", t!("Project"))
                 .tooltip(ui::tooltip(strip.path))
-                .child(place(Icon::Folder, t.live, name, true)),
+                .child(place(Icon::Folder, t.live, Some(name), true)),
         )
         .into_any_element(),
-        None => place(Icon::Folder, t.live, name, false)
+        None => place(Icon::Folder, t.live, Some(name), false)
             .id("composer-project")
             .text_color(ink)
             .tooltip(ui::tooltip(strip.path))
@@ -972,19 +1014,26 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             )
             .into_any_element()
     });
-    let mut places = div()
-        .min_w_0()
-        .max_w_full()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H);
-    let named = [sync.or(host), project, branch].into_iter().flatten();
-    for (at, part) in named.enumerate() {
-        places = places
-            .when(at > 0, |places| places.child(slash(&t)))
-            .child(part);
-    }
+    // A menu's own frame keeps its full width, so each name sits in one that may shrink.
+    let shrinks = |part: AnyElement| div().min_w_0().child(part);
+    // The branch gives up its room well before any other name does.
+    let branch = branch.map(|part| shrinks(part).flex_shrink(100.));
+    let places = [sync.or(host), project].into_iter().flatten().map(shrinks);
+    let places = places.chain(branch).enumerate().flat_map(|(at, part)| {
+        let slash = (at > 0).then(|| slash(&t).mx(SPACE_1H).into_any_element());
+        slash.into_iter().chain([part.into_any_element()])
+    });
+    let marks = [strip.worktree, strip.pull].into_iter().flatten();
     let picked = strip.account.is_some().then_some(strip.picked).flatten();
+    let smart = picked.map(|why| {
+        div()
+            .id("composer-smart-pick")
+            .child(ui::caps(t!("Smart pick"), cx))
+            .tooltip(ui::tooltip(why))
+            .into_any_element()
+    });
+    let counts = [strip.team, strip.listening, smart].into_iter().flatten();
+    // One flat row, so every name on it shortens against all the others.
     div()
         .w_full()
         .when(!full_width, |line| line.max_w(super::column::composer(cx)))
@@ -994,33 +1043,12 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         .pl(px(19.))
         .pr(SPACE_3)
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap_x(SPACE_4)
-        .child(places)
-        .children(strip.worktree)
-        .children(strip.pull)
-        .child(
-            div()
-                .ml_auto()
-                .min_w_0()
-                .max_w_full()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .items_center()
-                .gap_x(SPACE_4)
-                .children(strip.team)
-                .children(strip.listening)
-                .children(picked.map(|why| {
-                    div()
-                        .id("composer-smart-pick")
-                        .flex_none()
-                        .child(ui::caps(t!("Smart pick"), cx))
-                        .tooltip(ui::tooltip(why))
-                }))
-                .children(strip.account),
-        )
+        .children(places)
+        .children(marks.map(|mark| div().flex_none().ml(SPACE_4).child(mark)))
+        .child(div().flex_1())
+        .children(counts.map(|count| div().flex_none().ml(SPACE_4).child(count)))
+        .children(strip.account.map(|account| shrinks(account).ml(SPACE_4)))
         .on_children_prepainted(|bounds, _, cx| {
             let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
             Drawn::keep(cx, |drawn| Drawn { strip, ..drawn });
@@ -1070,7 +1098,7 @@ fn host_sync(sync: HostSync, t: &Tokens, cx: &App) -> AnyElement {
 }
 
 /// The thin slash between the host, project and branch in the line under the box.
-fn slash(t: &Tokens) -> impl IntoElement {
+fn slash(t: &Tokens) -> impl IntoElement + Styled {
     ui::text("/", TEXT_SM, FontWeight::NORMAL)
         .flex_none()
         .text_color(t.border_strong)
@@ -1099,11 +1127,17 @@ impl Drawn {
 
 /// The + at the start of the bar: a menu of what can go with the message, or straight to the
 /// system's picker where there is no Stash. New Stash items show as a count on it.
-fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> AnyElement {
+fn add_button(
+    on_add: Act,
+    folders: bool,
+    stash: Option<(usize, bool, Act)>,
+    thin: bool,
+) -> AnyElement {
     let Some((fresh, open, toggle)) = stash else {
         return IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
             .glyph(17.)
             .width(31.)
+            .quiet(!thin)
             .on_click(move |_, window, cx| on_add(window, cx))
             .into_any_element();
     };
@@ -1111,6 +1145,7 @@ fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> 
         button: IconButton::new("composer-attach", Icon::Plus, t!("Add"))
             .glyph(17.)
             .width(31.)
+            .quiet(!thin)
             .pressed(open),
         fresh: if open { 0 } else { fresh },
     };
@@ -1257,6 +1292,12 @@ fn shape(width: f32, aside: Option<AsideRoom>, crowd: f32) -> (Room, bool) {
         Room::of(width - taken - crowd)
     };
     (room, labelled)
+}
+
+/// Whether the line under a composer `width` wide leaves out what it can do without. A new
+/// chat's line also holds its project and the worktree switch, so it runs out of room sooner.
+fn shortens(width: f32, fresh: bool) -> bool {
+    width > 0. && width < if fresh { 520. } else { 420. }
 }
 
 /// What one control at its smallest takes from the bar, with the gap after it.

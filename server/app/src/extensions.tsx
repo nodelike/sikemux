@@ -9,6 +9,7 @@ import type {
 } from "@sikemux/protocol";
 import type { ComponentType, ReactNode } from "react";
 
+import type { InviteSlots } from "./inviteAccess.ts";
 import type { Follow } from "./kit/index.ts";
 import type { NavItem } from "./Shell.tsx";
 
@@ -130,7 +131,7 @@ export const slots: {
   policyEnd: Slot[];
   /** Drawn in place of the repository approvals and sources on Policies. */
   policyRepos?: Slot;
-} = {
+} & InviteSlots = {
   policyTop: [],
   policyEnd: [],
 };

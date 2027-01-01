@@ -169,7 +169,7 @@ impl Page {
             ),
             Notifications => (
                 n!("Notifications & limits"),
-                n!("When agents may reach you, and what they may send. The same for every project on this host."),
+                n!("When agents may reach you, and what they may use and send. The same for every project on this host."),
                 Icon::Bell,
             ),
             Connectors => (
@@ -386,6 +386,6 @@ pub fn search(query: &str, bench: &Workbench, cx: &App) -> Vec<Entry> {
             (rank, order, entry)
         })
         .collect();
-    found.sort_by_key(|(rank, order, _)| (*rank, *order));
+    sikemux_base::sort::by_key(&mut found, |(rank, order, _)| (*rank, *order));
     found.into_iter().map(|(_, _, entry)| entry).collect()
 }

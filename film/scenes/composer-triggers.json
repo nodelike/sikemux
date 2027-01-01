@@ -1,0 +1,9 @@
+[
+  {
+    "when": "Watch the Posts mod",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__trigger_add", "call": "trigger.add", "input": { "title": "New drafts in Posts", "prompt": "Read the new drafts and check their links", "mod": "posts/drafts" }, "ms": 400 },
+      { "say": "Watching Posts. I'll read each new draft as it lands.", "perSecond": 40 }
+    ]
+  }
+]

@@ -8,8 +8,7 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::attachments::{ChatFile, ChatFileParams};
 pub use sikemux_calls::attachments::{KeepPastedParams, Kept};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -19,30 +18,10 @@ use sikemux_wire::protocol::MAX_ATTACHMENT_BYTES;
 
 use super::{Core, CoreError, CoreResult};
 
-const MAX_STEM_CHARS: usize = 100;
-const MAX_EXTENSION_CHARS: usize = 10;
 const MAX_PASTED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_PASTED_BYTES: u64 = 250 * 1024 * 1024;
 
-pub const TOO_LARGE: &str = "a file sent to a chat can be at most 10 MB";
-
-/// The app's `pasted` folder, in the cache folder that goes with the data folder it
-/// hands the core.
-pub fn pasted_dir(data_dir: &Path) -> Option<PathBuf> {
-    Some(cache_dir(data_dir)?.join("pasted"))
-}
-
-/// The cache folders sit side by side under one root, each named like its data folder.
-#[cfg(not(windows))]
-fn cache_dir(data_dir: &Path) -> Option<PathBuf> {
-    let root = sikemux_process::paths::cache_dir()?.parent()?.to_path_buf();
-    Some(root.join(data_dir.file_name()?))
-}
-
-#[cfg(windows)]
-fn cache_dir(data_dir: &Path) -> Option<PathBuf> {
-    Some(data_dir.join("cache"))
-}
+pub use sikemux_process::pasted::{pasted_dir, TOO_LARGE};
 
 /// Writes the file into `dir` under a cleaned-up `name`, never over another
 /// file, and answers with its path.
@@ -53,24 +32,14 @@ pub fn save(dir: &Path, name: &str, mime: &str, data: &str) -> CoreResult<PathBu
     let bytes = STANDARD
         .decode(data)
         .map_err(|_| CoreError::from("the file's contents are not base64"))?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(TOO_LARGE.into());
-    }
     save_bytes(dir, name, mime, &bytes)
 }
 
 /// Writes `bytes` into `dir` under a cleaned-up `name`, never over another
 /// file, and answers with its path.
 pub fn save_bytes(dir: &Path, name: &str, mime: &str, bytes: &[u8]) -> CoreResult<PathBuf> {
-    fs::create_dir_all(dir)
-        .map_err(|error| CoreError::from(format!("could not keep the file: {error}")))?;
-    let (stem, extension) = file_name(name, mime);
-    let (path, mut file) = create_new(dir, &stem, &extension)?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&path);
-        return Err(format!("could not keep the file: {error}").into());
-    }
-    Ok(path)
+    sikemux_process::pasted::save_bytes(dir, name, mime, bytes, MAX_ATTACHMENT_BYTES)
+        .map_err(CoreError::from)
 }
 
 /// Drops pasted cache files older than 30 days and evicts the oldest files past 250 MiB,
@@ -133,7 +102,7 @@ fn sweep_with(
     if total_bytes <= max_bytes {
         return;
     }
-    evictable.sort_by_key(|(modified, _, _)| *modified);
+    sikemux_base::sort::by_key(&mut evictable, |(modified, _, _)| *modified);
     for (_, len, path) in evictable {
         if total_bytes <= max_bytes {
             break;
@@ -201,77 +170,6 @@ pub fn read(path: &Path) -> CoreResult<String> {
     Ok(STANDARD.encode(bytes))
 }
 
-fn create_new(dir: &Path, stem: &str, extension: &str) -> CoreResult<(PathBuf, File)> {
-    for n in 0..1000 {
-        let candidate = if n == 0 {
-            format!("{stem}{extension}")
-        } else {
-            format!("{stem} ({n}){extension}")
-        };
-        let path = dir.join(candidate);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("could not keep the file: {error}").into()),
-        }
-    }
-    Err("too many files with that name".into())
-}
-
-/// The stem and the extension, dot included, of the name a device gave. Only
-/// its last part counts, and only characters safe in any folder are kept.
-fn file_name(name: &str, mime: &str) -> (String, String) {
-    let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let cleaned: String = leaf
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || " ._-()+,@".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.');
-    let (stem, extension) = match cleaned.rsplit_once('.') {
-        Some((stem, extension))
-            if !extension.is_empty()
-                && extension.len() <= MAX_EXTENSION_CHARS
-                && extension.chars().all(|c| c.is_ascii_alphanumeric()) =>
-        {
-            (stem, Some(extension.to_owned()))
-        }
-        _ => (cleaned, None),
-    };
-    let stem: String = stem.trim().chars().take(MAX_STEM_CHARS).collect();
-    let stem = if stem.is_empty() {
-        "attachment".to_owned()
-    } else {
-        stem
-    };
-    let extension = extension.or_else(|| extension_for(mime).map(str::to_owned));
-    (
-        stem,
-        extension.map(|ext| format!(".{ext}")).unwrap_or_default(),
-    )
-}
-
-fn extension_for(mime: &str) -> Option<&'static str> {
-    Some(match mime.trim().to_ascii_lowercase().as_str() {
-        "image/jpeg" => "jpg",
-        "image/png" => "png",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/heic" => "heic",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        "text/markdown" => "md",
-        "application/json" => "json",
-        "application/zip" => "zip",
-        _ => return None,
-    })
-}
-
 /// A file a chat's message carried, in base64. Any device may read the
 /// pictures pasted into chats; one that can drive sessions can already read
 /// anything through a terminal, so it may read files dropped from elsewhere.
@@ -320,6 +218,9 @@ pub async fn keep_pasted(core: &Core, params: KeepPastedParams) -> CoreResult<Ke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sikemux_process::pasted::file_name;
+
+    const MAX_STEM_CHARS: usize = 100;
 
     fn named(name: &str, mime: &str) -> String {
         let (stem, extension) = file_name(name, mime);

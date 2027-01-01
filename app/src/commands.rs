@@ -425,7 +425,7 @@ impl Workbench {
                 (RECENT_SHOWN + at, row.group(category))
             })
             .collect();
-        placed.sort_by_key(|(at, _)| *at);
+        sikemux_base::sort::by_key(&mut placed, |(at, _)| *at);
         placed.into_iter().map(|(_, row)| row).collect()
     }
 

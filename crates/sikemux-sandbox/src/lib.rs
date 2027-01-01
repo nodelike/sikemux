@@ -37,9 +37,18 @@ pub enum NetworkPolicy {
     /// Outbound and inbound networking are not restricted by the OS sandbox.
     #[default]
     Unrestricted,
-    /// Direct internet and DNS access are denied; outbound TCP is permitted only to listed
-    /// localhost proxy ports, while local loopback TCP listeners remain permitted for dev/test servers.
-    LoopbackProxyOnly { allowed_ports: Vec<u16> },
+    /// Direct internet and DNS access are denied; local loopback TCP listeners remain permitted
+    /// for dev/test servers. Outbound TCP is permitted to `allowed_ports` (e.g. local egress and
+    /// model proxies), and when `allow_localhost_except` is `Some(denied_ports)` in
+    /// `WorkspaceWrite` mode, to all other localhost TCP ports except DNS port 53 and
+    /// `denied_ports` (e.g. Sikemux internal `own_ports()`). When `allow_localhost_except` is
+    /// `None` (strict mode for `ExternalChatTaint`/`ReadOnly`, or fail-closed when `own_ports()`
+    /// is unavailable), outbound localhost TCP is restricted strictly to `allowed_ports`.
+    LoopbackProxyOnly {
+        allowed_ports: Vec<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_localhost_except: Option<Vec<u16>>,
+    },
     /// All network access is denied (offline mode).
     DenyAll,
 }
@@ -69,6 +78,10 @@ pub struct SandboxPolicy {
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_unix_sockets: Vec<PathBuf>,
     pub deny_mach_services: Vec<String>,
+    /// When true in `WorkspaceWrite` mode, allows allocating in-sandbox PTYs scoped by the OS
+    /// kernel (`com.apple.sandbox.pty` on macOS) while keeping external `/dev/ttys*` blocked.
+    #[serde(default)]
+    pub allow_scoped_pty: bool,
     /// When true, refusing to run unsandboxed if the host OS lacks a usable containment backend.
     pub require_enforced: bool,
 }
@@ -88,6 +101,7 @@ impl SandboxPolicy {
             deny_write_paths: Vec::new(),
             deny_unix_sockets: Vec::new(),
             deny_mach_services: Vec::new(),
+            allow_scoped_pty: false,
             require_enforced: false,
         }
     }
@@ -134,12 +148,18 @@ impl SandboxPolicy {
             extra_readable_roots: Vec::new(),
             isolated_readable_parents: Vec::new(),
             runtime_readonly_dirs: Vec::new(),
+            allow_scoped_pty: false,
             require_enforced: false,
         }
     }
 
     pub fn with_network(mut self, network: NetworkPolicy) -> Self {
         self.network = network;
+        self
+    }
+
+    pub fn with_allow_scoped_pty(mut self, allow_scoped_pty: bool) -> Self {
+        self.allow_scoped_pty = allow_scoped_pty;
         self
     }
 
@@ -394,16 +414,222 @@ pub fn default_deny_read_paths(
     paths
 }
 
+/// Resolves `.git` hooks/config write-deny paths for both standard checkouts and git worktrees
+/// (where `.git` is a pointer file or symlink referencing a separate `gitdir` and `commondir`).
+pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    let normalized_root = normalize_canonical_path(workspace_root);
+    push_unique(normalized_root.join(".git/hooks"));
+    push_unique(normalized_root.join(".git/config"));
+
+    let deny_git_pointer = |dir: &Path, pointer_file: &Path, push: &mut dyn FnMut(PathBuf)| {
+        let Ok(contents) = std::fs::read_to_string(pointer_file) else {
+            return;
+        };
+        let Some(raw_gitdir) = contents
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let gitdir_raw = Path::new(raw_gitdir);
+        let gitdir = if gitdir_raw.is_absolute() {
+            gitdir_raw.to_path_buf()
+        } else {
+            dir.join(gitdir_raw)
+        };
+        let gitdir = normalize_canonical_path(&gitdir);
+        push(gitdir.join("hooks"));
+        push(gitdir.join("config"));
+        let commondir_file = gitdir.join("commondir");
+        push(commondir_file.clone());
+        if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+            let trimmed = common_raw.trim();
+            if !trimmed.is_empty() {
+                let common_path = Path::new(trimmed);
+                let commondir = if common_path.is_absolute() {
+                    common_path.to_path_buf()
+                } else {
+                    gitdir.join(common_path)
+                };
+                let commondir = normalize_canonical_path(&commondir);
+                push(commondir.join("hooks"));
+                push(commondir.join("config"));
+            }
+        }
+    };
+
+    let mut current = Some(normalized_root.as_path());
+    for _ in 0..64 {
+        let Some(dir) = current else {
+            break;
+        };
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            current = dir.parent();
+            continue;
+        };
+        let canonical_dot_git_link = canonicalize_parent_plus_name(&dot_git);
+        if meta.file_type().is_symlink() {
+            // Deny modifying the `.git` symlink itself as well as its resolved target.
+            push_unique(canonical_dot_git_link.clone());
+            if let Ok(target_meta) = std::fs::metadata(&dot_git) {
+                let resolved_target = normalize_canonical_path(&dot_git);
+                if target_meta.is_file() {
+                    push_unique(resolved_target.clone());
+                    deny_git_pointer(dir, &resolved_target, &mut push_unique);
+                } else if target_meta.is_dir() {
+                    push_unique(resolved_target.join("hooks"));
+                    push_unique(resolved_target.join("config"));
+                    push_unique(canonical_dot_git_link.join("hooks"));
+                    push_unique(canonical_dot_git_link.join("config"));
+                }
+            } else if let Ok(raw_target) = std::fs::read_link(&dot_git) {
+                let resolved_target = if raw_target.is_absolute() {
+                    normalize_canonical_path(&raw_target)
+                } else {
+                    normalize_canonical_path(&dir.join(&raw_target))
+                };
+                push_unique(resolved_target.clone());
+                push_unique(resolved_target.join("hooks"));
+                push_unique(resolved_target.join("config"));
+            }
+            break;
+        }
+        if meta.is_file() {
+            // Deny modifying the `.git` worktree pointer file so sandboxed code cannot redirect
+            // `gitdir:` to a writable directory with malicious hooks.
+            push_unique(canonical_dot_git_link);
+            deny_git_pointer(dir, &dot_git, &mut push_unique);
+            break;
+        }
+        if meta.is_dir() {
+            let resolved_dot_git = normalize_canonical_path(&dot_git);
+            push_unique(resolved_dot_git.join("hooks"));
+            push_unique(resolved_dot_git.join("config"));
+            break;
+        }
+        current = dir.parent();
+    }
+    paths
+}
+
+#[allow(clippy::disallowed_methods)]
+fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return Some(PathBuf::from(stripped));
+        }
+    }
+    Some(resolved)
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalizes `path` (or its deepest existing ancestor) and lexically normalizes any
+/// remaining `.` / `..` segments when the final path does not exist yet.
+fn normalize_canonical_path(path: &Path) -> PathBuf {
+    if let Some(real) = canonicalize_existing(path) {
+        return real;
+    }
+    let normalized = lexically_normalize(path);
+    if let Some(real) = canonicalize_existing(&normalized) {
+        return real;
+    }
+    let mut missing = Vec::new();
+    let mut ancestor = normalized.as_path();
+    while let Some(parent) = ancestor.parent() {
+        if let Some(name) = ancestor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Some(real_parent) = canonicalize_existing(parent) {
+            let mut combined = real_parent;
+            for seg in missing.into_iter().rev() {
+                combined.push(seg);
+            }
+            return lexically_normalize(&combined);
+        }
+        ancestor = parent;
+    }
+    normalized
+}
+
+fn canonicalize_parent_plus_name(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            normalize_canonical_path(parent).join(name)
+        }
+        _ => lexically_normalize(path),
+    }
+}
+
+/// Appends `core.hooksPath=/dev/null` via `GIT_CONFIG_*` so git inside a sandbox cannot run
+/// workspace-supplied or redirected git hooks.
+pub fn inject_git_hooks_deny_env(cmd: &mut SandboxedCommand) {
+    let existing_count = cmd
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+        .and_then(|(_, v)| v.to_str())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| {
+            if cmd.env_remove.iter().any(|k| k == "GIT_CONFIG_COUNT") {
+                None
+            } else {
+                std::env::var("GIT_CONFIG_COUNT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            }
+        })
+        .unwrap_or(0);
+
+    let key_name = OsString::from(format!("GIT_CONFIG_KEY_{existing_count}"));
+    let val_name = OsString::from(format!("GIT_CONFIG_VALUE_{existing_count}"));
+    let next_count = existing_count.saturating_add(1);
+
+    cmd.env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
+    cmd.env.push((
+        OsString::from("GIT_CONFIG_COUNT"),
+        OsString::from(next_count.to_string()),
+    ));
+    cmd.env.push((key_name, OsString::from("core.hooksPath")));
+    cmd.env.push((val_name, OsString::from("/dev/null")));
+}
+
 /// Persistence & configuration-poisoning paths denied for writes even inside allowed roots.
 pub fn default_deny_write_paths(
     workspace_root: &Path,
     home_dir: Option<&Path>,
     sikemux_account_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut paths = vec![
-        workspace_root.join(".git/hooks"),
-        workspace_root.join(".git/config"),
-    ];
+    let mut paths = git_containment_deny_write_paths(workspace_root);
     if let Some(home) = home_dir {
         for rel in [
             ".ssh",

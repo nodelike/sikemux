@@ -169,7 +169,7 @@ pub(crate) fn began_writing(core: &Arc<Core>, client: ClientId, agent_id: &str) 
     }
     (core.lifecycle().started_early.locked()).insert(agent_id.to_owned(), client);
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         loop {
             tokio::time::sleep(UNSENT_SLEEP).await;
             if sleep_if_unsent(&core, &agent_id) != Some(false) {
@@ -572,7 +572,7 @@ fn idle(core: &Core, agent_id: &str) -> bool {
 
 impl super::part::Part for Lifecycle {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(serve(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(serve(core.clone()))]
     }
 
     fn client_gone(&self, core: &Arc<Core>, client: ClientId) {

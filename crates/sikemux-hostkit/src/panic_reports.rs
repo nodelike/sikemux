@@ -85,7 +85,7 @@ fn write_report(
 }
 
 pub fn save(file: &Path, report: &PanicReport) {
-    if let Ok(json) = serde_json::to_vec_pretty(report) {
+    if let Ok(json) = sikemux_base::json::to_vec_pretty(report) {
         let _ = sikemux_process::files::create_private(file)
             .and_then(|mut written| std::io::Write::write_all(&mut written, &json));
     }
@@ -154,7 +154,7 @@ pub fn list_reports(directory: &Path) -> Vec<(PathBuf, PanicReport)> {
         .map(|entry| entry.path())
         .filter(|path| is_report(path))
         .filter_map(|path| {
-            let report = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let report = sikemux_base::json::from_slice(&fs::read(&path).ok()?).ok()?;
             Some((path, report))
         })
         .collect::<Vec<(PathBuf, PanicReport)>>();

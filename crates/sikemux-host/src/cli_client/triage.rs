@@ -170,7 +170,7 @@ fn gather() -> Result<PathBuf, String> {
     });
     write_private(
         &folder.join("context.json"),
-        &serde_json::to_string_pretty(&context).unwrap_or_default(),
+        &sikemux_base::json::to_string_pretty(&context).unwrap_or_default(),
     )?;
     write_private(&folder.join("PLAYBOOK.md"), PLAYBOOK)?;
     Ok(folder)
@@ -182,7 +182,7 @@ fn status() -> Value {
 
 fn scrub_value(value: Value) -> Value {
     let home = sikemux_process::paths::home().unwrap_or_default();
-    serde_json::from_str(&redact(&value.to_string(), &home)).unwrap_or(value)
+    sikemux_base::json::from_str(&redact(&value.to_string(), &home)).unwrap_or(value)
 }
 
 fn newest(directory: &Path, count: usize) -> Vec<PathBuf> {

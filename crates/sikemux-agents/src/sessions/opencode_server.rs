@@ -266,7 +266,7 @@ impl Client {
         let mut reader = EventReader::default();
         let (connected, is_connected) = tokio::sync::oneshot::channel();
         let mut connected = Some(connected);
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             while let Ok(Some(chunk)) = answer.chunk().await {
                 for event in reader.read(&chunk) {
                     if event.get("type").and_then(Value::as_str) == Some("server.connected") {

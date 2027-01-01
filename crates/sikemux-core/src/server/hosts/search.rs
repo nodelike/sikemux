@@ -64,7 +64,7 @@ pub(crate) async fn elsewhere(
     let mut answer = RecentChats::default();
     let mut asking = JoinSet::new();
     let mut waiting = Vec::new();
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if !asked.hosts.is_empty() && !asked.hosts.contains(&link.id) {
             continue;
         }

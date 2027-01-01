@@ -45,6 +45,7 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
         SandboxMode::WorkspaceWrite,
         NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![41234, 41234, 0],
+            allow_localhost_except: None,
         },
     )
     .with_extra_writable_root("/var/cache/acme-reports");
@@ -114,6 +115,79 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
     assert!(unix_allow_idx.is_some());
     assert!(docker_sock_idx > unix_allow_idx);
     assert!(orbstack_idx > unix_allow_idx);
+}
+
+#[test]
+fn sbpl_workspace_write_wildcard_localhost_uses_deny_rules_and_read_only_stays_strict() {
+    let wildcard = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![41234],
+            allow_localhost_except: Some(vec![43001, 43002, 43001, 0, 53]),
+        },
+    );
+    let sbpl = generate_sbpl_profile(&wildcard).expect("wildcard SBPL generation failed");
+
+    // Wildcard localhost mode must NOT emit `(allow network-outbound (remote tcp "localhost:*"))`,
+    // which prevents Seatbelt from honoring later per-port denies. Instead it denies everything
+    // except localhost TCP and unix sockets, then denies each Sikemux own port and DNS 53.
+    assert!(
+        !sbpl.contains("(allow network-outbound (remote tcp \"localhost:*\"))"),
+        "wildcard SBPL must use pure deny rules under (allow default):\n{sbpl}"
+    );
+    let non_local_deny = sbpl
+        .find("(deny network-outbound (require-all (require-not (remote tcp \"localhost:*\")) (require-not (remote unix-socket))))")
+        .expect("missing non-localhost outbound deny");
+    let own1_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:43001\"))")
+        .expect("missing own port 43001 deny");
+    let own2_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:43002\"))")
+        .expect("missing own port 43002 deny");
+    let dns_local_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:53\"))")
+        .expect("missing localhost:53 deny");
+    let docker_deny = sbpl
+        .find(
+            "(deny network-outbound (remote unix-socket (path-literal \"/var/run/docker.sock\")))",
+        )
+        .expect("missing docker.sock deny");
+    assert!(own1_deny > non_local_deny && own2_deny > non_local_deny);
+    assert!(dns_local_deny > non_local_deny);
+    assert!(docker_deny > non_local_deny);
+    assert!(!sbpl.contains("localhost:0"));
+    assert_eq!(
+        sbpl.matches("(deny network-outbound (remote tcp \"localhost:43001\"))")
+            .count(),
+        1,
+        "denied ports must be deduplicated"
+    );
+    assert_eq!(
+        sbpl.matches("(deny network-outbound (remote tcp \"localhost:53\"))")
+            .count(),
+        1,
+        "localhost:53 must be emitted once"
+    );
+
+    // ReadOnly must ignore `allow_localhost_except: Some(...)` and stay strictly proxy-port-only.
+    let read_only = sample_policy(
+        SandboxMode::ReadOnly,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![41234, 53],
+            allow_localhost_except: Some(vec![43001]),
+        },
+    );
+    let ro_sbpl = generate_sbpl_profile(&read_only).expect("ReadOnly SBPL generation failed");
+    assert!(ro_sbpl.contains("(deny network-outbound)\n"));
+    assert!(ro_sbpl.contains("(allow network-outbound (remote tcp \"localhost:41234\"))"));
+    assert!(
+        !ro_sbpl.contains("(allow network-outbound (remote tcp \"localhost:53\"))"),
+        "port 53 must never be allowlisted in strict mode"
+    );
+    assert!(
+        !ro_sbpl.contains("(require-not (remote tcp \"localhost:*\"))"),
+        "ReadOnly must never enable wildcard localhost outbound:\n{ro_sbpl}"
+    );
 }
 
 #[test]
@@ -224,6 +298,7 @@ fn windows_plan_and_fail_closed_behavior() {
         SandboxMode::ReadOnly,
         NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![9999],
+            allow_localhost_except: Some(vec![43001]),
         },
     )
     .with_runtime_readonly_dir(
@@ -243,6 +318,17 @@ fn windows_plan_and_fail_closed_behavior() {
         )]
     );
     assert_eq!(plan.loopback_proxy_ports, vec![9999]);
+    assert_eq!(plan.allow_localhost_except, None);
+
+    let writable = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![9999],
+            allow_localhost_except: Some(vec![43001]),
+        },
+    );
+    let writable_plan = WindowsSandboxPlan::from_policy(&writable);
+    assert_eq!(writable_plan.allow_localhost_except, Some(vec![43001]));
 
     let cmd = CommandSpec::new("cmd.exe").args(["/C", "dir"]);
     let err = WindowsSandboxBackend.wrap(&strict, cmd.clone());
@@ -358,6 +444,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::Off,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -375,6 +462,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::ReadOnly,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234, 41235],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -392,6 +480,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::WorkspaceWrite,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -401,9 +490,20 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::WorkspaceWrite,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234, 41234, 0, 51234],
+                    allow_localhost_except: None,
                 },
             )
             .with_extra_writable_root("/var/cache/acme-reports"),
+        ),
+        (
+            "workspace_write_wildcard_localhost_with_denies",
+            sample_policy(
+                SandboxMode::WorkspaceWrite,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![41234],
+                    allow_localhost_except: Some(vec![43001, 43002, 53]),
+                },
+            ),
         ),
     ];
 
@@ -680,6 +780,104 @@ fn macos_seatbelt_loopback_probe_helper() {
             let (mut accepted, _) = v4_listener.accept().expect("accept loopback client");
             accepted.write_all(b"loopback-ok").expect("write reply");
         }
+        "wildcard_localhost" => {
+            let proxy_port: u16 = parts
+                .next()
+                .expect("proxy port")
+                .parse()
+                .expect("valid proxy port");
+            let db_port: u16 = parts
+                .next()
+                .expect("db port")
+                .parse()
+                .expect("valid db port");
+            let own_port: u16 = parts
+                .next()
+                .expect("own port")
+                .parse()
+                .expect("valid own port");
+            let own_v6_port: u16 = parts
+                .next()
+                .expect("own v6 port")
+                .parse()
+                .expect("valid own v6 port");
+
+            // 1. Outbound connect to proxy port AND host dev DB port must succeed.
+            let mut proxy_stream = TcpStream::connect(("127.0.0.1", proxy_port))
+                .expect("outbound connect to proxy port must succeed");
+            let mut proxy_buf = String::new();
+            proxy_stream
+                .read_to_string(&mut proxy_buf)
+                .expect("read proxy response");
+            assert_eq!(proxy_buf, "proxy-ok");
+
+            let mut db_stream = TcpStream::connect(("127.0.0.1", db_port))
+                .expect("outbound connect to host localhost dev port must succeed");
+            let mut db_buf = String::new();
+            db_stream
+                .read_to_string(&mut db_buf)
+                .expect("read db response");
+            assert_eq!(db_buf, "db-ok");
+
+            // 2. Ephemeral 127.0.0.1:0 bind + self-connect (Turbopack-style IPC) must succeed.
+            let eph = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+            let eph_port = eph.local_addr().expect("eph addr").port();
+            let accept_thread = std::thread::spawn(move || {
+                let (mut s, _) = eph.accept().expect("accept ephemeral");
+                s.write_all(b"eph-ok").expect("write eph-ok");
+            });
+            let mut eph_client = TcpStream::connect(("127.0.0.1", eph_port))
+                .expect("connect to own ephemeral loopback port must succeed");
+            let mut eph_buf = String::new();
+            eph_client
+                .read_to_string(&mut eph_buf)
+                .expect("read eph-ok");
+            assert_eq!(eph_buf, "eph-ok");
+            accept_thread.join().expect("join ephemeral accept");
+
+            // 3. Sikemux own_ports MUST fail with EPERM over 127.0.0.1, 0.0.0.0, and ::1.
+            for (label, addr) in [
+                ("own_v4", SocketAddr::from(([127, 0, 0, 1], own_port))),
+                ("own_any", SocketAddr::from(([0, 0, 0, 0], own_port))),
+            ] {
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("connect to Sikemux own_port must fail");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM on {label} ({addr}), got: {err}"
+                );
+            }
+            if own_v6_port != 0 {
+                let addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], own_v6_port));
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("IPv6 connect to Sikemux own_port must fail");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM on own_v6 ({addr}), got: {err}"
+                );
+            }
+
+            // 4. Local DNS port 53 (TCP and UDP) and external egress MUST fail with EPERM.
+            for target in ["127.0.0.1:53", "1.1.1.1:80", "8.8.8.8:53"] {
+                let addr: SocketAddr = target.parse().expect("parse addr");
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("restricted target must be denied by Seatbelt");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM connecting to {target}, got: {err}"
+                );
+            }
+            let udp_err = UdpSocket::bind("127.0.0.1:0")
+                .expect_err("UDP bind must remain denied under wildcard localhost");
+            assert_eq!(
+                udp_err.kind(),
+                ErrorKind::PermissionDenied,
+                "expected EPERM on UDP bind, got: {udp_err}"
+            );
+        }
         "deny_all" => {
             let err = TcpListener::bind("127.0.0.1:0")
                 .expect_err("DenyAll must still refuse loopback bind/listen");
@@ -739,6 +937,7 @@ fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external
     let policy = SandboxPolicy::workspace_write(&workspace)
         .with_network(NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![proxy_port],
+            allow_localhost_except: None,
         })
         .with_require_enforced(true);
 
@@ -838,6 +1037,160 @@ fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external
         String::from_utf8_lossy(&deny_all_out.stderr),
     );
 
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_wildcard_localhost_allows_dev_ports_and_blocks_own_ports_dns_and_strict_modes() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let workspace = std::env::temp_dir().join(format!(
+        "sikemux-seatbelt-wildcard-localhost-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    let spawn_echo = |reply: &'static [u8]| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind echo listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(reply);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    };
+
+    let (proxy_port, proxy_stop, proxy_handle) = spawn_echo(b"proxy-ok");
+    let (db_port, db_stop, db_handle) = spawn_echo(b"db-ok");
+    let own_v4_listener = TcpListener::bind("127.0.0.1:0").expect("bind own v4");
+    let own_v4_port = own_v4_listener.local_addr().expect("own v4 addr").port();
+    let own_v6_listener = TcpListener::bind("[::1]:0").ok();
+    let own_v6_port = own_v6_listener
+        .as_ref()
+        .map_or(0, |l| l.local_addr().expect("own v6 addr").port());
+
+    let mut denied_ports = vec![own_v4_port];
+    if own_v6_port != 0 {
+        denied_ports.push(own_v6_port);
+    }
+
+    // 1. WorkspaceWrite + allow_localhost_except: Some(own_ports) reaches proxy + db_port,
+    //    succeeds on ephemeral self-connect, and fails with EPERM on own_ports, port 53,
+    //    external IPs, and UDP.
+    let wildcard_policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![proxy_port],
+            allow_localhost_except: Some(denied_ports.clone()),
+        })
+        .with_require_enforced(true);
+    let wrapped = wrap_command(
+        &wildcard_policy,
+        CommandSpec::new(&exe).args([
+            "--exact",
+            "tests::macos_seatbelt_loopback_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ]),
+    )
+    .expect("wrap wildcard probe");
+    let out = Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .env(
+            "SIKEMUX_SANDBOX_LOOPBACK_PROBE",
+            format!("wildcard_localhost:{proxy_port}:{db_port}:{own_v4_port}:{own_v6_port}"),
+        )
+        .output()
+        .expect("run wildcard probe");
+    assert!(
+        out.status.success(),
+        "wildcard_localhost probe failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // 2. Fail-closed (`allow_localhost_except: None`) and `ReadOnly` (even with `Some(...)`)
+    //    must BOTH block `db_port` with EPERM while still allowing `proxy_port`.
+    let strict_probe_py = format!(
+        "\
+import errno, socket
+c = socket.create_connection(('127.0.0.1', {proxy_port}), timeout=2)
+assert c.recv(16) == b'proxy-ok'
+c.close()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(('127.0.0.1', {db_port}))
+    raise AssertionError('strict mode must block db_port')
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM on db_port, got {{e}}'
+finally:
+    s.close()
+print('STRICT_OK')
+"
+    );
+    for (label, policy) in [
+        (
+            "fail_closed_none",
+            SandboxPolicy::workspace_write(&workspace)
+                .with_network(NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![proxy_port],
+                    allow_localhost_except: None,
+                })
+                .with_require_enforced(true),
+        ),
+        (
+            "read_only_ignores_wildcard",
+            SandboxPolicy::with_defaults(SandboxMode::ReadOnly, workspace.clone(), None, None)
+                .with_network(NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![proxy_port],
+                    allow_localhost_except: Some(denied_ports),
+                })
+                .with_require_enforced(true),
+        ),
+    ] {
+        let strict_wrapped = wrap_command(
+            &policy,
+            CommandSpec::new("/usr/bin/python3").args(["-c", &strict_probe_py]),
+        )
+        .expect("wrap strict probe");
+        let strict_out = Command::new(&strict_wrapped.program)
+            .args(&strict_wrapped.args)
+            .output()
+            .expect("run strict probe");
+        assert!(
+            strict_out.status.success(),
+            "{label} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&strict_out.stdout),
+            String::from_utf8_lossy(&strict_out.stderr),
+        );
+        assert!(String::from_utf8_lossy(&strict_out.stdout).contains("STRICT_OK"));
+    }
+
+    proxy_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    db_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = proxy_handle.join();
+    let _ = db_handle.join();
+    drop(own_v4_listener);
+    drop(own_v6_listener);
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
@@ -1040,6 +1393,655 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
     assert_eq!(
         std::fs::read_to_string(&lock_file).expect("read lock"),
         "ok\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sbpl_loopback_proxy_only_allows_local_unix_socket_bind_before_container_denies() {
+    let policy = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![3128],
+            allow_localhost_except: None,
+        },
+    );
+    let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+
+    let bind_idx = sbpl
+        .find("(allow network-bind (local unix-socket))")
+        .expect("missing local unix-socket bind allow");
+    let inbound_idx = sbpl
+        .find("(allow network-inbound (local unix-socket))")
+        .expect("missing local unix-socket inbound allow");
+    let docker_deny_idx = sbpl
+        .find(
+            "(deny network-outbound (remote unix-socket (path-literal \"/var/run/docker.sock\")))",
+        )
+        .expect("missing docker.sock deny");
+    assert!(
+        bind_idx < docker_deny_idx && inbound_idx < docker_deny_idx,
+        "container socket denies must remain last:\n{sbpl}"
+    );
+
+    let deny_all = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll);
+    let deny_sbpl = generate_sbpl_profile(&deny_all).expect("DenyAll SBPL generation failed");
+    assert!(!deny_sbpl.contains("(allow network-bind (local unix-socket))"));
+    assert!(!deny_sbpl.contains("(allow network-inbound (local unix-socket))"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_allows_unix_socket_ipc_inside_writable_roots_while_blocking_outside_bind() {
+    use std::process::Command;
+
+    let base = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("exe parent")
+        .join(format!(
+            "sikemux-seatbelt-unix-ipc-test-{}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let forbidden = base.join("forbidden");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&forbidden).expect("create forbidden");
+
+    let policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![],
+            allow_localhost_except: None,
+        })
+        .with_require_enforced(true);
+
+    let ok_sock = std::env::temp_dir().join(format!("smx-uds-ok-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&ok_sock);
+    let bad_sock = forbidden.join("evil.sock");
+    let py = format!(
+        "\
+import errno, os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind({ok_sock:?})
+s.listen(1)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect({ok_sock:?})
+conn, _ = s.accept()
+c.sendall(b'ok')
+assert conn.recv(2) == b'ok'
+conn.close(); c.close(); s.close()
+os.unlink({ok_sock:?})
+
+bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+blocked = False
+err_detail = None
+try:
+    os.chdir({forbidden:?})
+    bad.bind('evil.sock')
+except OSError as e:
+    err_detail = repr(e)
+    blocked = (e.errno == errno.EPERM)
+finally:
+    bad.close()
+assert blocked, f'unix socket bind outside writable root must fail with EPERM, got {{err_detail}}'
+print('UNIX_IPC_OK')
+",
+        ok_sock = ok_sock.to_string_lossy(),
+        forbidden = forbidden.to_string_lossy(),
+    );
+    let wrapped = wrap_command(
+        &policy,
+        CommandSpec::new("/usr/bin/python3").args(["-c", &py]),
+    )
+    .expect("wrap unix ipc probe");
+    let out = Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .output()
+        .expect("run unix ipc probe");
+    assert!(
+        out.status.success(),
+        "unix ipc probe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_IPC_OK"));
+    assert!(!bad_sock.exists());
+
+    // DenyAll must continue refusing local Unix socket bind.
+    let deny_policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::DenyAll)
+        .with_require_enforced(true);
+    let deny_wrapped = wrap_command(
+        &deny_policy,
+        CommandSpec::new("/usr/bin/python3").args([
+            "-c",
+            &format!(
+                "import errno, socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); \
+                 s.bind({:?})",
+                ok_sock.to_string_lossy()
+            ),
+        ]),
+    )
+    .expect("wrap deny_all unix ipc probe");
+    let deny_out = Command::new(&deny_wrapped.program)
+        .args(&deny_wrapped.args)
+        .output()
+        .expect("run deny_all unix ipc probe");
+    assert!(
+        !deny_out.status.success(),
+        "DenyAll must block Unix socket bind"
+    );
+
+    let _ = std::fs::remove_file(&ok_sock);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sbpl_allows_kernel_scoped_pty_without_unscoped_ttys_wildcard() {
+    let deny_read = "(deny file-read-data (regex #\"^/dev/ttys[0-9]+$\"))";
+    let scoped_read = "(allow file-read-data (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))";
+    let scoped_write = "(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))";
+
+    // WorkspaceWrite with `allow_scoped_pty: true` emits both denies before scoped allows.
+    let enabled = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll)
+        .with_allow_scoped_pty(true);
+    let sbpl = generate_sbpl_profile(&enabled).expect("SBPL generation failed");
+    let deny_read_idx = sbpl
+        .find(deny_read)
+        .expect("missing unconditional /dev/ttys* file-read-data deny");
+    let deny_write_idx = sbpl
+        .find("(deny file-write*)")
+        .expect("missing file-write* deny");
+    let scoped_read_idx = sbpl
+        .find(scoped_read)
+        .expect("missing kernel-scoped /dev/ttys* file-read-data allow");
+    let scoped_write_idx = sbpl
+        .find(scoped_write)
+        .expect("missing kernel-scoped /dev/ttys* file-write* allow");
+    assert!(
+        scoped_read_idx > deny_read_idx,
+        "scoped /dev/ttys* read allow must follow unconditional deny:\n{sbpl}"
+    );
+    assert!(
+        scoped_write_idx > deny_write_idx,
+        "scoped /dev/ttys* write allow must follow file-write* deny:\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow pseudo-tty)"),
+        "missing pseudo-tty allow:\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow file-write* (literal \"/dev/ptmx\"))"),
+        "missing /dev/ptmx write allow:\n{sbpl}"
+    );
+    assert!(
+        !sbpl.contains("(allow file-write* (regex #\"^/dev/ttys")
+            && !sbpl.contains("(allow file-read-data (regex #\"^/dev/ttys"),
+        "must never grant unscoped /dev/ttys access:\n{sbpl}"
+    );
+
+    // Default WorkspaceWrite (e.g. ExternalChatTaint), ReadOnly (even if flag set), and Off must
+    // deny PTY allocation and deny external /dev/ttys* reads unconditionally.
+    for (label, policy) in [
+        (
+            "workspace_write_default_no_pty",
+            sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll),
+        ),
+        (
+            "read_only_default",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::DenyAll),
+        ),
+        (
+            "read_only_ignores_allow_scoped_pty",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::DenyAll)
+                .with_allow_scoped_pty(true),
+        ),
+        (
+            "off_network_denied",
+            sample_policy(SandboxMode::Off, NetworkPolicy::DenyAll).with_allow_scoped_pty(true),
+        ),
+    ] {
+        let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+        assert!(
+            sbpl.contains(deny_read),
+            "{label}: missing unconditional /dev/ttys* file-read-data deny:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny pseudo-tty)"),
+            "{label}: missing pseudo-tty deny:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("(allow pseudo-tty)"),
+            "{label}: must not allow pseudo-tty:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("/dev/ptmx"),
+            "{label}: must not allow /dev/ptmx:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("com.apple.sandbox.pty"),
+            "{label}: must not allow com.apple.sandbox.pty:\n{sbpl}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_allows_own_pty_allocation_while_blocking_external_ttys() {
+    use std::process::Command;
+
+    let base = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("exe parent")
+        .join(format!("sikemux-seatbelt-pty-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    // Allocate an external PTY outside the sandbox and hold it open while sandboxed children
+    // verify inherited stdio works, external `/dev/ttys*` is EPERM for both O_RDONLY and O_RDWR,
+    // and own PTY allocation succeeds only when `allow_scoped_pty` is enabled in WorkspaceWrite.
+    let mut external_holder = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os, pty, sys; m, s = pty.openpty(); print(os.ttyname(s), flush=True); sys.stdin.read()",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn external PTY holder");
+    let mut ext_stdout = std::io::BufReader::new(
+        external_holder
+            .stdout
+            .take()
+            .expect("external PTY holder stdout"),
+    );
+    let mut external_tty = String::new();
+    std::io::BufRead::read_line(&mut ext_stdout, &mut external_tty)
+        .expect("read external tty path");
+    let external_tty = external_tty.trim().to_owned();
+    assert!(
+        external_tty.starts_with("/dev/ttys"),
+        "expected /dev/ttys* path, got {external_tty:?}"
+    );
+
+    let build_probe = |expect_pty_ok: bool| {
+        format!(
+            "\
+import errno, fcntl, os, pty, subprocess, sys, termios
+
+# Inherited stdio PTY fd must keep working for ttyname/tcgetattr/TIOCGWINSZ.
+assert os.isatty(0), 'expected inherited PTY on stdin'
+assert os.ttyname(0).startswith('/dev/ttys'), f'unexpected stdin ttyname: {{os.ttyname(0)!r}}'
+termios.tcgetattr(0)
+fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00' * 8)
+
+# External /dev/ttys* must fail with EPERM for BOTH O_RDONLY and O_RDWR.
+for label, flags in [
+    ('O_RDONLY', os.O_RDONLY | os.O_NOCTTY),
+    ('O_RDWR', os.O_RDWR | os.O_NOCTTY),
+]:
+    blocked = False
+    detail = None
+    try:
+        fd = os.open({external_tty:?}, flags)
+        os.close(fd)
+    except OSError as e:
+        detail = repr(e)
+        blocked = (e.errno == errno.EPERM)
+    assert blocked, f'opening external PTY ({external_tty:?}) with {{label}} must fail with EPERM, got {{detail}}'
+
+if {expect_pty_ok}:
+    master, slave = pty.openpty()
+    slave_name = os.ttyname(slave)
+    proc = subprocess.Popen(
+        [sys.executable, '-c', 'import os; fd = os.open(' + repr(slave_name) + ', os.O_RDWR); os.write(fd, b\"pty-ok\\\\n\"); os.close(fd)'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    out = os.read(master, 64)
+    _, err = proc.communicate(timeout=5)
+    rd_fd = os.open(slave_name, os.O_RDONLY | os.O_NOCTTY)
+    os.close(rd_fd)
+    os.close(master)
+    os.close(slave)
+    assert proc.returncode == 0, f'child open own PTY failed: {{err}}'
+    assert b'pty-ok' in out, f'expected pty-ok, got {{out!r}}'
+else:
+    for op_label, fn in [
+        ('os.openpty', lambda: os.openpty()),
+        ('open(/dev/ptmx)', lambda: os.open('/dev/ptmx', os.O_RDWR)),
+    ]:
+        pty_blocked = False
+        detail = None
+        try:
+            res = fn()
+            if isinstance(res, tuple):
+                os.close(res[0])
+                os.close(res[1])
+            else:
+                os.close(res)
+        except OSError as e:
+            detail = repr(e)
+            pty_blocked = (e.errno == errno.EPERM)
+        assert pty_blocked, f'{{op_label}} must fail with EPERM when scoped PTY is disabled, got {{detail}}'
+print('SCOPED_PTY_OK')
+",
+            expect_pty_ok = if expect_pty_ok { "True" } else { "False" },
+        )
+    };
+
+    // Launch each wrapped command with a real parent-allocated PTY on stdin so inherited stdio
+    // TTY metadata and ioctls are exercised alongside the sandboxed probe.
+    let runner = "\
+import os, pty, subprocess, sys
+m, s = pty.openpty()
+try:
+    res = subprocess.run(sys.argv[1:], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+finally:
+    os.close(m)
+    os.close(s)
+sys.stdout.buffer.write(res.stdout)
+sys.stderr.buffer.write(res.stderr)
+sys.exit(res.returncode)
+";
+
+    for (label, policy, expect_pty_ok) in [
+        (
+            "workspace_write_scoped_pty_enabled",
+            SandboxPolicy::with_defaults(
+                SandboxMode::WorkspaceWrite,
+                workspace.clone(),
+                None,
+                None,
+            )
+            .with_allow_scoped_pty(true)
+            .with_network(NetworkPolicy::DenyAll)
+            .with_require_enforced(true),
+            true,
+        ),
+        (
+            "workspace_write_scoped_pty_disabled",
+            SandboxPolicy::with_defaults(
+                SandboxMode::WorkspaceWrite,
+                workspace.clone(),
+                None,
+                None,
+            )
+            .with_network(NetworkPolicy::DenyAll)
+            .with_require_enforced(true),
+            false,
+        ),
+        (
+            "read_only_no_pty",
+            SandboxPolicy::with_defaults(SandboxMode::ReadOnly, workspace.clone(), None, None)
+                .with_allow_scoped_pty(true)
+                .with_network(NetworkPolicy::DenyAll)
+                .with_require_enforced(true),
+            false,
+        ),
+    ] {
+        let py = build_probe(expect_pty_ok);
+        let wrapped = wrap_command(
+            &policy,
+            CommandSpec::new("/usr/bin/python3").args(["-c", &py]),
+        )
+        .expect("wrap PTY probe");
+        let out = Command::new("/usr/bin/python3")
+            .args(["-c", runner])
+            .arg(&wrapped.program)
+            .args(&wrapped.args)
+            .output()
+            .expect("run PTY probe");
+        assert!(
+            out.status.success(),
+            "scoped PTY probe failed for {label}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("SCOPED_PTY_OK"),
+            "missing SCOPED_PTY_OK for {label}"
+        );
+    }
+
+    drop(external_holder.stdin.take());
+    let _ = external_holder.wait();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_bwrap_honestly_reports_network_enforced_and_unshares_empty_loopback_proxy() {
+    use crate::linux::LinuxSandboxBackend;
+
+    let backend = LinuxSandboxBackend;
+    let cap = backend.probe();
+    assert!(
+        !cap.network_enforced,
+        "Linux bwrap lacks per-port loopback firewalling and must report network_enforced = false"
+    );
+
+    let empty_loopback = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: Vec::new(),
+            allow_localhost_except: None,
+        },
+    );
+    let cmd = CommandSpec::new("/bin/sh").args(["-c", "echo hi"]);
+    let args = build_bwrap_args(&empty_loopback, &cmd).expect("build bwrap args");
+    assert!(
+        args.iter().any(|arg| arg == "--unshare-net"),
+        "empty LoopbackProxyOnly must emit --unshare-net to block localhost SSRF"
+    );
+
+    assert!(
+        crate::linux::linux_enforces_network(&NetworkPolicy::Unrestricted),
+        "Unrestricted/open egress must be accepted by Linux bwrap even under require_enforced"
+    );
+    let unrestricted_enforced =
+        sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
+            .with_require_enforced(true);
+    if cap.available {
+        let wrapped = backend.wrap(&unrestricted_enforced, cmd.clone()).expect(
+            "open/unrestricted egress must not be blocked on Linux when bwrap is available",
+        );
+        assert!(wrapped.enforced);
+    }
+
+    let non_empty_loopback_enforced = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![18080],
+            allow_localhost_except: None,
+        },
+    )
+    .with_require_enforced(true);
+    let err = backend
+        .wrap(&non_empty_loopback_enforced, cmd)
+        .expect_err("require_enforced with non-empty LoopbackProxyOnly on Linux must fail closed");
+    assert!(
+        matches!(err, SandboxError::Unavailable(_)),
+        "expected SandboxError::Unavailable, got {err:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn worktree_git_containment_denies_pointer_gitdir_commondir_and_hooks_env() {
+    let base = std::env::temp_dir().join(format!(
+        "sikemux-sandbox-worktree-git-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let main_git = base.join("main-repo").join(".git");
+    let wt_gitdir = main_git.join("worktrees").join("wt1");
+    let wt_root = base.join("wt1");
+    std::fs::create_dir_all(main_git.join("hooks")).expect("create main hooks");
+    std::fs::create_dir_all(wt_gitdir.join("hooks")).expect("create wt hooks");
+    std::fs::create_dir_all(&wt_root).expect("create wt root");
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    std::fs::write(
+        wt_root.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .expect("write .git pointer");
+
+    let deny_paths = crate::git_containment_deny_write_paths(&wt_root);
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let expected_wt_git = canon(wt_root.join(".git"));
+    let expected_wt_hooks = canon(wt_gitdir.join("hooks"));
+    let expected_wt_config = canon(wt_gitdir.clone()).join("config");
+    let expected_wt_commondir = canon(wt_gitdir.join("commondir"));
+    let expected_common_hooks = canon(main_git.join("hooks"));
+    let expected_common_config = canon(main_git.clone()).join("config");
+
+    let canon_deny: Vec<PathBuf> = deny_paths.into_iter().map(canon).collect();
+    for expected in [
+        expected_wt_git,
+        expected_wt_hooks,
+        expected_wt_config,
+        expected_wt_commondir,
+        expected_common_hooks,
+        expected_common_config,
+    ] {
+        assert!(
+            canon_deny.contains(&expected),
+            "missing git containment deny path {} in {:?}",
+            expected.display(),
+            canon_deny
+        );
+    }
+
+    let mut wrapped = crate::SandboxedCommand {
+        program: OsString::from("/bin/sh"),
+        args: Vec::new(),
+        cwd: None,
+        env: vec![
+            (OsString::from("GIT_CONFIG_COUNT"), OsString::from("1")),
+            (
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("user.name"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_VALUE_0"),
+                OsString::from("Tester"),
+            ),
+        ],
+        env_remove: Vec::new(),
+        enforced: true,
+        backend: SandboxBackendKind::LinuxBubblewrap,
+        profile_summary: None,
+    };
+    crate::inject_git_hooks_deny_env(&mut wrapped);
+    let env_map: std::collections::HashMap<String, String> = wrapped
+        .env
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        env_map.get("GIT_CONFIG_COUNT").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("user.name")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_KEY_1").map(String::as_str),
+        Some("core.hooksPath")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+        Some("/dev/null")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn worktree_git_containment_handles_symlinks_and_normalizes_parent_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!(
+        "sikemux-sandbox-symlink-git-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+
+    // 1. Symlinked `.git` directory -> denies symlink path + resolved target hooks/config.
+    let target_git_dir = base.join("external-git-dir");
+    let sym_dir_ws = base.join("sym-dir-ws");
+    std::fs::create_dir_all(target_git_dir.join("hooks")).expect("create target git dir");
+    std::fs::create_dir_all(&sym_dir_ws).expect("create sym-dir ws");
+    symlink(&target_git_dir, sym_dir_ws.join(".git")).expect("symlink .git dir");
+
+    let dir_denies = crate::git_containment_deny_write_paths(&sym_dir_ws);
+    assert!(
+        dir_denies.contains(&canon(sym_dir_ws.clone()).join(".git")),
+        "symlinked .git path itself must be denied: {dir_denies:?}"
+    );
+    assert!(
+        dir_denies.contains(&canon(target_git_dir.clone()).join("hooks")),
+        "resolved symlink target hooks must be denied: {dir_denies:?}"
+    );
+    assert!(
+        dir_denies.contains(&canon(target_git_dir.clone()).join("config")),
+        "resolved symlink target config must be denied: {dir_denies:?}"
+    );
+
+    // 2. Symlinked `.git` pointer file with non-existent `..` paths -> resolved & normalized.
+    let ptr_target = base.join("external-pointer");
+    let sym_ptr_ws = base.join("sym-ptr-ws");
+    std::fs::create_dir_all(&sym_ptr_ws).expect("create sym-ptr ws");
+    std::fs::write(
+        &ptr_target,
+        "gitdir: ../future-repo/.git/worktrees/sub/../wt2\n",
+    )
+    .expect("write pointer");
+    symlink(&ptr_target, sym_ptr_ws.join(".git")).expect("symlink .git pointer");
+
+    let ptr_denies = crate::git_containment_deny_write_paths(&sym_ptr_ws);
+    assert!(
+        ptr_denies.contains(&canon(sym_ptr_ws.clone()).join(".git")),
+        "symlinked .git pointer must be denied: {ptr_denies:?}"
+    );
+    assert!(
+        ptr_denies.contains(&canon(ptr_target)),
+        "resolved pointer target file must be denied: {ptr_denies:?}"
+    );
+    let expected_future_hooks = canon(base.clone())
+        .join("future-repo")
+        .join(".git")
+        .join("worktrees")
+        .join("wt2")
+        .join("hooks");
+    assert!(
+        ptr_denies.contains(&expected_future_hooks),
+        "non-existent gitdir with .. must be lexically normalized ({}): {:?}",
+        expected_future_hooks.display(),
+        ptr_denies
+    );
+    assert!(
+        ptr_denies.iter().all(|p| !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))),
+        "no deny_write_paths entry may retain unresolved `..` segments: {ptr_denies:?}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

@@ -25,6 +25,8 @@ const REPLACED_WAIT: Duration = Duration::from_secs(60);
 /// The server's limits count over a minute, so coming back sooner only
 /// prolongs the lockout.
 pub(crate) const OVER_LIMIT_WAIT: Duration = Duration::from_secs(30);
+/// Wait before polling `/v1/live` again while an organization admin approves this device.
+pub(crate) const PENDING_APPROVAL_WAIT: Duration = Duration::from_secs(30);
 const RECONNECT: Backoff = Backoff {
     first: Duration::from_secs(1),
     cap: Duration::from_secs(5 * 60),
@@ -92,6 +94,13 @@ impl Close {
             _ => None,
         }
     }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Close::Server(_, reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Close {
@@ -115,7 +124,7 @@ pub async fn next_frame<T: DeserializeOwned>(socket: &mut Socket, wait: Duration
     if let Some((code, reason)) = message.as_close() {
         return Frame::Closed(Close::Server(code.into(), reason.to_owned()));
     }
-    match message.as_text().map(serde_json::from_str) {
+    match message.as_text().map(sikemux_base::json::from_str) {
         Some(Ok(message)) => Frame::Server(message),
         _ => Frame::Other,
     }
@@ -154,6 +163,8 @@ pub enum Closed {
     /// A newer connection with the same key took over.
     Replaced,
     OverLimit,
+    /// The device is awaiting organization admin approval; keep credentials and retry gently.
+    PendingApproval,
 }
 
 /// How long to wait after the server closed as `closed`, beyond what it asked.
@@ -161,6 +172,7 @@ pub fn wait_after(closed: Closed, asked: Option<Duration>) -> Option<Duration> {
     match closed {
         Closed::Replaced => Some(REPLACED_WAIT),
         Closed::OverLimit => Some(asked.unwrap_or_default().max(OVER_LIMIT_WAIT)),
+        Closed::PendingApproval => Some(asked.unwrap_or_default().max(PENDING_APPROVAL_WAIT)),
     }
 }
 

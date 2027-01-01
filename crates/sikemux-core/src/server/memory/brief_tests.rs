@@ -1168,6 +1168,7 @@ fn org_link_for_test(
         last_synced_at: None,
         discoverable: false,
         paused: false,
+        pending_server_move: None,
     }
 }
 
@@ -1727,6 +1728,11 @@ fn viewer_role_org_project_reflects_read_only_access_clarity() {
     assert!(!cloned_brief.contains("Not cloned on this host:"));
     assert!(cloned_brief.contains("read-only"));
     assert!(cloned_brief.contains("authorized project teammate"));
+    assert!(cloned_brief.contains("agent_teammate"));
+    assert!(cloned_brief.contains("work_request"));
+    assert!(cloned_brief.contains("pages"));
+    assert!(cloned_brief.contains("files"));
+    assert!(cloned_brief.contains("instead of plain `agent_send` chat pings"));
 
     let uncloned_brief = for_chat(&core, &viewer_uncloned_dir).expect("viewer uncloned brief");
     assert!(
@@ -1738,6 +1744,8 @@ fn viewer_role_org_project_reflects_read_only_access_clarity() {
     assert!(uncloned_brief.contains("- Not cloned on this host: vault-config (bitbucket_cloud)"));
     assert!(uncloned_brief.contains("Do not search the empty stub folder"));
     assert!(uncloned_brief.contains("role is read-only"));
+    assert!(uncloned_brief.contains("agent_teammate"));
+    assert!(uncloned_brief.contains("work_request"));
 
     let ops_brief = for_chat(&core, &viewer_zero_repo_dir).expect("viewer zero-repo brief");
     assert!(ops_brief.contains(
@@ -1745,4 +1753,6 @@ fn viewer_role_org_project_reflects_read_only_access_clarity() {
     ));
     assert!(!ops_brief.contains("Local repos on this host:"));
     assert!(!ops_brief.contains("Not cloned on this host:"));
+    assert!(ops_brief.contains("agent_teammate"));
+    assert!(ops_brief.contains("work_request"));
 }

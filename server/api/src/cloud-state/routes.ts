@@ -1,11 +1,15 @@
-import { Hono } from "hono";
-import type { CloudStateTier } from "@sikemux/protocol";
+import { Hono, type Context } from "hono";
+import type {
+  CloudStateObjectConflictError,
+  CloudStateTier,
+} from "@sikemux/protocol";
 
 import type { Services } from "../app.ts";
 import { requireIdentity, type AuthEnv } from "../auth.ts";
 import { ApiFailure, limitBody, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
 import {
+  CloudStateObjectConflictFailure,
   appendObjectDelta,
   compactObjectDeltas,
   deleteObjectCryptoShred,
@@ -13,6 +17,7 @@ import {
   getCloudStateQuota,
   listObjectDeltas,
   listScopeObjects,
+  resolveExpectedVersion,
   startObjectUpload,
   commitObjectUpload,
 } from "./objects.ts";
@@ -56,6 +61,24 @@ function parsePositiveEpoch(raw: string): number {
   return value;
 }
 
+function objectConflictResponse(
+  c: Context<AuthEnv>,
+  error: CloudStateObjectConflictFailure,
+) {
+  if (error.conflict.object !== null) {
+    c.header("ETag", `"${error.conflict.currentVersion}"`);
+  }
+  const payload: CloudStateObjectConflictError = {
+    error: {
+      code: "conflict",
+      message: error.message,
+      requestId: c.get("requestId"),
+    },
+    conflict: error.conflict,
+  };
+  return c.json(payload, 409);
+}
+
 export function cloudStateRoutes(services: Services) {
   const { database, verifier, limiter, stash, extension, log } = services;
   const r2 = stash?.r2 ?? null;
@@ -81,18 +104,25 @@ export function cloudStateRoutes(services: Services) {
     if (!keybag) {
       throw new ApiFailure(404, "not_found", "Account keybag not found.");
     }
+    c.header("ETag", `"${keybag.version}"`);
     return c.json(keybag);
   });
 
   app.put("/keybag", async (c) => {
     const identity = c.get("identity");
     const body = await readBody(c, "AccountKeybagPut");
+    const expectedVersion = resolveExpectedVersion(
+      body.expectedVersion,
+      c.req.header("if-match"),
+    );
     const { keybag, created } = await putKeybag(
       database.db,
       identity.userId,
       actorOf(identity),
       body,
+      expectedVersion,
     );
+    c.header("ETag", `"${keybag.version}"`);
     return c.json(keybag, created ? 201 : 200);
   });
 
@@ -124,11 +154,17 @@ export function cloudStateRoutes(services: Services) {
   app.put("/identity-key", async (c) => {
     const identity = c.get("identity");
     const body = await readBody(c, "UserIdentityKeyPut");
+    const expectedVersion = resolveExpectedVersion(
+      body.expectedVersion,
+      c.req.header("if-match"),
+    );
     const { key, created } = await putUserIdentityKey(
       database.db,
       identity.userId,
       body,
+      expectedVersion,
     );
+    c.header("ETag", `"${key.keyVersion}"`);
     return c.json(key, created ? 201 : 200);
   });
 
@@ -137,6 +173,7 @@ export function cloudStateRoutes(services: Services) {
     if (!key) {
       throw new ApiFailure(404, "not_found", "User identity key not found.");
     }
+    c.header("ETag", `"${key.keyVersion}"`);
     return c.json(key);
   });
 
@@ -246,29 +283,46 @@ export function cloudStateRoutes(services: Services) {
   app.post("/objects/upload-start", async (c) => {
     const identity = c.get("identity");
     const body = await readBody(c, "CloudStateObjectUploadStart");
-    const ticket = await startObjectUpload(
-      database.db,
-      r2,
-      identity.userId,
-      body,
-      extension,
-    );
-    return c.json(ticket, 201);
+    try {
+      const ticket = await startObjectUpload(
+        database.db,
+        r2,
+        identity.userId,
+        body,
+        extension,
+        c.req.header("if-match"),
+      );
+      return c.json(ticket, 201);
+    } catch (error) {
+      if (error instanceof CloudStateObjectConflictFailure) {
+        return objectConflictResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.post("/objects/:objectId/upload-commit", async (c) => {
     const identity = c.get("identity");
     const body = await readBody(c, "CloudStateObjectUploadCommit");
-    const meta = await commitObjectUpload(
-      database.db,
-      r2,
-      identity.userId,
-      c.req.param("objectId"),
-      body,
-      extension,
-      log,
-    );
-    return c.json(meta);
+    try {
+      const meta = await commitObjectUpload(
+        database.db,
+        r2,
+        identity.userId,
+        c.req.param("objectId"),
+        body,
+        extension,
+        log,
+        c.req.header("if-match"),
+      );
+      c.header("ETag", `"${meta.version}"`);
+      return c.json(meta);
+    } catch (error) {
+      if (error instanceof CloudStateObjectConflictFailure) {
+        return objectConflictResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.get("/scopes/:scopeId/objects", async (c) => {
@@ -300,20 +354,29 @@ export function cloudStateRoutes(services: Services) {
       identity.userId,
       extension,
     );
+    c.header("ETag", `"${obj.object.version}"`);
     return c.json(obj);
   });
 
   app.delete("/objects/:objectId", async (c) => {
     const identity = c.get("identity");
-    const result = await deleteObjectCryptoShred(
-      database.db,
-      r2,
-      c.req.param("objectId"),
-      identity.userId,
-      log,
-      extension,
-    );
-    return c.json(result);
+    try {
+      const result = await deleteObjectCryptoShred(
+        database.db,
+        r2,
+        c.req.param("objectId"),
+        identity.userId,
+        log,
+        extension,
+        c.req.header("if-match"),
+      );
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof CloudStateObjectConflictFailure) {
+        return objectConflictResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   app.post("/objects/:objectId/deltas", async (c) => {
@@ -345,16 +408,25 @@ export function cloudStateRoutes(services: Services) {
   app.post("/objects/:objectId/compact", async (c) => {
     const identity = c.get("identity");
     const body = await readBody(c, "CloudStateCompactRequest");
-    const result = await compactObjectDeltas(
-      database.db,
-      r2,
-      c.req.param("objectId"),
-      identity.userId,
-      body,
-      extension,
-      log,
-    );
-    return c.json(result);
+    try {
+      const result = await compactObjectDeltas(
+        database.db,
+        r2,
+        c.req.param("objectId"),
+        identity.userId,
+        body,
+        extension,
+        log,
+        c.req.header("if-match"),
+      );
+      c.header("ETag", `"${result.object.version}"`);
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof CloudStateObjectConflictFailure) {
+        return objectConflictResponse(c, error);
+      }
+      throw error;
+    }
   });
 
   return app;

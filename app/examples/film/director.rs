@@ -102,6 +102,7 @@ pub(super) struct Director {
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    pub(super) team_server: String,
     /// The pictures of the scene's orgs, by the name each org's logo goes by.
     pub(super) logos: Vec<(String, Vec<u8>)>,
     /// The projects a scene shares with one of its orgs, each by its id and the org's.
@@ -310,6 +311,29 @@ impl Director {
         });
     }
 
+    /// Keeps this Mac's own load and alerts out of the picture.
+    fn seed_calm(&mut self) {
+        let Some(bench) = self.bench.clone() else {
+            return;
+        };
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                let Some(view) = bench.feeds.this.view.as_mut() else {
+                    return;
+                };
+                let busy = view.load.as_ref().is_some_and(|load| load.overloaded);
+                if busy || !view.alerts.is_empty() {
+                    let view = std::sync::Arc::make_mut(view);
+                    if let Some(load) = view.load.as_mut() {
+                        load.overloaded = false;
+                    }
+                    view.alerts.clear();
+                    bench.redraw_all(cx);
+                }
+            });
+        });
+    }
+
     /// Shows the scene's servers over the core's, which knows none but the film's own, with
     /// their orgs on the person's account and on the projects of a space linked to one.
     fn seed_servers(&mut self) {
@@ -340,7 +364,7 @@ impl Director {
                         .map(on_account)
                         .collect();
                     let held = cx.default_global::<sikemux_gpui::drive::OrgLogos>();
-                    held.follow(&all);
+                    held.follow_with_links(&all, &[]);
                     let mut staged = false;
                     for (logo, png) in logos {
                         staged |= held.stage(logo, png);
@@ -584,6 +608,30 @@ impl Director {
         Ok(())
     }
 
+    /// Saves the window as a display with one pixel to a point shows it, at the same instant.
+    fn snap_at_1x(&mut self, path: &Path) -> anyhow::Result<()> {
+        let (shot, density) = self
+            .cx
+            .update_window(self.window, |_, window, cx| {
+                let density = window.scale_factor();
+                window.set_scale_factor(1.);
+                window.draw(cx).clear(cx);
+                let shot = window.render_to_image();
+                window.set_scale_factor(density);
+                window.draw(cx).clear(cx);
+                (shot, density)
+            })
+            .map_err(|error| anyhow!("{error}"))?;
+        let shot = shot?;
+        // The picture keeps the window's usual size, so the smaller drawing is in its corner.
+        let side = |pixels: u32| (pixels as f32 / density).round() as u32;
+        image::imageops::crop_imm(&shot, 0, 0, side(shot.width()), side(shot.height()))
+            .to_image()
+            .save(path)?;
+        println!("film: saved {}", path.display());
+        Ok(())
+    }
+
     pub(super) fn frame(&mut self) -> anyhow::Result<()> {
         let wanted = self.snap.is_some()
             || self.recording
@@ -602,6 +650,7 @@ impl Director {
             self.seed_least();
             self.seed_calls();
             self.seed_servers();
+            self.seed_calm();
             #[cfg(feature = "drive")]
             self.seed_limits();
             self.apply()?;
@@ -615,6 +664,7 @@ impl Director {
             self.pump()?;
             // Again, since what the core says in between puts its own back.
             self.seed_servers();
+            self.seed_calm();
             self.cx
                 .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
                 .map_err(|error| anyhow!("{error}"))?;
@@ -907,8 +957,12 @@ impl Director {
             self.waited_ms += 50.;
             self.write_clock();
             self.cx.advance_clock(step);
+            self.seed_calm();
             self.cx
-                .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
+                .update_window(self.window, |_, window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                })
                 .map_err(|error| anyhow!("{error}"))?;
         }
         Ok(())
@@ -930,7 +984,8 @@ impl Director {
                 };
                 let says = (drawn.iter())
                     .filter(|element| element.visible())
-                    .find_map(|element| element.placeholder())?
+                    .filter(|element| element.role() == Some(gpui::Role::MultilineTextInput))
+                    .find_map(|element| element.label())?
                     .to_owned();
                 let bar = of("picker-model")?;
                 let bar = of("composer-yolo").map_or(bar, |mode| mode.union(&bar));
@@ -1320,7 +1375,8 @@ impl Director {
                 self.published.push(link);
             }
             "servers" => {
-                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let listed = String::from_utf8(read_beside(&self.scenes, step, 0)?)?;
+                self.servers = serde_json::from_str(&listed.replace("$team", &self.team_server))?;
                 let (scenes, shared) = &self.scenes;
                 self.logos = (self.servers.iter())
                     .flat_map(|server| &server.orgs)
@@ -1398,8 +1454,12 @@ impl Director {
                 self.wait(0.3)?;
             }
             "snap" => {
-                self.snap = Some(self.stills.join(format!("{}.png", step.text(0)?)));
+                let name = step.text(0)?;
+                self.snap = Some(self.stills.join(format!("{name}.png")));
                 self.frame()?;
+                if step.text(1).is_ok_and(|scale| scale == "1x") {
+                    self.snap_at_1x(&self.stills.join(format!("{name}-1x.png")))?;
+                }
             }
             "opens" => {
                 let (name, key) = (step.text(0)?.to_owned(), step.text(1)?.to_owned());

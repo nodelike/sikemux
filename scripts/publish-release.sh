@@ -23,6 +23,8 @@ BUNDLE="$ROOT/target/release/bundle"
 APP_NAME="$(node scripts/app-metadata.mjs name)"
 TAR="$BUNDLE/macos/${APP_NAME}.app.tar.gz"
 SIG="$TAR.sig"
+TAR_ZST="$BUNDLE/macos/${APP_NAME}.app.tar.zst"
+SIG_ZST="$TAR_ZST.sig"
 if [[ "$CHANNEL" == "stable" ]]; then
   MANIFEST="$ROOT/latest.json"
 else
@@ -60,7 +62,7 @@ PACMAN_PACKAGE="${PACMAN_PACKAGES[0]}"
 PACMAN_REPOSITORY=("$ROOT/target/packages/pacman/sikemux.db" "$ROOT/target/packages/pacman/sikemux.db.sig" "$ROOT/target/packages/pacman/$(basename "$PACMAN_PACKAGE").sig" "$ROOT/packaging/linux/sikemux-archive.asc")
 INSTALLER="$ROOT/scripts/install.sh"
 PACKAGES_INDEX="$ROOT/target/packages/packages-index-$VERSION.tar"
-for file in "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}" ${BROWSERD[@]+"${BROWSERD[@]}"} ${BROWSERD_SHA[@]+"${BROWSERD_SHA[@]}"} "$MANIFEST"; do
+for file in "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "$TAR_ZST" "$SIG_ZST" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}" ${BROWSERD[@]+"${BROWSERD[@]}"} ${BROWSERD_SHA[@]+"${BROWSERD_SHA[@]}"} "$MANIFEST"; do
   [[ -s "$file" ]] || fail "$file is missing or empty"
 done
 for companion in ${BROWSERD[@]+"${BROWSERD[@]}"}; do
@@ -68,7 +70,7 @@ for companion in ${BROWSERD[@]+"${BROWSERD[@]}"}; do
     fail "$companion does not match its sha256 checksum"
 done
 [[ "$(node -p "require('$MANIFEST').version")" == "$VERSION" ]] || fail "$MANIFEST is not for v$VERSION"
-for signed in "${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}"; do
+for signed in "$TAR" "$TAR_ZST" "${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}"; do
   node scripts/verify-updater-signature.mjs "$signed" "$signed.sig" "$VERSION" || fail "$signed is not signed by the updater key"
 done
 RELEASE_URL="https://github.com/nodelike/sikemux/releases/download/v$VERSION" \
@@ -99,8 +101,12 @@ path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
 RELEASE_CMD=(gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "$NOTES" "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}")
+RELEASE_CMD+=("$TAR_ZST" "$SIG_ZST")
 if (( ${#BROWSERD[@]} > 0 )); then
   RELEASE_CMD+=("${BROWSERD[@]}" "${BROWSERD_SHA[@]}")
+fi
+if [[ -s "$ROOT/RELEASE_CHANGES.md" ]]; then
+  RELEASE_CMD+=("$ROOT/RELEASE_CHANGES.md")
 fi
 # The staff feed takes a nightly unless it serves a newer build, or a stable candidate that
 # has not shipped yet or is still building: staff machines must update to the candidate, and
@@ -134,7 +140,7 @@ else
   gh api "repos/{owner}/{repo}/git/ref/tags/v$VERSION" >/dev/null 2>&1 ||
     gh api -X POST "repos/{owner}/{repo}/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$(git rev-parse HEAD)" >/dev/null ||
     fail "GitHub refused to make the tag v$VERSION on $(git rev-parse HEAD)"
-  "${RELEASE_CMD[@]}" "$MANIFEST" "$ROOT/RELEASE_CHANGES.md" --prerelease
+  "${RELEASE_CMD[@]}" "$MANIFEST" --prerelease
   if staff_feed_takes "$VERSION"; then scripts/move-feed.sh staff "$VERSION"; fi
   gh workflow run nightly-soak.yml -f "version=$VERSION"
   echo "✓ Released nightly v$VERSION; the nightly feed follows once it has soaked"

@@ -248,7 +248,7 @@ pub fn decode_delta_events(bytes: &[u8]) -> io::Result<Vec<ChatEvent>> {
     };
     text.lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(io::Error::from))
+        .map(|line| sikemux_base::json::from_str(line).map_err(io::Error::from))
         .collect()
 }
 

@@ -1383,7 +1383,10 @@ pub fn grade_completed_card_unlocked(
     } else {
         RiskTier::Standard
     };
-    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    let host_key = core
+        .servers()
+        .any_host_key()
+        .map(|key| key.public().to_string());
     let deliverables = vec![DeliverableArtifact {
         label: format!("work-{}-result.md", snap.card_id),
         media_type: Some("text/markdown".to_owned()),
@@ -1483,7 +1486,10 @@ pub async fn grade_work_with_providers(
     } else {
         RiskTier::Standard
     };
-    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    let host_key = core
+        .servers()
+        .any_host_key()
+        .map(|key| key.public().to_string());
     let det_ctx = DeterministicContext {
         work_id: snap.card_id,
         workspace_root: workspace_path.exists().then_some(workspace_path),

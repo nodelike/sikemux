@@ -11,7 +11,7 @@ use sikemux_calls::worktree::WorktreeReview;
 use sikemux_corekit::wall_clock::{calendar, Zone};
 use sikemux_git::diff::DiffRow;
 use sikemux_git::status::GitStatus;
-use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::AgentShown;
 use sikemux_view::layout::{Pane, PaneKind};
@@ -460,7 +460,7 @@ impl AppState {
         let calls = view
             .calls
             .iter()
-            .filter(|c| c.state == CallState::Open && !c.snoozed() && c.project == project_id)
+            .filter(|c| c.waits_on_person() && c.project == project_id)
             .count();
         let perms = view
             .attentions
@@ -539,8 +539,7 @@ impl AppState {
                 .calls
                 .iter()
                 .filter(|c| {
-                    c.state == CallState::Open
-                        && !c.snoozed()
+                    c.waits_on_person()
                         && (c.asker.agent_id == agent_id
                             || c.shown_in.iter().any(|s| s == agent_id))
                 })
@@ -639,7 +638,7 @@ impl AppState {
         let agent_id = self.place().active_agent.as_deref();
         view.calls
             .iter()
-            .filter(|c| c.state == CallState::Open && !c.snoozed())
+            .filter(|c| c.waits_on_person())
             .filter(|c| {
                 agent_id
                     .is_none_or(|id| c.asker.agent_id == id || c.shown_in.iter().any(|s| s == id))
@@ -652,11 +651,7 @@ impl AppState {
         let Some(view) = self.device_view() else {
             return 0;
         };
-        let calls = view
-            .calls
-            .iter()
-            .filter(|c| c.state == CallState::Open && !c.snoozed())
-            .count();
+        let calls = view.calls.iter().filter(|c| c.waits_on_person()).count();
         calls.saturating_add(view.attentions.len())
     }
 

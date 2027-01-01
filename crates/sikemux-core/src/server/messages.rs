@@ -23,7 +23,7 @@ use crate::cli::protocol::HarnessRequest;
 use self::log::{MessageEntry, MessageOutcome};
 use super::chat::{self, Delivery};
 use super::connection::blocking;
-use super::roster::{listed, resolve_for, AccessMode, Listed, Reach};
+use super::roster::{listed, resolve_for_with_grant, AccessMode, Listed, Reach, SpaceAccessGrant};
 use super::{Core, CoreResult};
 
 mod delivery;
@@ -90,6 +90,8 @@ pub(super) const MESSAGING_TOOLS: [&str; 4] =
 /// How long an agent rests after a turn before a message starts another, so a
 /// message the person queued in the app goes first.
 pub(super) const SETTLE_MS: u64 = 1500;
+/// Short backoff before retrying a mid-turn steer after a transient busy or turn-boundary race.
+pub(super) const MID_TURN_RETRY_MS: u64 = 500;
 /// How long an agent rests after a turn before messages nobody waits on, such as a trigger's or a
 /// teammate's report, start another, so those that come close together are read in one turn.
 pub(super) const AUTO_SETTLE_MS: u64 = 30_000;
@@ -134,6 +136,7 @@ pub(crate) async fn hand_task(
             from,
             kind: MessageKind::Message,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -158,7 +161,7 @@ pub(crate) async fn hand_task(
             log(core, agent_id, [&queued], outcome);
             Ok(())
         }
-        Ok(Delivery::TurnEnded | Delivery::Refused) => {
+        Ok(Delivery::TurnEnded | Delivery::Busy | Delivery::Refused) => {
             log(core, agent_id, [&queued], MessageOutcome::Waiting);
             mailbox.put_back(agent_id, vec![queued]);
             Ok(())
@@ -342,6 +345,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Some(_) => return Err("answers must be the id of the question this answers".into()),
     };
     let run_on = super::caller::text_param(&request.params, "runOn", MAX_SWITCH_BYTES)?;
+    let updating_ask = super::caller::text_param(&request.params, "ask", 128)?.map(str::to_owned);
     let switching = run_on.is_some();
     if switching && (to.contains(',') || to.trim().eq_ignore_ascii_case(TEAM)) {
         return Err("runOn switches one agent at a time".into());
@@ -349,6 +353,9 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     if to.trim().eq_ignore_ascii_case(TEAM) {
         if answers.is_some() {
             return Err("answers goes to one agent, not the team".into());
+        }
+        if updating_ask.is_some() {
+            return Err("ask goes to one agent, not the team".into());
         }
         return Box::pin(send_team(core, request, &from)).await;
     }
@@ -362,6 +369,9 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if answers.is_some() {
             return Err("answers goes to one agent, not several".into());
         }
+        if updating_ask.is_some() {
+            return Err("ask goes to one agent, not several".into());
+        }
         if several.iter().any(|name| name.eq_ignore_ascii_case(TEAM)) {
             return Err("team goes alone in to, not among other names".into());
         }
@@ -371,6 +381,10 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             .collect();
         return Ok(send_each(core, request, named).await);
     }
+    let updating_ask = match updating_ask {
+        Some(ask) => Some(super::questions::check_open_ask_for_update(core, &ask)?),
+        None => None,
+    };
     if let Some(result) = try_send_peer_a2a(
         core,
         request,
@@ -390,13 +404,14 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .into(),
         );
     }
-    super::hosts::peers::find(core, &to).await;
+    let caller_project = super::caller::project_of(core, request);
+    super::hosts::peers::find(core, &from, &caller_project, &to, true).await;
     let found = {
         let (core, request, answers) = (core.clone(), request.clone(), answers.clone());
         blocking(move || {
             let project = super::caller::project_of(&core, &request);
             let agents = listed(&core);
-            let target = match resolve_for(
+            let (target, access_grant) = match resolve_for_with_grant(
                 &core,
                 &agents,
                 &to,
@@ -404,7 +419,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 &from,
                 AccessMode::Send { explicit_id: false },
             ) {
-                Ok(target) => target,
+                Ok(found) => found,
                 Err(why) => {
                     if let Some(slug) = super::roster::parse_chief_alias(&to) {
                         if let Ok(target_project) = super::roster::resolve_chief_project(
@@ -464,6 +479,24 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 letter.note = Some(lead_answer_note(&letter.from_name, &asked));
             } else if letter.kind == MessageKind::Message
                 && Sender::of(&letter.from_id).is_none()
+                && access_grant == SpaceAccessGrant::OneWayPersonalRuleReport
+            {
+                let from_proj = Path::new(&project)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&project);
+                let sender = called(&letter.from_name, &letter.from_id);
+                let origin = if from_proj.is_empty() {
+                    sender
+                } else {
+                    format!("{sender} ({from_proj})")
+                };
+                letter.note = Some(format!(
+                    "One-way cross-Space report from {origin} authorized by a personal rule, not by the person. Replies back across isolated Spaces are blocked by the Home/Work boundary guard; handle locally or ask the person instead of replying."
+                ));
+            } else if letter.kind == MessageKind::Message
+                && Sender::of(&letter.from_id).is_none()
                 && !project.is_empty()
                 && !target.project.is_empty()
                 && target.project != project
@@ -510,16 +543,40 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             ));
         }
         Found::Closed(name, ran) if calls_off(&message_text(core, &request.params)?) => {
+            if updating_ask.is_some() {
+                return Err(format!(
+                    "{} had closed and this message calls it off, so it will not update the ask",
+                    at_name(&name)
+                ));
+            }
             return Ok(called_off(
                 &name,
                 &format!("{}, cli {}", ran.session_id, ran.provider),
             ));
         }
         Found::ClosedElsewhere(name) if calls_off(&message_text(core, &request.params)?) => {
+            if updating_ask.is_some() {
+                return Err(format!(
+                    "{} had closed and this message calls it off, so it will not update the ask",
+                    at_name(&name)
+                ));
+            }
             return Ok(called_off(&name, &name));
         }
-        Found::Closed(name, ran) => return reopen(core, request, &name, ran).await,
-        Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
+        Found::Closed(name, ran) => {
+            let opened = reopen(core, request, &name, ran).await?;
+            if let Some(ask_id) = updating_ask {
+                mark_updating_from_response(core, &ask_id, &opened);
+            }
+            return Ok(opened);
+        }
+        Found::ClosedElsewhere(name) => {
+            let opened = reopen_elsewhere(core, request, &name).await?;
+            if let Some(ask_id) = updating_ask {
+                mark_updating_from_response(core, &ask_id, &opened);
+            }
+            return Ok(opened);
+        }
         Found::UnseatedChief(target_project) => {
             let chief_id = super::chief::seat_project(core, &target_project)
                 .await
@@ -538,7 +595,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     };
     let from = letter.from_id.clone();
-    if answers.is_none() && run_on.is_none() {
+    if answers.is_none() && run_on.is_none() && updating_ask.is_none() {
         if let Some(auto) =
             super::teammate_asks::intercept_worker_status_ping(core, &from, &target, &letter.text)
         {
@@ -546,7 +603,19 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
     if target.reach == Reach::Remote {
-        return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
+        let sent = carry(
+            core,
+            &caller_project,
+            &target,
+            letter,
+            answers,
+            run_on.map(str::to_owned),
+        )
+        .await?;
+        if let Some(ask_id) = updating_ask {
+            mark_updating_for_target(core, &ask_id, &target);
+        }
+        return Ok(sent);
     }
     let mut target = target;
     let switched = match run_on {
@@ -585,7 +654,38 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             }
         }
     }
+    if let Some(ask_id) = updating_ask {
+        mark_updating_for_target(core, &ask_id, &target);
+    }
     Ok(sent)
+}
+
+fn mark_updating_for_target(core: &Core, ask_id: &str, target: &Listed) {
+    let mut updater = super::questions::asker_for_agent(core, &target.agent_id);
+    if let Some(name) = target.name.as_deref().filter(|name| !name.is_empty()) {
+        updater.name = name.to_owned();
+    }
+    if !target.cli.trim().is_empty() {
+        updater.cli = target.cli.clone();
+    }
+    let _ = super::questions::mark_updating(core, ask_id, updater);
+}
+
+fn mark_updating_from_response(core: &Core, ask_id: &str, response: &Value) {
+    let Some(agent_id) = response.get("agentId").and_then(Value::as_str) else {
+        return;
+    };
+    let mut updater = super::questions::asker_for_agent(core, agent_id);
+    if let Some(name) = response
+        .get("to")
+        .or_else(|| response.get("name"))
+        .and_then(Value::as_str)
+        .map(|name| name.trim().trim_start_matches('@'))
+        .filter(|name| !name.is_empty())
+    {
+        updater.name = name.to_owned();
+    }
+    let _ = super::questions::mark_updating(core, ask_id, updater);
 }
 
 fn peer_first_word(name: &str) -> &str {
@@ -596,7 +696,7 @@ fn peer_first_word(name: &str) -> &str {
 }
 
 pub(crate) struct ResolvedPeerA2A {
-    target: super::peer_send::A2ATarget,
+    pub(crate) target: super::peer_send::A2ATarget,
     scope_id: String,
     bound_folder: String,
     project_binding: sikemux_accounts::peer::ProjectBinding,
@@ -694,6 +794,18 @@ pub(crate) fn resolve_peer_a2a_target(
                 sikemux_accounts::peer::ProjectBinding::ProjectUid(link.org_project_id.clone()),
                 Some(link.org_project_id.clone()),
             )
+        } else if let Some(space_org) = super::shares::space_home_org(core, project) {
+            if !super::peer_a2a::orgs_match(core, &space_org, &tm.org_id) {
+                return Some(Err(
+                    "space belongs to a different organization than the selected teammate".into(),
+                ));
+            }
+            (
+                sikemux_accounts::peer::ProjectBinding::ProjectUid(
+                    super::shares::org_space_key_str(&tm.org_id),
+                ),
+                None,
+            )
         } else {
             let shared_matches = super::shares::shared_with(core, project)
                 .as_deref()
@@ -714,7 +826,9 @@ pub(crate) fn resolve_peer_a2a_target(
                 })
                 .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
                 .unwrap_or_else(|| {
-                    sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(
+                        super::shares::org_space_key_str(&tm.org_id),
+                    )
                 });
             (binding, None)
         };
@@ -762,7 +876,17 @@ pub(crate) async fn try_send_peer_a2a(
     if switching {
         return Some(Err("runOn cannot be used with peer A2A targets".into()));
     }
-    let org_policy = super::yolo_policy::resolve_for_org(core, &resolved.scope_id);
+    if request
+        .params
+        .get("ask")
+        .and_then(Value::as_str)
+        .is_some_and(|ask| !ask.trim().is_empty())
+    {
+        return Some(Err(
+            "ask is only supported for local or linked-host agents, not peer A2A messages".into(),
+        ));
+    }
+    let org_policy = super::exec_policy::resolve_org_policy(core, &resolved.scope_id);
     if org_policy
         .as_ref()
         .is_some_and(|p| !p.effective_a2a_enabled())
@@ -874,11 +998,17 @@ pub(crate) async fn try_send_peer_a2a(
     let mut out = json!({
         "to": resolved.peer_handle,
         "delivery": res.delivery.as_str(),
+        "recipientOnline": res.recipient_online,
         "threadId": ctx.thread_id,
         "messageId": message.message_id,
         "hop": ctx.hop,
         "turn": ctx.turn,
     });
+    if res.delivery == super::peer_send::A2ADeliveryMethod::PendingTrust {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("awaitingApproval".into(), true.into());
+        }
+    }
     if let (Some(note), Some(fields)) = (res.note, out.as_object_mut()) {
         fields.insert("note".into(), note.into());
     }
@@ -1072,6 +1202,7 @@ async fn settle_answer(
 /// two agents that keep messaging each other across hosts are held too.
 async fn carry(
     core: &Arc<Core>,
+    caller_project: &str,
     target: &Listed,
     letter: Letter,
     question: Option<Answering>,
@@ -1084,6 +1215,7 @@ async fn carry(
             from: letter.from_id.clone(),
             kind: letter.kind,
             awaited: letter.awaited,
+            prompt_wake: letter.prompt_wake,
             calm: letter.calm,
             group: letter.group.clone(),
         }),
@@ -1094,10 +1226,18 @@ async fn carry(
         coalesced: 0,
         after_turn: false,
     };
+    let from_boundary = Sender::of(&letter.from_id).is_none().then(|| {
+        let sender_project = if !caller_project.is_empty() {
+            caller_project.to_owned()
+        } else {
+            super::roster::project_of_agent(core, &letter.from_id)
+        };
+        super::roster::agent_boundary_snapshot(core, &letter.from_id, &sender_project)
+    });
     let sent = super::hosts::route::deliver(
         core,
         &target.agent_id,
-        letter.carried(&target.agent_id, question, run_on),
+        letter.carried(&target.agent_id, question, run_on, from_boundary),
     )
     .await;
     let outcome = match &sent {
@@ -1189,14 +1329,45 @@ pub(crate) async fn from_host(
     landed: Option<(String, usize)>,
 ) -> Result<Value, String> {
     let to = carried.to.clone();
-    let mut target = {
+    let (mut target, host_grant) = {
         let core = core.clone();
+        let from_id = carried.from_id.clone();
+        let from_boundary = carried.from_boundary.clone();
+        let kind = carried.kind;
+        let has_answered = carried.answered.is_some();
+        let question_id = carried.question.as_ref().map(|q| q.id.clone());
         blocking(move || {
-            listed(&core)
+            let target = listed(&core)
                 .into_iter()
                 .find(|agent| agent.agent_id == to && agent.reach != Reach::Remote)
                 .or_else(|| resting_target(&core, &to))
-                .ok_or_else(|| "that agent is not on this host".into())
+                .ok_or_else(|| crate::server::CoreError::from("that agent is not on this host"))?;
+            let verified_question = question_id.as_deref().is_some_and(|id| {
+                core.harness()
+                    .questions
+                    .asked_of(&from_id, &target.agent_id, id)
+                    .is_some()
+            });
+            let grant = if Sender::of(&from_id).is_none() && !verified_question {
+                let mode = if kind == MessageKind::Message && !has_answered && question_id.is_none()
+                {
+                    AccessMode::Send { explicit_id: true }
+                } else {
+                    AccessMode::Send { explicit_id: false }
+                };
+                super::roster::check_remote_space_access(
+                    &core,
+                    &from_id,
+                    from_boundary.as_ref(),
+                    &target.project,
+                    &target.agent_id,
+                    mode,
+                )
+                .map_err(crate::server::CoreError::from)?
+            } else {
+                SpaceAccessGrant::Normal
+            };
+            Ok((target, grant))
         })
         .await
         .map_err(|error| error.to_string())?
@@ -1205,31 +1376,86 @@ pub(crate) async fn from_host(
         .name
         .clone()
         .unwrap_or_else(|| target.agent_id.clone());
+    let from_name = match host {
+        Some(host) => format!("{} on {host}", carried.from_name),
+        None => carried.from_name,
+    };
+    let note = if host_grant == SpaceAccessGrant::OneWayPersonalRuleReport {
+        let sender = called(&from_name, &carried.from_id);
+        Some(format!(
+            "One-way cross-Space report from {sender} authorized by a personal rule, not by the person. Replies back across isolated Spaces are blocked by the Home/Work boundary guard; handle locally or ask the person instead of replying."
+        ))
+    } else {
+        carried.note
+    };
     let mut letter = Letter {
         kind: carried.kind,
         from_id: carried.from_id.clone(),
-        from_name: match host {
-            Some(host) => format!("{} on {host}", carried.from_name),
-            None => carried.from_name,
-        },
+        from_name,
         cli: carried.cli,
         text: carried.text,
         at: epoch_ms(),
-        note: carried.note,
+        note,
         answers: carried.answered,
         puts: None,
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
         coalesce: None,
     };
+    let landed_ref = landed.as_ref().map(|(branch, count)| {
+        format!(
+            "{branch} ({count} commit{})",
+            if *count == 1 { "" } else { "s" }
+        )
+    });
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
             "\n\nIts commits came back to the branch {branch} in your checkout: {count} on top of the commit you started it from, the first holding your uncommitted changes as they were then. Merge what you want of them."
         ));
+    }
+    let sender_matches_lead = core.hosts().team.get(&letter.from_id).is_none_or(|worker| {
+        worker
+            .parent
+            .as_deref()
+            .is_none_or(|p| p == target.agent_id)
+    });
+    if letter.kind == MessageKind::Report
+        && carried.question.is_none()
+        && sender_matches_lead
+        && group::is_in_active_group_for_lead(core, &target.agent_id, &letter.from_id)
+        && !super::questions::asks_in(&letter.text)
+    {
+        if let Some(reason) = group::remote_report_failure_reason(&letter.text) {
+            if group::fail_member_for_lead(
+                core,
+                &target.agent_id,
+                &letter.from_id,
+                reason,
+                Some(letter.text.clone()),
+            )
+            .await
+            {
+                return Ok(json!({ "delivery": "grouped" }));
+            }
+        } else {
+            let summary = group::clean_remote_report_summary(&letter.text);
+            if group::complete_member_for_lead(
+                core,
+                &target.agent_id,
+                &letter.from_id,
+                summary,
+                landed_ref,
+            )
+            .await
+            {
+                return Ok(json!({ "delivery": "grouped" }));
+            }
+        }
     }
     if let Some(Answering { id, .. }) = &carried.question {
         let asked = core
@@ -1370,6 +1596,7 @@ pub(crate) async fn answer(
             paths,
             waits: false,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             consult_hop: None,
             group: None,
@@ -1382,9 +1609,9 @@ pub(crate) async fn answer(
         return Box::pin(deliver(core, &target, letter)).await;
     }
     if target.reach == Reach::Remote {
-        let mut delivered = carry(core, &target, letter, None, None).await?;
+        let mut delivered = carry(core, "", &target, letter, None, None).await?;
         for letter in rest {
-            delivered = carry(core, &target, letter, None, None).await?;
+            delivered = carry(core, "", &target, letter, None, None).await?;
         }
         return Ok(delivered);
     }
@@ -1470,10 +1697,24 @@ pub(crate) async fn from_trigger_coalescing(
     note: String,
     coalesce: Option<String>,
 ) -> Result<Value, String> {
+    from_trigger_delivery(core, to, text, note, coalesce, false).await
+}
+
+/// Like [`from_trigger_coalescing`], with `prompt_wake` choosing the short idle settle delay
+/// (`SETTLE_MS`) for one-shot or explicitly waited triggers instead of 30 s coalescing.
+pub(crate) async fn from_trigger_delivery(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+    note: String,
+    coalesce: Option<String>,
+    prompt_wake: bool,
+) -> Result<Value, String> {
     let target = running(core, to).await?;
     super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let mut letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
     letter.coalesce = coalesce;
+    letter.prompt_wake = prompt_wake;
     deliver(core, &target, letter).await
 }
 

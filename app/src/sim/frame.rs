@@ -265,7 +265,11 @@ fn picture(data: &str) -> Option<RgbaImage> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(body)
         .ok()?;
-    Some(image::load_from_memory(&bytes).ok()?.into_rgba8())
+    Some(
+        crate::picture::decode_bytes(&bytes, None)
+            .ok()?
+            .into_rgba8(),
+    )
 }
 
 /// `image` as the sprite atlas takes it.

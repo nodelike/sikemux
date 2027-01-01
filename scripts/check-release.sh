@@ -6,12 +6,13 @@ cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh
+bash -n scripts/release-shape.sh scripts/build-mac.sh scripts/release.sh scripts/stamp-nightly.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/check-orchestrator-macos.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh scripts/report-binary-sizes.sh
 bash -n packaging/arch/PKGBUILD packaging/arch/prepare.sh packaging/arch/build-release.sh packaging/homebrew/push-cask.sh
 node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
 node --check scripts/release-credits.mjs
 node --check scripts/release-notes.mjs
+node --check scripts/release-history.mjs
 node --check scripts/build-core.mjs
 node --check scripts/smoke-core.mjs
 node --check scripts/build-voice-helper.mjs
@@ -72,6 +73,39 @@ for (const half of ["core-unit-tests", "other-tests"]) {
   if (!ciWorkflow.includes(`run: scripts/check-rust.sh ${half}\n`)) fail(`CI does not run the ${half} half of the Rust tests`);
 }
 if (!ciWorkflow.includes("run: pnpm check:helpers\n")) fail("CI does not build the helpers pnpm check builds");
+if (ciWorkflow.includes("secrets.RELEASE_ORCHESTRATOR_TOKEN")) {
+  const probeStep = /\n      - name: Probe macOS check runner\n[\s\S]*?(?=\n      - |\n  [a-z0-9_-]+:|\n*$)/.exec(ciWorkflow)?.[0];
+  const dispatchJob = /\n  macos-checks:\n[\s\S]*?(?=\n  [a-z0-9_-]+:|\n*$)/.exec(ciWorkflow)?.[0];
+  if (!probeStep) fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN without the Probe macOS check runner step");
+  if (!dispatchJob) fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN without the macos-checks job");
+  const totalSecretRefs = ciWorkflow.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1;
+  const scopedSecretRefs =
+    (probeStep.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1) +
+    (dispatchJob.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1);
+  if (totalSecretRefs !== scopedSecretRefs) {
+    fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN outside Probe macOS check runner and macos-checks");
+  }
+  const requiredGuards = [
+    "inputs.skip_macos != true",
+    "!inputs.ref",
+    "github.repository == 'nodelike/sikemux'",
+    "github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main'",
+    "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+    "github.ref == 'refs/heads/main'",
+  ];
+  for (const [label, block, indent] of [
+    ["Probe macOS check runner", probeStep, "        "],
+    ["macos-checks", dispatchJob, "    "],
+  ]) {
+    const ifClause = new RegExp(`\\n${indent}if:([\\s\\S]*?)(?=\\n${indent}[a-z_-]+:)`).exec(block)?.[1];
+    if (!ifClause) fail(`CI ${label} is missing an if: guard`);
+    for (const guard of requiredGuards) {
+      if (!ifClause.includes(guard)) {
+        fail(`CI ${label} if: guard must include ${guard}`);
+      }
+    }
+  }
+}
 for (const crate of ["sikemux-app", "sikemux-gpui", ...fs.readdirSync("app/crates")]) {
   if (!hakari.includes(`"${crate}"`)) fail(`.config/hakari.toml lets workspace-hack traverse ${crate}, which would bring GPUI's dependencies into the core's builds`);
 }
@@ -97,7 +131,19 @@ if (!macBuild.includes('"$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"')) fa
 if (!fs.existsSync("packaging/dmg/DS_Store")) fail("packaging/dmg/DS_Store is missing");
 const macSign = fs.readFileSync("scripts/sign-mac.sh", "utf8");
 if (!macSign.includes('"$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"')) fail("macOS signing does not verify the DMG's .DS_Store layout");
+if (!macSign.includes('pack_updater_zst_archive "$APP" "$TAR_ZST"')) fail("macOS signing does not pack Sikemux.app.tar.zst");
+if (!macSign.includes('"$TAURI_CLI" signer sign --app-version "$VERSION" "$TAR_ZST"')) fail("macOS signing does not sign Sikemux.app.tar.zst");
+const releaseShape = fs.readFileSync("scripts/release-shape.sh", "utf8");
+if (!releaseShape.includes('/usr/bin/stat -f%z "$path"')) fail("scripts/release-shape.sh does not pin /usr/bin/stat on macOS");
 const verifyRelease = fs.readFileSync("scripts/verify-release.sh", "utf8");
+if (!verifyRelease.includes('node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR_ZST" "$SIG_ZST" "$VERSION"')) {
+  fail("scripts/verify-release.sh does not verify the zstd updater signature");
+}
+if (!verifyRelease.includes('"zst": {')) fail("scripts/verify-release.sh does not emit additive zst entry in latest.json");
+if (!publish.includes('"$TAR_ZST" "$SIG_ZST"')) fail("releases do not publish Sikemux.app.tar.zst and its signature");
+if (!releaseWorkflow.includes("brew install zstd") || !releaseWorkflow.includes("target/release/bundle/macos/*.app.tar.zst")) {
+  fail("the Release workflow does not install zstd or upload Sikemux.app.tar.zst");
+}
 for (const snippet of [
   "cdhash H\"",
   'certificate leaf[subject.OU] = $expected_team',
@@ -153,6 +199,8 @@ if (!publish.includes('"$PACKAGES_INDEX" "$DMG"')) fail("releases do not carry t
 const ship = fs.readFileSync("scripts/ship-release.sh", "utf8");
 if (!ship.includes("gh workflow run packages.yml -f suite=stable") || !ship.includes("gh workflow run packages.yml -f suite=nightly")) fail("shipping a stable release does not move both package suites");
 if (!publish.includes('"${RELEASE_CMD[@]}" "$MANIFEST" --prerelease\n  scripts/move-feed.sh staff "$VERSION"')) fail("a stable build does not publish as a candidate only the staff feed serves");
+if (!publish.includes('RELEASE_CMD+=("$ROOT/RELEASE_CHANGES.md")')) fail("releases do not attach RELEASE_CHANGES.md to both stable and nightly builds");
+if (!releaseWorkflow.includes("<!-- sikemux-release-manifest")) fail("the Release workflow does not verify the bundled release manifest in RELEASE_CHANGES.md");
 const shipWorkflow = fs.readFileSync(".github/workflows/ship.yml", "utf8");
 if (!/ship:[\s\S]*?needs: \[find, gate\]\n\s*if: needs\.gate\.outputs\.ready == 'true'/.test(shipWorkflow)) fail("Ship publishes without its gate passing");
 if (!moveFeed.includes("gh workflow run packages.yml -f suite=nightly")) fail("moving the nightly feed does not move the nightly package suite");
@@ -380,6 +428,96 @@ if [[ -z "$(cd "$NOTES_REPO" && node "$OLDPWD/scripts/release-notes.mjs" app HEA
   exit 1
 fi
 
+# Verify internal PR review/audit subjects are filtered while real user-facing notes and
+# multi-release bundled manifests are generated cleanly across stable boundaries.
+HISTORY_REPO="$TMP/history-repo"
+mkdir -p "$HISTORY_REPO/app/src"
+git -C "$HISTORY_REPO" init --quiet
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet --allow-empty -m "init"
+git -C "$HISTORY_REPO" tag v0.1.0
+printf 'a\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: keep scroll position when new messages arrive"
+git -C "$HISTORY_REPO" tag v0.2.0-nightly.1
+printf 'b\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Bob" -c user.email="bob@example.com" commit --quiet -m "Accounts: address PR #743 review findings"
+printf 'c\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Bob" -c user.email="bob@example.com" commit --quiet -m "Permissions: address PR #738 audit findings"
+git -C "$HISTORY_REPO" tag v0.2.0
+printf 'd\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "macos: add terminal button beside the Desk toggle"
+(cd "$HISTORY_REPO" && node "$OLDPWD/scripts/release-history.mjs" 0.3.0-nightly.1 HEAD --nightly --offline >"$TMP/history.md")
+node - "$TMP/history.md" <<'NODE'
+const fs = require("node:fs");
+const text = fs.readFileSync(process.argv[2], "utf8");
+if (text.includes("PR #743") || text.includes("PR #738")) {
+  throw new Error("release-notes.mjs leaked internal PR review/audit subjects");
+}
+if (!text.includes("macOS: add terminal button beside the Desk toggle")) {
+  throw new Error("release-notes.mjs did not preserve brand casing for macOS");
+}
+const match = text.match(/<!-- sikemux-release-manifest\n([\s\S]*?)\n-->/);
+if (!match) throw new Error("release-history.mjs omitted embedded manifest");
+const manifest = JSON.parse(match[1]);
+if (manifest.base !== "v0.1.0" || manifest.target !== "v0.3.0-nightly.1") {
+  throw new Error(`unexpected manifest bounds: ${manifest.base}..${manifest.target}`);
+}
+const total = manifest.releases.reduce((sum, r) => sum + r.commits, 0);
+if (total !== 4) throw new Error(`expected 4 commits across fixture releases, got ${total}`);
+if (!manifest.releases.some((r) => r.tag === "v0.2.0" && r.stable === true)) {
+  throw new Error("manifest did not preserve intermediate stable release v0.2.0");
+}
+NODE
+
+# Verify CLI entrypoints still execute when invoked through symlinks.
+ln -s "$PWD/scripts/release-notes.mjs" "$TMP/release-notes-link.mjs"
+ln -s "$PWD/scripts/release-history.mjs" "$TMP/release-history-link.mjs"
+if [[ -z "$(cd "$HISTORY_REPO" && node "$TMP/release-notes-link.mjs" app v0.2.0 HEAD --nightly)" ]]; then
+  echo "symlinked release-notes.mjs exited without producing notes" >&2
+  exit 1
+fi
+if [[ -z "$(cd "$HISTORY_REPO" && node "$TMP/release-history-link.mjs" 0.3.0-nightly.1 HEAD --nightly --offline)" ]]; then
+  echo "symlinked release-history.mjs exited without producing history" >&2
+  exit 1
+fi
+
+# Verify stamp-nightly.sh never writes a self-diff when v$VERSION already exists on HEAD
+# (the Windows nightly case dispatched after publish-release.sh tags HEAD) and handles
+# having no prior nightly tag cleanly under set -euo pipefail.
+STAMP_REPO="$TMP/stamp-repo"
+mkdir -p "$STAMP_REPO/scripts" "$STAMP_REPO/app/src"
+cp scripts/stamp-nightly.sh scripts/release-notes.mjs scripts/release-history.mjs "$STAMP_REPO/scripts/"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$STAMP_REPO/scripts/set-version.sh"
+chmod +x "$STAMP_REPO/scripts/stamp-nightly.sh" "$STAMP_REPO/scripts/set-version.sh"
+git -C "$STAMP_REPO" init --quiet
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet --allow-empty -m "init"
+git -C "$STAMP_REPO" tag v0.6.10
+printf 'first\n' >"$STAMP_REPO/app/src/a.rs"
+git -C "$STAMP_REPO" add app/src/a.rs
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: first nightly change"
+git -C "$STAMP_REPO" tag v0.6.11-nightly.1
+SIKEMUX_RELEASE_HISTORY_OFFLINE=1 "$STAMP_REPO/scripts/stamp-nightly.sh" 0.6.11-nightly.1 >/dev/null
+if grep -Fq "v0.6.11-nightly.1...v0.6.11-nightly.1" "$STAMP_REPO/RELEASE_NOTES.md"; then
+  echo "stamp-nightly.sh wrote a self-diff when no prior nightly existed" >&2
+  exit 1
+fi
+printf 'second\n' >"$STAMP_REPO/app/src/a.rs"
+git -C "$STAMP_REPO" add app/src/a.rs
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: second nightly change"
+git -C "$STAMP_REPO" tag v0.6.11-nightly.2
+SIKEMUX_RELEASE_HISTORY_OFFLINE=1 "$STAMP_REPO/scripts/stamp-nightly.sh" 0.6.11-nightly.2 >/dev/null
+if ! grep -Fq "## New since 0.6.11-nightly.1" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || ! grep -Fq "Chat: second nightly change" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || ! grep -Fq "v0.6.11-nightly.1...v0.6.11-nightly.2" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || grep -Fq "v0.6.11-nightly.2...v0.6.11-nightly.2" "$STAMP_REPO/RELEASE_NOTES.md"; then
+  echo "stamp-nightly.sh wrote a self-diff or wrong range when v\$VERSION already existed on HEAD" >&2
+  cat "$STAMP_REPO/RELEASE_NOTES.md" >&2
+  exit 1
+fi
+
 # Exercise the verifier against a fresh ephemeral key and prove that changing
 # the signed bytes, or signing with another key, is rejected. The fixture signs
 # as minisign does for the updater: Ed25519 over the file's BLAKE2b-512, then
@@ -419,5 +557,17 @@ if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.s
   echo "updater verifier accepted a modified artifact" >&2
   exit 1
 fi
+
+# Verify scripts/report-binary-sizes.sh strictly exits 0 on edge cases (trailing flag,
+# null sha, boolean baseline values, dash-prefixed path, unwritable baseline output).
+printf 'fixture-binary-bytes\n' >"$TMP/-dash-bin"
+cat >"$TMP/weird-baseline.json" <<'JSON'
+{"schema_version":1,"sha":null,"binaries":{"dash":{"raw_bytes":true,"gz_bytes":false}}}
+JSON
+./scripts/report-binary-sizes.sh \
+  --baseline "$TMP/weird-baseline.json" \
+  --write-baseline "/dev/null/impossible/baseline.json" \
+  "dash=$TMP/-dash-bin" \
+  --sha >/dev/null 2>&1
 
 echo "✓ Release tooling static checks passed"

@@ -144,16 +144,28 @@ fn receive(reader: &mut BufReader<TcpStream>) -> CliServerResponse {
 }
 
 fn tool(endpoint: &Path, project: &Path, method: &str, params: Value) -> Result<Value, String> {
+    tool_as(endpoint, project, Some("agent-1"), None, method, params)
+}
+
+fn tool_as(
+    endpoint: &Path,
+    project: &Path,
+    agent_id: Option<&str>,
+    tools_token: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
     let (mut reader, descriptor) = connect(endpoint);
     send(
         &mut reader,
         &CliClientCommand::Harness {
             protocol: CLI_PROTOCOL_VERSION,
             token: descriptor.token,
+            tools_token: tools_token.map(str::to_owned),
             request: HarnessRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 project: project.to_string_lossy().into_owned(),
-                agent_id: Some("agent-1".into()),
+                agent_id: agent_id.map(str::to_owned),
                 method: method.into(),
                 params,
             },
@@ -656,4 +668,80 @@ async fn a_sikemux_json_process_runs_without_a_trust_prompt_even_after_edits() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_backed_tools_token_authenticates_as_agent_for_live_root_only() {
+    struct ChildGuard(sikemux_process::command::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (_project_dir, project) = project_dir();
+    let core = start_core(dir.path(), &dir.path().join("data"));
+    let endpoint = core.endpoint.clone();
+
+    let mut child = ChildGuard(
+        sikemux_process::user_environment::command("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep"),
+    );
+    let agent_id = format!("agent-daemon-781-{}", uuid::Uuid::new_v4().simple());
+    sikemux_agents::callers::started(child.0.id(), &agent_id);
+    let token = sikemux_agents::callers::issue_tools_token(&agent_id).expect("issue tools token");
+
+    let run = |claimed: Option<String>, tok: Option<String>| {
+        let endpoint = endpoint.clone();
+        let project = project.clone();
+        tokio::task::spawn_blocking(move || {
+            tool_as(
+                &endpoint,
+                &project,
+                claimed.as_deref(),
+                tok.as_deref(),
+                "agent.list",
+                json!({}),
+            )
+        })
+    };
+
+    // Without a token, a call from outside the agent's process tree is refused.
+    let without = run(Some(agent_id.clone()), None).await.unwrap();
+    assert!(
+        without
+            .unwrap_err()
+            .contains("outside every agent's processes"),
+        "expected outside-process-tree refusal"
+    );
+
+    // Wrong token or mismatched claimed agent_id is refused.
+    let wrong_token = run(Some(agent_id.clone()), Some("wrong-token".into()))
+        .await
+        .unwrap();
+    assert!(wrong_token.is_err());
+    let wrong_agent = run(Some("other-agent".into()), Some(token.clone()))
+        .await
+        .unwrap();
+    assert!(wrong_agent.is_err());
+
+    // Matching live root + valid token authenticates cleanly.
+    let ok = run(Some(agent_id.clone()), Some(token.clone()))
+        .await
+        .unwrap()
+        .expect("daemon-backed call with valid tools_token succeeds");
+    assert!(ok.get("agents").is_some(), "{ok}");
+
+    // Once the agent's root process exits, the token stops authenticating.
+    let _ = child.0.kill();
+    let _ = child.0.wait();
+    let after_exit = run(Some(agent_id.clone()), Some(token.clone()))
+        .await
+        .unwrap();
+    assert!(after_exit.is_err());
+    sikemux_agents::callers::revoke_tools_token(&agent_id, &token);
 }

@@ -453,7 +453,8 @@ impl WorkGraphStore {
             if let Some(h) = harness.filter(|h| !h.is_empty()) {
                 *by_harness.entry(h).or_insert(0) += 1;
             }
-            let metrics: WorkGraphMetrics = serde_json::from_str(&metrics_json).unwrap_or_default();
+            let metrics: WorkGraphMetrics =
+                sikemux_base::json::from_str(&metrics_json).unwrap_or_default();
             match EdgeKind::parse(&edge_str) {
                 Some(EdgeKind::WorkReopened) => digest.work_reopened += 1,
                 Some(EdgeKind::CheckOverride) => digest.check_overrides += 1,
@@ -574,7 +575,9 @@ fn sorted_counts(map: BTreeMap<String, u64>, limit: usize) -> Vec<NamedCount> {
         .into_iter()
         .map(|(name, count)| NamedCount { name, count })
         .collect();
-    items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    sikemux_base::sort::by(&mut items, |a, b| {
+        b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name))
+    });
     items.truncate(limit);
     items
 }

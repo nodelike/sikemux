@@ -230,7 +230,7 @@ pub(crate) fn replace_process(core: &Core, binary: &Path, handed: &mut [HandOver
         Err(error) => return error.into(),
     };
     let mut sessions = core.all_sessions();
-    sessions.sort_by_key(|session| session.id);
+    sikemux_base::sort::by_key(&mut sessions, |session| session.id);
     // Held until the exec, so nothing reaps a process whose exit the
     // replacement has to report. A waiter that already holds one is reaping
     // it now; the replacement reports that exit without its code.
@@ -929,9 +929,10 @@ pub(crate) async fn resume(recovery: Recovery, build: BuildIdentity) -> Result<(
         if state.manifest_dir.is_some() {
             let configuring = core.clone();
             let manifest_dir = state.manifest_dir.clone();
-            let configured =
-                tokio::task::spawn_blocking(move || configuring.configure_manifests(manifest_dir))
-                    .await;
+            let configured = sikemux_base::runtime::spawn_blocking(move || {
+                configuring.configure_manifests(manifest_dir)
+            })
+            .await;
             if !matches!(configured, Ok(Ok(_))) {
                 eprintln!("sikemux core: the person's agent detection rules did not load after the update");
             }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
+use sikemux_accounts::{CanonicalOrgId, RawOrgId, ServerId};
 use sikemux_calls::org_catalog::OrgCatalogConnectProjectParams;
 use sikemux_git::remote::ProjectIdentities;
 use sikemux_process::files::real_path;
@@ -64,9 +65,34 @@ pub(crate) fn key(identity: &str) -> String {
     hex
 }
 
-/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<org>:<id>")`).
-pub(crate) fn org_project_key(org_id: &str, org_project_id: &str) -> String {
-    key(&org_project_identity(org_id, org_project_id))
+/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<normalized_raw_org>:<id>")`),
+/// matching `server/protocol/src/org-share-keys.ts::orgProjectShareKey` and
+/// `server/protocol/vectors/org-share-keys.json` 1:1. Takes a compile-time `RawOrgId` + owning
+/// `ServerId` so callers cannot pass a server-prefixed `CanonicalOrgId` or mis-normalize Cloud vs
+/// EE casing; cross-server isolation on disk/memory layers prefixes the canonical `ServerId`.
+pub(crate) fn org_project_key(
+    org_id: &RawOrgId,
+    server_id: &ServerId,
+    org_project_id: &str,
+) -> String {
+    let normalized_org = org_id.normalized_for_server_key(server_id);
+    key(&org_project_identity(
+        &normalized_org,
+        org_project_id.trim(),
+    ))
+}
+
+/// Derives `org_project_key` from a typed [`CanonicalOrgId`].
+pub(crate) fn org_project_key_for_canonical(org: &CanonicalOrgId, org_project_id: &str) -> String {
+    org_project_key(&org.raw_org_id(), &org.server_id(), org_project_id)
+}
+
+/// Parses a wire/storage org string into [`CanonicalOrgId`] and computes `org_project_key`.
+pub(crate) fn org_project_key_str(org_id: &str, org_project_id: &str) -> String {
+    if let Some(canonical) = CanonicalOrgId::parse(org_id) {
+        return org_project_key_for_canonical(&canonical, org_project_id);
+    }
+    key(&org_project_identity(org_id.trim(), org_project_id.trim()))
 }
 
 /// True when `identity` is a synthetic workspace or org-project identity rather than a git remote.
@@ -74,20 +100,30 @@ pub(crate) fn is_non_git_identity(identity: &str) -> bool {
     is_workspace_identity(identity) || is_org_project_identity(identity)
 }
 
-/// Resolves an org identifier (raw or `<server>/<org>`) to its canonical form when a connected
+/// Resolves an org identifier (raw or `<server>/<org>`) to its typed [`CanonicalOrgId`] when valid.
+pub(crate) fn canonical_org_id_typed(core: &Core, raw: &str) -> Option<CanonicalOrgId> {
+    let parsed = CanonicalOrgId::parse(raw)?;
+    if let Some((server, raw_org)) = core.servers().for_org(&parsed) {
+        return Some(server.canonical_org(&raw_org));
+    }
+    Some(parsed)
+}
+
+/// Resolves an org identifier (raw or `<server>/<org>`) to its canonical string when a connected
 /// server owns it, otherwise returns the trimmed input unchanged.
 pub(crate) fn canonical_org_id(core: &Core, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Some((server, raw_org)) = core.servers().for_org_str(trimmed) {
-        return server.canonical_org_id(&raw_org);
-    }
-    trimmed.to_owned()
+    canonical_org_id_typed(core, trimmed)
+        .map(CanonicalOrgId::into_inner)
+        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 /// Canonical org ID equality check across raw and server-prefixed org IDs.
+/// Resolves via connected servers first so a bare EE org ID matches its canonical `srv_<id>/<org>`,
+/// while refusing cross-server collisions between bare Cloud IDs and `srv_<id>/<same-org>`.
 pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
@@ -97,19 +133,11 @@ pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let ca = canonical_org_id(core, a);
-    let cb = canonical_org_id(core, b);
-    if ca == cb {
-        return true;
-    }
     match (
-        sikemux_accounts::OrgRef::parse(a),
-        sikemux_accounts::OrgRef::parse(b),
+        canonical_org_id_typed(core, a),
+        canonical_org_id_typed(core, b),
     ) {
-        (Some(pa), Some(pb)) => {
-            pa.org_id == pb.org_id
-                && (!a.contains('/') || !b.contains('/') || pa.server_id == pb.server_id)
-        }
+        (Some(ca), Some(cb)) => ca.same_org(&cb),
         _ => false,
     }
 }
@@ -179,8 +207,30 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
     }
 }
 
-pub(crate) fn org_space_key(org: &str) -> String {
-    key(&format!("org-space:{org}"))
+/// Canonical hashed space key for an org space:
+/// Cloud keeps `sha256("org-space:<raw_org>")` for compatibility with existing local data;
+/// non-Cloud servers include `server_id` (`sha256("org-space:<server_id>:<raw_org>")`) so two
+/// EE servers with identical raw org IDs never collide.
+pub(crate) fn org_space_key(org: &RawOrgId, server_id: &ServerId) -> String {
+    let normalized = org.normalized_for_server_key(server_id);
+    if server_id.is_cloud() {
+        key(&format!("org-space:{normalized}"))
+    } else {
+        key(&format!("org-space:{}:{normalized}", server_id.as_str()))
+    }
+}
+
+/// Derives `org_space_key` from a typed [`CanonicalOrgId`].
+pub(crate) fn org_space_key_for_canonical(org: &CanonicalOrgId) -> String {
+    org_space_key(&org.raw_org_id(), &org.server_id())
+}
+
+/// Parses a wire/storage org string into [`CanonicalOrgId`] and computes `org_space_key`.
+pub(crate) fn org_space_key_str(org: &str) -> String {
+    if let Some(canonical) = CanonicalOrgId::parse(org) {
+        return org_space_key_for_canonical(&canonical);
+    }
+    key(&format!("org-space:{}", org.trim()))
 }
 
 fn known_project_for_path(core: &Core, path: &Path) -> Option<ProjectInfo> {
@@ -371,7 +421,11 @@ pub(crate) fn caller_boundary_org(
         }) {
             return Some(org);
         }
-        if let Some(agent) = core.workspaces().agent(id) {
+        if let Some(agent) = core
+            .workspaces()
+            .agent(id)
+            .or_else(|| core.workspaces().closed_agent(id))
+        {
             if let Some(proj) = core
                 .workspaces()
                 .projects()
@@ -388,6 +442,11 @@ pub(crate) fn caller_boundary_org(
                     .and_then(|s| s.org_id)
                     .filter(|o| !o.trim().is_empty())
                 {
+                    return Some(org);
+                }
+            }
+            if !agent.project.is_empty() {
+                if let Some(org) = boundary_org_id(core, &agent.project) {
                     return Some(org);
                 }
             }
@@ -412,6 +471,9 @@ pub(crate) fn caller_boundary_org(
         if let Some(org) = boundary_org_id(core, &candidate) {
             return Some(org);
         }
+        if let Some(org) = boundary_org_id(core, project) {
+            return Some(org);
+        }
     }
     None
 }
@@ -431,8 +493,107 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     space_home_org(core, &candidate)
 }
 
-/// Resolves the connected server owning `folder`'s org boundary, or the primary server for personal
-/// projects.
+/// Returns the connected server to use for personal (non-org-bounded) operations:
+/// dynamic primary when signed in, otherwise the sole signed-in server (supporting EE-only
+/// accounts without Cloud sign-in), falling back to primary when signed out everywhere.
+pub(crate) fn default_personal_server(core: &Core) -> Arc<crate::server::registry::ServerContext> {
+    core.servers().personal_default()
+}
+
+/// Returns the connected server for a personal (non-org-bounded) operation invoked by `peer`:
+/// for a remote `Peer::Device`, strictly resolves that peer's owning server (fail closed if
+/// unknown); for local callers, delegates to [`default_personal_server`].
+pub(crate) fn personal_server_for_peer(
+    core: &Core,
+    peer: &super::access::Peer,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    match peer {
+        super::access::Peer::Device { server_id, .. } => core
+            .servers()
+            .for_peer(server_id)
+            .ok_or_else(|| crate::server::CoreError::from(super::access::UNPAIRED)),
+        _ => Ok(default_personal_server(core)),
+    }
+}
+
+/// Strictly resolves the connected server owning `scope_id` (`org:<org>`, `project:<org>:<id>`,
+/// `space:<id>`, or `personal:<owner>`). Returns `None` rather than silently falling back to
+/// Cloud `primary()` when the owning server is absent or disconnected.
+pub(crate) fn server_for_scope(
+    core: &Core,
+    scope_id: &str,
+) -> Option<Arc<crate::server::registry::ServerContext>> {
+    let scope_id = scope_id.trim();
+    if scope_id.is_empty() {
+        return None;
+    }
+    if let Some(rest) = scope_id.strip_prefix("project:") {
+        let (org_ref, project_id) = rest.rsplit_once(':')?;
+        if org_ref.is_empty() || project_id.is_empty() {
+            return None;
+        }
+        return core
+            .servers()
+            .for_org_str(org_ref)
+            .map(|(server, _)| server);
+    }
+    if let Some(org_ref) = scope_id.strip_prefix("org:") {
+        if org_ref.is_empty() {
+            return None;
+        }
+        return core
+            .servers()
+            .for_org_str(org_ref)
+            .map(|(server, _)| server);
+    }
+    if let Some(space_id) = scope_id.strip_prefix("space:") {
+        if space_id.is_empty() {
+            return None;
+        }
+        if let Some(space) = core
+            .workspaces()
+            .spaces()
+            .into_iter()
+            .find(|space| space.id == space_id)
+        {
+            if let Some(org) = space
+                .org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|org| !org.is_empty())
+            {
+                return core.servers().for_org_str(org).map(|(server, _)| server);
+            }
+            let server = default_personal_server(core);
+            return (server.remote.signed_in_api().is_some() || server.remote.owner().is_some())
+                .then_some(server);
+        }
+        return None;
+    }
+    if let Some(owner) = scope_id.strip_prefix("personal:") {
+        if owner.is_empty() || owner == "local" {
+            return None;
+        }
+        return core
+            .servers()
+            .list()
+            .into_iter()
+            .find(|server| server.remote.owner().as_deref() == Some(owner));
+    }
+    None
+}
+
+/// True iff `scope_id` strictly belongs to `server` (never leaking EE scopes to Cloud or vice versa).
+pub(crate) fn scope_belongs_to_server(
+    core: &Core,
+    scope_id: &str,
+    server: &crate::server::registry::ServerContext,
+) -> bool {
+    server_for_scope(core, scope_id).is_some_and(|owner| owner.server_id == server.server_id)
+}
+
+/// Resolves the connected server owning `folder`'s org boundary, or the default personal server
+/// for personal projects. Fails closed when an org boundary has no connected server.
 pub(crate) fn server_for_project(
     core: &Core,
     folder: &Path,
@@ -454,7 +615,38 @@ pub(crate) fn server_for_project(
             .ok_or_else(|| {
                 crate::server::CoreError::from("no connected server owns that organization")
             }),
-        None => Ok(core.servers().primary()),
+        None => Ok(default_personal_server(core)),
+    }
+}
+
+/// Resolves the connected server owning the caller's isolation boundary Org ID (across Space
+/// Chief, open or closed agent's project/space/cwd, and project folder), or the default personal
+/// server outside any org boundary. Fails closed when an org boundary has no connected server.
+pub(crate) fn server_for_caller(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    server_for_caller_and_peer(core, &super::access::Peer::App, agent_id, project)
+}
+
+/// Like [`server_for_caller`], but for personal (non-org) callers scopes remote `Peer::Device`
+/// requests strictly to the peer's owning server instead of falling back to Cloud primary.
+pub(crate) fn server_for_caller_and_peer(
+    core: &Core,
+    peer: &super::access::Peer,
+    agent_id: Option<&str>,
+    project: &str,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    match caller_boundary_org(core, agent_id, project) {
+        Some(org) => core
+            .servers()
+            .for_org_str(&org)
+            .map(|(server, _)| server)
+            .ok_or_else(|| {
+                crate::server::CoreError::from("no connected server owns that organization")
+            }),
+        None => personal_server_for_peer(core, peer),
     }
 }
 
@@ -523,19 +715,14 @@ pub(crate) fn share_keys(core: &Core, path: &Path) -> Vec<String> {
     let folder = path.to_string_lossy();
     if let Some(link) = project_org_link(core, &folder) {
         let canonical = canonical_org_id(core, &link.org_id);
-        let mut keys = vec![org_project_key(&canonical, &link.org_project_id)];
+        let mut keys = vec![org_project_key_str(&canonical, &link.org_project_id)];
         if link.org_id != canonical {
-            keys.push(org_project_key(&link.org_id, &link.org_project_id));
+            keys.push(org_project_key_str(&link.org_id, &link.org_project_id));
         }
         return keys;
     }
     if let Some(org) = space_home_org(core, &folder) {
-        let canonical = canonical_org_id(core, &org);
-        let mut keys = vec![org_space_key(&canonical)];
-        if org != canonical {
-            keys.push(org_space_key(&org));
-        }
-        return keys;
+        return vec![org_space_key_str(&org)];
     }
     Vec::new()
 }

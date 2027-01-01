@@ -310,7 +310,7 @@ pub async fn install(plan: &Plan, mut progress: impl FnMut(Progress)) -> SimResu
             fraction: (done + package.size) as f64 / total as f64,
         });
         let (zip_at, root, folder) = (zip.clone(), plan.root.clone(), package.folder.clone());
-        tokio::task::spawn_blocking(move || unpack(&zip_at, &root.join(folder)))
+        sikemux_base::runtime::spawn_blocking(move || unpack(&zip_at, &root.join(folder)))
             .await
             .map_err(|error| error.to_string())??;
         let _ = std::fs::remove_file(&zip);

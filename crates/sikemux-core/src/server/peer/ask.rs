@@ -42,6 +42,8 @@ pub(crate) fn with_teammates(
             if example_org_target.is_none() {
                 example_org_target = Some(tm.ask_target.clone());
             }
+        } else if tm.has_host && example_org_target.is_none() {
+            example_org_target = Some(tm.ask_target.clone());
         }
         let mut entry = json!({
             "name": tm.person.name,

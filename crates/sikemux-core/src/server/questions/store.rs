@@ -204,6 +204,9 @@ impl Question {
                 .approval
                 .as_ref()
                 .and_then(|approval| approval.preview().cloned()),
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         }
     }
 
@@ -948,6 +951,141 @@ impl Questions {
             self.changed(&mut state);
         }
     }
+
+    fn snapshot_person_question(question: &Question) -> Option<PersonAskSnapshot> {
+        (question.listed_for_devices() && question.from_host.is_none()).then(|| PersonAskSnapshot {
+            id: question.id.clone(),
+            agent_id: question.agent_id.clone(),
+            name: question.name.clone(),
+            project: question.project.clone(),
+            work_id: question.work_id.clone(),
+            header: question.header.clone(),
+            text: question.text.clone(),
+            choices: question.choices.clone(),
+            pages: question.pages().map(|page| page.id.clone()).collect(),
+            link: question.link.clone(),
+            at: question.at,
+        })
+    }
+
+    /// Snapshots open local person-facing questions for E2EE `/v1/ask-inbox` publication.
+    pub(crate) fn open_person_snapshots(&self) -> Vec<PersonAskSnapshot> {
+        let state = self.state.locked();
+        state
+            .open
+            .iter()
+            .filter_map(Self::snapshot_person_question)
+            .collect()
+    }
+
+    /// Snapshots a single open local person-facing question by `ask_id`, if present.
+    pub(crate) fn open_person_snapshot(&self, ask_id: &str) -> Option<PersonAskSnapshot> {
+        let state = self.state.locked();
+        state
+            .open
+            .iter()
+            .find(|question| question.id == ask_id)
+            .and_then(Self::snapshot_person_question)
+    }
+
+    /// Matches a remote choice label (or 0-based index) against an open question.
+    /// Returns `None` if the question is no longer open locally.
+    pub(crate) fn match_choice_index(
+        &self,
+        ask_id: &str,
+        choice: Option<&str>,
+    ) -> Option<Option<usize>> {
+        let state = self.state.locked();
+        let question = state.open.iter().find(|question| question.id == ask_id)?;
+        let Some(wanted) = choice.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(None);
+        };
+        if let Some(idx) = question
+            .choices
+            .iter()
+            .position(|c| c.label.trim().eq_ignore_ascii_case(wanted))
+        {
+            return Some(Some(idx));
+        }
+        if let Ok(idx) = wanted.parse::<usize>() {
+            if idx < question.choices.len() {
+                return Some(Some(idx));
+            }
+        }
+        Some(None)
+    }
+
+    /// Closes an open local question when `/v1/ask-inbox` reports it withdrawn or expired.
+    pub(crate) fn close_from_inbox(&self, ask_id: &str) -> Option<(String, Option<u64>)> {
+        let mut state = self.state.locked();
+        let pos = state
+            .open
+            .iter()
+            .position(|question| question.id == ask_id)?;
+        let removed = state.open.remove(pos);
+        self.changed(&mut state);
+        Some((removed.project, removed.task_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_test_person_dialog(
+        &self,
+        id: &str,
+        agent_id: &str,
+        project: &str,
+        text: &str,
+        choices: Vec<QuestionChoice>,
+    ) {
+        let mut state = self.state.locked();
+        state.open.push(Question {
+            id: id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            name: "Chief".to_owned(),
+            cli: "claude".to_owned(),
+            project: project.to_owned(),
+            asked: text.to_owned(),
+            text: text.to_owned(),
+            header: Some("Test Ask".to_owned()),
+            choices,
+            blocked: true,
+            about: None,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            front: None,
+            opened: Vec::new(),
+            at: 1_760_000_000_000,
+            stage: Stage::Person { lead: None },
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            from_host: None,
+            from_person: None,
+            approval: None,
+            dialog: Some(format!("dlg-{id}")),
+            holds: Vec::new(),
+            task_id: None,
+            work_id: None,
+        });
+        self.changed(&mut state);
+    }
+}
+
+/// Read-only snapshot of an open person-facing question for E2EE ask-inbox sealing.
+#[derive(Clone, Debug)]
+pub(crate) struct PersonAskSnapshot {
+    pub(crate) id: String,
+    pub(crate) agent_id: String,
+    pub(crate) name: String,
+    pub(crate) project: String,
+    pub(crate) work_id: Option<String>,
+    pub(crate) header: Option<String>,
+    pub(crate) text: String,
+    pub(crate) choices: Vec<QuestionChoice>,
+    pub(crate) pages: Vec<String>,
+    pub(crate) link: Option<CallLink>,
+    pub(crate) at: u64,
 }
 
 #[cfg(test)]

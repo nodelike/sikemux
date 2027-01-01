@@ -341,6 +341,34 @@ impl Chats {
             .collect()
     }
 
+    /// Sleeping chats' policy evaluation targets: `(agent_id, provider, launch_cwd, feed)`.
+    pub fn resting_policy_targets(&self) -> Vec<(String, String, Option<PathBuf>, Arc<Feed>)> {
+        (self.resting.locked().iter())
+            .map(|resting| {
+                (
+                    resting.agent_id.clone(),
+                    resting.provider.clone(),
+                    resting.launch.as_ref().map(|launch| launch.cwd.clone()),
+                    resting.feed.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Updates a sleeping chat's stored launch permission mode when org policy clamps it.
+    pub fn update_resting_permission_mode(&self, agent_id: &str, mode: PermissionMode) {
+        if let Some(resting) = self
+            .resting
+            .locked()
+            .iter_mut()
+            .find(|resting| resting.agent_id == agent_id)
+        {
+            if let Some(launch) = resting.launch.as_mut() {
+                launch.permission_mode = mode;
+            }
+        }
+    }
+
     /// The feed the agent's chat kept while it slept, no longer kept apart, when it follows
     /// `session` if one is named. One that follows another session is let go of here, and
     /// stays on disk.
@@ -620,7 +648,10 @@ impl Chats {
             .retain(|resting| resting.agent_id != agent_id);
     }
 
-    fn stop_task(&self, agent_id: &str) -> Option<Option<tokio::task::JoinHandle<()>>> {
+    fn stop_chat(
+        &self,
+        agent_id: &str,
+    ) -> Option<(Arc<Chat>, Option<tokio::task::JoinHandle<()>>)> {
         let chat = {
             let mut chats = self.chats.locked();
             let chat = chats.remove(agent_id)?;
@@ -629,25 +660,30 @@ impl Chats {
         };
         let task = Self::halt(&chat);
         self.shelve(&chat);
-        Some(task)
+        Some((chat, task))
+    }
+
+    async fn settle_stopped(chat: Arc<Chat>, task: Option<tokio::task::JoinHandle<()>>) {
+        let deadline = tokio::time::Instant::now() + STOP_SETTLE;
+        if let Some(task) = task {
+            let _ = tokio::time::timeout_at(deadline, task).await;
+        }
+        chat.wait_agent_exit(deadline).await;
     }
 
     /// Whether the agent had a chat to stop. Its feed rests, so the clients reading it hear the
     /// chat when it starts again on its session.
     pub fn stop(&self, agent_id: &str) -> bool {
-        self.stop_task(agent_id).is_some()
+        self.stop_chat(agent_id).is_some()
     }
 
-    /// Stops the chat and waits briefly for its aborted task to finish tearing down the old agent
-    /// process before a replacement starts on the same session.
+    /// Stops the chat and waits for its aborted task and underlying agent process to exit before
+    /// a replacement opens the same session.
     pub async fn stop_and_wait(&self, agent_id: &str) -> bool {
-        const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-        let Some(task) = self.stop_task(agent_id) else {
+        let Some((chat, task)) = self.stop_chat(agent_id) else {
             return false;
         };
-        if let Some(task) = task {
-            let _ = tokio::time::timeout(STOP_SETTLE, task).await;
-        }
+        Self::settle_stopped(chat, task).await;
         true
     }
 
@@ -655,6 +691,21 @@ impl Chats {
     /// subagent or background task. Answers whether it stopped.
     pub fn stop_if_idle(&self, agent_id: &str) -> bool {
         self.get(agent_id).is_none() || (!self.at_work(agent_id) && self.stop(agent_id))
+    }
+
+    /// Stops the chat when idle and waits for its agent process to exit, so callers that
+    /// immediately reopen, relocate, or delete the same session do not race its locks.
+    pub async fn stop_if_idle_and_wait(&self, agent_id: &str) -> bool {
+        if self.get(agent_id).is_none() {
+            return true;
+        }
+        if self.at_work(agent_id) {
+            return false;
+        }
+        if let Some((chat, task)) = self.stop_chat(agent_id) {
+            Self::settle_stopped(chat, task).await;
+        }
+        true
     }
 
     /// Whether the agent's chat is in a turn or has tasks running.
@@ -774,6 +825,7 @@ impl Chats {
                 permissions: Mutex::new(HashMap::new()),
                 readiness: watch::channel(Readiness::Starting).0,
                 turn: Mutex::new(flags),
+                turn_seq: AtomicU64::new(0),
                 turn_over: tokio::sync::Notify::new(),
                 at_rest: AtomicBool::new(false),
                 releasing: AtomicBool::new(false),
@@ -786,10 +838,13 @@ impl Chats {
                 cli_version: Mutex::new(None),
                 keeper,
                 agent: Mutex::new(None),
+                agent_exit: Mutex::new(None),
                 restarts: Mutex::new(Default::default()),
                 published: Mutex::new(AgentState::Unknown),
                 unstarted: AtomicBool::new(false),
                 message_waiting: AtomicBool::new(false),
+                editing: AtomicBool::new(false),
+                after_turn: Mutex::default(),
                 brief: Mutex::new(None),
                 given_task: Mutex::new(None),
                 meter: Default::default(),
@@ -798,6 +853,7 @@ impl Chats {
                 rotation: Default::default(),
                 streamed_at: AtomicU64::new(0),
                 seen_mem_rev: AtomicU64::new(0),
+                changing_mode_count: AtomicUsize::new(0),
                 open_tools: Mutex::default(),
                 #[cfg(test)]
                 network_retry_policy: Mutex::new(None),
@@ -1025,5 +1081,125 @@ mod tests {
             chats.shelf.get("sleeping").unwrap().bytes,
             compressed.unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_and_wait_waits_for_agent_exit_after_task_abort() {
+        let chats = Chats::new(None);
+        let launch = ChatLaunch {
+            agent_id: "agent-codex-stop".into(),
+            provider: "codex".into(),
+            program: PathBuf::from("codex"),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: std::env::temp_dir(),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: Some("01a29d7f-2ded-7641-9bf7-aa9b6ef0f2f7".into()),
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, _rx) = Chat::for_test(launch, true);
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let writer_lock_held = Arc::new(AtomicBool::new(true));
+        chat.note_agent(0, Some(exit_rx));
+
+        struct ReleaseOnDrop {
+            tx: Option<watch::Sender<Option<String>>>,
+            lock: Arc<AtomicBool>,
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let tx = self.tx.take().unwrap();
+                let lock = self.lock.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    lock.store(false, Ordering::Release);
+                    let _ = tx.send(Some("exited".into()));
+                });
+            }
+        }
+
+        let guard = ReleaseOnDrop {
+            tx: Some(exit_tx),
+            lock: writer_lock_held.clone(),
+        };
+        *chat.task.locked() = Some(tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        }));
+        chats.chats.locked().insert("agent-codex-stop".into(), chat);
+
+        assert!(chats.stop_and_wait("agent-codex-stop").await);
+        assert!(
+            !writer_lock_held.load(Ordering::Acquire),
+            "stop_and_wait must not return before the old agent process exits and releases its writer lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_if_idle_and_wait_respects_busy_and_awaits_idle_exit() {
+        let chats = Chats::new(None);
+        let make_launch = |id: &str| ChatLaunch {
+            agent_id: id.into(),
+            provider: "codex".into(),
+            program: PathBuf::from("codex"),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: std::env::temp_dir(),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: Some("01a29d7f-2ded-7641-9bf7-aa9b6ef0f2f7".into()),
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+
+        let (busy_chat, _rx_busy) = Chat::for_test(make_launch("agent-busy"), true);
+        busy_chat.start_prompted();
+        chats
+            .chats
+            .locked()
+            .insert("agent-busy".into(), busy_chat.clone());
+        assert!(
+            !chats.stop_if_idle_and_wait("agent-busy").await,
+            "busy chat must not be stopped"
+        );
+        assert!(chats.get("agent-busy").is_some());
+
+        let (idle_chat, _rx_idle) = Chat::for_test(make_launch("agent-idle"), true);
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let writer_lock_held = Arc::new(AtomicBool::new(true));
+        idle_chat.note_agent(0, Some(exit_rx));
+        struct OnDrop(Option<watch::Sender<Option<String>>>, Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let tx = self.0.take().unwrap();
+                let lock = self.1.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    lock.store(false, Ordering::Release);
+                    let _ = tx.send(Some("exited".into()));
+                });
+            }
+        }
+        let dropper = OnDrop(Some(exit_tx), writer_lock_held.clone());
+        *idle_chat.task.locked() = Some(tokio::spawn(async move {
+            let _dropper = dropper;
+            std::future::pending::<()>().await;
+        }));
+        chats.chats.locked().insert("agent-idle".into(), idle_chat);
+
+        assert!(chats.stop_if_idle_and_wait("agent-idle").await);
+        assert!(
+            !writer_lock_held.load(Ordering::Acquire),
+            "stop_if_idle_and_wait must wait for the idle process to exit before returning"
+        );
+        assert!(chats.get("agent-idle").is_none());
     }
 }

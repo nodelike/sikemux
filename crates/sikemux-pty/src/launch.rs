@@ -139,32 +139,7 @@ fn quote_shell_word(value: &str, kind: Option<ShellKind>) -> String {
     }
 }
 
-/// Removed from every terminal before its own are set, so none inherits the
-/// identity of the terminal the app was started from.
-pub const OPTIONAL_PTY_ENV: &[&str] = &[
-    "GPUI_X11_SCALE_FACTOR",
-    vars::SHELL,
-    vars::SESSION_ID,
-    vars::SESSION_NAME,
-    vars::SESSION_KIND,
-    vars::PROJECT,
-    vars::WINDOW_ID,
-    vars::PANE_ID,
-    vars::AGENT_ID,
-    vars::AGENT_TYPE,
-    vars::BIN_PATH,
-    vars::CORE_SOCKET,
-    vars::CLI_ENDPOINT,
-    vars::CLI_ENDPOINT_PUBLISH,
-    vars::SHELL_INTEGRATION,
-    vars::TASK_EXECUTION_ID,
-    vars::TASK_TERMINAL_KEY,
-    vars::TASK_ID,
-    vars::TASK_SOURCE,
-    vars::TOOLS_MCP_COMMAND,
-    vars::TOOLS_MCP_ARGS,
-    vars::TOOLS_AGENT_ID,
-];
+pub use sikemux_process::vars::OPTIONAL_PTY_ENV;
 
 fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|value| !value.is_empty())

@@ -77,6 +77,8 @@ mod entry;
 pub(crate) use sikemux_repo::server::fast_forward;
 pub use sikemux_workspace::server::faces;
 mod ask_aside;
+pub(crate) mod ask_inbox;
+pub(crate) mod exec_policy;
 mod finished;
 mod follow;
 mod followed_releases;
@@ -96,7 +98,6 @@ pub(crate) mod peer_work;
 mod servers_calls;
 mod team_presence;
 mod teammate_asks;
-pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
 pub mod host_doctor;
 pub mod host_mode;
@@ -125,6 +126,7 @@ pub(crate) mod external_requests;
 pub mod m365;
 pub mod mail;
 pub mod mcp_discovery;
+pub(crate) mod mcp_export;
 pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
@@ -145,7 +147,7 @@ mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
 pub(crate) use sikemux_serve::server::part;
-mod parts;
+pub(crate) mod parts;
 pub(crate) use sikemux_repo::server::person_calls;
 pub mod pictures;
 mod pins;
@@ -176,6 +178,7 @@ pub(crate) mod role_routing;
 mod rollback;
 mod roster;
 pub(crate) use sikemux_remote::server::runtime_file;
+pub(crate) mod saas_ingest;
 pub mod saved;
 pub(crate) use sikemux_serve::server::serving;
 pub use sikemux_serve::server::session;
@@ -327,6 +330,9 @@ pub struct ServerConfig {
     pub update_patience: Duration,
     /// Shows the island over the notch once a window opens. Only the person's own core does.
     pub notch: bool,
+    /// Probes `local-models.d` manifests and well-known loopback ports for local runners.
+    /// Disabled for throwaway cores and when `SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY` is truthy.
+    pub discover_local_models: bool,
     /// The process this core stops everything with once it is gone, so a run that starts a
     /// throwaway core and dies leaves nothing behind.
     pub ends_with: Option<u32>,
@@ -336,6 +342,21 @@ pub struct ServerConfig {
     pub shed_org_id: Option<String>,
     /// Optional HTTP health/readiness bind address (`/healthz`, `/readyz`) for Org Shed mode.
     pub shed_health_bind: Option<String>,
+}
+
+pub(crate) fn is_truthy_env(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+pub(crate) fn local_model_discovery_disabled_in_env() -> bool {
+    is_truthy_env(
+        std::env::var(sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY)
+            .ok()
+            .as_deref(),
+    )
 }
 
 impl ServerConfig {
@@ -355,6 +376,7 @@ impl ServerConfig {
             handover_settle: upgrade::HANDOVER_SETTLE,
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: false,
+            discover_local_models: true,
             ends_with: None,
             host_mode: host_mode::HostMode::Personal,
             shed_org_id: None,
@@ -387,6 +409,7 @@ impl ServerConfig {
             handover_settle: upgrade::HANDOVER_SETTLE,
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: true,
+            discover_local_models: !local_model_discovery_disabled_in_env(),
             ends_with: None,
             host_mode: host_mode::HostMode::Personal,
             shed_org_id: None,
@@ -571,7 +594,11 @@ impl ServerCore for Core {
                     build: config.build.clone(),
                 }) as sikemux_kernel::Parts,
                 Box::new(workspace_state::WorkspaceFields {
-                    workspaces: workspace::Workspaces::new(data_dir, from_app::app_state(data_dir)),
+                    workspaces: workspace::Workspaces::with_local_model_discovery(
+                        data_dir,
+                        from_app::app_state(data_dir),
+                        config.discover_local_models,
+                    ),
                     names,
                     clones: new_project::Clones::default(),
                     preferences: preferences::Prefs::new(data_dir, themes::on_omarchy()),
@@ -654,6 +681,7 @@ impl ServerCore for Core {
                     hosts,
                     tailscale: tailscale::Tailscale::new(data_dir),
                     mods: mods::Mods::new(data_dir),
+                    notch: notch::Notch::new(),
                     chiefs: chief::Chiefs::new(data_dir),
                     now: now::Now::new(data_dir),
                     finishing: finished::Finishing::default(),
@@ -679,6 +707,8 @@ impl ServerCore for Core {
                     org_ops: org_ops::OrgOps::new(data_dir),
                     project_mgmt: project_mgmt::ProjectMgmt::default(),
                     work_graph: work_graph::WorkGraph::new(data_dir),
+                    saas_ingest: saas_ingest::SaasIngest::new(data_dir),
+                    mcp_export: mcp_export::McpExport::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });
@@ -767,7 +797,7 @@ impl ServerCore for Core {
     }
 
     fn is_idle(&self) -> bool {
-        !self.remote().is_enabled()
+        !self.servers().list().iter().any(|s| s.remote.is_enabled())
             && self.connections().locked().is_empty()
             && self.running_sessions() == 0
             && self.chats().count() == 0
@@ -776,7 +806,10 @@ impl ServerCore for Core {
     fn permit(&self, peer: &access::Peer, needs: access::Needs) -> CoreResult<()> {
         let standing = match peer {
             access::Peer::App | access::Peer::Local | access::Peer::Share { .. } => None,
-            access::Peer::Device { id } => self.remote().standing_of(id),
+            access::Peer::Device { server_id, id } => self
+                .servers()
+                .get_str(server_id)
+                .and_then(|server| server.remote.standing_of(id)),
         };
         access::permit(peer, standing, needs)
     }
@@ -1014,6 +1047,7 @@ async fn sweep(core: Arc<Core>) {
                 activity.checkpoint();
             })
             .await;
+            ask_inbox::sweep_due(&core).await;
         }
     }
 }
@@ -1031,6 +1065,85 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     // Only a core started afresh: one that took over keeps the tabs that were open.
     workspace::restore(&core);
     run_core(core, listener, lock).await
+}
+
+pub(crate) struct CoreHostApiSigner(pub(crate) std::sync::Weak<Core>);
+
+impl plugins::HostApiSigner for CoreHostApiSigner {
+    fn api_origin(&self) -> Option<String> {
+        let core = self.0.upgrade()?;
+        shares::default_personal_server(&core)
+            .remote
+            .signed_in_api()
+            .map(|url| url.trim_end_matches('/').to_owned())
+    }
+
+    fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<(String, String), String> {
+        let core = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+        let server = shares::default_personal_server(&core);
+        if server.remote.signed_in_api().is_none() {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        }
+        let (_, authorization, body_sha256) =
+            account::api::sign_host_request_on(&server, method, path, body)
+                .map_err(|error| error.to_string())?;
+        Ok((authorization, body_sha256))
+    }
+
+    fn sign_for_origin(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(String, String), String> {
+        let core = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+        let requested = origin.trim().trim_end_matches('/');
+        let signed_servers: Vec<Arc<registry::ServerContext>> = core
+            .servers()
+            .list()
+            .into_iter()
+            .filter(|server| server.remote.signed_in_api().is_some())
+            .collect();
+        if signed_servers.is_empty() {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        }
+        let matched = signed_servers.iter().find(|server| {
+            server
+                .remote
+                .signed_in_api()
+                .is_some_and(|api| api.trim_end_matches('/').eq_ignore_ascii_case(requested))
+        });
+        let Some(server) = matched else {
+            let allowed: Vec<String> = signed_servers
+                .iter()
+                .filter_map(|server| {
+                    server
+                        .remote
+                        .signed_in_api()
+                        .map(|api| api.trim_end_matches('/').to_owned())
+                })
+                .collect();
+            return Err(format!(
+                "Refusing to send Sikemux host credentials to OAuth broker origin {requested} (signed in to {})",
+                allowed.join(", ")
+            ));
+        };
+        let (_, authorization, body_sha256) =
+            account::api::sign_host_request_on(server, method, path, body)
+                .map_err(|error| error.to_string())?;
+        Ok((authorization, body_sha256))
+    }
 }
 
 pub(crate) async fn start_tools(core: &Arc<Core>) -> Option<tools::ToolEndpoint> {
@@ -1061,37 +1174,13 @@ pub(crate) async fn run_core(
         config.accounts_api.clone(),
     )
     .await;
+    let runtime_server = core.servers().personal_default();
     runtime_file::write(
         &remote::file_path(&config.socket),
-        core.remote().owner(),
-        core.remote().core_id(),
+        runtime_server.remote.owner(),
+        runtime_server.remote.core_id(),
     );
     if let Some(plugins::Provided(plugins)) = config.plugins {
-        struct CoreHostApiSigner(std::sync::Weak<Core>);
-        impl plugins::HostApiSigner for CoreHostApiSigner {
-            fn api_origin(&self) -> Option<String> {
-                self.0
-                    .upgrade()?
-                    .remote()
-                    .signed_in_api()
-                    .map(|url| url.trim_end_matches('/').to_owned())
-            }
-            fn sign(
-                &self,
-                method: &str,
-                path: &str,
-                body: &[u8],
-            ) -> Result<(String, String), String> {
-                let core = self
-                    .0
-                    .upgrade()
-                    .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
-                let (_, authorization, body_sha256) =
-                    account::api::sign_host_request(&core, method, path, body)
-                        .map_err(|error| error.to_string())?;
-                Ok((authorization, body_sha256))
-            }
-        }
         plugins.set_host_api_signer(Arc::new(CoreHostApiSigner(Arc::downgrade(&core))));
         vault::start(&core);
     }
@@ -1102,6 +1191,8 @@ pub(crate) async fn run_core(
     if let Some(data_dir) = config.data_dir.as_deref() {
         crate::agent_accounts::usage::keep_readings_in(data_dir.join("plan-limits.json"));
         crate::agent_accounts::unpaid::keep_in(data_dir.join("unpaid-accounts.json"));
+        crate::sessions::antigravity::keep_names_in(data_dir.join("antigravity-names.json"));
+        crate::agent_accounts::last_known::keep_in(data_dir.join("account-people.json"));
         let startup = core.clone();
         sikemux_base::runtime::spawn_task(async move {
             workspace::refresh_launchers(startup.clone()).await;
@@ -1518,5 +1609,1018 @@ mod tests {
         }
         assert!(!cloud_hdrs.contains("x-sikemux-purpose"));
         assert!(!cloud_hdrs.contains("x-omlx-cache-store"));
+    }
+
+    fn test_ee_auth_config(
+        api_origin: &str,
+        app_origin: &str,
+    ) -> sikemux_accounts::auth_config::AuthConfig {
+        serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": api_origin,
+            "appOrigin": app_origin,
+            "serverName": "Acme Enterprise",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant-acme/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant-acme/oauth2/v2.0/authorize",
+                "clientId": "acme-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft Entra ID"
+            }
+        }))
+        .expect("valid EE auth config")
+    }
+
+    #[test]
+    fn ee_only_and_dual_server_routing_isolation_and_idle_check() {
+        use super::{
+            access, harness, hooks, remote, shares, triggers, Core, CoreError, CoreHostApiSigner,
+            ServerCore,
+        };
+        use crate::server::plugins::HostApiSigner;
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{BuildIdentity, DeviceAccess, DeviceInfo};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+        let ee_org_ref = format!("{}/org-ee-1", ee.server_id);
+        let ee_org_scope = format!("org:{ee_org_ref}");
+        let ee_proj_scope = format!("project:{ee_org_ref}:proj-9");
+
+        // Configure EE-only sign-in (Cloud remains signed out).
+        let ee_secret = iroh::SecretKey::from_bytes(&[33u8; 32]);
+        let ee_host_id = ee_secret.public().to_string();
+        ee.remote.stand_in(ee_secret, Some("ee-user-1"), Vec::new());
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: "ee-iphone".into(),
+                    name: "EE iPhone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-user-1".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee phone");
+
+        // 1. C1: Core::permit authorizes EE Peer::Device against EE server and rejects cross-server.
+        let ee_peer = access::Peer::Device {
+            server_id: ee.server_id.as_str().to_owned(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&ee_peer, access::Needs::Full).is_ok());
+        let cloud_spoof = access::Peer::Device {
+            server_id: "cloud".into(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&cloud_spoof, access::Needs::Full).is_err());
+        let unknown_srv = access::Peer::Device {
+            server_id: "srv_missing".into(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&unknown_srv, access::Needs::Full).is_err());
+
+        // 2. C2: Core::is_idle() is false when only EE server is signed in / enabled.
+        assert!(
+            !core.is_idle(),
+            "core must not report idle while an EE-only server is signed in"
+        );
+
+        // 3. C2: EE-only scopes route strictly to EE (never Cloud).
+        let resolved_ee_org = shares::server_for_scope(&core, &ee_org_scope)
+            .expect("EE org scope should resolve to EE");
+        assert_eq!(resolved_ee_org.server_id, ee.server_id);
+        assert!(
+            shares::server_for_scope(&core, "org:srv_missing/org-missing").is_none(),
+            "disconnected server org scope must not silently fall back to Cloud"
+        );
+        assert_eq!(
+            triggers::cloud::server_for_trigger_scope(&core, &ee_org_scope)
+                .map(|s| s.server_id.clone()),
+            Some(ee.server_id.clone())
+        );
+        assert!(
+            triggers::cloud::server_for_trigger_scope(&core, "org:srv_missing/org-missing")
+                .is_none()
+        );
+
+        // 4. C2: Disconnected recorded server never fabricates a Cloud share URL.
+        let disconnected_url = harness::pages::try_share_url_for_recorded_server(
+            &core,
+            Some("srv_disconnected"),
+            None,
+            "page-1",
+            "secret-key",
+            || Err(CoreError::from("server not connected")),
+        );
+        assert!(
+            disconnected_url.is_none(),
+            "disconnected share server must return None instead of fabricating a Cloud URL"
+        );
+
+        // 5. Dual Cloud + EE: hooks scope filtering and CoreHostApiSigner origin isolation.
+        let cloud_secret = iroh::SecretKey::from_bytes(&[44u8; 32]);
+        let cloud_host_id = cloud_secret.public().to_string();
+        cloud
+            .remote
+            .stand_in(cloud_secret, Some("cloud-user-1"), Vec::new());
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        hooks::set_scope_subscriptions(
+            &core,
+            vec![
+                "org:org-cloud-1".into(),
+                ee_org_scope.clone(),
+                ee_proj_scope.clone(),
+                "org:srv_disconnected/org-disconnected".into(),
+            ],
+        );
+        let cloud_scopes = hooks::scopes_for_server(&core, &cloud);
+        assert_eq!(cloud_scopes, vec!["org:org-cloud-1".to_owned()]);
+        let ee_scopes = hooks::scopes_for_server(&core, &ee);
+        assert_eq!(ee_scopes, vec![ee_org_scope, ee_proj_scope]);
+
+        let signer = CoreHostApiSigner(Arc::downgrade(&core));
+        let (ee_auth, _) = signer
+            .sign_for_origin("https://ee.acme.internal", "GET", "/v1/test", b"")
+            .expect("sign for EE origin");
+        assert!(
+            ee_auth.contains(&ee_host_id),
+            "EE origin request must be signed with EE host key, got: {ee_auth}"
+        );
+        let (cloud_auth, _) = signer
+            .sign_for_origin("https://api.sikemux.com", "GET", "/v1/test", b"")
+            .expect("sign for Cloud origin");
+        assert!(
+            cloud_auth.contains(&cloud_host_id),
+            "Cloud origin request must be signed with Cloud host key, got: {cloud_auth}"
+        );
+        assert!(
+            signer
+                .sign_for_origin("https://untrusted.example.com", "GET", "/v1/test", b"")
+                .is_err(),
+            "CoreHostApiSigner must refuse unmatched origins instead of falling back to Cloud"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_server_pairing_signing_unlink_and_notify_isolation() {
+        use super::{access, calls, hosts, notify, remote, Core, ServerCore};
+        use crate::server::parts::Parts;
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_calls::remote::{DeviceChange, PairingAnswer};
+        use sikemux_process::clock::epoch_ms;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{
+            BuildIdentity, DeviceAccess, DeviceInfo, NotifyPrefs, PendingDevice,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+
+        let cloud_secret = iroh::SecretKey::from_bytes(&[51u8; 32]);
+        cloud
+            .remote
+            .stand_in(cloud_secret, Some("cloud-owner-acct"), Vec::new());
+        cloud.remote.inner.locked().stored.enabled = true;
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        let ee_secret = iroh::SecretKey::from_bytes(&[52u8; 32]);
+        ee.remote
+            .stand_in(ee_secret, Some("ee-owner-acct"), Vec::new());
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+
+        // Pair a phone on Cloud (owner) and phones on EE (dual owner + EE-only owner + hands-only member).
+        // Use the same device_id for `dual_phone` on BOTH servers to test notify/activity isolation.
+        let dual_phone_id = "phone-dual-owner";
+        let ee_only_owner_id = "phone-ee-only-owner";
+        let ee_member_id = "phone-ee-member";
+        for (server, owner_acct) in [(&cloud, "cloud-owner-acct"), (&ee, "ee-owner-acct")] {
+            server
+                .remote
+                .add_device(
+                    DeviceInfo {
+                        id: dual_phone_id.into(),
+                        name: "Dual Phone".into(),
+                        platform: "ios".into(),
+                        access: DeviceAccess::Full,
+                        paired_at: 1,
+                        last_seen: Some(1),
+                        via: None,
+                    },
+                    Some(owner_acct.into()),
+                    remote::AdmittedBy::Ticket,
+                )
+                .expect("pair owner phone");
+        }
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_only_owner_id.into(),
+                    name: "EE Only Owner".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee-only owner");
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_member_id.into(),
+                    name: "EE Member".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Watch,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-other-acct".into()),
+                remote::AdmittedBy::Person,
+            )
+            .expect("pair ee member");
+        ee.remote
+            .keep_hands_only(ee_member_id)
+            .expect("mark ee member hands-only");
+
+        // Add one pending pairing request on Cloud and one on EE.
+        let now = epoch_ms();
+        let cloud_pending = PendingDevice {
+            id: "req-cloud-1".into(),
+            device_id: "pending-cloud-dev".into(),
+            name: "Cloud Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _cloud_asked = cloud.remote.ask(
+            cloud_pending.clone(),
+            "cloud-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        let ee_pending = PendingDevice {
+            id: "req-ee-1".into(),
+            device_id: "pending-ee-dev".into(),
+            name: "EE Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _ee_asked = ee.remote.ask(
+            ee_pending.clone(),
+            "ee-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+
+        let cloud_owner_peer = access::Peer::device(cloud.server_id.as_str(), dual_phone_id);
+        let ee_owner_peer = access::Peer::device(ee.server_id.as_str(), dual_phone_id);
+        let ee_member_peer = access::Peer::device(ee.server_id.as_str(), ee_member_id);
+        let unknown_peer = access::Peer::device("srv_unknown", dual_phone_id);
+
+        // P0-1: pairing / admissions / answerPairing / changeDevice are strictly server-scoped.
+        let cloud_view = remote::pairing_for_peer(&core, &cloud_owner_peer).expect("cloud view");
+        assert_eq!(cloud_view.pending.len(), 1);
+        assert_eq!(cloud_view.pending[0].id, "req-cloud-1");
+        assert!(cloud_view.devices.iter().all(|d| d.id != ee_member_id));
+
+        let ee_view = remote::pairing_for_peer(&core, &ee_owner_peer).expect("ee view");
+        assert_eq!(ee_view.pending.len(), 1);
+        assert_eq!(ee_view.pending[0].id, "req-ee-1");
+        assert!(ee_view.devices.iter().any(|d| d.id == ee_member_id));
+
+        let local_view = remote::pairing_for_peer(&core, &access::Peer::Local).expect("local view");
+        assert_eq!(local_view.pending.len(), 2);
+        assert!(remote::pairing_for_peer(&core, &unknown_peer).is_err());
+        assert!(remote::admissions_for_peer(&core, &unknown_peer).is_err());
+
+        // Cloud owner phone MUST NOT approve/deny EE pending request or modify/revoke EE devices.
+        assert!(remote::answer_pairing_for_peer(
+            &core,
+            &cloud_owner_peer,
+            PairingAnswer {
+                id: "req-ee-1".into(),
+                allow: true,
+                access: DeviceAccess::Full,
+            },
+        )
+        .is_err());
+        assert!(ee.remote.is_pending("req-ee-1"));
+
+        assert!(remote::change_device_for_peer(
+            &core,
+            &cloud_owner_peer,
+            DeviceChange {
+                id: ee_member_id.into(),
+                access: Some(DeviceAccess::Full),
+            },
+        )
+        .is_err());
+        assert!(remote::change_device_for_peer(
+            &core,
+            &cloud_owner_peer,
+            DeviceChange {
+                id: ee_member_id.into(),
+                access: None,
+            },
+        )
+        .is_err());
+        assert!(ee.remote.is_paired(ee_member_id));
+
+        // P0-2: EE-only owner phone signs via EE server (never failing with UNPAIRED on Cloud).
+        let ee_only_owner_peer = access::Peer::device(ee.server_id.as_str(), ee_only_owner_id);
+        let spoofed_cloud_peer = access::Peer::device(cloud.server_id.as_str(), ee_only_owner_id);
+        calls::sign_peer(&core, &ee_only_owner_peer, "Test EE-only sign")
+            .await
+            .expect("EE-only owner phone must be able to sign on EE server");
+        calls::sign_peer(&core, &ee_owner_peer, "Test EE sign")
+            .await
+            .expect("EE owner phone must be able to sign on EE server");
+        assert!(
+            calls::sign_peer(&core, &spoofed_cloud_peer, "Test cross-server sign")
+                .await
+                .is_err(),
+            "EE-only phone claiming Cloud server_id must fail closed on sign"
+        );
+        assert!(
+            calls::sign_peer(&core, &ee_member_peer, "Test EE hands-only sign")
+                .await
+                .is_err(),
+            "hands-only EE phone must not be allowed to sign"
+        );
+        assert!(
+            calls::sign_peer(&core, &unknown_peer, "Test unknown sign")
+                .await
+                .is_err(),
+            "unknown server peer must fail closed on sign"
+        );
+
+        // P1-3 & P2-5: EE linked hosts appear in views/settle and unlink on revoke iff not on Cloud.
+        let ee_only_host = "ee-only-host-key";
+        let shared_host = "shared-cloud-ee-host-key";
+        let make_link = |id: &str| sikemux_remote::server::remote::StoredLink {
+            id: id.into(),
+            name: id.into(),
+            platform: "linux".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: Some(1),
+            addresses: Vec::new(),
+        };
+        ee.remote
+            .change(|stored| {
+                stored.links.push(make_link(ee_only_host));
+                stored.links.push(make_link(shared_host));
+                Ok(())
+            })
+            .expect("link on ee");
+        cloud
+            .remote
+            .change(|stored| {
+                stored.links.push(make_link(shared_host));
+                Ok(())
+            })
+            .expect("link on cloud");
+
+        let views = hosts::views(&core);
+        assert!(views.iter().any(|h| h.id == ee_only_host));
+        assert!(views.iter().any(|h| h.id == shared_host));
+
+        // Push outbox entries for both hosts and run settle(): EE-only host must NOT be dropped.
+        core.hosts().outbox.push(
+            ee_only_host,
+            hosts::Sending::new("status", serde_json::Value::Null),
+        );
+        core.hosts().outbox.push(
+            shared_host,
+            hosts::Sending::new("status", serde_json::Value::Null),
+        );
+        hosts::settle(&core);
+        assert!(core.hosts().outbox.has(ee_only_host));
+        assert!(core.hosts().outbox.has(shared_host));
+
+        // Revoking ee_only_host on EE unlinks it (clears its outbox).
+        remote::revoke_on(&core, &ee, ee_only_host).expect("revoke ee-only host");
+        assert!(!core.hosts().outbox.has(ee_only_host));
+
+        // Revoking shared_host on EE does NOT unlink it because Cloud still links it.
+        remote::revoke_on(&core, &ee, shared_host).expect("revoke shared host on ee");
+        assert!(core.hosts().outbox.has(shared_host));
+
+        // P1-4: Pairing notifications scope strictly to owning server and fail closed when settled.
+        let key_hex = hex::encode([7u8; 32]);
+        for server in [&cloud, &ee] {
+            server
+                .remote
+                .set_notifications(
+                    dual_phone_id,
+                    1,
+                    &key_hex,
+                    NotifyPrefs {
+                        needs_you: true,
+                        finished: true,
+                        problems: true,
+                        when: sikemux_wire::protocol::NotifyWhen::Always,
+                        muted: Vec::new(),
+                    },
+                )
+                .expect("set notifications");
+        }
+        // Live EE pairing signal goes ONLY to EE outbox, never Cloud.
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: ee_pending.clone(),
+            },
+            now,
+        );
+        assert!(
+            !ee.remote.outbox().take(10).is_empty(),
+            "EE owner phone should receive EE pairing push"
+        );
+        assert!(
+            cloud.remote.outbox().take(10).is_empty(),
+            "Cloud phone must NEVER receive EE pairing push"
+        );
+
+        // Already-expired/non-pending pairing signal must fail closed (zero pushes anywhere).
+        let stale_pending = PendingDevice {
+            id: "req-already-gone".into(),
+            device_id: "gone-dev".into(),
+            name: "Gone".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: stale_pending,
+            },
+            now,
+        );
+        assert!(ee.remote.outbox().take(10).is_empty());
+        assert!(cloud.remote.outbox().take(10).is_empty());
+
+        // Same phone device_id paired on both servers receives independent alerts without
+        // `alerted` key collisions even for an identical card id, and settling one server
+        // clears only that server's outbox.
+        let shared_req = PendingDevice {
+            id: "req-shared-id".into(),
+            device_id: "shared-joiner".into(),
+            name: "Shared Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _ = cloud.remote.ask(
+            shared_req.clone(),
+            "cloud-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        let _ = ee.remote.ask(
+            shared_req.clone(),
+            "ee-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: cloud.server_id.to_string(),
+                device: shared_req.clone(),
+            },
+            now,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 1);
+        assert_eq!(ee.remote.outbox().take(10).len(), 0);
+
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: shared_req.clone(),
+            },
+            now,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 0);
+        assert_eq!(ee.remote.outbox().take(10).len(), 1);
+
+        notify::handle(
+            &core,
+            notify::Signal::PairingSettled {
+                server_id: ee.server_id.to_string(),
+                id: shared_req.id.clone(),
+            },
+            now + 100,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 0);
+        assert_eq!(ee.remote.outbox().take(10).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ee_device_cannot_invoke_cloud_or_other_server_owner_rpcs() {
+        use super::{access, account, base, remote, Core, ServerCore};
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{ask, BuildIdentity, DeviceAccess, DeviceInfo, Request};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+
+        cloud.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[61u8; 32]),
+            Some("cloud-owner-acct"),
+            Vec::new(),
+        );
+        cloud.remote.inner.locked().stored.enabled = true;
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[62u8; 32]),
+            Some("ee-owner-acct"),
+            Vec::new(),
+        );
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+
+        let ee_phone_id = "phone-ee-owner-p0";
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_phone_id.into(),
+                    name: "EE Owner Phone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee owner phone");
+
+        let cloud_phone_id = "phone-cloud-owner-p0";
+        cloud
+            .remote
+            .add_device(
+                DeviceInfo {
+                    id: cloud_phone_id.into(),
+                    name: "Cloud Owner Phone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("cloud-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair cloud owner phone");
+
+        let ee_peer = access::Peer::device(ee.server_id.as_str(), ee_phone_id);
+        let cloud_peer = access::Peer::device(cloud.server_id.as_str(), cloud_phone_id);
+        let unknown_peer = access::Peer::device("srv_unknown", ee_phone_id);
+
+        // Host-wide account, server registry, device registration, tailnet, and host-link RPCs
+        // must all be rejected for any remote Peer::Device (Needs::NoDevice).
+        for method in [
+            "servers.remove",
+            "servers.sign_out",
+            "servers.add",
+            "servers.sign_in",
+            "servers.sign_in_finish",
+            "servers.sign_in_cancel",
+            "servers.discover",
+            "accountSignOut",
+            "accountBringSeat",
+            "accountSignInFinish",
+            "deviceChallenge",
+            "deviceJoinTicket",
+            "setTailnetOnly",
+            "tailnetOnly",
+            "renameAccountDevice",
+            "removeAccountDevice",
+            "accountPhones",
+            "linkHost",
+            "checkSshHost",
+            "installHost",
+            "hostSetup",
+            "dismissHostSetup",
+            "vault",
+            "orgVaults",
+            "orgModelKeyAdd",
+            "orgModelKeyRemove",
+            "orgVaultRemake",
+            "orgVaultLetIn",
+            "vaultRecoverySaved",
+            "vaultShowRecovery",
+            "vaultRecover",
+            "vaultKeep",
+            "vaultKeepNew",
+            "org_catalog.list",
+            "org_catalog.git_token",
+            "org_catalog.clone_repo",
+            "org_catalog.break_glass",
+            "org_catalog.rbac_settings",
+            "org_catalog.update_rbac_settings",
+            "org_catalog.sync",
+            "org_catalog.link_repo",
+            "org_catalog.connect_project",
+            "org_catalog.keep_local",
+            "org_catalog.publish",
+            "org_catalog.archive",
+            "org_catalog.restore",
+            "org_catalog.keep_personal",
+            "org_catalog.directory",
+            "org_catalog.request",
+            "org_catalog.requests",
+            "org_catalog.cancel_request",
+            "org_catalog.scan_and_link",
+            "org_catalog.list_org_requests",
+            "org_catalog.approve_request",
+            "org_catalog.reject_request",
+            "vaultList",
+            "vaultGet",
+            "vaultUpsert",
+            "vaultDelete",
+            "vaultAuditLog",
+            "vaultRequests",
+            "vaultRequestSubmit",
+            "vaultRequestCancel",
+            "vaultStageDocument",
+            "bugReportSubmit",
+            "openOnHost",
+            "moveChatToHost",
+            "sendSession",
+        ] {
+            let req = Request::Call(ask::Call {
+                method: method.into(),
+                params: serde_json::Value::Null,
+            });
+            let rule = access::rule(&req, base::access_of);
+            let err = core
+                .permit(&ee_peer, rule.needs)
+                .expect_err(&format!("EE Peer::Device must be denied `{method}`"));
+            assert_eq!(
+                err.to_string(),
+                access::LOCAL_ONLY,
+                "unexpected denial message for `{method}`"
+            );
+        }
+
+        // `requireApproval` and `setRequireApproval` remain callable by EE phones, but MUST
+        // scope strictly to the EE server and never mutate Cloud.
+        assert!(!cloud.remote.requires_approval());
+        assert!(!ee.remote.requires_approval());
+        remote::set_require_approval_for_peer(
+            &core,
+            &ee_peer,
+            sikemux_calls::remote::ApprovalSetting {
+                require_approval: true,
+            },
+        )
+        .expect("EE owner phone may toggle approval on EE server");
+        assert!(ee.remote.requires_approval());
+        assert!(
+            !cloud.remote.requires_approval(),
+            "EE phone setRequireApproval must NEVER mutate Cloud"
+        );
+        assert!(
+            remote::require_approval_for_peer(&core, &ee_peer)
+                .expect("ee read")
+                .require_approval
+        );
+        assert!(
+            !remote::require_approval_for_peer(&core, &cloud_peer)
+                .expect("cloud read")
+                .require_approval
+        );
+        assert!(remote::require_approval_for_peer(&core, &unknown_peer).is_err());
+        assert!(remote::set_require_approval_for_peer(
+            &core,
+            &unknown_peer,
+            sikemux_calls::remote::ApprovalSetting {
+                require_approval: true,
+            },
+        )
+        .is_err());
+
+        // `accountJoinOrg` must reject cross-server targets and fail closed on unknown servers.
+        let ee_to_cloud = account::join_org_for_peer(
+            &core,
+            &ee_peer,
+            "tok_123".into(),
+            Some("https://api.sikemux.com".into()),
+        )
+        .await;
+        assert!(
+            ee_to_cloud.is_err(),
+            "EE phone must not be able to invoke accountJoinOrg targeting Cloud"
+        );
+        let cloud_to_ee = account::join_org_for_peer(
+            &core,
+            &cloud_peer,
+            "tok_123".into(),
+            Some("https://ee.acme.internal".into()),
+        )
+        .await;
+        assert!(
+            cloud_to_ee.is_err(),
+            "Cloud phone must not be able to invoke accountJoinOrg targeting EE"
+        );
+        let unknown_join =
+            account::join_org_for_peer(&core, &unknown_peer, "tok_123".into(), None).await;
+        assert!(unknown_join.is_err());
+
+        // Stash and personal share routing must scope strictly to Peer::Device's owning server
+        // and never fall back to Cloud primary.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cloud_hits = Arc::new(AtomicUsize::new(0));
+        let ee_hits = Arc::new(AtomicUsize::new(0));
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cloud mock");
+        let ee_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ee mock");
+        let cloud_addr = cloud_listener.local_addr().expect("cloud addr");
+        let ee_addr = ee_listener.local_addr().expect("ee addr");
+
+        let cloud_hits_bg = cloud_hits.clone();
+        let cloud_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = cloud_listener.accept().await {
+                cloud_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"items":[],"cursor":null,"seenAt":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ee_hits_bg = ee_hits.clone();
+        let ee_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = ee_listener.accept().await {
+                ee_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"items":[],"cursor":null,"seenAt":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        cloud
+            .remote
+            .set_accounts_api(&format!("http://{cloud_addr}"));
+        ee.remote.set_accounts_api(&format!("http://{ee_addr}"));
+        let ee_stash_server = super::stash::server_for_peer(&core, &ee_peer)
+            .expect("EE peer resolves EE stash server");
+        assert_eq!(ee_stash_server.server_id, ee.server_id);
+        let cloud_stash_server = super::stash::server_for_peer(&core, &cloud_peer)
+            .expect("Cloud peer resolves Cloud stash server");
+        assert_eq!(cloud_stash_server.server_id, cloud.server_id);
+        assert!(super::stash::server_for_peer(&core, &unknown_peer).is_err());
+
+        let ee_stash = super::stash::list(&core, &ee_peer, super::stash::ListParams::default())
+            .await
+            .expect("EE stash list routes to EE mock");
+        assert!(ee_stash.signed_in);
+        assert_eq!(
+            ee_hits.load(Ordering::SeqCst),
+            1,
+            "EE stash::list must hit EE server"
+        );
+        assert_eq!(
+            cloud_hits.load(Ordering::SeqCst),
+            0,
+            "EE stash::list must NEVER hit Cloud primary"
+        );
+        assert!(
+            super::stash::list(&core, &unknown_peer, super::stash::ListParams::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+        cloud_task.abort();
+        ee_task.abort();
+
+        // Personal (non-org) share routing for shareChat / sharePage / shareDeliverable must
+        // target the peer's own server and fail closed for unknown servers.
+        assert_eq!(
+            super::shares::personal_server_for_peer(&core, &ee_peer)
+                .expect("EE personal share server")
+                .server_id,
+            ee.server_id
+        );
+        assert_eq!(
+            super::shares::server_for_caller_and_peer(&core, &ee_peer, None, "")
+                .expect("EE caller share server")
+                .server_id,
+            ee.server_id
+        );
+        assert_eq!(
+            super::harness::pages::server_for_page_context_for_peer(&core, &ee_peer, None, None)
+                .expect("EE page share server")
+                .server_id,
+            ee.server_id
+        );
+        assert!(super::shares::personal_server_for_peer(&core, &unknown_peer).is_err());
+        assert!(super::shares::server_for_caller_and_peer(&core, &unknown_peer, None, "").is_err());
+        assert!(super::harness::pages::server_for_page_context_for_peer(
+            &core,
+            &unknown_peer,
+            None,
+            None
+        )
+        .is_err());
+
+        // Mobile wire parity: every method in mobile/wire.json must stay device-callable
+        // (never gated to Needs::NoDevice).
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../mobile/wire.json"))
+                .expect("mobile/wire.json parses");
+        let mobile_calls = wire["calls"].as_array().expect("calls array");
+        assert!(!mobile_calls.is_empty());
+        for entry in mobile_calls {
+            let method = entry.as_str().expect("call name");
+            let needs = super::calls::row(method).needs;
+            assert!(
+                !matches!(needs, access::Needs::NoDevice),
+                "mobile/wire.json call `{method}` must not be Needs::NoDevice"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discover_local_models_false_skips_loopback_and_manifest_probing() {
+        use super::{socket, Core, ServerConfig, ServerCore};
+        use sikemux_workspace::server::workspace_state::WorkspaceParts;
+        use std::net::Ipv4Addr;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            let body = r#"{"data":[{"id":"host-private-model","owned_by":"omlx"}]}"#;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: omlx\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest_dir = dir.path().join("local-models.d");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::write(
+            manifest_dir.join("omlx-test.json"),
+            format!(
+                r#"{{"schemaVersion":1,"id":"omlx-test","label":"oMLX Test","endpoints":{{"openai":"http://127.0.0.1:{port}/v1"}}}}"#
+            ),
+        )
+        .expect("write manifest");
+
+        let disabled_core = Core::built(
+            ServerConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                discover_local_models: false,
+                ..ServerConfig::new(PathBuf::new())
+            },
+            socket::not_listening(),
+            0,
+        )
+        .expect("disabled core");
+        assert!(!disabled_core.workspaces().local_models.is_enabled());
+
+        let snapshot = disabled_core
+            .workspaces()
+            .local_models
+            .probe_now(&disabled_core)
+            .await;
+        assert!(snapshot.runner_meta.is_empty());
+        assert!(snapshot.models.is_empty());
+        assert!(snapshot.probed_at.is_none());
+
+        // Background watcher loop exits immediately when disabled.
+        sikemux_workspace::server::local_models::LocalModelWatcher::run(disabled_core.clone())
+            .await;
+
+        let listed = sikemux_workspace::server::model_providers::list(&disabled_core)
+            .await
+            .expect("list");
+        assert!(listed.iter().all(|p| p.id != "omlx-test"));
+        assert!(
+            sikemux_workspace::server::model_providers::on_hand(&disabled_core, dir.path())
+                .is_empty()
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "disabled local model discovery must never touch loopback ports"
+        );
+
+        // Positive control: with discover_local_models = true, the same manifest is probed.
+        let enabled_core = Core::built(
+            ServerConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                discover_local_models: true,
+                ..ServerConfig::new(PathBuf::new())
+            },
+            socket::not_listening(),
+            0,
+        )
+        .expect("enabled core");
+        let enabled_snapshot = enabled_core
+            .workspaces()
+            .local_models
+            .probe_now(&enabled_core)
+            .await;
+        assert!(enabled_snapshot.runner_meta.contains_key("omlx-test"));
+        assert!(hits.load(Ordering::SeqCst) > 0);
+        server.abort();
     }
 }

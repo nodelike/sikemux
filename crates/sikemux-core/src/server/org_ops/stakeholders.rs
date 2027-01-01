@@ -959,7 +959,7 @@ impl StakeholderIndex {
                 out.push(contact.to_public_view());
             }
         }
-        out.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut out, |a, b| {
             a.display_label
                 .to_ascii_lowercase()
                 .cmp(&b.display_label.to_ascii_lowercase())

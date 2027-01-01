@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
 use super::{access, display, host_stats, inbox, layout, updates, workspace, Core};
-use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
@@ -234,7 +234,7 @@ impl DeviceViewCore for Core {
             .map(|s| s.info())
             .filter(|info| !self.spares().hides(info.pane_id.as_deref()))
             .collect();
-        sessions.sort_by_key(|info| info.id);
+        sikemux_base::sort::by_key(&mut sessions, |info| info.id);
         self.workspaces().place(&mut sessions);
         let saved = self.workspaces().saved_active_times();
         for info in &mut sessions {
@@ -263,7 +263,7 @@ impl DeviceViewCore for Core {
             .harness()
             .questions
             .blocks_on_person_active(agent_id, |id| {
-                self.person_calls().question_snoozed_until(id).is_none()
+                self.person_calls().question_waits_on_person(id)
             });
         active_question
             || super::sign_in_asks::waiting(self, agent_id).is_some()
@@ -293,7 +293,7 @@ impl DeviceViewCore for Core {
             let asking = self.needs_person(&chat.agent_id);
             display::show_chat(chat, asking);
         }
-        chats.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut chats, |a, b| {
             std::cmp::Reverse(a.active_at)
                 .cmp(&std::cmp::Reverse(b.active_at))
                 .then_with(|| a.agent_id.cmp(&b.agent_id))
@@ -409,6 +409,7 @@ impl DeviceViewCore for Core {
             project.git = git;
             project.cloning = self.clones().of(&project.id);
         }
+        super::org_catalog::sync::apply_pending_server_moves(self, &mut workspace.projects);
         (self.workspaces().reaches).follow(&mut workspace.projects);
         super::browser_profiles::apply_to_projects(
             &preferences.browser_profiles,
@@ -439,7 +440,7 @@ impl DeviceViewCore for Core {
             .any(|session| session.group == Some(AgentGroup::Working));
         let mut attentions = self.chats().attentions();
         attentions.extend(inbox::foreign_attentions(self));
-        attentions.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+        sikemux_base::sort::by(&mut attentions, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
         let mut recent = self.workspaces().recent(&chats, &self.triggers().held());
         title_chief_recents(self, &mut recent);
         let inbox = inbox::view(self, &chats, &sessions);
@@ -489,7 +490,7 @@ impl DeviceViewCore for Core {
             now,
             pins: super::pins::shown(self),
             layout: Box::default(),
-            account: self.account().shown().map(Box::new),
+            account: self.servers().primary().account.shown().map(Box::new),
             face_style: Box::new(self.faces().style()),
             load: self.shows_load().then(|| {
                 let load = host_stats::load(self);
@@ -519,9 +520,10 @@ impl DeviceViewCore for Core {
 
     fn client_wants_load(&self, client: &ClientConn) -> bool {
         match &client.peer {
-            access::Peer::Device { id } => !self
-                .remote()
-                .device_platform(id)
+            access::Peer::Device { server_id, id } => !self
+                .servers()
+                .get_str(server_id)
+                .and_then(|server| server.remote.device_platform(id))
                 .is_some_and(|platform| matches!(platform.as_str(), "ios" | "android")),
             peer => !matches!(peer, access::Peer::Share { .. }),
         }
@@ -642,12 +644,15 @@ impl DeviceViewCore for Core {
             out
         };
         for (client, frame) in to_send {
-            client.send(frame);
+            client.send_device_view(frame);
         }
         (moving, next_remote_due)
     }
 
     fn send_device_view(&self, client: &ClientConn) {
+        if client.is_closed() {
+            return;
+        }
         let fronted = layout::fronted(self);
         let fronted_id = client.peer.device_id().filter(|id| fronted.contains(id));
         let wants_load = self.client_wants_load(client);
@@ -677,7 +682,7 @@ impl DeviceViewCore for Core {
             last.remote_sent_at.insert(client.id, Instant::now());
             last.remote_last_frame.insert(client.id, frame.clone());
         }
-        client.send(frame);
+        client.send_device_view(frame);
     }
 }
 
@@ -756,7 +761,7 @@ pub(super) async fn serve(core: Arc<Core>) {
 
 impl super::part::Part for DeviceViews {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(serve(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(serve(core.clone()))]
     }
 }
 
@@ -790,12 +795,7 @@ fn stand_projects(
     }
     for project in projects {
         let path = project.path.to_string_lossy();
-        let open = (calls.iter()).filter(|call| {
-            call.project == path
-                && call.state == CallState::Open
-                && !call.snoozed()
-                && !call.is_forwarded()
-        });
+        let open = (calls.iter()).filter(|call| call.project == path && call.waits_on_person());
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
         if let Some(link) = project.org_project.as_mut() {

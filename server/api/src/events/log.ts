@@ -23,6 +23,7 @@ interface NewEvent {
   subject?: string;
   subjectRole?: DeviceRole;
   reason?: RevokeReason;
+  meta?: Record<string, unknown>;
 }
 
 function rowOf(event: NewEvent) {
@@ -32,6 +33,7 @@ function rowOf(event: NewEvent) {
     subject: event.subject ?? null,
     subject_role: event.subjectRole ?? null,
     reason: event.reason ?? null,
+    meta: event.meta ? JSON.stringify(event.meta) : null,
   };
 }
 

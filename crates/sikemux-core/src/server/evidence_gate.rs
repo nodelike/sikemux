@@ -664,7 +664,7 @@ pub fn project_compact_ledger(
         .collect();
 
     // Order eligible receipts by role relevance while preserving recency determinism.
-    eligible.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut eligible, |a, b| {
         role_priority(role, b)
             .cmp(&role_priority(role, a))
             .then_with(|| b.step_id.cmp(&a.step_id))
@@ -836,13 +836,19 @@ pub(crate) fn record_settled_dispatch(
     let kind = classify_receipt_kind(Some(core), method, params);
     let (exit_ok, sha256, commit_sha, summary) = match outcome {
         Ok(value) => {
-            let exit_ok = value
-                .get("exitCode")
-                .and_then(Value::as_i64)
-                .is_none_or(|code| code == 0);
+            let needs_sign_in = value.get("needsSignIn").and_then(Value::as_bool) == Some(true);
+            let exit_ok = !needs_sign_in
+                && value
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .is_none_or(|code| code == 0);
             let sha = canonical_json_sha256(value);
             let commit = extract_commit_sha(value);
-            let summary = summarize_ok(method, params, value, commit.as_deref());
+            let summary = if needs_sign_in {
+                format!("{method} needs sign-in")
+            } else {
+                summarize_ok(method, params, value, commit.as_deref())
+            };
             (exit_ok, sha, commit, summary)
         }
         Err(error) => {

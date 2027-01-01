@@ -308,7 +308,7 @@ pub fn hosts(bench: &Workbench) -> Vec<Listed<'_>> {
         })
     });
     let mut listed: Vec<Listed> = std::iter::once(this).chain(others).collect();
-    listed.sort_by_key(|host| host.state.rank());
+    sikemux_base::sort::by_key(&mut listed, |host| host.state.rank());
     listed
 }
 

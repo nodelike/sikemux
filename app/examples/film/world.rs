@@ -44,8 +44,9 @@ impl World {
         asks: bool,
         clock: &Path,
         mut account: Option<Account>,
-        signs_in_at_step: bool,
+        steps: &[Step],
     ) -> anyhow::Result<Self> {
+        let has = |verb: &str| steps.iter().any(|step| step.verb == verb);
         let work = &args.work;
         let home = work.join("home");
         let claude = home.join(".claude");
@@ -176,6 +177,12 @@ impl World {
         } else if let Some(api) = &recorded_api {
             command.env(sikemux_process::vars::API_URL, &api.url);
         }
+        if has("worked-in") {
+            // Folders in the temporary folder are never offered as projects, and the world is in it.
+            let temporary = work.join("tmp");
+            std::fs::create_dir_all(&temporary)?;
+            command.env("TMPDIR", temporary);
+        }
         if let Some(replies) = &replies {
             command.env("FAKE_CLAUDE_SCRIPT", replies);
             command.env("FAKE_ACP_SCRIPT", replies);
@@ -248,7 +255,7 @@ impl World {
             linked: Vec::new(),
             account,
         };
-        if !signs_in_at_step {
+        if !has("signed-in") {
             world.sign_in()?;
         }
         Ok(world)
@@ -648,6 +655,34 @@ impl World {
         Ok(())
     }
 
+    /// A repository Claude ran `chats` chats in before Sikemux came, the last one `minutes` ago.
+    fn worked_in(&self, name: &str, chats: usize, minutes: u64) -> anyhow::Result<()> {
+        let projects = self.home.join("Projects");
+        let folder = projects.join(name);
+        std::fs::create_dir_all(&folder)?;
+        self.git(&folder, &["init", "-q", "-b", "main"])?;
+        let first = 200 + std::fs::read_dir(&projects)?.count() * 20;
+        for at in 0..chats {
+            let title = format!("{name} {}", at + 1);
+            save_transcript(&self.claude, &folder, first + at, &title, minutes)?;
+        }
+        Ok(())
+    }
+
+    /// Stands in for `curl`, so an agent's installer runs from here and stays at its download or
+    /// stops.
+    fn installer(&self, does: &str) -> anyhow::Result<()> {
+        let ends = match does {
+            "waits" => "exec sleep 86400",
+            "fails" => "echo \"curl: (56) The connection was reset\"; exit 1",
+            other => bail!("an installer can't be {other}"),
+        };
+        let script = format!(
+            "#!/bin/sh\ncat <<'END'\necho 'Finding the latest release'\necho 'Downloading for macOS'\n{ends}\nEND\n"
+        );
+        stand_in(&self.work.join("bin"), "curl", &script)
+    }
+
     /// Does `step` when it is the core's to do.
     pub(super) fn chat_named(&self, name: &str) -> anyhow::Result<String> {
         (self.named.get(name).cloned()).ok_or_else(|| anyhow!("no chat named {name}"))
@@ -693,6 +728,14 @@ impl World {
                 }))?;
             }
             "signed-out" => self.sign_out_antigravity()?,
+            "worked-in" => {
+                self.worked_in(
+                    step.text(0)?,
+                    step.text(1)?.parse()?,
+                    step.text(2)?.parse()?,
+                )?;
+            }
+            "installer" => self.installer(step.text(0)?)?,
             "host" => self.link_host(step.text(0)?, step.text(1).ok())?,
             "joins" => self.join_device(
                 step.text(0)?,
@@ -994,6 +1037,7 @@ impl World {
                 };
                 let params = params
                     .replace("$project", &path.to_string_lossy())
+                    .replace("$team", &self.team_server()?)
                     .replace("$chat", self.chat.as_deref().unwrap_or_default())
                     .replace("$checkout", self.checkout.as_deref().unwrap_or_default());
                 let answer = self.call(step.text(0)?, serde_json::from_str(&params)?)?;
@@ -1118,6 +1162,17 @@ fn seat_team(folder: &Path, work: &Path, home: &Path, socket: &Path) -> anyhow::
         )),
     )?;
     Ok(())
+}
+
+impl World {
+    /// The id the core gives the server of the scene's recorded team, which its orgs' ids begin
+    /// with; none without a recorded team.
+    pub(super) fn team_server(&self) -> anyhow::Result<String> {
+        let Some(api) = &self.recorded_api else {
+            return Ok(String::new());
+        };
+        Ok(sikemux_client::accounts::config::ServerId::from_origin(&api.url)?.to_string())
+    }
 }
 
 /// Gives the server at `url` the recorded host key: a core keeps one key per server, and drops
@@ -1264,7 +1319,7 @@ if [ "$1" = login ]; then
   echo 'Signed in.'
   exit 0
 fi
-[ "$1" = models ] && [ ! -e "$bin/agy-account" ] && exit 1
+[ "$1" = models ] && [ ! -e "$bin/agy-account" ] && echo 'Error: Not signed in. Run `agy login` to sign in.' && exit 1
 exec "$bin/agy-signed-in" "$@"
 "#;
 
@@ -1318,11 +1373,50 @@ pub(super) fn core_command(program: &Path, bin: &Path) -> sikemux_process::comma
     // Set by a Sikemux agent's own shell, they point past the world's .zshrc.
     command.env_remove("ZDOTDIR");
     command.env_remove(sikemux_process::vars::USER_ZDOTDIR);
+    // Strip host XDG roots so throwaway cores never read personal config or local-models.d.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("XDG_") {
+            command.env_remove(&name);
+        }
+    }
+    for name in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_DIRS",
+    ] {
+        command.env_remove(name);
+    }
+    command.env(sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY, "1");
     // The GitHub connector signs in with them, and the pictures would show the person's account.
     for token in ["GH_TOKEN", "GITHUB_TOKEN"] {
         command.env_remove(token);
     }
     command
+}
+
+/// Binds a local loopback listener, preferring sandbox-admitted ports when running inside
+/// Sikemux's Seatbelt containment so the throwaway core can reach film stand-in servers.
+pub(super) fn bind_loopback() -> std::io::Result<std::net::TcpListener> {
+    if let Ok(raw) = std::env::var("SIKEMUX_SANDBOX_LOOPBACK_PORTS") {
+        let mut last_err = None;
+        for port in raw
+            .split(',')
+            .filter_map(|token| token.trim().parse::<u16>().ok())
+            .filter(|port| *port > 0)
+        {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return Ok(listener),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    std::net::TcpListener::bind("127.0.0.1:0")
 }
 
 #[cfg(all(test, unix))]
@@ -1347,5 +1441,37 @@ mod tests {
             String::from_utf8_lossy(&found.stdout).trim(),
             bin.join("open").display().to_string()
         );
+    }
+
+    #[test]
+    fn a_world_core_strips_xdg_roots_and_disables_local_model_discovery() {
+        let bin = std::env::temp_dir().join(format!("film-env-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).expect("bin");
+        let command = core_command(Path::new("/bin/sh"), &bin);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        std::fs::remove_dir_all(&bin).ok();
+
+        assert!(envs.iter().any(|(k, v)| {
+            k == sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY && v.as_deref() == Some("1")
+        }));
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} to be removed from throwaway core env"
+            );
+        }
     }
 }

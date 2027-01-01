@@ -7,6 +7,22 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{22}$"
     },
+    "PageAccessLevel": {
+      "description": "Who may view a shared page holding its /p/<id>#<key> link.",
+      "type": "string",
+      "enum": ["public", "org", "project"]
+    },
+    "PageAccessUpdate": {
+      "description": "Changes who may open an existing shared page without changing its URL.",
+      "type": "object",
+      "properties": {
+        "accessLevel": { "$ref": "#/$defs/PageAccessLevel" },
+        "orgId": { "type": "string", "minLength": 1 },
+        "projectId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["accessLevel"],
+      "additionalProperties": false
+    },
     "PageShare": {
       "description": "A page the host shared. Its HTML is sealed with the key in the link, so the server cannot read it.",
       "type": "object",
@@ -21,7 +37,10 @@
           "description": "How many times a viewer has opened the page.",
           "type": "integer",
           "minimum": 0
-        }
+        },
+        "accessLevel": { "$ref": "#/$defs/PageAccessLevel" },
+        "orgId": { "type": "string" },
+        "projectId": { "type": "string" }
       },
       "required": ["id", "expiresAt", "views"],
       "additionalProperties": false
@@ -43,7 +62,10 @@
         "ended": {
           "description": "The host stopped sharing it. An expired page is not ended; its expiresAt is past.",
           "type": "boolean"
-        }
+        },
+        "accessLevel": { "$ref": "#/$defs/PageAccessLevel" },
+        "orgId": { "type": "string" },
+        "projectId": { "type": "string" }
       },
       "required": ["id", "expiresAt", "views", "ended"],
       "additionalProperties": false
@@ -85,6 +107,9 @@
         "title": { "type": "string" },
         "sharedBy": { "type": "string" },
         "kind": { "type": "string" },
+        "accessLevel": { "$ref": "#/$defs/PageAccessLevel" },
+        "orgId": { "type": "string" },
+        "projectId": { "type": "string" },
         "manifestSize": {
           "description": "Byte length of the sealed manifest text to upload directly to R2.",
           "type": "integer",

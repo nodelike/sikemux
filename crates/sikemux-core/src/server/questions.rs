@@ -67,7 +67,7 @@ pub(crate) use escalation::{
 pub(crate) use relay::{
     answer_relayed, answer_turned_away, closed_elsewhere, relay_arrived, relayed_here,
 };
-pub(crate) use store::Questions;
+pub(crate) use store::{PersonAskSnapshot, Questions};
 
 use answers::*;
 use pictures::*;
@@ -545,6 +545,9 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if let Some(id) = text_param(params, "edit", 64)? {
         return edit(core, request, &agent_id, &id).await;
     }
+    if matches!(params.get("updating"), Some(Value::Bool(true))) {
+        return Err("updating requires edit with the open ask's id".into());
+    }
     let mut text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
     check_question_budget(&text)?;
@@ -614,15 +617,15 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
+    let project_path = super::caller::project_of(core, request);
     let about_wanted = text_param(params, "about", 200)?;
     let (about, held_question) = match &about_wanted {
         Some(wanted) => match handed_question(core, &agent_id, wanted) {
             Some(about) => (Some(about), Some(wanted.clone())),
-            None => (about_of(core, &agent_id, wanted).await, None),
+            None => (about_of(core, &agent_id, &project_path, wanted).await, None),
         },
         None => (None, None),
     };
-    let project_path = super::caller::project_of(core, request);
     let held_work = held_question.as_deref().and_then(|id| {
         core.harness()
             .questions
@@ -834,14 +837,52 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             .to_owned();
         messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
     }
+    let auto_sign_in =
+        if question.asks_person() && question.blocked && question.tab.is_none() && !simulator_named
+        {
+            let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
+            if let Some(header) = question.header.as_deref() {
+                texts.push(header);
+            }
+            texts.push(&question.text);
+            for choice in &question.choices {
+                texts.push(&choice.label);
+                if let Some(detail) = choice.detail.as_deref() {
+                    texts.push(detail);
+                }
+            }
+            let why = question
+                .header
+                .as_deref()
+                .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
+            super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why)
+        } else {
+            None
+        };
+    let mut note = left_off(
+        sent_note(&question),
+        about_wanted.filter(|_| question.about.is_none()),
+        &unknown_pages,
+    );
+    if let Some((_, names)) = &auto_sign_in {
+        note.push_str(&format!(
+            " Also sent an in-chat sign-in card for {} (call sign_in directly next time instead of asking in prose).",
+            names.join(", ")
+        ));
+    }
     let mut answer = json!({
         "questionId": question.id,
         "askedOf": match &question.stage {
             Stage::Lead { lead_name, .. } => super::names::at_name(lead_name),
             Stage::Person { .. } => "the person".to_owned(),
         },
-        "note": left_off(sent_note(&question), about_wanted.filter(|_| question.about.is_none()), &unknown_pages),
+        "note": note,
     });
+    if let (Some((card_id, names)), Some(object)) = (auto_sign_in, answer.as_object_mut()) {
+        object.insert("signInShown".into(), json!(true));
+        object.insert("signInCardId".into(), json!(card_id));
+        object.insert("signInConnectors".into(), json!(names));
+    }
     if let (Some(call_tab), Some(object)) = (&question.tab, answer.as_object_mut()) {
         object.insert("tabId".into(), json!(call_tab.tab_id));
     }
@@ -864,6 +905,14 @@ async fn edit(
 ) -> Result<Value, String> {
     let params = &request.params;
     let withdraw = matches!(params.get("withdraw"), Some(Value::Bool(true)));
+    let updating = match params.get("updating") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("updating must be a boolean".into()),
+    };
+    if updating && withdraw {
+        return Err("cannot withdraw and mark updating at the same time".into());
+    }
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?;
     if !withdraw {
         if let Some(text) = text.as_deref() {
@@ -881,8 +930,34 @@ async fn edit(
     }
     let pick = params.get("pick").and_then(Value::as_str);
     let link = link_param(params.get("link"))?;
+    let page_ids = pages_param(params)?;
+    if updating {
+        let has_edits = text.is_some()
+            || header.is_some()
+            || choices.is_some()
+            || pick.is_some()
+            || link.is_some()
+            || !page_ids.is_empty();
+        if has_edits {
+            return Err(
+                "pass updating: true on its own before revising, or omit updating when submitting the revised ask"
+                    .into(),
+            );
+        }
+        let question_id = {
+            let state = core.harness().questions.state.locked();
+            let at = own_call(&state.open, agent_id, id)?;
+            state
+                .open
+                .get(at)
+                .map(|question| question.id.clone())
+                .ok_or("that call just closed")?
+        };
+        mark_updating(core, &question_id, asker_for_agent(core, agent_id))?;
+        return Ok(json!({ "updating": question_id }));
+    }
     let mut pages = Vec::new();
-    for id in &pages_param(params)? {
+    for id in &page_ids {
         match resolve_page(core, id).await {
             Some(page) => pages.push(page),
             None => return Err(format!("no page {id} to show")),
@@ -945,6 +1020,7 @@ async fn edit(
         Ok(question) => question,
         Err((question, held_withdrawn)) => {
             super::board::on_ask_withdrawn(core, &question.project, question.task_id, &question.id);
+            super::ask_inbox::on_local_withdrawn(core, question.id.clone());
             if let Some(lead) = question.lead_id() {
                 messages::withdraw(core, lead, &question.id);
             }
@@ -953,6 +1029,7 @@ async fn edit(
             }
             for held in &held_withdrawn {
                 super::board::on_ask_withdrawn(core, &held.project, held.task_id, &held.id);
+                super::ask_inbox::on_local_withdrawn(core, held.id.clone());
                 if let Some(lead) = held.lead_id() {
                     messages::withdraw(core, lead, &held.id);
                 }
@@ -965,6 +1042,7 @@ async fn edit(
         }
     };
     link_pages(core, &question).await;
+    super::ask_inbox::sync_open_questions(core);
     Ok(json!({ "edited": question.id }))
 }
 
@@ -1206,18 +1284,40 @@ async fn link_pages(core: &Core, question: &Question) {
     let _ = super::connection::blocking(linked).await;
 }
 
-/// The open agent `wanted` names, by name or id, looked for in the asker's project first. None
-/// when it is the asker itself, which the card already names.
-async fn about_of(core: &Arc<Core>, asker: &str, wanted: &str) -> Option<CallAsker> {
-    let wanted = wanted.trim_start_matches('@').to_owned();
-    let (core, asker) = (core.clone(), asker.to_owned());
+/// The open agent `wanted` names, by name or id, looked for in the asker's project first and
+/// scoped to Spaces visible to the asker. None when it is the asker itself, which the card already
+/// names.
+async fn about_of(
+    core: &Arc<Core>,
+    asker: &str,
+    asker_project: &str,
+    wanted: &str,
+) -> Option<CallAsker> {
+    let wanted = wanted.trim().trim_start_matches('@').to_owned();
+    let (core, asker, asker_project) = (core.clone(), asker.to_owned(), asker_project.to_owned());
     tokio::task::spawn_blocking(move || {
-        let project = core.names().get(&asker).map(|named| named.project);
+        let project = if !asker_project.is_empty() {
+            Some(asker_project)
+        } else {
+            core.names().get(&asker).map(|named| named.project)
+        };
+        let caller_project = project.as_deref().unwrap_or("");
         let found = (super::roster::listed(&core).into_iter())
             .filter(|listed| {
                 listed.agent_id == wanted
                     || (listed.name.as_deref())
                         .is_some_and(|name| name.eq_ignore_ascii_case(&wanted))
+            })
+            .filter(|listed| {
+                super::roster::check_space_access(
+                    &core,
+                    &asker,
+                    caller_project,
+                    &listed.project,
+                    &listed.agent_id,
+                    super::roster::AccessMode::List,
+                )
+                .is_ok()
             })
             .min_by_key(|listed| Some(&listed.project) != project.as_ref())?;
         (found.agent_id != asker).then(|| CallAsker {
@@ -1238,6 +1338,8 @@ fn page_of(core: &Core, id: &str) -> Option<CallPage> {
     Some(CallPage {
         title: crate::pages::title(&dir, id)?,
         id: id.to_owned(),
+        version: None,
+        updated_at: None,
     })
 }
 
@@ -1334,17 +1436,29 @@ pub(crate) fn ask_for_dialog(
 /// Closes the question on `agent_id`'s dialog `only`, or on all its dialogs,
 /// when they no longer wait.
 pub(crate) fn withdraw_dialogs(core: &Core, agent_id: &str, only: Option<&str>) {
-    let questions = &core.harness().questions;
-    let mut state = questions.state.locked();
-    let before = state.open.len();
-    state.open.retain(|question| {
-        let dialog = question.dialog.as_deref();
-        question.agent_id != agent_id
-            || dialog.is_none()
-            || only.is_some_and(|only| dialog != Some(only))
-    });
-    if state.open.len() != before {
-        questions.changed(&mut state);
+    let removed_ids: Vec<String> = {
+        let questions = &core.harness().questions;
+        let mut state = questions.state.locked();
+        let mut removed = Vec::new();
+        state.open.retain(|question| {
+            let dialog = question.dialog.as_deref();
+            let keep = question.agent_id != agent_id
+                || dialog.is_none()
+                || only.is_some_and(|only| dialog != Some(only));
+            if !keep {
+                removed.push(question.id.clone());
+            }
+            keep
+        });
+        if !removed.is_empty() {
+            questions.changed(&mut state);
+        }
+        removed
+    };
+    if let Some(core_arc) = core.arc() {
+        for id in removed_ids {
+            crate::server::ask_inbox::on_local_withdrawn(&core_arc, id);
+        }
     }
 }
 
@@ -1768,6 +1882,7 @@ pub(crate) async fn takeover_tab_closed(core: &Arc<Core>, agent_id: String, tab_
         removed
     };
     for question in closed {
+        crate::server::ask_inbox::on_local_withdrawn(core, question.id.clone());
         if let Some(lead) = question.lead_id() {
             messages::withdraw(core, lead, &question.id);
         }
@@ -1937,5 +2052,159 @@ fn browser_tab_context(url: &str, title: &str, profile: Option<&str>) -> String 
         (true, false) => format!(" ({})", meta.join(", ")),
         (false, true) => format!(" at {url}"),
         (false, false) => format!(" at {url} ({})", meta.join(", ")),
+    }
+}
+
+pub(crate) fn asker_for_agent(core: &Core, agent_id: &str) -> CallAsker {
+    CallAsker {
+        agent_id: agent_id.to_owned(),
+        name: core.names().name_or_id(agent_id),
+        cli: cli_of(core, agent_id),
+        chief: core.workspaces().is_chief(agent_id),
+    }
+}
+
+fn primary_page_version(core: &Core, call: &PersonCall) -> Option<u64> {
+    let page = call.page.as_ref()?;
+    core.harness()
+        .page_index
+        .version_info(&page.id)
+        .map(|info| info.versions)
+}
+
+/// Validates that `id` refers to a currently open ask before starting an update.
+pub(crate) fn check_open_ask_for_update(core: &Core, id: &str) -> Result<String, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("ask must be an open ask id".into());
+    }
+    if super::person_calls::open_call(core, id).is_some() {
+        return Ok(id.to_owned());
+    }
+    if core.harness().questions.is_open(id) {
+        return Ok(id.to_owned());
+    }
+    Err(format!("no open ask {id}"))
+}
+
+/// Records that the person replied in chat about open ask `call_id`.
+/// Never holds the ask or silences the bell.
+pub(crate) fn note_replied(core: &Core, call_id: &str, agent_id: &str) {
+    let Some(call) = super::person_calls::open_call(core, call_id) else {
+        return;
+    };
+    let version = primary_page_version(core, &call);
+    core.person_calls()
+        .note_replied(core, call_id, asker_for_agent(core, agent_id), version);
+}
+
+/// Marks open ask `ask_id` as actively being updated by `agent`, holding it off the bell
+/// until a new artifact version or ask edit lands (or the agent stops without one).
+pub(crate) fn mark_updating(
+    core: &Core,
+    ask_id: &str,
+    agent: CallAsker,
+) -> Result<PersonCall, String> {
+    if super::person_calls::open_call(core, ask_id).is_none()
+        && core.harness().questions.is_open(ask_id)
+    {
+        escalation::tell_calls(core);
+    }
+    let version = super::person_calls::open_call(core, ask_id)
+        .and_then(|call| primary_page_version(core, &call));
+    let call = core
+        .person_calls()
+        .note_updating(core, ask_id, agent, version)?;
+    escalation::tell_phones(core);
+    core.harness().questions.boards_changed();
+    Ok(call)
+}
+
+/// Records that artifact `page_id` got a new version, updating any open asks linked to it,
+/// waking snoozed asks, and re-alerting the bell.
+pub(crate) fn note_page_updated(
+    core: &Core,
+    page_id: &str,
+    title: &str,
+    version: Option<u64>,
+    by_agent: Option<&str>,
+) {
+    if !title.trim().is_empty() {
+        let mut state = core.harness().questions.state.locked();
+        for question in &mut state.open {
+            for page in question.page.iter_mut().chain(&mut question.more_pages) {
+                if page.id == page_id {
+                    page.title = title.to_owned();
+                }
+            }
+        }
+    }
+    let by = by_agent
+        .filter(|agent| !agent.is_empty())
+        .map(|agent| asker_for_agent(core, agent));
+    let updated = core
+        .person_calls()
+        .note_page_updated(core, page_id, title, version, by);
+    if !updated.is_empty() {
+        escalation::tell_phones(core);
+        core.harness().questions.boards_changed();
+    }
+}
+
+/// Notifies phones and boards when persisted `Updating` asks recover on core restart.
+pub(crate) fn notify_updating_recovered(core: &Core, stopped_from_updating: bool) {
+    if stopped_from_updating {
+        escalation::tell_phones(core);
+    }
+    core.harness().questions.boards_changed();
+}
+
+/// Called when an agent finishes a turn, fails, goes asleep, or closes.
+/// Clears `Replied` silently; transitions `Updating` to `StoppedWithoutUpdate` (without waking
+/// snoozed asks) and re-alerts the bell unless queued messages, active waits, or busy workers
+/// remain for this agent on a normal turn completion.
+pub(crate) fn updating_turn_ended(core: &Core, agent_id: &str, force: bool) {
+    if !force {
+        let now = core.agent_now(agent_id);
+        let has_queued = core
+            .chats()
+            .get(agent_id)
+            .is_some_and(|chat| chat.feed.has_queued())
+            || core.harness().mailbox.has_waiting(agent_id);
+        let waits_on_other_ask = core.agent_vault().has_open_for(agent_id)
+            || core.bug_reports().has_open_for(agent_id)
+            || super::sign_in_asks::waiting(core, agent_id).is_some()
+            || core
+                .harness()
+                .questions
+                .state
+                .locked()
+                .open
+                .iter()
+                .any(|q| {
+                    q.agent_id == agent_id
+                        && q.blocked
+                        && !core.person_calls().question_is_updating_by(&q.id, agent_id)
+                });
+        let still_working = has_queued
+            || now.in_background()
+            || waits_on_other_ask
+            || now.workers_busy(agent_id)
+            || super::turn_state::set_a_wake(core, agent_id)
+            || core
+                .triggers()
+                .wait_of(agent_id, sikemux_process::clock::epoch_ms(), |_| None)
+                .is_some();
+        if still_working {
+            return;
+        }
+    }
+    let (any_changed, stopped_from_updating) =
+        core.person_calls().note_updater_stopped(core, agent_id);
+    if stopped_from_updating {
+        escalation::tell_phones(core);
+        core.harness().questions.boards_changed();
+    } else if any_changed {
+        core.harness().questions.boards_changed();
     }
 }

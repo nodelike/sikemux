@@ -41,14 +41,20 @@ use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::layout::ActivateProjectParams;
 
 /// A click in the app's own window takes the keyboard back from a page holding it. On
-/// Linux a page is a window of another connection, which X would otherwise leave it with.
+/// Linux a page is a window of another connection, which X would otherwise leave it with;
+/// on macOS AppKit will not move `firstResponder` back to `GPUIView` on its own.
 #[cfg(target_os = "linux")]
-fn keyboard_back() {
+fn keyboard_back(_: &Window) {
     sikemux_browser::give_keyboard_back();
 }
 
-#[cfg(not(target_os = "linux"))]
-fn keyboard_back() {}
+#[cfg(target_os = "macos")]
+fn keyboard_back(window: &Window) {
+    gpui_native_view::reclaim_keyboard_for_window(window);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn keyboard_back(_: &Window) {}
 
 /// The longest a space's name may be, as on the Mac.
 pub(crate) const MAX_SPACE_NAME: usize = 40;
@@ -89,9 +95,12 @@ pub struct Workbench {
     /// What the per-project and worktree watches were last made for.
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
-    pub swarm: crate::swarm::Page,
+    /// Whether a freeze or a resume is on its way to the core.
+    pub(crate) braking: bool,
+    /// Whether the card that raises a reached spending limit is open.
+    pub(crate) limit_card: bool,
     pub thoughts: crate::thoughts::Page,
-    /// Swarm or Devices while one covers the stage in place of the tab in front.
+    /// Devices, the Library or Thoughts while one covers the stage in place of the tab in front.
     pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
@@ -270,6 +279,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let window_id = window.window_handle().window_id();
+        #[cfg(target_os = "macos")]
+        gpui_native_view::install_keyboard_guards();
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -502,7 +513,8 @@ impl Workbench {
             keys: Keyboard::new(window, cx),
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
-            swarm: crate::swarm::Page::new(cx),
+            braking: false,
+            limit_card: false,
             thoughts: crate::thoughts::Page::new(cx),
             screen: None,
             battery,
@@ -1339,7 +1351,7 @@ impl Render for Workbench {
             .track_focus(&self.keys.focus)
             .relative()
             .size_full()
-            .capture_any_mouse_down(|_, _, _| keyboard_back())
+            .capture_any_mouse_down(|_, window, _| keyboard_back(window))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|bench, _, _, cx| bench.step_visit(-1, cx)),

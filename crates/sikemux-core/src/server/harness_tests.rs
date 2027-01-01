@@ -843,6 +843,7 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
                     last_synced_at: None,
                     paused: false,
                     discoverable: true,
+                    pending_server_move: None,
                 }),
                 ..ProjectInfo::default()
             });
@@ -1155,4 +1156,252 @@ async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
         crate::server::shares::caller_boundary_org(&core, Some("agent-doc"), &project),
         None
     );
+}
+
+#[test]
+fn batch_spawn_handing_inherits_taint_and_binds_per_item_work_and_a2a_caps() {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::space::taint::{ExternalChatTaint, ExternalTaintScope};
+    use crate::server::swarm_safety;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    let lead_id = "lead-tainted";
+    let open: HashSet<String> = [lead_id, "child-b1", "child-b2"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    core.names().give(
+        Starting {
+            agent_id: lead_id,
+            project: project.clone(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        open.clone(),
+    );
+    for child in ["child-b1", "child-b2"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: child,
+                    lead: lead_id,
+                    project: Some(project.clone()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open.clone(),
+            )
+            .expect("hire batch child");
+    }
+    core.space()
+        .taint()
+        .mark_untrusted(lead_id, "web.search:external");
+    core.space()
+        .taint()
+        .mark_summary_only(lead_id, "space:secret-deal");
+    core.space().taint().mark_external_chat(
+        lead_id,
+        ExternalChatTaint {
+            scope: ExternalTaintScope::SameOrg,
+            org_id: "org-acme".into(),
+            project_scope: project.clone(),
+            bound_folder: project.clone(),
+            thread_id: "thread-a2a-1".into(),
+            peer_member: "teammate-1".into(),
+            marked_at: 1,
+            permanent: true,
+            trust_level: None,
+        },
+    );
+    swarm_safety::bind_agent_work(&core, lead_id, &project, 100, Some(5.0));
+    swarm_safety::bind_a2a_thread(&core, lead_id, "thread-a2a-1");
+    core.names().mark_for_person(lead_id, true);
+    assert!(core.names().for_person(lead_id));
+
+    // Simulate a 3-item batch where item 0 failed (not in `spawned`), item 1 inherits top-level
+    // task #200, and item 2 overrides task to #305 via `tasks[2].task`.
+    let request = HarnessRequest {
+        id: "batch-1".into(),
+        method: "agent.spawn".into(),
+        params: json!({
+            "task": 200,
+            "tasks": [
+                { "title": "Failed shard", "prompt": "fails" },
+                { "title": "Default task shard", "prompt": "check a" },
+                { "title": "Override task shard", "prompt": "check b", "task": 305 }
+            ]
+        }),
+        project: project.clone(),
+        agent_id: Some(lead_id.into()),
+    };
+    let answer = Ok(json!({
+        "count": 2,
+        "spawned": [
+            { "index": 1, "agentId": "child-b1", "name": "@B1" },
+            { "index": 2, "agentId": "child-b2", "name": "@B2" }
+        ],
+        "failed": [
+            { "index": 0, "title": "Failed shard", "error": "boom" }
+        ]
+    }));
+
+    let _ = handing(&core, &request, answer).expect("handing ok");
+
+    for child in ["child-b1", "child-b2"] {
+        let taint = core.space().taint().state(child);
+        assert!(taint.read_untrusted, "{child} must inherit UntrustedTaint");
+        assert!(
+            taint.external_chat.is_some(),
+            "{child} must inherit ExternalChatTaint"
+        );
+        assert!(
+            taint
+                .read_summary_only_scopes
+                .iter()
+                .any(|s| s == "space:secret-deal"),
+            "{child} must inherit SummaryOnlyEgressGate"
+        );
+        assert_eq!(
+            swarm_safety::a2a_thread_of_agent(&core, child).as_deref(),
+            Some("thread-a2a-1"),
+            "{child} must inherit A2A spend-cap thread"
+        );
+        assert!(
+            core.names().for_person(child),
+            "{child} must inherit for_person flag"
+        );
+    }
+
+    assert_eq!(
+        swarm_safety::work_of_agent(&core, "child-b1"),
+        Some((project.clone(), 200)),
+        "child-b1 must bind top-level task #200"
+    );
+    assert_eq!(
+        swarm_safety::work_of_agent(&core, "child-b2"),
+        Some((project, 305)),
+        "child-b2 must bind per-item tasks[2].task override #305 even when tasks[0] failed"
+    );
+}
+
+#[tokio::test]
+async fn harness_policy_blocks_viewer_git_commit_and_git_pr_writes_before_dispatch() {
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let viewer_dir = tmp.path().join("viewer-org");
+    let contrib_dir = tmp.path().join("contrib-org");
+    std::fs::create_dir_all(&viewer_dir).unwrap();
+    std::fs::create_dir_all(&contrib_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == contrib_proj.id {
+                    p.org_project = Some(mk_link("contrib-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let viewer_commit = HarnessRequest {
+        id: "h1".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "git.commit".into(),
+        params: json!({ "push": true }),
+    };
+    let err = check_org_viewer_harness_policy(&core, &viewer_commit).unwrap_err();
+    assert!(
+        err.contains("read-only") && err.contains("agent_teammate"),
+        "{err}"
+    );
+
+    let viewer_pr_write = HarnessRequest {
+        id: "h2".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_create_pull", "arguments": {} }),
+    };
+    let err = check_org_viewer_harness_policy(&core, &viewer_pr_write).unwrap_err();
+    assert!(
+        err.contains("read-only") && err.contains("bitbucket_create_pull"),
+        "{err}"
+    );
+
+    let viewer_pr_read = HarnessRequest {
+        id: "h3".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_pulls", "arguments": {} }),
+    };
+    check_org_viewer_harness_policy(&core, &viewer_pr_read).expect("read-only PR list allowed");
+
+    let contrib_commit = HarnessRequest {
+        id: "h4".into(),
+        project: contrib_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-contrib".into()),
+        method: "git.commit".into(),
+        params: json!({ "push": true }),
+    };
+    check_org_viewer_harness_policy(&core, &contrib_commit)
+        .expect("contributor git_commit allowed");
+
+    let contrib_pr_write = HarnessRequest {
+        id: "h5".into(),
+        project: contrib_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-contrib".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_create_pull", "arguments": {} }),
+    };
+    check_org_viewer_harness_policy(&core, &contrib_pr_write)
+        .expect("contributor PR write allowed");
 }

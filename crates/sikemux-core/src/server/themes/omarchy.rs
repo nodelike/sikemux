@@ -165,7 +165,7 @@ pub(crate) fn follow_background(core: &Core) {
     let Some(core) = core.arc() else {
         return;
     };
-    tokio::task::spawn_blocking(move || wear_background(&core));
+    sikemux_base::runtime::spawn_blocking(move || wear_background(&core));
 }
 
 async fn wear_background_off_thread(core: &Arc<Core>) {

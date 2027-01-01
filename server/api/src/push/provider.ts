@@ -4,12 +4,20 @@ import type {
   PushPlatform,
 } from "@sikemux/protocol";
 
+/** Plaintext alert fields for server-originated notifications (such as offline push reminders). */
+export interface PushAlert {
+  title: string;
+  body: string;
+}
+
 /** One notification for one phone, as a platform's push service receives it. */
 export interface PushMessage {
   token: string;
   kind: PushKind;
   collapseId: string;
   blob: string;
+  /** Plaintext alert for server-originated pushes when no sealed host blob exists. */
+  alert?: PushAlert;
   /** How long the platform may keep trying to reach the phone. */
   ttlSeconds: number;
   /** Which of Apple's push servers issued an iOS token. */

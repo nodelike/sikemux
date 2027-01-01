@@ -403,6 +403,163 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_chief_cannot_fail_open(
+) {
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::workspace::SpaceInfo;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-labs".into()],
+                },
+                SpaceInfo {
+                    id: "space-labs".into(),
+                    name: "Labs".into(),
+                    icon: "flask".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-work".into(),
+                    name: "Work".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-work".into()),
+                    chief: Some("agent-space-chief-work".into()),
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home-proj");
+    let labs_dir = root.path().join("labs-proj");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&labs_dir).unwrap();
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir))
+        .await
+        .unwrap();
+    let labs_proj = add_project(&core, AddProjectParams::at(labs_dir))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(labs_proj.id.clone(), Some("space-labs".into())),
+    )
+    .unwrap();
+
+    let home_path = home_proj.path.to_string_lossy().into_owned();
+    let labs_path = labs_proj.path.to_string_lossy().into_owned();
+
+    // One-way read-only Space overlap allows List/Read from Home -> Labs,
+    // but refuses Send because Labs could not reply symmetrically.
+    assert!(check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Read,
+    )
+    .is_ok());
+    let one_way_send = check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Send { explicit_id: true },
+    )
+    .unwrap_err();
+    assert!(
+        one_way_send.contains("mutual Space overlap"),
+        "expected mutual overlap requirement: {one_way_send}"
+    );
+
+    // Org Space Chief with empty caller_project MUST NOT fail open into Home Space.
+    let space_chief_err = check_space_access(
+        &core,
+        "agent-space-chief-work",
+        "",
+        &home_path,
+        "agent-home",
+        AccessMode::Send { explicit_id: true },
+    )
+    .unwrap_err();
+    assert!(
+        space_chief_err.contains("Home/Work boundary guard"),
+        "empty-project Org Space chief must not bypass Home/Work boundary: {space_chief_err}"
+    );
+
+    // Mutual non-org overlap permits symmetric bidirectional Send.
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-labs".into()],
+                },
+                SpaceInfo {
+                    id: "space-labs".into(),
+                    name: "Labs".into(),
+                    icon: "flask".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-home".into()],
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert!(check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Send { explicit_id: true },
+    )
+    .is_ok());
+    assert!(check_space_access(
+        &core,
+        "agent-labs",
+        &labs_path,
+        &home_path,
+        "agent-home",
+        AccessMode::Send { explicit_id: true },
+    )
+    .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn move_account_refusal_for_accounts_by_hand_guides_lead_not_to_ask_person() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("shop");
@@ -968,5 +1125,628 @@ async fn webhook_board_prompts_do_not_trip_person_recent_guard_for_chief() {
     assert!(
         err.contains("written to by the person recently"),
         "unexpected reason: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
+    use crate::server::agent_stop;
+    use crate::server::follow;
+    use crate::server::messages;
+    use crate::server::questions;
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::workspace::SpaceInfo;
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-work".into(),
+                    name: "NODELIKE".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-nodelike".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-other-org".into(),
+                    name: "OtherOrg".into(),
+                    icon: "building".into(),
+                    browser_profile: None,
+                    org_id: Some("org-other".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let work_proj = add_project(&core, AddProjectParams::at(make("sikemux")))
+        .await
+        .unwrap();
+    let home_proj = add_project(&core, AddProjectParams::at(make("home-app")))
+        .await
+        .unwrap();
+    let other_org_proj = add_project(&core, AddProjectParams::at(make("other-app")))
+        .await
+        .unwrap();
+
+    for (proj, space_id) in [
+        (&work_proj, "space-work"),
+        (&home_proj, "space-home"),
+        (&other_org_proj, "space-other-org"),
+    ] {
+        update_project(
+            &core,
+            UpdateProjectParams::space(proj.id.clone(), Some(space_id.into())),
+        )
+        .unwrap();
+    }
+
+    let work_path = work_proj.path.to_string_lossy().into_owned();
+    let home_path = home_proj.path.to_string_lossy().into_owned();
+    let other_org_path = other_org_proj.path.to_string_lossy().into_owned();
+
+    let register = |id: &str,
+                    name: &str,
+                    proj: &sikemux_view::workspace::ProjectInfo,
+                    proj_path: &str,
+                    parent: Option<&str>,
+                    session_id: Option<&str>| {
+        let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "project": proj.id,
+            "cwd": proj.path,
+            "title": name,
+            "permissionMode": "auto",
+            "terminal": true,
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        if name == "Chief" {
+            core.names().name_chief(id, proj_path);
+        } else {
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name,
+                    project: proj_path.to_owned(),
+                    parent,
+                    provider: "claude",
+                    reports: parent.is_some(),
+                    task: None,
+                },
+                core.open_agents(),
+            );
+        }
+        if let Some(session_id) = session_id {
+            core.names().note_session(id, session_id);
+        }
+        core.names().settle(core.open_agents());
+    };
+
+    // Space A (Work org): @Chief starts @Zazie, then @Zazie closes.
+    register(
+        "agent-chief-work",
+        "Chief",
+        &work_proj,
+        &work_path,
+        None,
+        None,
+    );
+    core.workspaces()
+        .set_chief(&work_proj.id, "agent-chief-work", 1)
+        .unwrap();
+    register(
+        "agent-zazie-work",
+        "Zazie",
+        &work_proj,
+        &work_path,
+        Some("agent-chief-work"),
+        Some("ses-zazie-work"),
+    );
+    crate::server::workspace::close(&core, &["agent-zazie-work".to_owned()]).unwrap();
+    assert!(
+        !listed(&core)
+            .iter()
+            .any(|agent| agent.agent_id == "agent-zazie-work"),
+        "Space A @Zazie must be closed before probing"
+    );
+
+    let req = |caller: &str, project: &str, method: &str, params: Value| HarnessRequest {
+        id: "req".into(),
+        project: project.to_owned(),
+        agent_id: Some(caller.to_owned()),
+        method: method.to_owned(),
+        params,
+    };
+
+    // Capture exact baseline behavior from Space A when NO other Space has @Zazie, @Ghost, or @Chief.
+    let base_close_zazie = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_close_zazie_id = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["agent-zazie-work"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_close_ghost = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_stop_zazie = agent_stop::stop(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.stop",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_stop_ghost = agent_stop::stop(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.stop",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_send_ghost = messages::send(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.send",
+            json!({ "to": "@Ghost", "text": "ping" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    let base_read_zazie = follow::read(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.read",
+            json!({ "agent": "@Zazie" }),
+        ),
+    )
+    .await
+    .unwrap();
+    let base_read_ghost = follow::read(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.read",
+            json!({ "agent": "@Ghost" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    let base_wait_zazie = follow::waited(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.wait",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+        &["@Zazie".to_owned()],
+        "agent-chief-work",
+    )
+    .err()
+    .expect("closed @Zazie by bare name is not open to wait on");
+    let base_wait_ghost = follow::waited(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.wait",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+        &["@Ghost".to_owned()],
+        "agent-chief-work",
+    )
+    .err()
+    .expect("unknown @Ghost is not open to wait on");
+
+    assert_eq!(
+        base_close_zazie["refused"][0]["reason"],
+        json!("@Zazie is already closed")
+    );
+    assert_eq!(
+        base_close_zazie_id["refused"][0]["reason"],
+        json!("@Zazie is already closed")
+    );
+    assert_eq!(base_read_zazie["agentId"], json!("agent-zazie-work"));
+
+    // Now open colliding @Zazie, @Ghost, and @Chief in isolated Spaces (Home + another Org Space).
+    register(
+        "agent-chief-home",
+        "Chief",
+        &home_proj,
+        &home_path,
+        None,
+        None,
+    );
+    register(
+        "agent-zazie-home",
+        "Zazie",
+        &home_proj,
+        &home_path,
+        Some("agent-chief-home"),
+        None,
+    );
+    register(
+        "agent-ghost-home",
+        "Ghost",
+        &home_proj,
+        &home_path,
+        Some("agent-chief-home"),
+        None,
+    );
+    register(
+        "agent-zazie-other-org",
+        "Zazie",
+        &other_org_proj,
+        &other_org_path,
+        None,
+        None,
+    );
+
+    // Every bare-name call from Space A must behave IDENTICALLY to Space B having none of those agents.
+    let with_other_close_zazie = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_other_close_zazie, base_close_zazie);
+
+    let with_other_close_ghost = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_other_close_ghost, base_close_ghost);
+
+    let with_other_stop_zazie = agent_stop::stop(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.stop",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_other_stop_zazie, base_stop_zazie);
+
+    let with_other_stop_ghost = agent_stop::stop(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.stop",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_other_stop_ghost, base_stop_ghost);
+
+    let with_other_send_ghost = messages::send(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.send",
+            json!({ "to": "@Ghost", "text": "ping" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(with_other_send_ghost, base_send_ghost);
+    assert!(!with_other_send_ghost.contains("boundary guard"));
+
+    let with_other_read_zazie = follow::read(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.read",
+            json!({ "agent": "@Zazie" }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_other_read_zazie, base_read_zazie);
+    assert_eq!(with_other_read_zazie["agentId"], json!("agent-zazie-work"));
+
+    let with_other_read_ghost = follow::read(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.read",
+            json!({ "agent": "@Ghost" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(with_other_read_ghost, base_read_ghost);
+    assert!(!with_other_read_ghost.contains("boundary guard"));
+
+    let with_other_wait_zazie = follow::waited(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.wait",
+            json!({ "agents": ["@Zazie"] }),
+        ),
+        &["@Zazie".to_owned()],
+        "agent-chief-work",
+    )
+    .err()
+    .expect("bare @Zazie must not match isolated Space");
+    assert_eq!(with_other_wait_zazie, base_wait_zazie);
+
+    let with_other_wait_ghost = follow::waited(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.wait",
+            json!({ "agents": ["@Ghost"] }),
+        ),
+        &["@Ghost".to_owned()],
+        "agent-chief-work",
+    )
+    .err()
+    .expect("bare @Ghost must not match isolated Space");
+    assert_eq!(with_other_wait_ghost, base_wait_ghost);
+
+    // Addressing own bare name `@Chief` must report "That agent is you", not a cross-Space refusal.
+    let self_err = resolve_for(
+        &core,
+        &listed(&core),
+        "@Chief",
+        &work_path,
+        "agent-chief-work",
+        AccessMode::Read,
+    )
+    .err()
+    .expect("own bare name must report self error");
+    assert_eq!(self_err, "That agent is you");
+
+    // `ask(about: "@Ghost")` must NOT bind Space B's `@Ghost`.
+    let ask_res = questions::ask(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.ask",
+            json!({
+                "title": "Check Ghost",
+                "question": "Should we proceed?",
+                "about": "@Ghost",
+                "blocked": false,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let ask_id = ask_res["questionId"].as_str().unwrap();
+    let open_ask = core
+        .harness()
+        .questions
+        .open_calls_for_test()
+        .into_iter()
+        .find(|q| q.id == ask_id)
+        .expect("ask stored");
+    assert!(
+        open_ask.about.is_none() && !core.harness().questions.has_open_about("agent-ghost-home"),
+        "ask(about: \"@Ghost\") leaked isolated Space agent: {:?}",
+        open_ask.about
+    );
+
+    // Deliberate cross-Space explicit agent IDs MUST still trigger the Home/Work boundary guard.
+    let explicit_close = close(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.close",
+            json!({ "agents": ["agent-zazie-home"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        explicit_close["refused"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Home/Work boundary guard"),
+        "explicit cross-Space close must still be refused by boundary guard: {explicit_close:?}"
+    );
+
+    let explicit_stop = agent_stop::stop(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.stop",
+            json!({ "agents": ["agent-zazie-home"] }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        explicit_stop["refused"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Home/Work boundary guard"),
+        "explicit cross-Space stop must still be refused by boundary guard: {explicit_stop:?}"
+    );
+
+    let explicit_send = messages::send(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.send",
+            json!({ "to": "agent-zazie-home", "text": "cross-space ping" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        explicit_send.contains("Home/Work boundary guard"),
+        "explicit cross-Space send must still be refused by boundary guard: {explicit_send}"
+    );
+
+    let explicit_read = follow::read(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.read",
+            json!({ "agent": "agent-zazie-home" }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        explicit_read.contains("Home/Work boundary guard"),
+        "explicit cross-Space read must still be refused by boundary guard: {explicit_read}"
+    );
+
+    let explicit_wait_open = follow::waited(
+        &core,
+        &req(
+            "agent-chief-work",
+            &work_path,
+            "agent.wait",
+            json!({ "agents": ["agent-zazie-home"] }),
+        ),
+        &["agent-zazie-home".to_owned()],
+        "agent-chief-work",
+    )
+    .err()
+    .expect("explicit open cross-Space wait must be refused by boundary guard");
+    assert!(
+        explicit_wait_open.contains("Home/Work boundary guard"),
+        "explicit open cross-Space wait must not bypass boundary guard: {explicit_wait_open}"
+    );
+
+    // Unsettled recently-closed cross-Space ID still in `names().get(...)` must also hit the guard.
+    core.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: "agent-recent-closed-work",
+            name: "RecentClosed",
+            project: work_path.clone(),
+            parent: Some("agent-chief-work"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        core.open_agents(),
+    );
+    let explicit_wait_closed_unsettled = follow::waited(
+        &core,
+        &req(
+            "agent-chief-home",
+            &home_path,
+            "agent.wait",
+            json!({ "agents": ["agent-recent-closed-work"] }),
+        ),
+        &["agent-recent-closed-work".to_owned()],
+        "agent-chief-home",
+    )
+    .err()
+    .expect("explicit unsettled closed cross-Space wait must be refused by boundary guard");
+    assert!(
+        explicit_wait_closed_unsettled.contains("Home/Work boundary guard"),
+        "explicit closed cross-Space wait must not bypass boundary guard: {explicit_wait_closed_unsettled}"
+    );
+
+    // Settled closed cross-Space ID must also never succeed as "gone".
+    assert!(
+        follow::waited(
+            &core,
+            &req(
+                "agent-chief-home",
+                &home_path,
+                "agent.wait",
+                json!({ "agents": ["agent-zazie-work"] }),
+            ),
+            &["agent-zazie-work".to_owned()],
+            "agent-chief-home",
+        )
+        .is_err(),
+        "settled closed cross-Space ID must not be returned as gone"
     );
 }

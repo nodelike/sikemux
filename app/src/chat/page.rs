@@ -9,11 +9,11 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, Global, Image, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
+    MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, WeakEntity, Window,
 };
 use sikemux_view::chat::PageRef;
 
-use super::Looks;
+use super::{Looks, Reading};
 use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::ui;
@@ -36,29 +36,90 @@ const THUMB_KEPT_SHAPE: f32 = 2.4;
 #[derive(Default)]
 struct Pages {
     shown: HashMap<String, Shown>,
+    next_gen: u64,
 }
 
 impl Global for Pages {}
 
+/// Evicts cached chat page-card thumbnails and notifies every chat transcript that rendered them
+/// so overwritten artifacts re-fetch fresh previews.
+pub(crate) fn invalidate(ids: Option<&[String]>, cx: &mut App) {
+    if !cx.has_global::<Pages>() {
+        return;
+    }
+    let mut readers: Vec<WeakEntity<Reading>> = Vec::new();
+    let shown = &mut cx.global_mut::<Pages>().shown;
+    match ids {
+        Some(ids) => {
+            for id in ids {
+                if let Some(entry) = shown.remove(id) {
+                    for reader in entry.readers {
+                        if !readers.contains(&reader) {
+                            readers.push(reader);
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            for (_, entry) in shown.drain() {
+                for reader in entry.readers {
+                    if !readers.contains(&reader) {
+                        readers.push(reader);
+                    }
+                }
+            }
+        }
+    }
+    for reader in readers {
+        let _ = reader.update(cx, |_, cx| cx.notify());
+    }
+}
+
 #[derive(Default)]
 struct Shown {
+    gen: u64,
     picture: Option<Arc<Image>>,
     failed: Option<SharedString>,
+    readers: Vec<WeakEntity<Reading>>,
 }
 
 fn shown<'a>(page: &PageRef, looks: &Looks, window: &mut Window, cx: &'a mut App) -> &'a Shown {
     if !cx.has_global::<Pages>() {
         cx.set_global(Pages::default());
     }
-    if !cx.global::<Pages>().shown.contains_key(&page.id) {
-        cx.global_mut::<Pages>()
-            .shown
-            .insert(page.id.clone(), Shown::default());
-        fetch(page, looks, window, cx);
+    let weak_reader = looks.reader.downgrade();
+    let start_fetch = {
+        let pages = cx.global_mut::<Pages>();
+        if let Some(entry) = pages.shown.get_mut(&page.id) {
+            entry.readers.retain(|reader| reader.upgrade().is_some());
+            if !entry.readers.contains(&weak_reader) {
+                entry.readers.push(weak_reader);
+            }
+            None
+        } else {
+            pages.next_gen = pages.next_gen.wrapping_add(1);
+            let gen = pages.next_gen;
+            pages.shown.insert(
+                page.id.clone(),
+                Shown {
+                    gen,
+                    picture: None,
+                    failed: None,
+                    readers: vec![weak_reader],
+                },
+            );
+            Some(gen)
+        }
+    };
+    if let Some(gen) = start_fetch {
+        fetch(page, gen, looks, window, cx);
     }
     const NOT_YET: &Shown = &Shown {
+        gen: 0,
         picture: None,
         failed: None,
+        readers: Vec::new(),
     };
     cx.global::<Pages>().shown.get(&page.id).unwrap_or(NOT_YET)
 }
@@ -94,7 +155,7 @@ pub(super) fn tabs(
             };
             let open = opens_page(&page.id, looks);
             let open_pinned = opens_page_pinned(&page.id, looks);
-            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx)
+            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx).render(cx)
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)
@@ -135,7 +196,7 @@ pub(crate) fn tab_row(
     below_another: bool,
     open: Opens,
     cx: &App,
-) -> AnyElement {
+) -> Row {
     tab_row_with_pin(page, picture, place, below_another, open, None, cx)
 }
 
@@ -147,7 +208,7 @@ pub(crate) fn tab_row_with_pin(
     open: Opens,
     open_pinned: Option<Opens>,
     cx: &App,
-) -> AnyElement {
+) -> Row {
     let t = Tokens::get(cx);
     let thumb = match picture {
         Some(picture) => img(picture)
@@ -173,7 +234,6 @@ pub(crate) fn tab_row_with_pin(
         open: Some(open),
         open_pinned,
     }
-    .render(cx)
 }
 
 /// A row in the look of a page's: `thumb` framed at the left, `title` over `mark`, `meta` and
@@ -340,7 +400,7 @@ pub(super) fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
 /// The top of a desk tab's picture, as its row in the reply shows it, in base64.
 pub(crate) fn thumbnail(jpeg: &[u8]) -> Option<String> {
     use base64::Engine as _;
-    let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let decoded = crate::picture::decode_slice(jpeg, Some(image::ImageFormat::Jpeg)).ok()?;
     let width = decoded.width();
     let top = (width as f32 / THUMB_KEPT_SHAPE) as u32;
     let kept = decoded.crop_imm(0, 0, width, top.min(decoded.height()));
@@ -362,7 +422,7 @@ pub(crate) fn thumbnail(jpeg: &[u8]) -> Option<String> {
 }
 
 /// Asks the core for the picture of the page's tab.
-fn fetch(page: &PageRef, looks: &Looks, window: &mut Window, cx: &mut App) {
+fn fetch(page: &PageRef, gen: u64, looks: &Looks, window: &mut Window, cx: &mut App) {
     let Some(target) = looks
         .bench
         .upgrade()
@@ -376,7 +436,11 @@ fn fetch(page: &PageRef, looks: &Looks, window: &mut Window, cx: &mut App) {
         .spawn(cx, async move |cx| {
             let answer = answer.await;
             let _ = cx.update(|_, cx| {
+                let mut readers = Vec::new();
                 if let Some(shown) = cx.global_mut::<Pages>().shown.get_mut(&id) {
+                    if shown.gen != gen {
+                        return;
+                    }
                     match answer {
                         Ok(answer) => {
                             shown.picture = answer
@@ -385,8 +449,15 @@ fn fetch(page: &PageRef, looks: &Looks, window: &mut Window, cx: &mut App) {
                         }
                         Err(error) => shown.failed = Some(error.into()),
                     }
+                    readers = shown.readers.clone();
                 }
                 reader.update(cx, |_, cx| cx.notify());
+                let own = reader.downgrade();
+                for other in readers {
+                    if other != own {
+                        let _ = other.update(cx, |_, cx| cx.notify());
+                    }
+                }
             });
         })
         .detach();
@@ -396,6 +467,7 @@ fn fetch(page: &PageRef, looks: &Looks, window: &mut Window, cx: &mut App) {
 mod tests {
     use super::*;
     use gpui::{point, Modifiers, Render, TestAppContext};
+    use gpui_kit::AppContext;
     use std::cell::Cell;
 
     const PAGE: &str = "caa94d955d1b41af97d9ce4ccf0daba9";
@@ -407,7 +479,7 @@ mod tests {
         };
         let opened = opened.clone();
         let open: Opens = Rc::new(move |_, _| opened.set(opened.get() + 1));
-        tab_row(&page, None, "In a tab".into(), false, open, cx)
+        tab_row(&page, None, "In a tab".into(), false, open, cx).render(cx)
     }
 
     struct Card(Rc<Cell<u32>>);
@@ -461,5 +533,48 @@ mod tests {
         assert_eq!(opened.get(), 1, "Open on the card");
         cx.simulate_click(point(px(300.), px(ROW_HEIGHT / 2.)), Modifiers::none());
         assert_eq!(opened.get(), 2, "a click on the row");
+    }
+
+    #[gpui::test]
+    fn invalidate_evicts_cached_page_and_notifies_tracked_chat_reader(cx: &mut TestAppContext) {
+        let notified = Rc::new(Cell::new(0u32));
+        let notified_clone = notified.clone();
+        let reader = cx.update(|cx| {
+            let reader = cx.new(|_| Reading::default());
+            cx.observe(&reader, move |_, _| {
+                notified_clone.set(notified_clone.get() + 1);
+            })
+            .detach();
+            cx.set_global(Pages {
+                shown: HashMap::from([
+                    (
+                        PAGE.to_owned(),
+                        Shown {
+                            gen: 1,
+                            picture: None,
+                            failed: None,
+                            readers: vec![reader.downgrade()],
+                        },
+                    ),
+                    (
+                        "other-page".to_owned(),
+                        Shown {
+                            gen: 2,
+                            picture: None,
+                            failed: None,
+                            readers: vec![reader.downgrade()],
+                        },
+                    ),
+                ]),
+                next_gen: 2,
+            });
+            invalidate(Some(&[PAGE.to_owned()]), cx);
+            assert!(!cx.global::<Pages>().shown.contains_key(PAGE));
+            assert!(cx.global::<Pages>().shown.contains_key("other-page"));
+            reader
+        });
+        cx.run_until_parked();
+        assert_eq!(notified.get(), 1);
+        drop(reader);
     }
 }

@@ -251,6 +251,20 @@ pub trait Backend: Sized + Send {
         mode: PermissionMode,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
 
+    /// Whether the running agent process still needs a deferred restart to
+    /// match the requested permission mode (e.g. startup-flag approval modes).
+    fn needs_permission_sync(&self) -> bool {
+        false
+    }
+
+    /// Applies any deferred permission-mode process restart before the next
+    /// prompt or after rapid toggles settle.
+    fn sync_permission_mode(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Changes a session option, answering with the options as they now are.
     fn set_config(
         &mut self,
@@ -326,6 +340,12 @@ pub trait Backend: Sized + Send {
 
     /// The agent's process, which leads its own process group.
     fn pid(&self) -> u32;
+
+    /// A watch handle that resolves once the agent process has exited, so external stops can wait
+    /// for OS locks to clear before a replacement resumes the same session.
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        None
+    }
 
     /// Whether a new agent process can load this session, so the chat can go
     /// on in one after a sign-in or on another account.

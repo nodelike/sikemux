@@ -59,8 +59,12 @@ pub(super) fn open_work(core: &Core, agent_id: &str) -> Vec<String> {
         .into_iter()
         .filter(|call| call.state == CallState::Open && call.project == own.project)
         .partition(|call| call.snoozed_until.is_none());
-    unsnoozed_calls.sort_by(|a, b| b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id)));
-    snoozed_calls.sort_by(|a, b| b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id)));
+    sikemux_base::sort::by(&mut unsnoozed_calls, |a, b| {
+        b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id))
+    });
+    sikemux_base::sort::by(&mut snoozed_calls, |a, b| {
+        b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id))
+    });
 
     let mut lines: Vec<String> = unsnoozed_calls
         .iter()
@@ -261,9 +265,9 @@ pub(super) fn carryover_assets(core: &Core, _agent_id: &str, project: &str) -> V
 
 /// The note for an agent on a linked host, which messages and reads reach by its name and
 /// that host's.
-pub(super) fn note_elsewhere(core: &Core, id: &str) -> Option<String> {
+pub(super) fn note_elsewhere(core: &Core, caller: &str, id: &str) -> Option<String> {
     let Some(mate) = core.hosts().team.get(id) else {
-        return hosts::peers::note(core, id);
+        return hosts::peers::note(core, caller, id);
     };
     let host = hosts::name_of(core, &mate.host);
     let to = format!("{} on {host}", mate.name);

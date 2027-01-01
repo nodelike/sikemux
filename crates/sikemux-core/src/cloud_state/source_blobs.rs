@@ -232,7 +232,7 @@ fn evict_oldest_until(entries: &mut [CachedFile], budget: u64, keep: &Path) {
     if total <= budget {
         return;
     }
-    entries.sort_by(|a, b| {
+    sikemux_base::sort::by(entries, |a, b| {
         a.modified
             .cmp(&b.modified)
             .then_with(|| a.path.cmp(&b.path))

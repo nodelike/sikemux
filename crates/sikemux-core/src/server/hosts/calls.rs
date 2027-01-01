@@ -131,7 +131,7 @@ pub(super) async fn pulled(
     method: &str,
     params: Value,
 ) -> Result<PulledFile, Refusal> {
-    if core.remote().link(host).is_none() {
+    if super::server_for_link(core, host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     match method {
@@ -156,7 +156,7 @@ pub(super) async fn answer(
     body: Option<Received>,
     call: Option<String>,
 ) -> Result<Value, Refusal> {
-    if core.remote().link(host).is_none() {
+    if super::server_for_link(core, host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     if method == Receipt::METHOD {
@@ -221,7 +221,7 @@ async fn dispatch(
             return Ok(reply);
         }
         "unlink" => {
-            if core.remote().forget_link(host) {
+            if core.servers().forget_link_any(host) {
                 super::unlinked(core, host, "the person there removed the link");
             }
             return Ok(Value::Null);
@@ -347,6 +347,7 @@ async fn dispatch(
         FreezeSwarm::METHOD => {
             return super::super::swarm_safety::host_freeze_here(
                 core,
+                host,
                 read::<FreezeSwarm>(params)?,
             );
         }

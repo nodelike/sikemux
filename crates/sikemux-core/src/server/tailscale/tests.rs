@@ -306,8 +306,16 @@ fn host_tailnet_ids_persist_across_restarts_and_clear_on_unlink() {
     std::fs::create_dir_all(&data).expect("data");
 
     let core = Core::new(BuildIdentity::default(), Some(&data)).expect("core");
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: "host-a".into(),
@@ -342,9 +350,18 @@ fn host_tailnet_ids_persist_across_restarts_and_clear_on_unlink() {
         reloaded.tailscale().host_tailnet_id("host-a").as_deref(),
         Some("nPeerLinux")
     );
-    reloaded.remote().inner.locked().stored.enabled = true;
     reloaded
-        .remote()
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    reloaded
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: "host-a".into(),
@@ -1130,6 +1147,7 @@ fn make_running_run(
         ready_when: None,
         launch_spec: None,
         error: None,
+        uncontained: false,
     }
 }
 

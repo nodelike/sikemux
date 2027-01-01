@@ -16,15 +16,25 @@ pub(crate) struct TrustedTask {
     pub command: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrustGrant {
+    Command(TrustedTask),
+    UncontainedOnce { execution_id: String },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TrustAsk {
     pub title: String,
     pub body: String,
     pub commands: Vec<TrustCommand>,
     pub confirm_label: String,
-    pub grant: TrustedTask,
+    pub grant: TrustGrant,
     /// When true, approval applies only to this single execution and is never persisted.
     pub one_shot: bool,
+}
+
+fn agent_label(core: &Core, agent_id: &str) -> String {
+    (core.names().name(agent_id)).map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"))
 }
 
 fn command_ask(
@@ -35,8 +45,7 @@ fn command_ask(
     label: &str,
     command: &str,
 ) -> TrustAsk {
-    let who = (core.names().name(agent_id))
-        .map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"));
+    let who = agent_label(core, agent_id);
     TrustAsk {
         title: format!("Let {who} run this command?"),
         body: "The agent's chat asks before commands. Allowing one covers it in this project from now on.".into(),
@@ -45,11 +54,11 @@ fn command_ask(
             command: command.to_owned(),
         }],
         confirm_label: "Run command".into(),
-        grant: TrustedTask {
+        grant: TrustGrant::Command(TrustedTask {
             project: project.to_owned(),
             cwd: cwd.to_owned(),
             command: command.to_owned(),
-        },
+        }),
         one_shot: false,
     }
 }
@@ -63,8 +72,7 @@ fn policy_command_ask(
     command: &str,
     reason: &str,
 ) -> TrustAsk {
-    let who = (core.names().name(agent_id))
-        .map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"));
+    let who = agent_label(core, agent_id);
     TrustAsk {
         title: format!("Approve command for {who}?"),
         body: format!("{reason} Explicit one-time approval is required to run it."),
@@ -73,13 +81,93 @@ fn policy_command_ask(
             command: command.to_owned(),
         }],
         confirm_label: "Run once".into(),
-        grant: TrustedTask {
+        grant: TrustGrant::Command(TrustedTask {
             project: project.to_owned(),
             cwd: cwd.to_owned(),
             command: command.to_owned(),
+        }),
+        one_shot: true,
+    }
+}
+
+fn uncontained_once_ask(
+    core: &Core,
+    agent_id: &str,
+    execution_id: &str,
+    task: &Definition,
+) -> TrustAsk {
+    let who = agent_label(core, agent_id);
+    TrustAsk {
+        title: format!("Let {who} run this command outside the sandbox?"),
+        body: "Runs outside the sandbox with your full local network and filesystem access (one-time approval, never saved).".into(),
+        commands: vec![
+            TrustCommand {
+                label: task.label.clone(),
+                command: task.command.clone(),
+            },
+            TrustCommand {
+                label: "Directory".into(),
+                command: task.cwd.to_string_lossy().into_owned(),
+            },
+        ],
+        confirm_label: "Run uncontained once".into(),
+        grant: TrustGrant::UncontainedOnce {
+            execution_id: execution_id.to_owned(),
         },
         one_shot: true,
     }
+}
+
+/// Validates `uncontained` synchronously before creating a run or trust ask.
+pub(crate) fn validate_containment_request(
+    core: &Core,
+    cwd: &Path,
+    agent_id: Option<&str>,
+    uncontained: bool,
+) -> Result<(), String> {
+    if !uncontained {
+        return Ok(());
+    }
+    if let Some(agent_id) = agent_id {
+        let policy =
+            crate::server::exec_policy::resolve_for_project_or_cwd(core, None, cwd, Some(agent_id));
+        if let Some(reason) = policy.blocks_uncontained() {
+            return Err(reason.to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Returns the trust ask needed for `uncontained: true`, if containment applies and human
+/// approval is still required.
+pub(super) fn containment_trust_for(
+    core: &Core,
+    task: &Definition,
+    run: &Run,
+) -> Result<Option<TrustAsk>, String> {
+    validate_containment_request(core, &task.cwd, run.agent_id.as_deref(), run.uncontained)?;
+    if !run.uncontained {
+        return Ok(None);
+    }
+    let Some(agent_id) = run.agent_id.as_deref() else {
+        return Ok(None);
+    };
+    let policy = crate::server::exec_policy::resolve_for_project_or_cwd(
+        core,
+        None,
+        &task.cwd,
+        Some(agent_id),
+    );
+    if policy.desired_sandbox_mode().is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some(uncontained_once_ask(
+        core,
+        agent_id,
+        &run.execution_id,
+        task,
+    )))
 }
 
 /// The mode the agent runs in now; its chat knows of a change first.
@@ -90,18 +178,12 @@ fn mode_of(core: &Core, agent_id: &str) -> Option<PermissionMode> {
     }
 }
 
-/// The person let this agent run anything, so its tasks skip the trust question, unless an
-/// org autonomy policy disallows bypass mode.
+/// The person let this agent run anything, so its tasks skip the trust question.
 pub(super) fn bypasses(core: &Core, agent_id: Option<&str>) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
     mode_of(core, agent_id) == Some(PermissionMode::Bypass)
-        && crate::server::yolo_policy::allows_bypass_for_agent(
-            core,
-            agent_id,
-            sikemux_drivers::policy::ActionScope::Internal,
-        )
 }
 
 /// The agent when its chat asks before commands but its CLI lets Sikemux's tools run one unasked.
@@ -112,8 +194,8 @@ fn unasked<'a>(core: &Core, agent_id: Option<&'a str>) -> Option<&'a str> {
     (!driver.asks_before_tools() && !bypasses(core, Some(agent_id))).then_some(agent_id)
 }
 
-/// Whether `agent_id` may have the core run `command` in `dir`, enforcing org
-/// `maxAutonomousShellRisk` first (one-shot escalation) and otherwise asking the person when
+/// Whether `agent_id` may have the core run `command` in `dir`, enforcing external A2A
+/// `ChatTaint` shell risk caps first (one-shot escalation) and otherwise asking the person when
 /// its own CLI would not.
 pub(crate) async fn command_allowed(
     core: &Arc<Core>,
@@ -122,7 +204,7 @@ pub(crate) async fn command_allowed(
     dir: &str,
     command: &str,
 ) -> bool {
-    let decision = crate::server::yolo_policy::check_shell_command_for_agent(
+    let decision = crate::server::exec_policy::check_shell_command_for_agent(
         core,
         Some(agent_id),
         Path::new(dir),
@@ -139,8 +221,8 @@ pub(crate) async fn command_allowed(
     core.tasks().trusts(&ask.grant) || ask_person(core, project, ask, None).await
 }
 
-/// Returns a one-shot approval ask and refusal reason when an autonomous agent tries to launch
-/// a task whose command exceeds the org's `maxAutonomousShellRisk` cap.
+/// Returns a one-shot approval ask and refusal reason when a tainted agent tries to launch
+/// a task whose command exceeds the external A2A read-only shell cap.
 pub(super) fn policy_trust_for(
     core: &Core,
     project: &Path,
@@ -148,7 +230,7 @@ pub(super) fn policy_trust_for(
     agent_id: Option<&str>,
 ) -> Option<(TrustAsk, String)> {
     let agent_id = agent_id?;
-    let decision = crate::server::yolo_policy::check_shell_command_for_agent(
+    let decision = crate::server::exec_policy::check_shell_command_for_agent(
         core,
         Some(agent_id),
         &task.cwd,
@@ -267,25 +349,41 @@ pub(crate) fn answer_trust(
     trust: bool,
     answered_by: Option<String>,
 ) -> CoreResult<()> {
-    let asked = {
+    let (asked, save) = {
         let mut state = core.tasks().state.locked();
         let asked = state
             .asking
             .remove(id)
             .ok_or("Nothing waits on that answer any more")?;
-        if trust && asked.ask.one_shot {
-            state.one_shot_approved.insert(asked.id.clone());
-        }
-        asked
+        let save = if trust {
+            if asked.ask.one_shot {
+                state.one_shot_approved.insert(asked.id.clone());
+                if let TrustGrant::UncontainedOnce { ref execution_id } = asked.ask.grant {
+                    state.uncontained_once.insert(execution_id.clone());
+                }
+                None
+            } else {
+                core.tasks()
+                    .grant_locked(&mut state, asked.ask.grant.clone(), answered_by)
+            }
+        } else {
+            None
+        };
+        (asked, save)
     };
     if trust {
+        if let Some(save) = save {
+            save.write_blocking();
+        }
         if !asked.ask.one_shot {
-            core.tasks().grant(asked.ask.grant, answered_by);
             core.changed(What::ReadIn(Topic::Tasks, Some(&asked.project), None));
         }
     } else if let Some(execution_id) = &asked.execution_id {
-        core.harness()
-            .launch_failed(execution_id, "Command was not approved");
+        let reason = match &asked.ask.grant {
+            TrustGrant::Command(_) => "Command was not approved",
+            TrustGrant::UncontainedOnce { .. } => "Uncontained launch was not approved",
+        };
+        core.harness().launch_failed(execution_id, reason);
     }
     core.harness().changed();
     Ok(())
@@ -293,18 +391,13 @@ pub(crate) fn answer_trust(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
-    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
-    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_calls::workspace::AddProjectParams;
 
     use super::*;
-    use crate::server::account::OrgAutonomyPolicyRecord;
     use crate::server::workspace::AddProjectParamsExt;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn org_shell_risk_escalation_is_one_shot_and_never_persisted() {
+    async fn external_taint_shell_risk_escalation_is_one_shot_and_never_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let project_dir = dir.path().join("acme-repo");
@@ -312,64 +405,25 @@ mod tests {
         std::fs::create_dir_all(&project_dir).unwrap();
 
         let core = Core::new(Default::default(), Some(&data)).unwrap();
-        core.account().stand_in(AccountInfo {
-            name: Some("Tester".into()),
-            email: None,
-            picture_hash: None,
-            staff: false,
-            flags: Vec::new(),
-            features: None,
-            last_fold_id: None,
-            pending_approval: false,
-            pending_approval_reason: None,
-            orgs: vec![AccountOrg {
-                id: "org-acme".into(),
-                name: "Acme".into(),
-                role: OrgRole::Member,
-                active: true,
-                preview: false,
-                hidden: false,
-                logo: None,
-            }],
-        });
-        let mut map = HashMap::new();
-        map.insert(
-            "org-acme".to_owned(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("allowed".into()),
-                max_autonomous_shell_risk: Some("read_only".into()),
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        );
-        core.account().set_autonomy_policies(map);
-        core.account().set_orgs_policy_reachable(true);
-
         let project =
             crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))
                 .await
                 .unwrap();
-        crate::server::workspace::set_spaces(
-            &core,
-            SpacesParams {
-                spaces: vec![SpaceInfo {
-                    id: "space-acme".into(),
-                    name: "Acme".into(),
-                    icon: String::new(),
-                    browser_profile: None,
-                    org_id: Some("org-acme".into()),
-                    chief: None,
-                    overlap_spaces: Vec::new(),
-                }],
+
+        core.space().taint().mark_external_chat(
+            "agent-1",
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-acme".into(),
+                project_scope: project.id.clone(),
+                bound_folder: project.path.to_string_lossy().into_owned(),
+                thread_id: "thr-1".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
             },
-        )
-        .unwrap();
-        crate::server::workspace::update_project(
-            &core,
-            UpdateProjectParams::space(project.id, Some("space-acme".into())),
-        )
-        .unwrap();
+        );
 
         let task = Definition {
             id: "build".into(),
@@ -382,10 +436,10 @@ mod tests {
             needs: Vec::new(),
         };
 
-        // Human-initiated task (agent_id == None) is not blocked by autonomous shell cap.
+        // Human-initiated task (agent_id == None) is not blocked by external chat taint.
         assert!(policy_trust_for(&core, &project.path, &task, None).is_none());
 
-        // Agent-initiated task exceeding read_only produces a one-shot TrustAsk even on Source::Project.
+        // Tainted agent task exceeding read_only produces a one-shot TrustAsk even on Source::Project.
         let (ask, reason) = policy_trust_for(&core, &project.path, &task, Some("agent-1"))
             .expect("over-cap command must require one-shot approval");
         assert!(ask.one_shot);
@@ -408,5 +462,28 @@ mod tests {
 
         // Must never persist into task-trust.json.
         assert!(!core.tasks().trusts(&grant));
+    }
+
+    #[test]
+    fn legacy_task_trust_json_with_loopback_ports_field_deserializes_cleanly() {
+        let raw = r#"{
+            "personal": [
+                {
+                    "project": "/tmp/app",
+                    "cwd": "/tmp/app",
+                    "command": "pnpm dev"
+                }
+            ],
+            "loopbackPorts": [
+                {
+                    "project": "/tmp/app",
+                    "port": 5433
+                }
+            ]
+        }"#;
+        let parsed: TrustRecord = serde_json::from_str(raw)
+            .expect("legacy task-trust.json with leftover loopbackPorts must deserialize cleanly");
+        assert_eq!(parsed.personal.len(), 1);
+        assert_eq!(parsed.personal[0].trusted.command, "pnpm dev");
     }
 }

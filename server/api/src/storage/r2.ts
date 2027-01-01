@@ -1,11 +1,18 @@
 import { createHash, createHmac } from "node:crypto";
 
 import { settingsFrom } from "../env.ts";
+import {
+  createAwsCredentialCache,
+  type AwsCredentialCache,
+  type AwsCredentialProviderOptions,
+} from "./aws-credentials.ts";
 
 export const DEFAULT_REGION = "auto";
 const SERVICE = "s3";
 const UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD";
 const DELETE_BATCH = 16;
+const EXPIRED_TOKEN_RE =
+  /ExpiredToken|ExpiredTokenException|InvalidToken|TokenRefreshRequired/i;
 
 export interface R2Settings {
   endpoint: string;
@@ -16,6 +23,12 @@ export interface R2Settings {
   secretAccessKey: string;
   /** Optional STS / IAM role session token for temporary AWS credentials. */
   sessionToken?: string | null;
+  /** Optional AWS KMS key ID or ARN for S3 SSE-KMS (`x-amz-server-side-encryption: aws:kms`). */
+  kmsKeyId?: string | null;
+  /** Whether browsers may fetch shared page blobs directly from the bucket via presigned GET URLs. */
+  directBrowserReads?: boolean;
+  /** True when S3 credentials should be resolved dynamically via AWS IAM role / default provider chain. */
+  useIamCredentials?: boolean;
   /** Public CDN origin mapped to this bucket (for immutable public assets), or null. */
   publicOrigin: string | null;
 }
@@ -31,6 +44,8 @@ export interface R2Object {
   size: number | null;
   contentType: string | null;
   etag: string | null;
+  status?: number;
+  contentRange?: string | null;
 }
 
 export interface R2ListedObject {
@@ -162,11 +177,26 @@ function parseListXml(xml: string): {
   };
 }
 
+function parseOptionalToggle(
+  raw: string | null,
+  name: string,
+  problems: string[],
+): boolean | undefined {
+  if (raw === null) return undefined;
+  const normalized = raw.toLowerCase();
+  if (["true", "1", "yes", "on"].includes(normalized)) return true;
+  if (["false", "0", "no", "off"].includes(normalized)) return false;
+  problems.push(`${name} is not true or false`);
+  return undefined;
+}
+
 /**
  * Reads S3 / Cloudflare R2 settings from the environment; returns null when none are set.
- * Supports R2_* variables (defaulting region to "auto") and standard S3_* variables
- * (S3_REGION / R2_REGION, S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY,
- * S3_SESSION_TOKEN / AWS_SESSION_TOKEN) so AWS S3 and MinIO work without code changes.
+ * Supports R2_* variables (defaulting region to "auto"), standard S3_* variables
+ * (S3_REGION / R2_REGION, S3_ENDPOINT, S3_BUCKET, S3_KMS_KEY_ID, S3_DIRECT_READS,
+ * S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN / AWS_SESSION_TOKEN),
+ * AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY fallback, and AWS IAM role credentials when
+ * S3_BUCKET + (S3_REGION or S3_ENDPOINT) are set without static keys.
  */
 export function readR2Settings(
   env: NodeJS.ProcessEnv,
@@ -174,9 +204,9 @@ export function readR2Settings(
 ): R2Settings | null {
   const { optional } = settingsFrom(env, problems);
   const bucket = optional("R2_BUCKET") ?? optional("S3_BUCKET") ?? null;
-  const accessKeyId =
+  const explicitAccessKeyId =
     optional("R2_ACCESS_KEY_ID") ?? optional("S3_ACCESS_KEY_ID") ?? null;
-  const secretAccessKey =
+  const explicitSecretAccessKey =
     optional("R2_SECRET_ACCESS_KEY") ??
     optional("S3_SECRET_ACCESS_KEY") ??
     null;
@@ -184,35 +214,62 @@ export function readR2Settings(
   const rawEndpoint =
     optional("R2_ENDPOINT") ?? optional("S3_ENDPOINT") ?? null;
   const rawRegion = optional("S3_REGION") ?? optional("R2_REGION") ?? null;
+  const kmsKeyId = optional("S3_KMS_KEY_ID") ?? null;
+  const publicOrigin =
+    optional("R2_PUBLIC_ORIGIN") ?? optional("S3_PUBLIC_ORIGIN") ?? null;
+  const rawDirectReads =
+    optional("S3_DIRECT_READS") ?? optional("R2_DIRECT_READS") ?? null;
+
+  // A standalone S3_REGION / S3_KMS_KEY_ID without any bucket, endpoint, account, or keys
+  // (e.g. Compose defaults or SES-only setups) does not configure object storage.
+  const anySet =
+    bucket !== null ||
+    explicitAccessKeyId !== null ||
+    explicitSecretAccessKey !== null ||
+    accountId !== null ||
+    rawEndpoint !== null ||
+    publicOrigin !== null;
+  if (!anySet) return null;
+
+  let accessKeyId = explicitAccessKeyId;
+  let secretAccessKey = explicitSecretAccessKey;
+  if (accessKeyId === null && secretAccessKey === null) {
+    const awsAccessKey = optional("AWS_ACCESS_KEY_ID") ?? null;
+    const awsSecretKey = optional("AWS_SECRET_ACCESS_KEY") ?? null;
+    if (awsAccessKey && awsSecretKey) {
+      accessKeyId = awsAccessKey;
+      secretAccessKey = awsSecretKey;
+    }
+  }
   const sessionToken =
     optional("S3_SESSION_TOKEN") ??
     optional("R2_SESSION_TOKEN") ??
     optional("AWS_SESSION_TOKEN") ??
     null;
-  const publicOrigin =
-    optional("R2_PUBLIC_ORIGIN") ?? optional("S3_PUBLIC_ORIGIN") ?? null;
-
-  const anySet =
-    bucket !== null ||
-    accessKeyId !== null ||
-    secretAccessKey !== null ||
-    accountId !== null ||
-    rawEndpoint !== null ||
-    rawRegion !== null ||
-    publicOrigin !== null;
-  if (!anySet) return null;
 
   const region = rawRegion ?? DEFAULT_REGION;
   if (!/^[a-z0-9-]+$/i.test(region))
     problems.push("S3_REGION / R2_REGION is not a valid region name");
 
   if (!bucket) problems.push("R2_BUCKET (or S3_BUCKET) is not set");
-  if (!accessKeyId)
-    problems.push("R2_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID) is not set");
-  if (!secretAccessKey)
-    problems.push("R2_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY) is not set");
   if (accountId && !/^[0-9a-f]{32}$/i.test(accountId))
     problems.push("R2_ACCOUNT_ID is not a 32-character Cloudflare account id");
+
+  const canUseAwsIam =
+    accountId === null &&
+    accessKeyId === null &&
+    secretAccessKey === null &&
+    ((rawRegion !== null && rawRegion !== DEFAULT_REGION) ||
+      rawEndpoint !== null);
+
+  if (!canUseAwsIam) {
+    if (!accessKeyId)
+      problems.push("R2_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID) is not set");
+    if (!secretAccessKey)
+      problems.push(
+        "R2_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY) is not set",
+      );
+  }
 
   const endpoint =
     rawEndpoint ??
@@ -237,6 +294,15 @@ export function readR2Settings(
       );
   }
 
+  if (kmsKeyId !== null && /[^\x21-\x7e]/.test(kmsKeyId))
+    problems.push("S3_KMS_KEY_ID must not contain whitespace or control chars");
+
+  const directBrowserReads = parseOptionalToggle(
+    rawDirectReads,
+    "S3_DIRECT_READS / R2_DIRECT_READS",
+    problems,
+  );
+
   if (publicOrigin !== null) {
     const parsed = URL.parse(publicOrigin);
     if (
@@ -249,37 +315,51 @@ export function readR2Settings(
       );
   }
 
-  if (!bucket || !accessKeyId || !secretAccessKey || !endpoint) return null;
+  if (!bucket || !endpoint) return null;
+  if (!canUseAwsIam && (!accessKeyId || !secretAccessKey)) return null;
   return {
     endpoint,
     bucket,
     region,
-    accessKeyId,
-    secretAccessKey,
-    sessionToken,
+    accessKeyId: accessKeyId ?? "",
+    secretAccessKey: secretAccessKey ?? "",
+    sessionToken: canUseAwsIam ? null : sessionToken,
     publicOrigin,
+    ...(kmsKeyId ? { kmsKeyId } : {}),
+    ...(directBrowserReads !== undefined ? { directBrowserReads } : {}),
+    ...(canUseAwsIam ? { useIamCredentials: true } : {}),
   };
 }
 
 /**
  * Minimal AWS Signature V4 client for Cloudflare R2 and S3-compatible object storage (path-style S3 API).
- * Zero external SDK dependencies; supports streaming reads, verified PUTs, listing, and presigned GET/PUT URLs.
+ * Zero external SDK dependencies; supports streaming reads, verified PUTs, KMS SSE, dynamic AWS IAM
+ * credentials, listing, and presigned GET/PUT URLs.
  */
 export class R2Client {
   readonly bucket: string;
   readonly region: string;
   readonly publicOrigin: string | null;
+  readonly kmsKeyId: string | null;
+  readonly directBrowserReads: boolean;
   private readonly endpoint: URL;
   private readonly basePath: string;
-  private readonly accessKeyId: string;
-  private readonly secretAccessKey: string;
-  private readonly sessionToken: string | null;
+  private accessKeyId: string;
+  private secretAccessKey: string;
+  private sessionToken: string | null;
+  private credentialVersion = 0;
+  private forcedRefresh: Promise<boolean> | null = null;
+  private readonly credentialsProvider: AwsCredentialCache | null;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
 
   constructor(
     settings: R2Settings,
-    options: { fetch?: typeof fetch; now?: () => Date } = {},
+    options: {
+      fetch?: typeof fetch;
+      now?: () => Date;
+      credentialsProvider?: AwsCredentialCache | null;
+    } = {},
   ) {
     this.endpoint = new URL(settings.endpoint);
     this.basePath = this.endpoint.pathname.replace(/\/+$/, "");
@@ -288,9 +368,81 @@ export class R2Client {
     this.accessKeyId = settings.accessKeyId;
     this.secretAccessKey = settings.secretAccessKey;
     this.sessionToken = settings.sessionToken ?? null;
+    this.kmsKeyId = settings.kmsKeyId?.trim() || null;
     this.publicOrigin = settings.publicOrigin;
+    // Cloudflare R2 buckets are configured with browser CORS for direct presigned GETs;
+    // generic AWS S3 / self-hosted buckets usually lack CORS, so default to API-proxied reads.
+    this.directBrowserReads =
+      settings.directBrowserReads ??
+      (this.region === DEFAULT_REGION ||
+        this.endpoint.hostname.endsWith(".r2.cloudflarestorage.com"));
+    this.credentialsProvider = options.credentialsProvider ?? null;
     this.fetchImpl = options.fetch ?? fetch;
     this.now = options.now ?? (() => new Date());
+  }
+
+  get hasDynamicCredentials(): boolean {
+    return this.credentialsProvider !== null;
+  }
+
+  private applyCredentials(
+    creds: {
+      accessKeyId: string;
+      secretAccessKey: string;
+      sessionToken?: string | null;
+    },
+    bumpVersion: boolean,
+  ): void {
+    const nextToken = creds.sessionToken ?? null;
+    const changed =
+      this.accessKeyId !== creds.accessKeyId ||
+      this.secretAccessKey !== creds.secretAccessKey ||
+      this.sessionToken !== nextToken;
+    this.accessKeyId = creds.accessKeyId;
+    this.secretAccessKey = creds.secretAccessKey;
+    this.sessionToken = nextToken;
+    if (changed || bumpVersion) this.credentialVersion += 1;
+  }
+
+  async refreshCredentials(force = false): Promise<boolean> {
+    const provider = this.credentialsProvider;
+    if (!provider) return false;
+    if (force) {
+      if (!this.forcedRefresh) {
+        const pending = (async () => {
+          provider.invalidate();
+          const creds = await provider();
+          if (!creds) return false;
+          this.applyCredentials(creds, true);
+          return true;
+        })().finally(() => {
+          if (this.forcedRefresh === pending) this.forcedRefresh = null;
+        });
+        this.forcedRefresh = pending;
+      }
+      return this.forcedRefresh;
+    }
+    if (this.forcedRefresh) return this.forcedRefresh;
+    const creds = await provider();
+    if (!creds) return false;
+    this.applyCredentials(creds, false);
+    return true;
+  }
+
+  private async refreshExpiredCredentials(
+    staleVersion: number,
+    staleKey: string,
+    staleToken: string | null,
+  ): Promise<boolean> {
+    if (this.forcedRefresh) return this.forcedRefresh;
+    if (
+      this.credentialVersion !== staleVersion ||
+      this.accessKeyId !== staleKey ||
+      this.sessionToken !== staleToken
+    ) {
+      return this.refreshCredentials(false);
+    }
+    return this.refreshCredentials(true);
   }
 
   private canonicalUri(key?: string): string {
@@ -372,17 +524,64 @@ export class R2Client {
       signal?: AbortSignal;
     } = {},
   ): Promise<Response> {
+    if (this.credentialsProvider) {
+      const ok = await this.refreshCredentials(false);
+      if (!ok) {
+        throw new Error(
+          "AWS IAM credentials for S3 are unavailable or expired and could not be refreshed.",
+        );
+      }
+    }
     const uri = this.canonicalUri(key);
     const query = canonicalQuery(queryParams);
     const payloadHash = body ? sha256Hex(body) : sha256Hex("");
-    const signed = this.signedHeaders(method, uri, query, headers, payloadHash);
-    const url = `${this.endpoint.origin}${uri}${query ? `?${query}` : ""}`;
-    return this.fetchImpl(url, {
-      method,
-      headers: signed,
-      ...(body ? { body: new Uint8Array(body) } : {}),
-      ...(signal ? { signal } : {}),
-    });
+    let usedVersion = this.credentialVersion;
+    let usedKey = this.accessKeyId;
+    let usedToken = this.sessionToken;
+    const send = () => {
+      usedVersion = this.credentialVersion;
+      usedKey = this.accessKeyId;
+      usedToken = this.sessionToken;
+      const signed = this.signedHeaders(
+        method,
+        uri,
+        query,
+        headers,
+        payloadHash,
+      );
+      const url = `${this.endpoint.origin}${uri}${query ? `?${query}` : ""}`;
+      return this.fetchImpl(url, {
+        method,
+        headers: signed,
+        ...(body ? { body: new Uint8Array(body) } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    };
+    const response = await send();
+    if (
+      this.credentialsProvider &&
+      (response.status === 400 || response.status === 403)
+    ) {
+      const detail = await response
+        .clone()
+        .text()
+        .catch(() => "");
+      if (EXPIRED_TOKEN_RE.test(detail)) {
+        await response.body?.cancel().catch(() => {});
+        const refreshed = await this.refreshExpiredCredentials(
+          usedVersion,
+          usedKey,
+          usedToken,
+        );
+        if (!refreshed) {
+          throw new Error(
+            "AWS IAM credentials for S3 expired and could not be refreshed.",
+          );
+        }
+        return send();
+      }
+    }
+    return response;
   }
 
   /** Public CDN URL for `key` when R2_PUBLIC_ORIGIN is configured, else null. */
@@ -510,11 +709,11 @@ export class R2Client {
 
   async get(
     key: string,
-    range?: { start: number; end: number },
+    range?: { start: number; end?: number },
     signal?: AbortSignal,
   ): Promise<R2Object | null> {
     const headers: Record<string, string> = {};
-    if (range) headers.range = `bytes=${range.start}-${range.end}`;
+    if (range) headers.range = `bytes=${range.start}-${range.end ?? ""}`;
     const response = await this.request("GET", key, {
       headers,
       ...(signal ? { signal } : {}),
@@ -522,6 +721,21 @@ export class R2Client {
     if (response.status === 404) {
       await response.body?.cancel();
       return null;
+    }
+    if (response.status === 416) {
+      await response.body?.cancel();
+      return {
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+        size: 0,
+        contentType: null,
+        etag: null,
+        status: 416,
+        contentRange: response.headers.get("content-range"),
+      };
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -543,6 +757,8 @@ export class R2Client {
           : null,
       contentType: response.headers.get("content-type"),
       etag: response.headers.get("etag"),
+      status: response.status,
+      contentRange: response.headers.get("content-range"),
     };
   }
 
@@ -558,6 +774,10 @@ export class R2Client {
     if (options.cacheControl) headers["cache-control"] = options.cacheControl;
     if (options.contentDisposition)
       headers["content-disposition"] = options.contentDisposition;
+    if (this.kmsKeyId) {
+      headers["x-amz-server-side-encryption"] = "aws:kms";
+      headers["x-amz-server-side-encryption-aws-kms-key-id"] = this.kmsKeyId;
+    }
     const response = await this.request("PUT", key, { headers, body });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
@@ -609,4 +829,58 @@ export class R2Client {
     }
     return all;
   }
+}
+
+/**
+ * Instantiates an R2Client, resolving initial AWS IAM role credentials when
+ * `settings.useIamCredentials` is set (ECS task role, EKS IRSA, EC2 IMDSv2).
+ * Returns null if IAM credentials are unavailable and `required` is false.
+ */
+export async function createR2Client(
+  settings: R2Settings,
+  options: Omit<AwsCredentialProviderOptions, "now"> & {
+    required?: boolean;
+    onWarn?: (message: string) => void;
+    now?: () => Date;
+  } = {},
+): Promise<R2Client | null> {
+  if (!settings.useIamCredentials) {
+    return new R2Client(settings, {
+      ...(options.fetchImpl ? { fetch: options.fetchImpl } : {}),
+      ...(options.now ? { now: options.now } : {}),
+    });
+  }
+  const { now: nowDate, ...credOptions } = options;
+  const credentialsProvider = createAwsCredentialCache({
+    ...credOptions,
+    ...(nowDate ? { now: () => nowDate().getTime() } : {}),
+    ...(settings.region && settings.region !== DEFAULT_REGION
+      ? { region: settings.region }
+      : {}),
+  });
+  const initial = await credentialsProvider();
+  if (!initial) {
+    if (options.required === false) {
+      options.onWarn?.(
+        "S3_BUCKET is configured for IAM role auth, but no AWS credentials could be loaded; disabling S3 storage",
+      );
+      return null;
+    }
+    throw new Error(
+      "The API cannot start: S3_BUCKET is configured without static credentials, and no AWS credentials could be loaded from environment, ECS task role, EKS IRSA, or EC2 IMDSv2.",
+    );
+  }
+  return new R2Client(
+    {
+      ...settings,
+      accessKeyId: initial.accessKeyId,
+      secretAccessKey: initial.secretAccessKey,
+      sessionToken: initial.sessionToken ?? null,
+    },
+    {
+      ...(options.fetchImpl ? { fetch: options.fetchImpl } : {}),
+      ...(options.now ? { now: options.now } : {}),
+      credentialsProvider,
+    },
+  );
 }

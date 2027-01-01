@@ -719,7 +719,7 @@ fn load_strict_mandates(data_dir: Option<&Path>) -> (StoredMandates, Option<Stri
     };
     let path = dir.join(RULES_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<StoredMandates>(&bytes) {
+        Ok(bytes) => match sikemux_base::json::from_slice::<StoredMandates>(&bytes) {
             Ok(stored) => {
                 for (scope_id, rules) in stored
                     .org_rules
@@ -1407,14 +1407,15 @@ pub(crate) fn context_from_harness_request(
                 None,
             )
         }
-        "request.create" => {
+        "request.create" | "request.reply" | "request.status" => {
             let target = params
                 .get("recipientLabel")
                 .or_else(|| params.get("title"))
+                .or_else(|| params.get("id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("request.create")
+                .unwrap_or(method)
                 .to_owned();
             (
                 MandateSurface::Request,

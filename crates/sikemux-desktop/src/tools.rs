@@ -7,18 +7,26 @@ use sikemux_base::cli::protocol::{HarnessRequest, DESKTOP_CANCEL_METHOD};
 
 use crate::drive;
 use crate::idempotency::{canonical_fingerprint, IdempotencyLookup};
-use crate::preflight::{is_coordinate_action, DEFAULT_BOUNDS_TOLERANCE_PX};
 use crate::safety::{
-    app_identity, check_key_chord_allowed, check_target_allowed, check_typed_text_allowed,
-    is_vault_ref, CheckWrite, ResolveVault, VaultResolved,
+    app_identity, check_key_chord_allowed, check_launch_target_allowed, check_target_allowed,
+    check_typed_text_allowed, is_vault_ref, validate_desktop_file_path, CheckWrite, ResolveVault,
+    VaultResolved,
 };
 use crate::tree::{
-    diff_snapshots, format_tree_text, nodes_to_json, redact_snapshot, redact_text, redact_value,
-    Rect, StoredSnapshot, TreeSnapshot, WindowInfo,
+    diff_snapshots, format_tree_text_opts, nodes_to_json, redact_snapshot, redact_text,
+    redact_value, Rect, StoredSnapshot, TreeSnapshot, WindowInfo,
 };
 use crate::DesktopManager;
 
 pub const ACTING_EVENT: &str = "desktop-acting";
+pub(crate) const DEFAULT_BOUNDS_TOLERANCE_PX: f64 = 8.0;
+
+pub(crate) fn is_coordinate_action(kind: &str) -> bool {
+    matches!(
+        kind,
+        "click" | "double_click" | "right_click" | "move" | "scroll" | "drag"
+    )
+}
 
 pub fn execute_with_host(
     manager: &DesktopManager,
@@ -124,6 +132,9 @@ pub(crate) async fn run_primitive(
         "windows" => {
             let mut req = Map::new();
             req.insert("type".into(), json!("windows"));
+            if let Some(wid) = params.get("windowId").and_then(Value::as_u64) {
+                req.insert("windowId".into(), json!(wid));
+            }
             if let Some(pid) = params.get("pid").and_then(Value::as_u64) {
                 req.insert("pid".into(), json!(pid));
             }
@@ -137,14 +148,80 @@ pub(crate) async fn run_primitive(
             if let Some(windows) = res.get_mut("windows").and_then(Value::as_array_mut) {
                 let own_pid = u64::from(std::process::id());
                 windows.retain(|w| w.get("pid").and_then(Value::as_u64) != Some(own_pid));
+                if let Ok(parsed) =
+                    serde_json::from_value::<Vec<WindowInfo>>(Value::Array(windows.clone()))
+                {
+                    manager.remember_windows(&parsed);
+                }
             }
             Ok(res)
+        }
+        "clipboard_read" => {
+            let mut req = Map::new();
+            req.insert("type".into(), json!("clipboard_read"));
+            let mut res = manager.call_helper(req).await?;
+            let secrets = manager.blind_secrets(agent_id);
+            if !secrets.is_empty() {
+                redact_value(&mut res, &secrets);
+            }
+            Ok(res)
+        }
+        "clipboard_write" => {
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or("clipboard_write requires 'text'")?;
+            if is_vault_ref(text) {
+                return Err(
+                    "vault references cannot be written to the system clipboard; use fill() or type() for blind-fill"
+                        .into(),
+                );
+            }
+            let transient = params
+                .get("transient")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut req = Map::new();
+            req.insert("type".into(), json!("clipboard_write"));
+            req.insert("text".into(), json!(text));
+            req.insert("transient".into(), json!(transient));
+            manager.call_helper(req).await
+        }
+        "launch" => {
+            let app = params
+                .get("app")
+                .and_then(Value::as_str)
+                .ok_or("launch requires 'app' (app name or bundle ID)")?;
+            check_launch_target_allowed(app)?;
+            let mut req = Map::new();
+            req.insert("type".into(), json!("launch"));
+            req.insert("app".into(), json!(app));
+            if let Some(bg) = params.get("background").and_then(Value::as_bool) {
+                req.insert("background".into(), json!(bg));
+            }
+            manager.call_helper(req).await
+        }
+        "validate_path" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("validate_path requires 'path'")?;
+            let allow_missing_leaf = params
+                .get("allowMissingLeaf")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let canonical = validate_desktop_file_path(path, allow_missing_leaf)?;
+            Ok(json!({
+                "ok": true,
+                "path": canonical.to_string_lossy(),
+            }))
         }
         "state" => handle_state(manager, agent_id, escape_gen, params).await,
         "act" => handle_act(manager, agent_id, escape_gen, check, vault, params).await,
         "screenshot" => handle_screenshot(manager, agent_id, escape_gen, params).await,
+        "ocr" => handle_ocr(manager, agent_id, escape_gen, params).await,
         "wait" => handle_wait(manager, agent_id, escape_gen, params).await,
-        "isolated" => handle_isolated(manager, params).await,
+        "isolated" => handle_isolated(manager, agent_id, escape_gen, params).await,
         other => Err(format!("unknown desktop primitive '{other}'")),
     }
 }
@@ -160,9 +237,26 @@ async fn resolve_target_window(
     manager: &DesktopManager,
     params: &Value,
 ) -> Result<WindowInfo, String> {
+    let req_wid = params.get("windowId").and_then(Value::as_u64);
+    let req_pid = params
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok());
+
+    // Skip redundant window-list IPC when windowId + pid are already cached from this session.
+    if let (Some(wid), Some(pid)) = (req_wid, req_pid) {
+        if let Some(cached) = manager.cached_window(wid, Some(pid)) {
+            check_target_allowed(&cached)?;
+            return Ok(cached);
+        }
+    }
+
     let mut req = Map::new();
     req.insert("type".into(), json!("windows"));
-    if let Some(pid) = params.get("pid").and_then(Value::as_u64) {
+    if let Some(wid) = req_wid {
+        req.insert("windowId".into(), json!(wid));
+    }
+    if let Some(pid) = req_pid {
         req.insert("pid".into(), json!(pid));
     }
     if let Some(app) = params.get("app").and_then(Value::as_str) {
@@ -175,8 +269,9 @@ async fn resolve_target_window(
     let windows: Vec<WindowInfo> =
         serde_json::from_value(res.get("windows").cloned().unwrap_or_else(|| json!([])))
             .map_err(|e| format!("invalid windows response from desktop helper: {e}"))?;
+    manager.remember_windows(&windows);
 
-    let target = if let Some(wid) = params.get("windowId").and_then(Value::as_u64) {
+    let target = if let Some(wid) = req_wid {
         windows
             .into_iter()
             .find(|w| w.window_id == wid)
@@ -189,6 +284,7 @@ async fn resolve_target_window(
     };
 
     check_target_allowed(&target)?;
+    manager.remember_window(&target);
     Ok(target)
 }
 
@@ -241,13 +337,24 @@ async fn handle_state(
     }
 
     let (previous, current) = manager.record_snapshot(agent_id, snapshot);
+    manager.remember_window(&current.snapshot.window);
     let want_diff = params.get("diff").and_then(Value::as_bool) == Some(true);
+    let include_bounds = params
+        .get("bounds")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let include_nodes = params
         .get("includeNodes")
         .and_then(Value::as_bool)
         .unwrap_or(!want_diff);
 
-    let mut out = format_state_response(previous.as_ref(), &current, want_diff, include_nodes);
+    let mut out = format_state_response(
+        previous.as_ref(),
+        &current,
+        want_diff,
+        include_nodes,
+        include_bounds,
+    );
 
     if let Some(mode) = params.get("screenshot").and_then(Value::as_str) {
         if mode == "window" || mode == "crop" {
@@ -281,6 +388,7 @@ fn format_state_response(
     current: &StoredSnapshot,
     want_diff: bool,
     include_nodes: bool,
+    include_bounds: bool,
 ) -> Value {
     if want_diff {
         if let Some(prev) = previous {
@@ -296,10 +404,14 @@ fn format_state_response(
             return diff_obj;
         }
     }
-    build_full_state_json(current, include_nodes)
+    build_full_state_json(current, include_nodes, include_bounds)
 }
 
-fn build_full_state_json(stored: &StoredSnapshot, include_nodes: bool) -> Value {
+fn build_full_state_json(
+    stored: &StoredSnapshot,
+    include_nodes: bool,
+    include_bounds: bool,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("diff".into(), json!(false));
     obj.insert(
@@ -314,7 +426,10 @@ fn build_full_state_json(stored: &StoredSnapshot, include_nodes: bool) -> Value 
         obj.insert("truncationReason".into(), json!(reason));
     }
     obj.insert("elapsedMs".into(), json!(stored.snapshot.elapsed_ms));
-    obj.insert("tree".into(), json!(format_tree_text(stored)));
+    obj.insert(
+        "tree".into(),
+        json!(format_tree_text_opts(stored, include_bounds)),
+    );
     if include_nodes {
         obj.insert("nodes".into(), json!(nodes_to_json(stored)));
     }
@@ -412,7 +527,7 @@ async fn handle_act(
     manager: &DesktopManager,
     agent_id: &str,
     escape_gen: Option<u64>,
-    check: &CheckWrite,
+    _check: &CheckWrite,
     vault: Option<&ResolveVault>,
     params: &Value,
 ) -> Result<Value, String> {
@@ -420,14 +535,14 @@ async fn handle_act(
         .get("kind")
         .or_else(|| params.get("op"))
         .and_then(Value::as_str)
-        .ok_or("desktop act requires 'kind' (click, double_click, right_click, move, invoke, set_value, select_text, invoke_menu, type, fill, key, scroll, drag, window_frame, activate)")?;
+        .ok_or("desktop act requires 'kind' (click, double_click, right_click, move, invoke, set_value, select_text, invoke_menu, type, fill, paste_text, paste_image, key, scroll, drag, window_frame, activate)")?;
 
     let delivery = params
         .get("delivery")
         .and_then(Value::as_str)
-        .unwrap_or("background");
-    if delivery != "background" && delivery != "foreground" {
-        return Err("delivery must be 'background' or 'foreground'".into());
+        .unwrap_or("auto");
+    if delivery != "auto" && delivery != "background" && delivery != "foreground" {
+        return Err("delivery must be 'auto', 'background', or 'foreground'".into());
     }
 
     let idempotency_key = params
@@ -482,7 +597,7 @@ async fn handle_act(
         ));
     }
 
-    // Resolve and validate AX token generation before prompting or dispatching.
+    // Resolve and validate AX ref/token generation before dispatching.
     let resolved_token = if let Some(token) = params.get("token").and_then(Value::as_str) {
         let node = manager.resolve_token(agent_id, window.window_id, token)?;
         if bound_snapshot.is_none() {
@@ -493,13 +608,6 @@ async fn handle_act(
         None
     };
 
-    // Fail-closed person approval gate for foreground activation, focus-stealing,
-    // raw keystrokes, and menu invocations.
-    if delivery == "foreground" || matches!(kind, "key" | "invoke_menu" | "activate") {
-        let what = format!("desktop {kind} ({delivery}) on {}", window.app);
-        check(what, format!("desktop://{identity}"), window.title.clone()).await?;
-    }
-
     let mut req = Map::new();
     req.insert("type".into(), json!("act"));
     req.insert("kind".into(), json!(kind));
@@ -509,6 +617,10 @@ async fn handle_act(
     attach_abort_meta(&mut req, agent_id, escape_gen);
 
     if let Some(resolved) = resolved_token {
+        req.insert("nodeId".into(), json!(resolved.id));
+        if let Some(helper_gen) = bound_snapshot.as_ref().and_then(|s| s.snapshot.helper_gen) {
+            req.insert("helperGen".into(), json!(helper_gen));
+        }
         req.insert("nodePath".into(), json!(resolved.path));
         req.insert("expectedRole".into(), json!(resolved.role));
         if let Some(name) = resolved.name {
@@ -543,6 +655,15 @@ async fn handle_act(
         req.insert("afterSnapshot".into(), after_snapshot_helper_value(cfg));
     }
 
+    let isolated_desktop = params
+        .get("isolatedDesktop")
+        .or_else(|| params.get("isolated_desktop"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if isolated_desktop {
+        req.insert("isolatedDesktop".into(), json!(true));
+    }
+
     for copy_key in [
         "x",
         "y",
@@ -555,11 +676,21 @@ async fn handle_act(
         "selectionStart",
         "selectionLength",
         "frame",
+        "path",
         "sessionId",
     ] {
         if let Some(val) = params.get(copy_key) {
             req.insert(copy_key.into(), val.clone());
         }
+    }
+
+    if kind == "paste_image" {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("paste_image requires 'path'")?;
+        let canonical = validate_desktop_file_path(raw_path, false)?;
+        req.insert("path".into(), json!(canonical.to_string_lossy()));
     }
 
     if kind == "key" {
@@ -585,6 +716,12 @@ async fn handle_act(
     let mut masked_note: Option<String> = None;
     if let Some(raw_text) = params.get("text").and_then(Value::as_str) {
         if is_vault_ref(raw_text) {
+            if kind == "paste_text" {
+                return Err(
+                    "vault references cannot be pasted via clipboard; use fill() or type() for blind-fill"
+                        .into(),
+                );
+            }
             let resolve = vault.ok_or(
                 "Vault blind-fill is unavailable in this session; cannot resolve vault:<id>.<field>",
             )?;
@@ -613,10 +750,21 @@ async fn handle_act(
                 }
             }
         } else {
-            check_typed_text_allowed(raw_text)?;
+            check_typed_text_allowed(&window, raw_text)?;
             req.insert("text".into(), json!(raw_text));
         }
     }
+
+    manager.emit(
+        ACTING_EVENT,
+        json!({
+            "agentId": agent_id,
+            "acting": true,
+            "app": window.app,
+            "windowId": window.window_id,
+            "kind": kind,
+        }),
+    );
 
     let mut result = manager.call_helper(req).await?;
     if let Some(label) = masked_note {
@@ -716,8 +864,13 @@ async fn attach_successor_snapshot(
                 redact_snapshot(&mut snapshot, &secrets);
             }
             let (previous, current) = manager.record_snapshot(agent_id, snapshot);
-            let formatted =
-                format_state_response(previous.as_ref(), &current, cfg.diff, cfg.include_nodes);
+            let formatted = format_state_response(
+                previous.as_ref(),
+                &current,
+                cfg.diff,
+                cfg.include_nodes,
+                false,
+            );
             map.insert("stateId".into(), json!(current.state_id()));
             map.insert(
                 "generation".into(),
@@ -766,6 +919,10 @@ async fn handle_screenshot(
     if let Some(max_dim) = params.get("maxDimension").and_then(Value::as_u64) {
         req.insert("maxDimension".into(), json!(max_dim));
     }
+    let excluded = manager.excluded_window_ids();
+    if !excluded.is_empty() {
+        req.insert("excludedWindowIds".into(), json!(excluded));
+    }
     if som {
         req.insert("som".into(), json!(true));
         if let Some(nodes) = manager.latest_nodes(agent_id, window.window_id) {
@@ -787,6 +944,57 @@ async fn handle_screenshot(
         }
     }
     Ok(shot)
+}
+
+async fn handle_ocr(
+    manager: &DesktopManager,
+    agent_id: &str,
+    escape_gen: Option<u64>,
+    params: &Value,
+) -> Result<Value, String> {
+    let window = resolve_target_window(manager, params).await?;
+    let crop: Option<Rect> = match params.get("crop") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid crop rectangle: {e}"))?,
+        ),
+    };
+
+    let mut req = Map::new();
+    req.insert("type".into(), json!("ocr"));
+    req.insert("windowId".into(), json!(window.window_id));
+    req.insert("pid".into(), json!(window.pid));
+    attach_abort_meta(&mut req, agent_id, escape_gen);
+    if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+        req.insert("sessionId".into(), json!(sid));
+    }
+    if let Some(c) = crop {
+        req.insert("crop".into(), json!(c));
+    }
+    if let Some(conf) = params
+        .get("minConfidence")
+        .or_else(|| params.get("min_confidence"))
+        .and_then(Value::as_f64)
+    {
+        req.insert("minConfidence".into(), json!(conf));
+    }
+    let accurate = params
+        .get("accurate")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    req.insert("accurate".into(), json!(accurate));
+    let excluded = manager.excluded_window_ids();
+    if !excluded.is_empty() {
+        req.insert("excludedWindowIds".into(), json!(excluded));
+    }
+
+    let mut res = manager.call_helper(req).await?;
+    let secrets = manager.blind_secrets(agent_id);
+    if !secrets.is_empty() {
+        redact_value(&mut res, &secrets);
+    }
+    Ok(res)
 }
 
 async fn handle_wait(
@@ -829,24 +1037,35 @@ async fn handle_wait(
             if !secrets.is_empty() {
                 redact_snapshot(&mut snapshot, &secrets);
             }
-            if let Some(found) = snapshot.nodes.iter().find(|n| {
-                let role_ok = want_role
-                    .as_deref()
-                    .is_none_or(|r| n.role.eq_ignore_ascii_case(r));
-                let label_ok = label_contains.as_deref().is_none_or(|needle| {
-                    let name = n.name.as_deref().unwrap_or_default().to_lowercase();
-                    let val = n.value.as_deref().unwrap_or_default().to_lowercase();
-                    name.contains(needle) || val.contains(needle)
-                });
-                role_ok && label_ok
-            }) {
+            if let Some(found) = snapshot
+                .nodes
+                .iter()
+                .find(|n| {
+                    let role_ok = want_role
+                        .as_deref()
+                        .is_none_or(|r| n.role.eq_ignore_ascii_case(r));
+                    let label_ok = label_contains.as_deref().is_none_or(|needle| {
+                        let name = n.name.as_deref().unwrap_or_default().to_lowercase();
+                        let val = n.value.as_deref().unwrap_or_default().to_lowercase();
+                        let desc = n.description.as_deref().unwrap_or_default().to_lowercase();
+                        name.contains(needle) || val.contains(needle) || desc.contains(needle)
+                    });
+                    role_ok && label_ok
+                })
+                .cloned()
+            {
+                let (_, current) = manager.record_snapshot(agent_id, snapshot);
                 return Ok(json!({
                     "met": true,
                     "waitedMs": started.elapsed().as_millis() as u64,
+                    "stateId": current.state_id(),
                     "match": {
+                        "ref": current.short_ref_for(found.id),
+                        "token": current.token_for(found.id),
                         "role": found.role,
                         "name": found.name,
                         "value": found.value,
+                        "description": found.description,
                         "bounds": found.bounds,
                     },
                 }));
@@ -886,7 +1105,12 @@ async fn handle_wait(
     manager.call_helper(req).await
 }
 
-async fn handle_isolated(manager: &DesktopManager, params: &Value) -> Result<Value, String> {
+async fn handle_isolated(
+    manager: &DesktopManager,
+    agent_id: &str,
+    escape_gen: Option<u64>,
+    params: &Value,
+) -> Result<Value, String> {
     let op = params
         .get("operation")
         .and_then(Value::as_str)
@@ -894,7 +1118,20 @@ async fn handle_isolated(manager: &DesktopManager, params: &Value) -> Result<Val
     let mut req = Map::new();
     req.insert("type".into(), json!("isolated"));
     req.insert("operation".into(), json!(op));
-    for key in ["sessionId", "backend", "width", "height"] {
+    attach_abort_meta(&mut req, agent_id, escape_gen);
+    // Enforce structural hard walls before parking any target window on a virtual display.
+    if op == "park" {
+        let window = resolve_target_window(manager, params).await?;
+        req.insert("windowId".into(), json!(window.window_id));
+        req.insert("pid".into(), json!(window.pid));
+    } else {
+        for key in ["windowId", "pid"] {
+            if let Some(val) = params.get(key) {
+                req.insert(key.into(), val.clone());
+            }
+        }
+    }
+    for key in ["sessionId", "backend", "width", "height", "persist"] {
         if let Some(val) = params.get(key) {
             req.insert(key.into(), val.clone());
         }

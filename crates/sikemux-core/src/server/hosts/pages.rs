@@ -51,6 +51,16 @@ pub(crate) struct SyncedShare {
     pub key: String,
     #[serde(default)]
     pub told: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_origin: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -196,7 +206,7 @@ async fn sync_page(
     ask_num: Option<u64>,
     archived_for: Option<&str>,
 ) {
-    if core.remote().links().is_empty() || !crate::pages::is_page_id(id) {
+    if core.servers().all_links().is_empty() || !crate::pages::is_page_id(id) {
         return;
     }
     let targets = sync_targets(core, agent_id, owner_agent, project);
@@ -282,9 +292,55 @@ pub(super) async fn keep_here(
     let core_store = core.clone();
     let expected = params.id.clone();
     blocking(move || {
+        let before_bytes =
+            crate::pages::page_file(&dir, &expected).and_then(|path| std::fs::read(path).ok());
+        let before_info = core_store.harness().page_index.version_info(&expected);
         let meta = unpack_page_from_path(&dir, body.path(), Some(&expected))
             .map_err(crate::server::CoreError::from)?;
         store_unpacked(&core_store, &meta, true);
+        if meta.archived_for.is_none() {
+            let after_bytes =
+                crate::pages::page_file(&dir, &meta.id).and_then(|path| std::fs::read(path).ok());
+            let after_info = core_store.harness().page_index.version_info(&meta.id);
+            let content_changed = match (&before_bytes, &after_bytes) {
+                (Some(before), Some(after)) => before != after,
+                _ => false,
+            };
+            let title_changed = before_info
+                .as_ref()
+                .is_some_and(|info| info.title != meta.title);
+            let version_changed = match (&before_info, &after_info) {
+                (Some(before), Some(after)) => after.versions > before.versions,
+                _ => false,
+            };
+            let first_sync_of_updated_ask_page = before_bytes.is_none()
+                && before_info.is_none()
+                && crate::server::person_calls::shown(&core_store)
+                    .into_iter()
+                    .any(|call| {
+                        call.state == sikemux_view::calls::CallState::Open
+                            && call.pages().any(|page| page.id == meta.id)
+                            && (after_info.as_ref().is_some_and(|info| info.versions > 1)
+                                || call.updating.as_ref().is_some_and(|u| {
+                                    matches!(
+                                        u.state,
+                                        sikemux_view::calls::CallUpdateState::Replied
+                                            | sikemux_view::calls::CallUpdateState::Updating
+                                    )
+                                }))
+                    });
+            if content_changed || title_changed || version_changed || first_sync_of_updated_ask_page
+            {
+                let version = after_info.map(|info| info.versions);
+                crate::server::questions::note_page_updated(
+                    &core_store,
+                    &meta.id,
+                    &meta.title,
+                    version,
+                    (!meta.agent.is_empty()).then_some(meta.agent.as_str()),
+                );
+            }
+        }
         Ok(())
     })
     .await
@@ -354,8 +410,8 @@ pub(crate) async fn fetch_from_linked_hosts(core: &Arc<Core>, id: &str) -> bool 
         return false;
     };
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -411,7 +467,7 @@ pub(crate) async fn list_elsewhere(
     every: bool,
     limit: i64,
 ) -> Vec<ListedPage> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() {
         return Vec::new();
     }
@@ -530,7 +586,7 @@ pub(crate) async fn list_elsewhere_for_agents(
     words: &[String],
     limit: i64,
 ) -> Vec<ListedPage> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() || team.is_empty() {
         return Vec::new();
     }
@@ -618,7 +674,7 @@ pub(crate) async fn versions_elsewhere(
     project: &str,
     title: &str,
 ) -> Vec<PageVersion> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() || project.is_empty() || title.is_empty() {
         return Vec::new();
     }
@@ -760,34 +816,36 @@ pub(super) async fn list_here(core: &Arc<Core>, params: ListPagesParams) -> Answ
     let pages = blocking(move || {
         let open_calls = core_list.harness().questions.open_ids();
         let limit = params.limit.clamp(1, page_index::LIBRARY_HOLDS);
-        if !params.agents.is_empty() {
-            return core_list
+        let mut pages = if !params.agents.is_empty() {
+            core_list
                 .harness()
                 .page_index
                 .list_for_agents(&params.agents, &params.words, &open_calls, limit)
-                .map_err(crate::server::CoreError::from);
-        }
-        if params.all_projects {
-            return core_list
+                .map_err(crate::server::CoreError::from)?
+        } else if params.all_projects {
+            core_list
                 .harness()
                 .page_index
                 .list(&params.words, None, &open_calls, limit)
-                .map_err(crate::server::CoreError::from);
-        }
-        let projects = matching_local_projects(
-            &core_list,
-            params.lead_agent_id.as_deref(),
-            params.identity.as_deref(),
-            params.root_commit.as_deref(),
-        );
-        if projects.is_empty() {
-            return Ok(Vec::new());
-        }
-        core_list
-            .harness()
-            .page_index
-            .list_for_projects(&projects, &params.words, &open_calls, limit)
-            .map_err(crate::server::CoreError::from)
+                .map_err(crate::server::CoreError::from)?
+        } else {
+            let projects = matching_local_projects(
+                &core_list,
+                params.lead_agent_id.as_deref(),
+                params.identity.as_deref(),
+                params.root_commit.as_deref(),
+            );
+            if projects.is_empty() {
+                return Ok(Vec::new());
+            }
+            core_list
+                .harness()
+                .page_index
+                .list_for_projects(&projects, &params.words, &open_calls, limit)
+                .map_err(crate::server::CoreError::from)?
+        };
+        crate::server::harness::pages::rebind_listed_pages_share_urls(&core_list, &mut pages);
+        Ok(pages)
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -892,7 +950,7 @@ pub(crate) fn merge_listed(
         }
     }
     let mut merged: Vec<ListedPage> = by_group.into_values().map(|entry| entry.page).collect();
-    merged.sort_by_key(|page| (!page.pinned, Reverse(page.shown_at)));
+    sikemux_base::sort::by_key(&mut merged, |page| (!page.pinned, Reverse(page.shown_at)));
     merged.truncate(limit);
     merged
 }
@@ -907,8 +965,8 @@ pub(crate) async fn sync_share_to_linked_hosts(
     share: Option<page_index::Link>,
 ) {
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -924,6 +982,11 @@ pub(crate) async fn sync_share_to_linked_hosts(
             id: link.id,
             key: link.key,
             told: link.told,
+            access_level: link.access_level,
+            org_id: link.org_id,
+            project_id: link.project_id,
+            server_id: link.server_id,
+            app_origin: link.app_origin,
         }),
     };
     let params = params_of::<asks::SyncPageShare>(&payload);
@@ -968,6 +1031,11 @@ pub(super) async fn sync_share_here(core: &Arc<Core>, params: SyncPageShareParam
                 key: synced.key,
                 theme: String::new(),
                 told: synced.told,
+                access_level: synced.access_level,
+                org_id: synced.org_id,
+                project_id: synced.project_id,
+                server_id: synced.server_id,
+                app_origin: page_index::validated_app_origin(synced.app_origin.as_deref()),
             };
             let updated = blocking(move || {
                 index
@@ -1004,8 +1072,8 @@ pub(crate) async fn find_share_elsewhere(
     query: FindPageShareParams,
 ) -> Option<page_index::Link> {
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -1046,6 +1114,11 @@ pub(crate) async fn find_share_elsewhere(
                 key: synced.key,
                 theme: String::new(),
                 told: synced.told,
+                access_level: synced.access_level,
+                org_id: synced.org_id,
+                project_id: synced.project_id,
+                server_id: synced.server_id,
+                app_origin: page_index::validated_app_origin(synced.app_origin.as_deref()),
             });
             break;
         }
@@ -1075,6 +1148,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
             if let Some(stored) = index
@@ -1085,6 +1163,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
+                    access_level: stored.access_level,
+                    org_id: stored.org_id,
+                    project_id: stored.project_id,
+                    server_id: stored.server_id,
+                    app_origin: stored.app_origin,
                 }));
             }
             return Ok(None);
@@ -1103,6 +1186,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
             let key = format!("page:{page_id}");
@@ -1114,6 +1202,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
+                    access_level: stored.access_level,
+                    org_id: stored.org_id,
+                    project_id: stored.project_id,
+                    server_id: stored.server_id,
+                    app_origin: stored.app_origin,
                 }));
             }
         }
@@ -1129,6 +1222,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
         }
@@ -1183,7 +1281,7 @@ fn sync_targets(
             markers
         };
         if targets.is_empty() && (identity.is_some() || root_commit.is_some()) {
-            for link in core.remote().links() {
+            for link in core.servers().all_links() {
                 if core.hosts().copies.has_repo(
                     &link.id,
                     identity.as_deref(),
@@ -1196,7 +1294,7 @@ fn sync_targets(
     }
     targets
         .into_iter()
-        .filter(|host| core.remote().link(host).is_some())
+        .filter(|host| core.servers().find_link(host).is_some())
         .collect()
 }
 
@@ -1232,6 +1330,11 @@ fn build_meta(
             id: link.id,
             key: link.key,
             told: link.told,
+            access_level: link.access_level,
+            org_id: link.org_id,
+            project_id: link.project_id,
+            server_id: link.server_id,
+            app_origin: link.app_origin,
         });
     PageMeta {
         id: id.to_owned(),
@@ -1411,6 +1514,11 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
                 key: share.key.clone(),
                 theme: String::new(),
                 told: share.told,
+                access_level: share.access_level.clone(),
+                org_id: share.org_id.clone(),
+                project_id: share.project_id.clone(),
+                server_id: share.server_id.clone(),
+                app_origin: page_index::validated_app_origin(share.app_origin.as_deref()),
             };
             let _ = index.record_synced_share(&meta.id, &meta.agent, &meta.title, &link);
         }
@@ -1563,7 +1671,7 @@ fn unpack_page_from_path(
     reader
         .read_exact(&mut meta_bytes)
         .map_err(|error| error.to_string())?;
-    let meta: PageMeta = serde_json::from_slice(&meta_bytes)
+    let meta: PageMeta = sikemux_base::json::from_slice(&meta_bytes)
         .map_err(|error| format!("bad page metadata: {error}"))?;
     if !crate::pages::is_page_id(&meta.id) {
         return Err("page bundle carries an invalid page id".into());

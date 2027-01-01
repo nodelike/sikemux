@@ -183,8 +183,6 @@ pub const FOLD: SpringPair = SpringPair {
 /// A line's words giving way to new ones, as what the agent is doing changes or a running
 /// clock settles on how long it took.
 pub const TEXT_SWAP: Ease = Ease::new(140, Curve::OUT);
-/// An agent's next thought rising in over its last, at the phones' pace.
-pub const THOUGHT_RISE: Ease = Ease::new(220, Curve::Bezier(0.4, 0., 0.2, 1.));
 
 /// A small control coming up over what it floats on, and going again, as the way back to a
 /// chat's latest message.
@@ -235,6 +233,17 @@ pub fn spring_share(
 /// How far open a fold is drawn, springing open or shut.
 pub fn fold_share(id: impl Into<ElementId>, open: bool, window: &mut Window, cx: &mut App) -> f32 {
     spring_share(id, f32::from(u8::from(open)), FOLD.toward(open), window, cx)
+}
+
+/// A fold drawn by something else on its way: at once as open as it is, so `fold_share` under
+/// the same `id` starts from there.
+pub fn fold_rest(id: impl Into<ElementId>, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let target = f32::from(u8::from(open));
+    let state = window.use_keyed_state(id.into(), cx, |_, _| Sprung::rest(target));
+    if state.read(cx).target != target {
+        state.update(cx, |sprung, _| *sprung = Sprung::rest(target));
+    }
+    target
 }
 
 /// `target` as it is drawn now, springing to it from wherever it was and at whatever speed;

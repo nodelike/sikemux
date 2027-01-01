@@ -731,8 +731,8 @@ pub(crate) fn load_topic_card_by_id_conn(
     let Some(raw) = body else {
         return Ok(None);
     };
-    let card: TopicCard =
-        serde_json::from_str(&raw).map_err(|e| format!("corrupt topic card `{card_id}`: {e}"))?;
+    let card: TopicCard = sikemux_base::json::from_str(&raw)
+        .map_err(|e| format!("corrupt topic card `{card_id}`: {e}"))?;
     if card.card_id != card_id {
         return Ok(None);
     }
@@ -758,7 +758,7 @@ pub(crate) fn load_topic_card_by_topic_key_conn(
         .map_err(|e| format!("failed to read topic cards: {e}"))?;
     for row in rows {
         let raw = row.map_err(|e| format!("failed to read topic card row: {e}"))?;
-        if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+        if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) {
             if card.topic_key == topic_key {
                 return Ok(Some(card));
             }
@@ -1112,8 +1112,8 @@ pub(crate) fn save_topic_card_conn(
     let (fts_text, fts_about, fts_why) = card_fts_fields(&card);
 
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to open topic card tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to open topic card savepoint: {e}"))?;
 
     tx.execute(
         "INSERT INTO stores (key, meta)
@@ -1251,7 +1251,7 @@ fn merge_claims(local: &[TopicClaim], remote: &[TopicClaim]) -> Vec<TopicClaim> 
     }
     let mut merged: Vec<TopicClaim> = by_id.into_values().collect();
     if merged.len() > MAX_CLAIMS {
-        merged.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut merged, |a, b| {
             let a_active = a.status == ClaimStatus::Active;
             let b_active = b.status == ClaimStatus::Active;
             b_active
@@ -1260,7 +1260,7 @@ fn merge_claims(local: &[TopicClaim], remote: &[TopicClaim]) -> Vec<TopicClaim> 
                 .then_with(|| a.claim_id.cmp(&b.claim_id))
         });
         merged.truncate(MAX_CLAIMS);
-        merged.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
+        sikemux_base::sort::by(&mut merged, |a, b| a.claim_id.cmp(&b.claim_id));
     }
     merged
 }
@@ -1441,7 +1441,7 @@ pub(crate) fn upsert_merged_topic_card_conn(
             })
             .map_err(|e| format!("failed to read existing topic cards for merge: {e}"))?;
         for row in rows.flatten() {
-            if let Ok(card) = serde_json::from_str::<TopicCard>(&row.1) {
+            if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&row.1) {
                 if card.card_id == incoming.card_id || card.topic_key == incoming.topic_key {
                     existing = Some((row.0, card));
                     break;
@@ -1562,12 +1562,12 @@ pub(crate) fn collect_recent_topic_cards_conn(
             continue;
         };
         for raw in rows.flatten() {
-            if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+            if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) {
                 cards.push(card);
             }
         }
     }
-    cards.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut cards, |a, b| {
         b.updated_at_ms
             .cmp(&a.updated_at_ms)
             .then_with(|| a.card_id.cmp(&b.card_id))
@@ -1633,7 +1633,7 @@ pub(crate) fn lookup_topic_card_versions_conn(
     let mut out = HashMap::new();
     for row in rows {
         let body = row.map_err(|e| format!("failed to read topic card version row: {e}"))?;
-        let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+        let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
             continue;
         };
         if wanted.contains(card.card_id.as_str()) {
@@ -1692,8 +1692,14 @@ pub(crate) fn search_topic_cards_scoped_conn(
     if keys.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let scope_map: HashMap<&str, Option<&str>> = keys.iter().copied().collect();
-    let places = vec!["?"; keys.len()].join(", ");
+    let allowed_pairs: HashSet<(&str, Option<&str>)> = keys.iter().copied().collect();
+    let mut unique_store_keys: Vec<&str> = Vec::with_capacity(keys.len());
+    for (sk, _) in &keys {
+        if !unique_store_keys.contains(sk) {
+            unique_store_keys.push(*sk);
+        }
+    }
+    let places = vec!["?"; unique_store_keys.len()].join(", ");
     let sql = format!(
         "SELECT e.key, e.body, -bm25(entries_fts, 1.0, 2.0, 0.6) AS score
          FROM entries_fts
@@ -1705,10 +1711,10 @@ pub(crate) fn search_topic_cards_scoped_conn(
          ORDER BY score DESC
          LIMIT ?"
     );
-    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + keys.len());
+    let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + unique_store_keys.len());
     values.push(fts.into());
     values.push(TOPIC_CARD_KIND.to_owned().into());
-    for (sk, _) in &keys {
+    for sk in &unique_store_keys {
         values.push((*sk).to_owned().into());
     }
     values.push((limit.clamp(1, 50) as i64).into());
@@ -1731,14 +1737,13 @@ pub(crate) fn search_topic_cards_scoped_conn(
     for row in rows {
         let (store_key, body, raw_score) =
             row.map_err(|e| format!("failed to read topic card search row: {e}"))?;
-        let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+        let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
             continue;
         };
         if card.deleted_at_ms.is_some() {
             continue;
         }
-        let expected_org = scope_map.get(store_key.as_str()).copied().flatten();
-        if card.org_id.as_deref() != expected_org {
+        if !allowed_pairs.contains(&(store_key.as_str(), card.org_id.as_deref())) {
             continue;
         }
         if seen_ids.insert(card.card_id.clone()) {
@@ -1840,7 +1845,7 @@ pub(crate) async fn tool_save(core: &Arc<Core>, request: &HarnessRequest) -> Res
             None => input.markdown,
         };
 
-        let origin_host_id = core.remote().core_id();
+        let origin_host_id = core.servers().any_core_id();
         let mirror_org_id = org_id.clone();
         let req = SaveCardRequest {
             store_key: store_key.clone(),
@@ -1916,7 +1921,7 @@ pub(crate) async fn tool_ingest(
             caller_space_id,
             caller_org_id,
         } = resolve_caller_context(&core, &project, input.scope)?;
-        let origin_host_id = core.remote().core_id();
+        let origin_host_id = core.servers().any_core_id();
         let now = epoch_ms();
         let mut metadata = serde_json::Map::new();
         metadata.insert("originHostId".into(), json!(origin_host_id));
@@ -1939,6 +1944,7 @@ pub(crate) async fn tool_ingest(
                 trust_class: Some(input.trust_class.unwrap_or(TrustClass::ExternalUntrusted)),
                 topics: Vec::new(),
                 metadata: Value::Object(metadata),
+                acl_fingerprint: None,
                 agent_id: Some(agent),
                 caller_space_id,
                 caller_org_id,

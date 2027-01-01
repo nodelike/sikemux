@@ -6,6 +6,7 @@ import type {
   CloudStateDelta,
   CloudStateDeltaAppend,
   CloudStateDeltaList,
+  CloudStateObjectConflictDetail,
   CloudStateObjectDeleteResult,
   CloudStateObjectGet,
   CloudStateObjectList,
@@ -33,6 +34,7 @@ const MAX_TIER2_OBJECT_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_UNCOMPACTED_DELTAS = 2_000;
 const LIST_LIMIT = 500;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_VERSION = 2_147_483_647;
 
 export const TIER2_LIMIT_BYTES: Record<PlanId, number> = {
   free: 1 * 1024 * 1024 * 1024,
@@ -45,6 +47,108 @@ export const TIER2_DEFAULT_TTL_DAYS: Record<PlanId, number | null> = {
 };
 
 type Db = Kysely<Tables> | Transaction<Tables>;
+
+interface CloudStateObjectRow {
+  object_id: string;
+  scope_id: string;
+  owner_user_id: string;
+  tier: CloudStateTier;
+  epoch: number;
+  version: number;
+  wrapped_dek: string | null;
+  r2_key: string;
+  size_bytes: string;
+  content_hmac: string;
+  ttl_expires_at: Date | null;
+  deleted_at: Date | null;
+  r2_deleted_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export class CloudStateObjectConflictFailure extends Error {
+  readonly conflict: CloudStateObjectConflictDetail;
+
+  constructor(message: string, conflict: CloudStateObjectConflictDetail) {
+    super(message);
+    this.conflict = conflict;
+  }
+}
+
+export function parseIfMatchVersion(
+  raw: string | undefined,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  let trimmed = raw.trim();
+  if (!trimmed) {
+    throw new ApiFailure(
+      400,
+      "bad_request",
+      "Invalid If-Match version header.",
+    );
+  }
+  if (trimmed.startsWith('W/"')) {
+    trimmed = trimmed.slice(2);
+  }
+  if (trimmed.startsWith('"') || trimmed.endsWith('"')) {
+    if (
+      trimmed.length < 2 ||
+      !trimmed.startsWith('"') ||
+      !trimmed.endsWith('"')
+    ) {
+      throw new ApiFailure(
+        400,
+        "bad_request",
+        "Invalid If-Match version header.",
+      );
+    }
+    trimmed = trimmed.slice(1, -1);
+  }
+  if (!/^(0|[1-9][0-9]{0,9})$/.test(trimmed)) {
+    throw new ApiFailure(
+      400,
+      "bad_request",
+      "Invalid If-Match version header.",
+    );
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value > MAX_VERSION) {
+    throw new ApiFailure(400, "bad_request", "If-Match version out of range.");
+  }
+  return value;
+}
+
+export function resolveExpectedVersion(
+  bodyExpectedVersion: number | undefined,
+  ifMatchHeader: string | undefined,
+  options?: { min?: number },
+): number | undefined {
+  const headerVersion = parseIfMatchVersion(ifMatchHeader);
+  if (
+    bodyExpectedVersion !== undefined &&
+    headerVersion !== undefined &&
+    bodyExpectedVersion !== headerVersion
+  ) {
+    throw new ApiFailure(
+      400,
+      "bad_request",
+      "expectedVersion in request body does not match If-Match header.",
+    );
+  }
+  const resolved = bodyExpectedVersion ?? headerVersion;
+  if (
+    resolved !== undefined &&
+    options?.min !== undefined &&
+    resolved < options.min
+  ) {
+    throw new ApiFailure(
+      400,
+      "bad_request",
+      `expectedVersion must be at least ${options.min}.`,
+    );
+  }
+  return resolved;
+}
 
 export function cloudStateObjectR2Key(
   scopeId: string,
@@ -63,6 +167,7 @@ function serializeObjectMeta(row: {
   scope_id: string;
   tier: CloudStateTier;
   epoch: number;
+  version: number;
   wrapped_dek: string | null;
   r2_key: string;
   size_bytes: string;
@@ -79,6 +184,7 @@ function serializeObjectMeta(row: {
     scopeId: row.scope_id,
     tier: row.tier,
     epoch: row.epoch,
+    version: row.version,
     wrappedDek: row.wrapped_dek,
     r2Key: row.r2_key,
     sizeBytes: Number(row.size_bytes),
@@ -87,6 +193,62 @@ function serializeObjectMeta(row: {
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
+}
+
+async function buildObjectConflictFailure(
+  db: Db,
+  r2: R2Client | null,
+  params: {
+    objectId: string;
+    scopeId: string;
+    expectedVersion: number;
+    row: CloudStateObjectRow | null;
+  },
+): Promise<CloudStateObjectConflictFailure> {
+  const { objectId, scopeId, expectedVersion, row } = params;
+  if (!row) {
+    return new CloudStateObjectConflictFailure(
+      `Cloud state object version conflict: expected version ${expectedVersion}, object does not exist (current version 0).`,
+      {
+        objectId,
+        scopeId,
+        expectedVersion,
+        currentVersion: 0,
+        object: null,
+        downloadUrl: null,
+        downloadExpiresAt: null,
+        uncompactedDeltaCount: 0,
+      },
+    );
+  }
+  const countRow = await db
+    .selectFrom("cloud_state_deltas")
+    .select(sql<number>`count(*)::int`.as("count"))
+    .where("object_id", "=", objectId)
+    .where("compacted_at", "is", null)
+    .executeTakeFirst();
+  const downloadUrl = r2
+    ? r2.presignGet(row.r2_key, {
+        expiresSeconds: DOWNLOAD_PRESIGN_SECONDS,
+        responseContentType: "application/octet-stream",
+      })
+    : null;
+  const downloadExpiresAt = downloadUrl
+    ? new Date(Date.now() + DOWNLOAD_PRESIGN_SECONDS * 1000).toISOString()
+    : null;
+  return new CloudStateObjectConflictFailure(
+    `Cloud state object version conflict: expected version ${expectedVersion}, current version is ${row.version}.`,
+    {
+      objectId,
+      scopeId: row.scope_id,
+      expectedVersion,
+      currentVersion: row.version,
+      object: serializeObjectMeta(row),
+      downloadUrl,
+      downloadExpiresAt,
+      uncompactedDeltaCount: countRow?.count ?? 0,
+    },
+  );
 }
 
 function serializeDelta(row: {
@@ -232,9 +394,21 @@ export async function startObjectUpload(
   userId: string,
   body: CloudStateObjectUploadStart,
   extension?: ServerExtension,
+  ifMatchHeader?: string,
 ): Promise<CloudStateObjectUploadTicket> {
   const store = requireR2(r2);
   assertScopeId(body.scopeId);
+  const expectedVersion = resolveExpectedVersion(
+    body.expectedVersion,
+    ifMatchHeader,
+  );
+  if (!body.objectId && expectedVersion !== undefined && expectedVersion > 0) {
+    throw new ApiFailure(
+      400,
+      "bad_request",
+      "expectedVersion > 0 requires an explicit objectId.",
+    );
+  }
   await authorizeScopeAccess(db, body.scopeId, userId, "write", extension);
 
   const epochRow = await db
@@ -254,17 +428,10 @@ export async function startObjectUpload(
   if (body.objectId) {
     const existing = await db
       .selectFrom("cloud_state_objects")
-      .select(["scope_id", "tier", "size_bytes", "deleted_at"])
+      .selectAll()
       .where("object_id", "=", objectId)
       .executeTakeFirst();
     if (existing) {
-      if (existing.deleted_at !== null) {
-        throw new ApiFailure(
-          409,
-          "conflict",
-          "Cannot reuse a crypto-shredded objectId.",
-        );
-      }
       if (existing.scope_id !== body.scopeId) {
         throw new ApiFailure(
           403,
@@ -272,8 +439,33 @@ export async function startObjectUpload(
           "objectId belongs to a different scope.",
         );
       }
+      if (existing.deleted_at !== null) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          "Cannot reuse a crypto-shredded objectId.",
+        );
+      }
+      if (
+        expectedVersion !== undefined &&
+        existing.version !== expectedVersion
+      ) {
+        throw await buildObjectConflictFailure(db, store, {
+          objectId,
+          scopeId: body.scopeId,
+          expectedVersion,
+          row: existing,
+        });
+      }
       if (existing.tier !== "brain")
         replacingBytes = Number(existing.size_bytes);
+    } else if (expectedVersion !== undefined && expectedVersion !== 0) {
+      throw await buildObjectConflictFailure(db, store, {
+        objectId,
+        scopeId: body.scopeId,
+        expectedVersion,
+        row: null,
+      });
     }
   }
 
@@ -334,10 +526,15 @@ export async function commitObjectUpload(
   body: CloudStateObjectUploadCommit,
   extension?: ServerExtension,
   log?: Logger,
+  ifMatchHeader?: string,
 ): Promise<CloudStateObjectMeta> {
   const store = requireR2(r2);
   assertUuid(objectId, "objectId");
   assertUuid(body.uploadId, "uploadId");
+  const expectedVersion = resolveExpectedVersion(
+    body.expectedVersion,
+    ifMatchHeader,
+  );
 
   const upload = await db
     .selectFrom("cloud_state_uploads")
@@ -391,33 +588,192 @@ export async function commitObjectUpload(
   );
 
   const { meta, previousR2Key } = await db.transaction().execute(async (tx) => {
-    const existing = await tx
-      .selectFrom("cloud_state_objects")
-      .selectAll()
-      .where("object_id", "=", objectId)
-      .forUpdate()
-      .executeTakeFirst();
+    const now = new Date();
+    await authorizeScopeAccess(tx, upload.scope_id, userId, "write", extension);
 
-    if (existing) {
-      if (existing.deleted_at !== null) {
+    const finishCommit = async (
+      row: CloudStateObjectRow,
+      previousKey: string | null,
+    ) => {
+      const consumed = await tx
+        .deleteFrom("cloud_state_uploads")
+        .where("upload_id", "=", upload.upload_id)
+        .where("expires_at", ">", now)
+        .returning("upload_id")
+        .executeTakeFirst();
+      if (!consumed) {
         throw new ApiFailure(
-          409,
-          "conflict",
-          "Cannot commit over a crypto-shredded object.",
+          404,
+          "not_found",
+          "Upload ticket not found or expired.",
         );
       }
-      if (existing.scope_id !== upload.scope_id) {
+      return {
+        meta: serializeObjectMeta(row),
+        previousR2Key: previousKey !== upload.r2_key ? previousKey : null,
+      };
+    };
+
+    if (expectedVersion === 0) {
+      const usage = await computeTierUsage(tx, userId);
+      enforceTierQuota(
+        plan,
+        upload.tier,
+        usage.archiveBytes + usage.mediaBytes,
+        head.size,
+        0,
+      );
+
+      const inserted = await tx
+        .insertInto("cloud_state_objects")
+        .values({
+          object_id: objectId,
+          scope_id: upload.scope_id,
+          owner_user_id: userId,
+          tier: upload.tier,
+          epoch: upload.epoch,
+          version: 1,
+          wrapped_dek: body.wrappedDek,
+          r2_key: upload.r2_key,
+          size_bytes: head.size,
+          content_hmac: body.contentHmac,
+          ttl_expires_at: ttlExpiresAt,
+        })
+        .onConflict((oc) => oc.column("object_id").doNothing())
+        .returningAll()
+        .executeTakeFirst();
+
+      if (inserted) {
+        return finishCommit(inserted, null);
+      }
+
+      const current = await tx
+        .selectFrom("cloud_state_objects")
+        .selectAll()
+        .where("object_id", "=", objectId)
+        .executeTakeFirst();
+      if (!current) {
+        throw await buildObjectConflictFailure(tx, store, {
+          objectId,
+          scopeId: upload.scope_id,
+          expectedVersion: 0,
+          row: null,
+        });
+      }
+      if (current.scope_id !== upload.scope_id) {
         throw new ApiFailure(
           403,
           "forbidden",
           "objectId belongs to a different scope.",
         );
       }
+      if (current.deleted_at !== null) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          "Cannot commit over a crypto-shredded object.",
+        );
+      }
+      throw await buildObjectConflictFailure(tx, store, {
+        objectId,
+        scopeId: upload.scope_id,
+        expectedVersion: 0,
+        row: current,
+      });
+    }
+
+    let existing = await tx
+      .selectFrom("cloud_state_objects")
+      .selectAll()
+      .where("object_id", "=", objectId)
+      .forUpdate()
+      .executeTakeFirst();
+
+    if (!existing) {
+      if (expectedVersion !== undefined) {
+        throw await buildObjectConflictFailure(tx, store, {
+          objectId,
+          scopeId: upload.scope_id,
+          expectedVersion,
+          row: null,
+        });
+      }
+
+      const usage = await computeTierUsage(tx, userId);
+      enforceTierQuota(
+        plan,
+        upload.tier,
+        usage.archiveBytes + usage.mediaBytes,
+        head.size,
+        0,
+      );
+
+      const inserted = await tx
+        .insertInto("cloud_state_objects")
+        .values({
+          object_id: objectId,
+          scope_id: upload.scope_id,
+          owner_user_id: userId,
+          tier: upload.tier,
+          epoch: upload.epoch,
+          version: 1,
+          wrapped_dek: body.wrappedDek,
+          r2_key: upload.r2_key,
+          size_bytes: head.size,
+          content_hmac: body.contentHmac,
+          ttl_expires_at: ttlExpiresAt,
+        })
+        .onConflict((oc) => oc.column("object_id").doNothing())
+        .returningAll()
+        .executeTakeFirst();
+
+      if (inserted) {
+        return finishCommit(inserted, null);
+      }
+
+      // Concurrent legacy create won the insert; lock the committed row and apply the update.
+      existing = await tx
+        .selectFrom("cloud_state_objects")
+        .selectAll()
+        .where("object_id", "=", objectId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!existing) {
+        throw await buildObjectConflictFailure(tx, store, {
+          objectId,
+          scopeId: upload.scope_id,
+          expectedVersion: 0,
+          row: null,
+        });
+      }
+    }
+
+    if (existing.scope_id !== upload.scope_id) {
+      throw new ApiFailure(
+        403,
+        "forbidden",
+        "objectId belongs to a different scope.",
+      );
+    }
+    if (existing.deleted_at !== null) {
+      throw new ApiFailure(
+        409,
+        "conflict",
+        "Cannot commit over a crypto-shredded object.",
+      );
+    }
+    if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+      throw await buildObjectConflictFailure(tx, store, {
+        objectId,
+        scopeId: upload.scope_id,
+        expectedVersion,
+        row: existing,
+      });
     }
 
     const usage = await computeTierUsage(tx, userId);
     const replacingBytes =
-      existing && existing.tier !== "brain" ? Number(existing.size_bytes) : 0;
+      existing.tier !== "brain" ? Number(existing.size_bytes) : 0;
     enforceTierQuota(
       plan,
       upload.tier,
@@ -426,50 +782,43 @@ export async function commitObjectUpload(
       replacingBytes,
     );
 
-    const now = new Date();
-    const row = existing
-      ? await tx
-          .updateTable("cloud_state_objects")
-          .set({
-            tier: upload.tier,
-            epoch: upload.epoch,
-            wrapped_dek: body.wrappedDek,
-            r2_key: upload.r2_key,
-            size_bytes: head.size,
-            content_hmac: body.contentHmac,
-            ttl_expires_at: ttlExpiresAt,
-            updated_at: now,
-          })
-          .where("object_id", "=", objectId)
-          .returningAll()
-          .executeTakeFirstOrThrow()
-      : await tx
-          .insertInto("cloud_state_objects")
-          .values({
-            object_id: objectId,
-            scope_id: upload.scope_id,
-            owner_user_id: userId,
-            tier: upload.tier,
-            epoch: upload.epoch,
-            wrapped_dek: body.wrappedDek,
-            r2_key: upload.r2_key,
-            size_bytes: head.size,
-            content_hmac: body.contentHmac,
-            ttl_expires_at: ttlExpiresAt,
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow();
+    let updateQuery = tx
+      .updateTable("cloud_state_objects")
+      .set({
+        tier: upload.tier,
+        epoch: upload.epoch,
+        version: sql<number>`version + 1`,
+        wrapped_dek: body.wrappedDek,
+        r2_key: upload.r2_key,
+        size_bytes: head.size,
+        content_hmac: body.contentHmac,
+        ttl_expires_at: ttlExpiresAt,
+        updated_at: now,
+      })
+      .where("object_id", "=", objectId)
+      .where("scope_id", "=", upload.scope_id)
+      .where("deleted_at", "is", null);
+    if (expectedVersion !== undefined) {
+      updateQuery = updateQuery.where("version", "=", expectedVersion);
+    }
 
-    await tx
-      .deleteFrom("cloud_state_uploads")
-      .where("upload_id", "=", upload.upload_id)
-      .execute();
+    const updated = await updateQuery.returningAll().executeTakeFirst();
+    if (!updated) {
+      const latest = await tx
+        .selectFrom("cloud_state_objects")
+        .selectAll()
+        .where("object_id", "=", objectId)
+        .where("deleted_at", "is", null)
+        .executeTakeFirst();
+      throw await buildObjectConflictFailure(tx, store, {
+        objectId,
+        scopeId: upload.scope_id,
+        expectedVersion: expectedVersion ?? existing.version,
+        row: latest ?? null,
+      });
+    }
 
-    return {
-      meta: serializeObjectMeta(row),
-      previousR2Key:
-        existing && existing.r2_key !== upload.r2_key ? existing.r2_key : null,
-    };
+    return finishCommit(updated, existing.r2_key);
   });
 
   if (previousR2Key) {
@@ -569,13 +918,17 @@ export async function deleteObjectCryptoShred(
   userId: string,
   log?: Logger,
   extension?: ServerExtension,
+  ifMatchHeader?: string,
 ): Promise<CloudStateObjectDeleteResult> {
   assertUuid(objectId, "objectId");
+  const expectedVersion = resolveExpectedVersion(undefined, ifMatchHeader, {
+    min: 1,
+  });
 
   const { r2Key, shreddedAt } = await db.transaction().execute(async (tx) => {
     const row = await tx
       .selectFrom("cloud_state_objects")
-      .select(["object_id", "scope_id", "owner_user_id", "r2_key"])
+      .selectAll()
       .where("object_id", "=", objectId)
       .where("deleted_at", "is", null)
       .forUpdate()
@@ -600,9 +953,18 @@ export async function deleteObjectCryptoShred(
       );
     }
 
+    if (expectedVersion !== undefined && row.version !== expectedVersion) {
+      throw await buildObjectConflictFailure(tx, r2, {
+        objectId,
+        scopeId: row.scope_id,
+        expectedVersion,
+        row,
+      });
+    }
+
     const now = new Date();
     // Instant crypto-shredding: immediately erase wrapped_dek and mark deleted.
-    await tx
+    let shredQuery = tx
       .updateTable("cloud_state_objects")
       .set({
         wrapped_dek: null,
@@ -610,7 +972,19 @@ export async function deleteObjectCryptoShred(
         updated_at: now,
       })
       .where("object_id", "=", objectId)
-      .execute();
+      .where("deleted_at", "is", null);
+    if (expectedVersion !== undefined) {
+      shredQuery = shredQuery.where("version", "=", expectedVersion);
+    }
+    const shredded = await shredQuery.returning("object_id").executeTakeFirst();
+    if (!shredded) {
+      throw await buildObjectConflictFailure(tx, r2, {
+        objectId,
+        scopeId: row.scope_id,
+        expectedVersion: expectedVersion ?? row.version,
+        row,
+      });
+    }
 
     await tx
       .deleteFrom("cloud_state_deltas")
@@ -695,43 +1069,36 @@ export async function appendObjectDelta(
     const seq = body.seq ?? stats.max_seq + 1;
     const sizeBytes = Buffer.byteLength(body.sealedDelta, "utf8");
 
-    try {
-      const inserted = await tx
-        .insertInto("cloud_state_deltas")
-        .values({
-          object_id: objectId,
-          scope_id: obj.scope_id,
-          owner_user_id: userId,
-          seq,
-          epoch: body.epoch,
-          sealed_delta: body.sealedDelta,
-          size_bytes: sizeBytes,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
+    const inserted = await tx
+      .insertInto("cloud_state_deltas")
+      .values({
+        object_id: objectId,
+        scope_id: obj.scope_id,
+        owner_user_id: userId,
+        seq,
+        epoch: body.epoch,
+        sealed_delta: body.sealedDelta,
+        size_bytes: sizeBytes,
+      })
+      .onConflict((oc) => oc.columns(["object_id", "seq"]).doNothing())
+      .returningAll()
+      .executeTakeFirst();
 
-      await tx
-        .updateTable("cloud_state_objects")
-        .set({ updated_at: new Date() })
-        .where("object_id", "=", objectId)
-        .execute();
-
-      return serializeDelta(inserted);
-    } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        (error as { code?: string }).code === "23505"
-      ) {
-        throw new ApiFailure(
-          409,
-          "conflict",
-          `Delta seq ${seq} already exists for this object.`,
-        );
-      }
-      throw error;
+    if (!inserted) {
+      throw new ApiFailure(
+        409,
+        "conflict",
+        `Delta seq ${seq} already exists for this object.`,
+      );
     }
+
+    await tx
+      .updateTable("cloud_state_objects")
+      .set({ updated_at: new Date() })
+      .where("object_id", "=", objectId)
+      .execute();
+
+    return serializeDelta(inserted);
   });
 }
 
@@ -790,10 +1157,16 @@ export async function compactObjectDeltas(
   body: CloudStateCompactRequest,
   extension?: ServerExtension,
   log?: Logger,
+  ifMatchHeader?: string,
 ): Promise<CloudStateCompactResult> {
   const store = requireR2(r2);
   assertUuid(objectId, "objectId");
   assertUuid(body.uploadId, "uploadId");
+  const expectedVersion = resolveExpectedVersion(
+    body.expectedVersion,
+    ifMatchHeader,
+    { min: 1 },
+  );
 
   const upload = await db
     .selectFrom("cloud_state_uploads")
@@ -810,6 +1183,8 @@ export async function compactObjectDeltas(
       "Compaction upload ticket not found or expired.",
     );
   }
+
+  await authorizeScopeAccess(db, upload.scope_id, userId, "write", extension);
 
   const head = await store.head(upload.r2_key);
   if (!head) {
@@ -840,6 +1215,7 @@ export async function compactObjectDeltas(
   const { meta, compactedDeltas, previousR2Key } = await db
     .transaction()
     .execute(async (tx) => {
+      const now = new Date();
       const obj = await tx
         .selectFrom("cloud_state_objects")
         .selectAll()
@@ -848,7 +1224,7 @@ export async function compactObjectDeltas(
         .forUpdate()
         .executeTakeFirst();
 
-      if (!obj || (obj.ttl_expires_at && obj.ttl_expires_at <= new Date())) {
+      if (!obj || (obj.ttl_expires_at && obj.ttl_expires_at <= now)) {
         throw new ApiFailure(404, "not_found", "Cloud state object not found.");
       }
       if (obj.scope_id !== upload.scope_id) {
@@ -860,6 +1236,15 @@ export async function compactObjectDeltas(
       }
       await authorizeScopeAccess(tx, obj.scope_id, userId, "write", extension);
 
+      if (expectedVersion !== undefined && obj.version !== expectedVersion) {
+        throw await buildObjectConflictFailure(tx, store, {
+          objectId,
+          scopeId: obj.scope_id,
+          expectedVersion,
+          row: obj,
+        });
+      }
+
       const usage = await computeTierUsage(tx, userId);
       const replacingBytes = obj.tier !== "brain" ? Number(obj.size_bytes) : 0;
       enforceTierQuota(
@@ -870,19 +1255,38 @@ export async function compactObjectDeltas(
         replacingBytes,
       );
 
-      const updated = await tx
+      let compactUpdate = tx
         .updateTable("cloud_state_objects")
         .set({
           epoch: body.epoch,
+          version: sql<number>`version + 1`,
           wrapped_dek: body.wrappedDek,
           r2_key: upload.r2_key,
           size_bytes: head.size,
           content_hmac: body.contentHmac,
-          updated_at: new Date(),
+          updated_at: now,
         })
         .where("object_id", "=", objectId)
-        .returningAll()
-        .executeTakeFirstOrThrow();
+        .where("scope_id", "=", upload.scope_id)
+        .where("deleted_at", "is", null);
+      if (expectedVersion !== undefined) {
+        compactUpdate = compactUpdate.where("version", "=", expectedVersion);
+      }
+      const updated = await compactUpdate.returningAll().executeTakeFirst();
+      if (!updated) {
+        const latest = await tx
+          .selectFrom("cloud_state_objects")
+          .selectAll()
+          .where("object_id", "=", objectId)
+          .where("deleted_at", "is", null)
+          .executeTakeFirst();
+        throw await buildObjectConflictFailure(tx, store, {
+          objectId,
+          scopeId: obj.scope_id,
+          expectedVersion: expectedVersion ?? obj.version,
+          row: latest ?? null,
+        });
+      }
 
       const cleared = await tx
         .deleteFrom("cloud_state_deltas")
@@ -892,10 +1296,19 @@ export async function compactObjectDeltas(
         .returning("id")
         .execute();
 
-      await tx
+      const consumed = await tx
         .deleteFrom("cloud_state_uploads")
         .where("upload_id", "=", upload.upload_id)
-        .execute();
+        .where("expires_at", ">", now)
+        .returning("upload_id")
+        .executeTakeFirst();
+      if (!consumed) {
+        throw new ApiFailure(
+          404,
+          "not_found",
+          "Compaction upload ticket not found or expired.",
+        );
+      }
 
       return {
         meta: serializeObjectMeta(updated),

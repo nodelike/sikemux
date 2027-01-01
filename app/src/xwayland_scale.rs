@@ -23,6 +23,20 @@ const SCALE_VARIABLE: &str = "GPUI_X11_SCALE_FACTOR";
 
 static CHOSE_SCALE: AtomicBool = AtomicBool::new(false);
 
+/// Checks whether the X11 server named by `display` accepts a connection, closing the probe
+/// socket immediately on return.
+pub fn probe_x11(display: &std::ffi::OsStr) -> Result<(), String> {
+    let Some(display) = display.to_str() else {
+        return Err("DISPLAY is not valid UTF-8".to_owned());
+    };
+    if display.contains('\0') {
+        return Err("DISPLAY contains a NUL byte".to_owned());
+    }
+    x11rb::connect(Some(display))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Sets the scale the window opens at, the lowest of the displays because which one it will
 /// open on is not known yet. Leaves the scale alone when the person set one, the desktop
 /// published a DPI, or this is not a Wayland session. It sets the environment, so it runs

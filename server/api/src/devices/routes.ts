@@ -71,6 +71,7 @@ export function deviceRoutes(
             c.get("identity"),
             registration,
             extension,
+            { appOrigin: c.get("appOrigin") },
           );
           c.get("log").info(
             { key: row.key, role: row.role, added },

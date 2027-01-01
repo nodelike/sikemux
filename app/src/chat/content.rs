@@ -365,10 +365,9 @@ pub fn content(
         ContentBlock::Image { .. } | ContentBlock::ResourceLink { .. }
     ) {
         let shown = match content {
-            ContentBlock::Other { block } => serde_json::to_string_pretty(block),
-            block => {
-                serde_json::to_value(block).and_then(|value| serde_json::to_string_pretty(&value))
-            }
+            ContentBlock::Other { block } => sikemux_base::json::to_string_pretty(block),
+            block => serde_json::to_value(block)
+                .and_then(|value| sikemux_base::json::to_string_pretty(&value)),
         };
         return ui::mono(shown.unwrap_or_default(), TEXT_2XS, cx)
             .text_color(looks.quiet)

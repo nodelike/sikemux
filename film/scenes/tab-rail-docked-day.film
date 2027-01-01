@@ -1,0 +1,42 @@
+# The tab rail's foot: Recent docked over the open Limits section, then every section folded with
+# Limits last in the same rhythm, Recent opened over folded Limits, and all of them open.
+stage 1440 900
+window 1440 900
+replies plan-limits-chat.json
+prefer themeId aura-day
+prefer tabRailAllAgents true
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+saved here "Check the overnight orders"
+saved here "Refund flow for split orders"
+saved here "Backfill the orders table"
+settle 6
+key cmd-w
+wait 1
+chat Vega claude claude-opus-5-5
+title "Move checkout onto payment intents"
+say "Move the checkout onto payment intents."
+limits plan-limits.json
+settle 15
+move 700,300 0.2
+settle 1
+snap tab-rail-docked-limits-open-day
+click "Limits"
+settle 1
+click "Open"
+settle 2
+move 700,300 0.2
+settle 1
+snap tab-rail-docked-all-folded-day
+click "Recent"
+settle 2
+move 700,300 0.2
+settle 1
+snap tab-rail-docked-recent-open-day
+click "Open"
+settle 1
+click "Limits"
+settle 2
+move 700,300 0.2
+settle 1
+snap tab-rail-docked-all-open-day

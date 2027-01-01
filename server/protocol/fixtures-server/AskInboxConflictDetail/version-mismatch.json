@@ -1,0 +1,10 @@
+{
+  "askId": "question-0194b8c0-7a12-7000-8000-000000000001",
+  "expectedVersion": 1,
+  "currentVersion": 2,
+  "currentStatus": "answered",
+  "closeReason": "user_answered",
+  "answeredByDeviceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "answeredAt": "2026-12-31T04:01:00.000Z",
+  "updatedAt": "2026-12-31T04:01:00.000Z"
+}

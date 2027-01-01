@@ -32,12 +32,17 @@ api.sikemux.com {
 	encode zstd gzip
 	# Vault rotations may be ~46 MiB, stashed files, shared pages and mod files 25 MiB, and
 	# mod document pushes or vault keys/vouches up to ~4.3 MiB; the API holds each to its own
-	# limit. Every other body stays small.
+	# limit. A request, an answer to one and the sender's posts carry up to 5 files of 10 MiB in
+	# one body. Every other body stays small.
 	@vault_rotate `method('POST') && path('/v1/vault/rotate', '/v1/orgs/*/vault/rotate')`
 	request_body @vault_rotate {
 		max_size 50MiB
 	}
-	@upload `(method('POST') && path('/v1/stash', '/v1/requests/*/respond')) || (method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*'))`
+	@request_files `method('POST') && path('/v1/requests', '/v1/requests/*/respond', '/v1/requests/*/messages')`
+	request_body @request_files {
+		max_size 72MiB
+	}
+	@upload `(method('POST') && path('/v1/stash')) || (method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*'))`
 	request_body @upload {
 		max_size 26MiB
 	}
@@ -45,7 +50,7 @@ api.sikemux.com {
 	request_body @batch {
 		max_size 5MiB
 	}
-	@small_body `!(method('POST') && path('/v1/stash', '/v1/requests/*/respond', '/v1/mods/documents', '/v1/vault/rotate', '/v1/orgs/*/vault/rotate')) && !(method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*', '/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
+	@small_body `!(method('POST') && path('/v1/stash', '/v1/requests', '/v1/requests/*/respond', '/v1/requests/*/messages', '/v1/mods/documents', '/v1/vault/rotate', '/v1/orgs/*/vault/rotate')) && !(method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*', '/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
 	request_body @small_body {
 		max_size 1MiB
 	}
@@ -93,11 +98,13 @@ app.sikemux.com {
 		Referrer-Policy "strict-origin-when-cross-origin"
 		X-Frame-Options "DENY"
 	}
-	@app not path /p/*
-	header @app Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com https://cdn.paddle.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com wss://api.sikemux.com https://relay.sikemux.com wss://relay.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline' https://cdn.paddle.com https://sandbox-cdn.paddle.com; font-src 'self' data:; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://buy.paddle.com https://sandbox-buy.paddle.com; form-action 'self' https://clerk.sikemux.com http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
-	# A shared page is drawn in a sandboxed frame whose local assets are inlined as data:/blob:
+	# GitHub App manifest setup posts to github.com or a customer's GitHub Enterprise host,
+	# and browsers also check form-action on SAML sign-in redirects that follow.
+	@app not path /p/* /r/*
+	header @app Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com https://cdn.paddle.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com wss://api.sikemux.com https://relay.sikemux.com wss://relay.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline' https://cdn.paddle.com https://sandbox-cdn.paddle.com; font-src 'self' data:; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://buy.paddle.com https://sandbox-buy.paddle.com; form-action 'self' https: http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+	# A shared page, alone or beside a request's thread, is drawn in a sandboxed frame whose local assets are inlined as data:/blob:
 	# URIs; no remote https: origins are permitted beyond Clerk and Turnstile on the host page.
-	@page path /p/*
+	@page path /p/* /r/*
 	header @page Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com https://*.r2.cloudflarestorage.com https://assets.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline'; font-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; frame-src blob: https://challenges.cloudflare.com; form-action 'self' https://clerk.sikemux.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 	root * /srv/sikemux/current/app
 	encode zstd gzip
@@ -111,6 +118,7 @@ app.sikemux.com {
 	map {path} {built_page} {
 		~^/p/ /shared-artifact.html
 		~^/s/ /shared-chat.html
+		~^/r/ /shared-request.html
 		default /index.html
 	}
 	# The API knows what a live share with a title previews as. Anything else, the API being down
@@ -212,6 +220,18 @@ updates.sikemux.com {
 			import sikemux_cloudflare_proxies
 			lb_try_duration 15s
 			lb_try_interval 250ms
+		}
+	}
+	@ee_channel {
+		method GET HEAD
+		path_regexp ee_channel ^/ee/channels/(stable|nightly)\.json(\.sig)?$
+	}
+	handle @ee_channel {
+		rewrite * /ee/channels/{re.ee_channel.1}.json{re.ee_channel.2}?
+		reverse_proxy https://ee-updates-origin.sikemux.com {
+			header_up Host {upstream_hostport}
+			header_up -Authorization
+			header_up -Cookie
 		}
 	}
 	respond 404

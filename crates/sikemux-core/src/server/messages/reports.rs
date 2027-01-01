@@ -100,7 +100,7 @@ pub(crate) fn report_land(core: &Arc<Core>, worker: &str, text: String, calm: bo
     };
     let name = core.names().name(worker);
     let (core, worker) = (core.clone(), worker.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let note = |called: &str| {
             format!(
                 "{called} is an agent you started, and this is how its land went, sent by Sikemux."
@@ -120,7 +120,7 @@ pub(crate) fn report_land(core: &Arc<Core>, worker: &str, text: String, calm: bo
 pub(crate) fn report_left(core: &Arc<Core>, worker: String, to: String, text: String) {
     let name = core.names().name(&worker);
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let note = |called: &str| {
             format!("{called} left work behind, and this is a note from Sikemux, sent once while it stays idle.")
         };
@@ -138,7 +138,7 @@ pub(crate) fn report_ci(core: &Arc<Core>, workers: Vec<String>, to: String, text
         .map(|other| called_now(core, other))
         .collect();
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let note = move |called: &str| {
             let closed = match others.is_empty() {
                 true => format!("{called} has closed, and CI failed after its push"),
@@ -198,14 +198,20 @@ pub(crate) async fn report_as(
         }
     }
     let has_artifacts = text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING);
+    let has_git = crate::server::launching::agent_has_git(core, &worker, Some(&lead));
     let note = move |called: &str| {
         let artifacts_hint = if has_artifacts {
             " Reuse any sikemux://artifact/<id> links listed under \"Artifacts shown in this turn\" verbatim."
         } else {
             ""
         };
+        let done_phrase = if has_git {
+            "once its work has landed"
+        } else {
+            "once its work is done"
+        };
         format!(
-            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; once its work has landed and you need nothing more, close it with agent_close."
+            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; {done_phrase} and you need nothing more, close it with agent_close."
         )
     };
     report_noted(core, worker, name, lead, text, false, note).await;

@@ -136,6 +136,10 @@ pub(crate) struct IngestSourceRequest {
     pub(crate) topics: Vec<String>,
     #[serde(default)]
     pub(crate) metadata: Value,
+    /// Optional ACL/item partition fingerprint so identical content under distinct ACL boundaries
+    /// (e.g. two personal principals) never aliases onto the same `source_id`.
+    #[serde(default)]
+    pub(crate) acl_fingerprint: Option<String>,
     #[serde(default)]
     pub(crate) agent_id: Option<String>,
     #[serde(default)]
@@ -726,8 +730,8 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceSummary> {
         trust_class: TrustClass::from_str(&trust_raw).unwrap_or(TrustClass::ExternalUntrusted),
         raw_chars: row.get::<_, i64>(11)?.max(0) as usize,
         raw_bytes: row.get::<_, i64>(12)?.max(0) as usize,
-        metadata: serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
-        topics: serde_json::from_str(&topics_raw).unwrap_or_default(),
+        metadata: sikemux_base::json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
+        topics: sikemux_base::json::from_str(&topics_raw).unwrap_or_default(),
         distill_status: DistillStatus::from_str(&distill_raw).unwrap_or(DistillStatus::Pending),
         last_mined_at: row
             .get::<_, Option<i64>>(16)?
@@ -767,16 +771,20 @@ pub(crate) fn ingest_source_conn(
     }
 
     let content_sha256 = sha256_hex(canonical.as_bytes());
+    let acl_fingerprint = req.acl_fingerprint.as_deref().map(str::trim).unwrap_or("");
     let existing_sql = format!(
         "SELECT {SOURCE_SUMMARY_COLUMNS}
          FROM sources
-         WHERE store_key = ?1 AND content_sha256 = ?2 AND archived_at IS NULL
+         WHERE store_key = ?1
+           AND content_sha256 = ?2
+           AND acl_fingerprint = ?3
+           AND archived_at IS NULL
          LIMIT 1"
     );
     if let Some(existing) = conn
         .query_row(
             &existing_sql,
-            params![store_key, &content_sha256],
+            params![store_key, &content_sha256, acl_fingerprint],
             row_to_summary,
         )
         .optional()
@@ -832,17 +840,17 @@ pub(crate) fn ingest_source_conn(
     let chunks = chunk_source_text(&canonical, &kind, title, author.as_deref(), &topics);
 
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to start source ingest tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to start source ingest savepoint: {e}"))?;
     tx.execute(
         "INSERT INTO sources (
             source_id, store_key, org_id, kind, title, author, canonical_url, published_at,
-            ingested_at, content_sha256, trust_class, raw_text_zstd, raw_chars, raw_bytes,
-            metadata_json, topics_json, distill_status, last_mined_at, archived_at
+            ingested_at, content_sha256, acl_fingerprint, trust_class, raw_text_zstd, raw_chars,
+            raw_bytes, metadata_json, topics_json, distill_status, last_mined_at, archived_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, 'pending', NULL, NULL
+            ?15, ?16, ?17, 'pending', NULL, NULL
          )",
         params![
             source_id,
@@ -855,6 +863,7 @@ pub(crate) fn ingest_source_conn(
             req.published_at.map(|v| v as i64),
             now_ms as i64,
             content_sha256,
+            acl_fingerprint,
             trust_class.as_str(),
             raw_text_zstd,
             raw_chars as i64,
@@ -902,6 +911,224 @@ pub(crate) fn ingest_source_conn(
     Ok(IngestSourceResult {
         source: SourceSummary {
             source_id,
+            store_key: store_key.to_owned(),
+            org_id: req.org_id.clone(),
+            kind,
+            title: title.to_owned(),
+            author,
+            canonical_url,
+            published_at: req.published_at,
+            ingested_at: now_ms,
+            content_sha256,
+            trust_class,
+            raw_chars,
+            raw_bytes,
+            metadata,
+            topics,
+            distill_status: DistillStatus::Pending,
+            last_mined_at: None,
+            archived_at: None,
+        },
+        deduplicated: false,
+        chunk_count: chunks.len(),
+    })
+}
+
+/// Atomically updates an existing `source_id` in place (used by incremental SaaS ingestion when an
+/// external item changes under the same `(connector, account_id, external_id)`), rebuilding its
+/// chunks and FTS5 entries without minting a duplicate `source_id`.
+pub(crate) fn update_source_in_place_conn(
+    conn: &mut Connection,
+    source_id: &str,
+    req: &IngestSourceRequest,
+    now_ms: u64,
+) -> Result<IngestSourceResult, String> {
+    let store_key = req.store_key.trim();
+    check_store_org_consistency(store_key, req.org_id.as_deref())?;
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err("source title is required".to_owned());
+    }
+    let canonical = canonicalize_utf8(&req.raw_text);
+    if canonical.trim().is_empty() {
+        return Err("source raw_text is empty".to_owned());
+    }
+    let raw_bytes = canonical.len();
+    if raw_bytes > MAX_SOURCE_RAW_BYTES {
+        return Err(format!(
+            "source raw_text exceeds {MAX_SOURCE_RAW_BYTES}-byte limit"
+        ));
+    }
+
+    let content_sha256 = sha256_hex(canonical.as_bytes());
+    let acl_fingerprint = req.acl_fingerprint.as_deref().map(str::trim).unwrap_or("");
+    let kind = normalize_kind(&req.kind);
+    let author = req
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let canonical_url = req
+        .canonical_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let trust_class = req.trust_class.unwrap_or(TrustClass::ExternalUntrusted);
+    let topics = normalize_topics(&req.topics);
+    let metadata = if req.metadata.is_null() {
+        json!({})
+    } else {
+        req.metadata.clone()
+    };
+    let metadata_json =
+        serde_json::to_string(&metadata).map_err(|e| format!("invalid source metadata: {e}"))?;
+    let topics_json =
+        serde_json::to_string(&topics).map_err(|e| format!("invalid source topics: {e}"))?;
+    let raw_text_zstd = compress_text(&canonical)?;
+    let raw_chars = canonical.chars().count();
+
+    let chunks = chunk_source_text(&canonical, &kind, title, author.as_deref(), &topics);
+
+    // Only reuse an existing live row if it shares the EXACT same ACL/item partition fingerprint.
+    // Distinct principals or distinct SaaS items MUST NEVER alias onto each other's `source_id`.
+    let collision_sql = format!(
+        "SELECT {SOURCE_SUMMARY_COLUMNS}
+         FROM sources
+         WHERE store_key = ?1
+           AND content_sha256 = ?2
+           AND acl_fingerprint = ?3
+           AND source_id != ?4
+           AND archived_at IS NULL
+         LIMIT 1"
+    );
+    if let Some(existing) = conn
+        .query_row(
+            &collision_sql,
+            params![store_key, &content_sha256, acl_fingerprint, source_id],
+            row_to_summary,
+        )
+        .optional()
+        .map_err(|e| format!("failed to check source hash collision: {e}"))?
+    {
+        if existing.org_id.as_deref() != req.org_id.as_deref() {
+            return Err(format!(
+                "org boundary violation: colliding source in `{store_key}` belongs to a different org"
+            ));
+        }
+        let chunk_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM source_chunks WHERE source_id = ?1",
+                [&existing.source_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        return Ok(IngestSourceResult {
+            source: existing,
+            deduplicated: true,
+            chunk_count: chunk_count.max(0) as usize,
+        });
+    }
+
+    let tx = conn
+        .savepoint()
+        .map_err(|e| format!("failed to start source update savepoint: {e}"))?;
+    let updated = tx
+        .execute(
+            "UPDATE sources
+             SET store_key = ?2,
+                 org_id = ?3,
+                 kind = ?4,
+                 title = ?5,
+                 author = ?6,
+                 canonical_url = ?7,
+                 published_at = ?8,
+                 ingested_at = ?9,
+                 content_sha256 = ?10,
+                 acl_fingerprint = ?11,
+                 trust_class = ?12,
+                 raw_text_zstd = ?13,
+                 raw_chars = ?14,
+                 raw_bytes = ?15,
+                 metadata_json = ?16,
+                 topics_json = ?17,
+                 distill_status = 'pending',
+                 archived_at = NULL
+             WHERE source_id = ?1",
+            params![
+                source_id,
+                store_key,
+                req.org_id,
+                kind,
+                title,
+                author,
+                canonical_url,
+                req.published_at.map(|v| v as i64),
+                now_ms as i64,
+                content_sha256,
+                acl_fingerprint,
+                trust_class.as_str(),
+                raw_text_zstd,
+                raw_chars as i64,
+                raw_bytes as i64,
+                metadata_json,
+                topics_json,
+            ],
+        )
+        .map_err(|e| format!("failed to update source `{source_id}`: {e}"))?;
+    if updated == 0 {
+        return Err(format!("source `{source_id}` not found for update"));
+    }
+
+    tx.execute(
+        "DELETE FROM source_chunks_fts WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to clear source_chunks_fts for `{source_id}`: {e}"))?;
+    tx.execute(
+        "DELETE FROM source_chunks WHERE source_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to clear source_chunks for `{source_id}`: {e}"))?;
+
+    for chunk in &chunks {
+        let chunk_id = format!("chk-{}", Uuid::now_v7());
+        let rowid: i64 = tx
+            .query_row(
+                "INSERT INTO source_chunks (
+                    chunk_id, source_id, store_key, org_id, chunk_index,
+                    char_start, char_end, anchor_label, context_header, body
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 RETURNING rowid",
+                params![
+                    chunk_id,
+                    source_id,
+                    store_key,
+                    req.org_id,
+                    chunk.chunk_index as i64,
+                    chunk.char_start as i64,
+                    chunk.char_end as i64,
+                    chunk.anchor_label,
+                    chunk.context_header,
+                    chunk.body,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("failed to insert updated source chunk: {e}"))?;
+        tx.execute(
+            "INSERT INTO source_chunks_fts (rowid, context_header, body) VALUES (?1, ?2, ?3)",
+            params![rowid, chunk.context_header, chunk.body],
+        )
+        .map_err(|e| format!("failed to index updated source chunk in FTS5: {e}"))?;
+    }
+
+    tx.commit()
+        .map_err(|e| format!("failed to commit source update: {e}"))?;
+
+    Ok(IngestSourceResult {
+        source: SourceSummary {
+            source_id: source_id.to_owned(),
             store_key: store_key.to_owned(),
             org_id: req.org_id.clone(),
             kind,
@@ -1210,8 +1437,8 @@ pub(crate) fn delete_source_conn(
     expected_org_id: Option<&str>,
 ) -> Result<bool, String> {
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to start source delete tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to start source delete savepoint: {e}"))?;
     let exists: Option<String> = tx
         .query_row(
             "SELECT store_key FROM sources WHERE source_id = ?1 AND org_id IS ?2",
@@ -1223,6 +1450,16 @@ pub(crate) fn delete_source_conn(
     if exists.is_none() {
         return Ok(false);
     }
+    tx.execute(
+        "DELETE FROM saas_ingested_items WHERE source_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to delete saas_ingested_items rows: {e}"))?;
+    tx.execute(
+        "DELETE FROM research_acls WHERE resource_kind = 'source' AND resource_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to delete research_acls rows: {e}"))?;
     tx.execute(
         "DELETE FROM source_chunks_fts WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
         [source_id],
@@ -1665,7 +1902,9 @@ pub(crate) fn list_active_theses_for_stores(
             EntryKind::Rule | EntryKind::Decision => {}
         }
     }
-    theses.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id)));
+    sikemux_base::sort::by(&mut theses, |a, b| {
+        b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id))
+    });
     theses
 }
 
@@ -1773,7 +2012,8 @@ pub(crate) fn remine_sources_for_store(
                 let source_id: String = row.get(0)?;
                 let title: String = row.get(1)?;
                 let topics_raw: String = row.get(2)?;
-                let topics: Vec<String> = serde_json::from_str(&topics_raw).unwrap_or_default();
+                let topics: Vec<String> =
+                    sikemux_base::json::from_str(&topics_raw).unwrap_or_default();
                 Ok((source_id, title, topics))
             })?;
             Ok(rows.flatten().collect())

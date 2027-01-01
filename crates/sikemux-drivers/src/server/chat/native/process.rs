@@ -4,6 +4,7 @@
 
 use sikemux_process::command::Stdio;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -90,12 +91,15 @@ impl Writer {
 /// Whether the agent's exit is still this run's to collect.
 struct Reaping {
     released: bool,
+    #[cfg(unix)]
+    active: bool,
 }
 
 /// What letting go of the agent needs, which only Mac and Linux do.
 #[cfg_attr(windows, allow(dead_code))]
 struct HandOver {
     reaping: Arc<Mutex<Reaping>>,
+    exited: Arc<watch::Sender<Option<String>>>,
     input: mpsc::UnboundedSender<Input>,
     stop_stderr: Option<oneshot::Sender<()>>,
 }
@@ -104,12 +108,14 @@ struct HandOver {
 /// started, unless it was released.
 pub struct Process {
     pid: u32,
+    leaf: Option<PathBuf>,
     exit: watch::Receiver<Option<String>>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     #[cfg_attr(windows, allow(dead_code))]
     hand_over: HandOver,
     stderr_task: JoinHandle<Option<AgentOutput>>,
     released: bool,
+    stopped: AtomicBool,
     /// Whether what it writes to its error stream stays out of the chat, since it can name the
     /// account it runs on.
     private: bool,
@@ -140,7 +146,7 @@ impl Process {
             .args(&launch.args)
             .args(args)
             .current_dir(&launch.cwd)
-            .envs(sikemux_pty::user_shell::login_shell_locale())
+            .envs(sikemux_process::user_shell::login_shell_locale())
             .envs(&launch.env)
             .envs(extra_env)
             .envs(git_guard::shim::environment_for(
@@ -205,22 +211,33 @@ impl Process {
         let (stop_stderr, stopped) = oneshot::channel();
         let stderr_task = tokio::spawn(keep_tail(stderr, tail.clone(), stopped));
 
-        let reaping = Arc::new(Mutex::new(Reaping { released: false }));
+        let reaping = Arc::new(Mutex::new(Reaping {
+            released: false,
+            #[cfg(unix)]
+            active: true,
+        }));
         let (exited, exit) = watch::channel(None);
-        tokio::spawn(platform::reap(pid, agent, reaping.clone(), exited));
+        let exited = Arc::new(exited);
+        // Capture the worker's cgroup leaf while `pid` is guaranteed unreaped so teardown never
+        // resolves `/proc/{pid}/cgroup` against a reused PID.
+        let leaf = sikemux_process::cgroups::leaf_of(pid);
+        tokio::spawn(platform::reap(pid, agent, reaping.clone(), exited.clone()));
 
         (
             Self {
                 pid,
+                leaf,
                 exit,
                 stderr: tail,
                 hand_over: HandOver {
                     reaping,
+                    exited,
                     input: input.clone(),
                     stop_stderr: Some(stop_stderr),
                 },
                 stderr_task,
                 released: false,
+                stopped: AtomicBool::new(false),
                 private: !withheld(&launch.provider, &launch.env).is_empty(),
                 grace: None,
             },
@@ -237,6 +254,11 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// A watch handle that resolves once the agent process has been reaped.
+    pub fn exit_watch(&self) -> watch::Receiver<Option<String>> {
+        self.exit.clone()
     }
 
     /// When stopped, the agent is asked to quit and only killed if it has not
@@ -267,22 +289,37 @@ impl Process {
     pub async fn stop(&self) {
         const STOP_WAIT: Duration = Duration::from_secs(5);
         if self.exit.borrow().is_some() {
+            // The direct child exited already, but wrapper-spawned descendants (such as
+            // `codex.cmd` -> `node.exe` -> `codex.exe` on Windows) may still hold thread locks.
+            sikemux_process::terminate_owned_tree(self.pid);
+            wait_owned_tree(self.pid, tokio::time::Instant::now() + STOP_WAIT).await;
+            if let Some(leaf) = self.leaf.as_deref() {
+                sikemux_process::cgroups::kill_leaf(leaf);
+            }
+            self.stopped.store(true, Ordering::Release);
             return;
         }
-        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         if let Some(grace) = self.grace {
             sikemux_process::terminate_tree(self.pid, false);
             if tokio::time::timeout(grace, self.exited()).await.is_err() {
                 kill_group(self.pid);
-                let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+                let deadline = tokio::time::Instant::now() + STOP_WAIT;
+                let _ = tokio::time::timeout_at(deadline, self.exited()).await;
+                wait_owned_tree(self.pid, deadline).await;
+            } else {
+                sikemux_process::terminate_owned_tree(self.pid);
+                wait_owned_tree(self.pid, tokio::time::Instant::now() + STOP_WAIT).await;
             }
         } else {
             kill_group(self.pid);
-            let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+            let deadline = tokio::time::Instant::now() + STOP_WAIT;
+            let _ = tokio::time::timeout_at(deadline, self.exited()).await;
+            wait_owned_tree(self.pid, deadline).await;
         }
-        if let Some(leaf) = leaf {
-            sikemux_process::cgroups::kill_leaf(&leaf);
+        if let Some(leaf) = self.leaf.as_deref() {
+            sikemux_process::cgroups::kill_leaf(leaf);
         }
+        self.stopped.store(true, Ordering::Release);
     }
 
     /// The last lines the agent wrote to its error stream.
@@ -374,10 +411,18 @@ fn quotes_source(line: &str) -> bool {
 impl Drop for Process {
     fn drop(&mut self) {
         self.stderr_task.abort();
-        if self.released || self.exit.borrow().is_some() {
+        if self.released || self.stopped.load(Ordering::Acquire) {
             return;
         }
-        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
+        self.resume_reaping();
+        let leaf = self.leaf.take();
+        if self.exit.borrow().is_some() {
+            sikemux_process::terminate_owned_tree(self.pid);
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
+            return;
+        }
         let waits = self.grace.zip(tokio::runtime::Handle::try_current().ok());
         let Some((grace, runtime)) = waits else {
             kill_group(self.pid);
@@ -394,6 +439,8 @@ impl Drop for Process {
                 .is_err()
             {
                 kill_group(pid);
+            } else {
+                sikemux_process::terminate_owned_tree(pid);
             }
             // Mop up any detached `start_new_session` descendants that survived the agent's exit.
             if let Some(leaf) = leaf {
@@ -407,6 +454,19 @@ impl Drop for Process {
 /// helpers it started as well as the agent itself.
 pub fn kill_group(pid: u32) {
     sikemux_process::terminate_tree(pid, true);
+}
+
+/// Waits until all processes in a tracked Windows job tree for `pid` have exited, or `deadline`
+/// elapses. Instant no-op on Unix.
+pub async fn wait_owned_tree(pid: u32, deadline: tokio::time::Instant) {
+    const POLL: Duration = Duration::from_millis(15);
+    while sikemux_process::owned_tree_running(pid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(POLL.min(deadline - now)).await;
+    }
 }
 
 async fn write_lines(
@@ -757,5 +817,131 @@ mod tests {
         assert!(!formatted.contains('\x1b'), "ANSI leaked: {formatted:?}");
         assert!(formatted.contains("thread already has an active writer"));
         assert!(formatted.contains("2026-12-26Z ERROR: thread-store conflict"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_watch_resolves_when_dropped_process_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = ChatLaunch {
+            agent_id: "agent-exit-watch".into(),
+            provider: "codex".into(),
+            program: std::path::PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (process, _writer, _lines) = Process::spawn(&launch, [], []).unwrap();
+        let mut exit = process.exit_watch();
+        assert!(exit.borrow().is_none());
+
+        drop(process);
+        let status = tokio::time::timeout(Duration::from_secs(2), exit.wait_for(Option::is_some))
+            .await
+            .expect("exit watch should resolve once dropped process is reaped")
+            .expect("watch channel should stay open until reap sends status");
+        assert!(status.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_release_keeps_exit_watch_wired_until_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = ChatLaunch {
+            agent_id: "agent-release-fail".into(),
+            provider: "codex".into(),
+            program: std::path::PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (process, _writer, lines) = Process::spawn(&launch, [], []).unwrap();
+        let mut exit = process.exit_watch();
+        let reaping = process.hand_over.reaping.clone();
+
+        // Force the original reap task to observe `released == true` and return before release fails.
+        reaping.locked().released = true;
+        let _ = sikemux_process::user_environment::command("/bin/true").status();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reaping.locked().active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("original reap task should exit once released");
+
+        // Abort stderr_task so `Process::release` takes the `unrelease()` error path.
+        process.stderr_task.abort();
+        let err = process
+            .release(lines)
+            .await
+            .err()
+            .expect("aborted stderr task should fail release");
+        assert!(err.contains("closed its input"), "unexpected error: {err}");
+
+        let status = tokio::time::timeout(Duration::from_secs(2), exit.wait_for(Option::is_some))
+            .await
+            .expect("exit watch should resolve once failed release kills and reaps process")
+            .expect("watch channel must remain connected across unrelease");
+        assert!(status.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_release_drop_resumes_reaping_on_existing_exit_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = ChatLaunch {
+            agent_id: "agent-release-cancel".into(),
+            provider: "codex".into(),
+            program: std::path::PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (process, _writer, _lines) = Process::spawn(&launch, [], []).unwrap();
+        let mut exit = process.exit_watch();
+        let reaping = process.hand_over.reaping.clone();
+
+        // Simulate `Process::release` timing out / being aborted after setting `reaping.released`.
+        reaping.locked().released = true;
+        let _ = sikemux_process::user_environment::command("/bin/true").status();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reaping.locked().active {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("original reap task should exit once released");
+
+        drop(process);
+        let status = tokio::time::timeout(Duration::from_secs(2), exit.wait_for(Option::is_some))
+            .await
+            .expect("exit watch should resolve once dropped process is reaped")
+            .expect("watch channel must remain connected when drop resumes reaping");
+        assert!(status.is_some());
     }
 }

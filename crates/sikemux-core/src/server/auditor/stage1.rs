@@ -72,7 +72,7 @@ pub(crate) fn parse_stage1_judgment(raw: &str) -> Result<Stage1Judgment, String>
     let slice = extract_json_object(raw)
         .ok_or_else(|| "no JSON object found in Stage 1 output".to_owned())?;
     let parsed: RawStage1 =
-        serde_json::from_str(slice).map_err(|e| format!("invalid Stage 1 JSON: {e}"))?;
+        sikemux_base::json::from_str(slice).map_err(|e| format!("invalid Stage 1 JSON: {e}"))?;
 
     let mut findings = Vec::new();
     let mut max_score = 0u8;

@@ -375,7 +375,7 @@ pub(super) fn follow_home(core: &Core, host: &str, identity: &str) {
     if !moved {
         return;
     }
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if link.id != host {
             send_to(core, host, sent_to(core, &link.id, identity));
         }
@@ -388,15 +388,15 @@ pub(super) fn send_to(core: &Core, home: &str, posts: Vec<Post>) {
     if posts.is_empty() {
         return;
     }
-    if Some(home) != core.remote().core_id().as_deref() {
+    if !core.servers().is_own_host_id(home) {
         core.hosts().outbox.put(home, posts);
         return;
     }
     let Some(core) = core.arc() else {
         return;
     };
-    let from = core.remote().core_id().unwrap_or_default();
-    tokio::spawn(async move {
+    let from = core.servers().any_core_id().unwrap_or_default();
+    sikemux_base::runtime::spawn_task(async move {
         for post in posts {
             let doing = match &post.call {
                 Some(call) => match core.hosts().receipts.begin(&from, call) {
@@ -714,7 +714,7 @@ fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) 
     });
     for host in holders {
         let (core, params) = (core.clone(), params.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let sent = ask(
                 &core,
                 &host,

@@ -1001,3 +1001,186 @@ async fn a_failed_chat_moved_while_asleep_opens_without_the_failure() {
     assert!(opened.head().failure.is_none(), "{:?}", opened.head());
     assert!(opened.head().error.is_none(), "{:?}", opened.head());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_mode_switch_is_non_blocking_and_reconciles_deferred_relaunch() {
+    use sikemux_client::client::ClientEvent;
+
+    let core = TestCore::start();
+    let (client, mut events) = CoreClient::connect(&core.socket).await.expect("connect");
+    let env_dir = tempfile::tempdir().expect("env dir");
+    let history = tempfile::tempdir().expect("history");
+
+    let project = tempfile::tempdir().expect("project");
+    client
+        .call(
+            "addProject",
+            json!({ "id": "p1", "name": "p1", "path": project.path() }),
+        )
+        .await
+        .expect("add project");
+    client
+        .call(
+            "createAgent",
+            json!({
+                "agent": {
+                    "id": "ag-prof",
+                    "project": "p1",
+                    "provider": "antigravity",
+                    "cwd": project.path(),
+                    "title": "AG",
+                    "renamed": true,
+                    "permissionMode": "workspace-write",
+                    "asleep": true
+                }
+            }),
+        )
+        .await
+        .expect("create agent");
+
+    client.ask(ask::WatchView).await.expect("watch view");
+    let mut got_initial = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !got_initial && Instant::now() < deadline {
+        if let Ok(Some(ClientEvent::DeviceView(_))) =
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            got_initial = true;
+        }
+    }
+    assert!(got_initial, "initial DeviceView");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    while events.try_recv().is_ok() {}
+
+    // 1. UpdateAgent(permissionMode) pushes DeviceView immediately via What::ViewNow.
+    client
+        .call(
+            "updateAgent",
+            json!({ "agentId": "ag-prof", "patch": { "permissionMode": "bypass" } }),
+        )
+        .await
+        .expect("updateAgent");
+    let view_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_bypass_view = false;
+    while Instant::now() < view_deadline {
+        if let Ok(Some(ClientEvent::DeviceView(raw))) =
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            if let Ok(view) = serde_json::from_str::<sikemux_view::device::DeviceView>(&raw) {
+                if view
+                    .workspace
+                    .agents
+                    .iter()
+                    .any(|a| a.id == "ag-prof" && a.permission_mode == PermissionMode::Bypass)
+                {
+                    saw_bypass_view = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_bypass_view, "DeviceView must reflect updated mode");
+
+    // 2. Running Antigravity Safe -> YOLO must not block on inline process relaunch.
+    let mut launch = ChatLaunch {
+        agent_id: "ag-prof".into(),
+        provider: "antigravity".into(),
+        cwd: project.path().to_path_buf(),
+        program: PathBuf::from(FAKE_AGENT),
+        args: vec!["acp".into()],
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::WorkspaceWrite,
+        model: Some("fast".into()),
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    launch.env.insert(
+        "FAKE_ACP_DIR".into(),
+        history.path().to_string_lossy().into_owned(),
+    );
+    launch.env.insert(
+        "FAKE_ACP_ENV_DIR".into(),
+        env_dir.path().to_string_lossy().into_owned(),
+    );
+    client.acp_start(launch).await.expect("start antigravity");
+    let spawns_initial = std::fs::read_dir(env_dir.path()).unwrap().count();
+    assert_eq!(spawns_initial, 1);
+
+    client
+        .ask(ask::AcpSetPermissionMode {
+            agent_id: "ag-prof".into(),
+            mode: PermissionMode::Bypass,
+        })
+        .await
+        .expect("Safe -> YOLO");
+    let spawns_after_one = std::fs::read_dir(env_dir.path()).unwrap().count();
+    assert_eq!(
+        spawns_after_one, spawns_initial,
+        "Safe -> YOLO must defer process relaunch instead of blocking the switch RPC"
+    );
+
+    // 3. Rapidly flipping back to the launched mode cancels the deferred relaunch (zero extra spawns)
+    // and settles deterministically on the last requested mode.
+    let (r1, r2) = tokio::join!(
+        client.ask(ask::AcpSetPermissionMode {
+            agent_id: "ag-prof".into(),
+            mode: PermissionMode::Bypass,
+        }),
+        client.ask(ask::AcpSetPermissionMode {
+            agent_id: "ag-prof".into(),
+            mode: PermissionMode::WorkspaceWrite,
+        }),
+    );
+    r1.expect("rapid 1");
+    r2.expect("rapid 2");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let spawns_after_cancel = std::fs::read_dir(env_dir.path()).unwrap().count();
+    assert_eq!(
+        spawns_after_cancel, spawns_initial,
+        "returning to launched mode before debounce fires must cancel relaunch"
+    );
+    let folded = attach(&client, "ag-prof").await;
+    assert_eq!(
+        folded.head().permission_mode,
+        PermissionMode::WorkspaceWrite
+    );
+    assert!(!folded.head().changing_mode);
+
+    // 4. Switching Safe -> YOLO and immediately prompting flushes the deferred relaunch before
+    // running the turn so the prompt executes under the new launch flags.
+    let (prompt_client, mut chat) = core.connect("ag-prof").await;
+    let attachment = prompt_client
+        .acp_attach("ag-prof".into())
+        .await
+        .expect("attach before prompt");
+    chat.attached(&attachment);
+    prompt_client
+        .ask(ask::AcpSetPermissionMode {
+            agent_id: "ag-prof".into(),
+            mode: PermissionMode::Bypass,
+        })
+        .await
+        .expect("switch to Bypass before prompt");
+    prompt_client
+        .ask(ask::AcpPrompt {
+            agent_id: "ag-prof".into(),
+            message_id: None,
+            text: "hello yolo".into(),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt");
+    chat.until(|chat| !chat.head().running && !chat.text().is_empty())
+        .await;
+    let spawns_after_prompt = std::fs::read_dir(env_dir.path()).unwrap().count();
+    assert_eq!(
+        spawns_after_prompt,
+        spawns_initial + 1,
+        "prompt after Safe -> YOLO must trigger the deferred relaunch"
+    );
+}

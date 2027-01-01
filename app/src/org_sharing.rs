@@ -146,6 +146,13 @@ fn joined(
     let access = Access::of(project);
     let mut offers = Vec::new();
     if access.ended() {
+        if let Some(hint) = &project.org_match_hint {
+            let (place, project, _) = at();
+            let label = t!("Link to {name}…", name = hint.org_project_name);
+            offers.push(offer(label, Icon::Link, move |bench, _, cx| {
+                bench.ask_connect(place.clone(), &project.id, cx)
+            }));
+        }
         let (place, project, _) = at();
         offers.push(offer(
             t!("Keep as my own"),

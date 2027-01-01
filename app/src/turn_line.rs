@@ -498,6 +498,9 @@ fn hidden_list(
         .into_any_element()
 }
 
+/// The least height of the line at the end of a chat.
+pub const TALL: f32 = 32.;
+
 /// The line at the end of a chat: the agent's `mark`, what `said` says, and `buttons` on the
 /// same row. A failure's reason wraps whole. Given the `bench`, an agent it names opens from its
 /// chip.
@@ -511,7 +514,7 @@ pub fn line(
 ) -> Div {
     let wraps = said.phase == TurnPhase::Failed;
     div()
-        .min_h(px(32.))
+        .min_h(px(TALL))
         .flex()
         .items_center()
         .gap(SPACE_2)

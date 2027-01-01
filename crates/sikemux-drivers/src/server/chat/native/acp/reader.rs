@@ -7,7 +7,7 @@ use sikemux_fold::UpdateKind;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::StopReason;
 
-use super::super::super::Respond;
+use super::super::super::{states, Respond};
 use super::super::antigravity;
 use super::super::mcp_calls;
 use super::super::pending::{Answered, Purpose};
@@ -73,23 +73,37 @@ impl Driver {
                 }
             }
             Purpose::Compact(_) => {
-                let (was_compacting, used) = {
+                let (was_compacting, ended_unprompted, used) = {
                     let mut turns = self.turns.locked();
                     turns.prompt_settled.notify_waiters();
                     let was = std::mem::take(&mut turns.compacting);
+                    let acted = std::mem::take(&mut turns.compact_acted);
+                    let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
                     if was {
-                        turns.start_post_compact_drain();
+                        if !acted {
+                            turns.start_post_compact_drain();
+                        }
                         turns.compact_done.notify_waiters();
                     }
-                    (was, turns.last_used)
+                    (was, ended_unprompted, turns.last_used)
                 };
+                let completed = result.is_ok_and(|answer| {
+                    answer.get("stopReason").and_then(Value::as_str) != Some("cancelled")
+                });
                 if was_compacting {
-                    if result.is_ok_and(|answer| {
-                        answer.get("stopReason").and_then(Value::as_str) != Some("cancelled")
-                    }) {
+                    if completed {
                         self.sink.compacted(used);
                     }
                     self.sink.compaction_over();
+                }
+                if ended_unprompted {
+                    let (task_state, reason) = if completed {
+                        (states::Task::Completed, StopReason::EndTurn)
+                    } else {
+                        (states::Task::Stopped, StopReason::Cancelled)
+                    };
+                    self.finish_background_commands(task_state);
+                    self.sink.work_ended(reason);
                 }
             }
             _ => {}
@@ -105,7 +119,7 @@ impl Driver {
         let said = {
             let mut turns = self.turns.locked();
             if kind == Some(UpdateKind::UsageUpdate) {
-                if !turns.unprompted {
+                if !turns.unprompted || turns.compacting {
                     return;
                 }
                 turns.said
@@ -132,7 +146,7 @@ impl Driver {
             }
         };
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(UNPROMPTED_QUIET).await;
             let ended = {
                 let mut turns = driver.turns.locked();
@@ -143,14 +157,38 @@ impl Driver {
                 ended
             };
             if ended {
+                driver.finish_background_commands(states::Task::Completed);
                 driver.sink.work_ended(StopReason::EndTurn);
             }
         });
     }
 
+    pub(super) fn finish_background_commands(&self, state: states::Task) {
+        if !self.antigravity {
+            return;
+        }
+        let updates = {
+            let mut turns = self.turns.locked();
+            if turns.background_commands.is_empty() {
+                return;
+            }
+            turns.background_commands.finish_all(state)
+        };
+        for (session_id, update) in updates {
+            self.sink.update(&session_id, update);
+        }
+    }
+
     pub(super) fn deliver_update(&self, session_id: &str, mut update: Value) {
+        let mut after_updates = Vec::new();
         if self.antigravity {
             if antigravity::is_suppressed_error_notice(&update) {
+                return;
+            }
+            if let Some(model_err) = antigravity::unknown_model_key_notice(&update) {
+                if !self.sink.reloading() {
+                    self.turns.locked().unknown_model_key = Some(model_err);
+                }
                 return;
             }
             if !self.sink.reloading() {
@@ -178,48 +216,58 @@ impl Driver {
                     }
                     return;
                 }
-                if matches!(
-                    UpdateKind::of(&update),
-                    Some(
-                        UpdateKind::AgentMessageChunk
-                            | UpdateKind::AgentThoughtChunk
-                            | UpdateKind::ToolCall
-                    )
-                ) {
+                let has_real_output = match UpdateKind::of(&update) {
+                    Some(UpdateKind::AgentMessageChunk) => update
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    Some(UpdateKind::AgentThoughtChunk | UpdateKind::ToolCall) => true,
+                    _ => false,
+                };
+                if has_real_output {
                     let mut turns = self.turns.locked();
                     turns.saw_network_notice = false;
                     turns.network_retry_attempt = 0;
+                    turns.unknown_model_key = None;
                 }
             }
             self.track_antigravity_tool(&update);
-            if !self.sink.reloading()
-                && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
-            {
-                if let Some(text) = update
-                    .pointer("/content/text")
-                    .and_then(Value::as_str)
-                    .filter(|text| antigravity::is_unknown_model_key_text(text))
-                {
-                    self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
-                }
-            }
             if !self.sink.reloading() {
                 self.asked_questions.record(&update);
+                let bg = self
+                    .turns
+                    .locked()
+                    .background_commands
+                    .observe(session_id, &update);
+                for (sid, event) in bg.before {
+                    self.sink.update(&sid, event);
+                }
+                after_updates = bg.after;
             }
             if let Some((card, prompt)) = antigravity::spawn(&update) {
                 if card.is_null() {
+                    for (sid, event) in after_updates {
+                        self.sink.update(&sid, event);
+                    }
                     return;
                 }
                 if let Some(prompt) = prompt.filter(|_| !self.sink.reloading()) {
                     self.follow_subagent(session_id, &card, prompt);
                 }
-                return self.sink.update(session_id, card);
+                self.sink.update(session_id, card);
+                for (sid, event) in after_updates {
+                    self.sink.update(&sid, event);
+                }
+                return;
             }
             if let Some(plan) = antigravity::plan_update(&update) {
-                if plan.is_null() {
-                    return;
+                if !plan.is_null() {
+                    self.sink.update(session_id, plan);
                 }
-                return self.sink.update(session_id, plan);
+                for (sid, event) in after_updates {
+                    self.sink.update(&sid, event);
+                }
+                return;
             }
             antigravity::as_common_call(&mut update, &self.servers, Some(&self.gateway_calls));
         }
@@ -228,6 +276,9 @@ impl Driver {
         sanitize_retry_warning(&mut update);
         self.follow_unprompted(&update);
         self.sink.update(session_id, update);
+        for (sid, event) in after_updates {
+            self.sink.update(&sid, event);
+        }
     }
 
     fn follow_subagent(&self, parent: &str, card: &Value, prompt: String) {
@@ -235,7 +286,7 @@ impl Driver {
             return;
         };
         let turns = self.turns.clone();
-        tokio::spawn(antigravity::follow(
+        sikemux_base::runtime::spawn_task(antigravity::follow(
             self.sink.clone(),
             parent.to_owned(),
             card.to_owned(),
@@ -287,18 +338,18 @@ impl Reads for Driver {
                             .and_then(Value::as_u64)
                             .filter(|size| *size > 0);
                         if let Some(used) = update.get("used").and_then(Value::as_u64) {
-                            let compacting = {
+                            let (compacting, hides) = {
                                 let mut turns = self.turns.locked();
                                 turns.last_used = used;
                                 if let Some(size) = reported_size {
                                     turns.context_window = size;
                                 }
-                                turns.compacting
+                                (turns.compacting, turns.hides_updates())
                             };
-                            if !self.sink.reloading() && !compacting {
+                            if !self.sink.reloading() && !hides {
                                 self.sink.called(used);
                             }
-                            if compacting {
+                            if compacting && hides {
                                 return self.sink.update(session_id, update);
                             }
                         }
@@ -312,8 +363,25 @@ impl Reads for Driver {
                         let chunk_text = (kind == Some(UpdateKind::AgentMessageChunk))
                             .then(|| update.pointer("/content/text").and_then(Value::as_str))
                             .flatten();
+                        let real_tool = matches!(
+                            kind,
+                            Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                        ) && !sikemux_fold::update::is_compaction(&update);
+                        let mut started_unprompted = false;
                         let delivery = {
                             let mut turns = self.turns.locked();
+                            if turns.compacting && real_tool {
+                                let first_act = !turns.compact_acted;
+                                turns.compact_acted = true;
+                                if first_act
+                                    && !self.sink.reloading()
+                                    && turns.unanswered == 0
+                                    && !turns.unprompted
+                                {
+                                    turns.unprompted = true;
+                                    started_unprompted = true;
+                                }
+                            }
                             if turns.hides_updates()
                                 || (kind == Some(UpdateKind::UserMessageChunk)
                                     && !turns.session_id.is_empty())
@@ -365,6 +433,9 @@ impl Reads for Driver {
                                 Delivery::Single(update)
                             }
                         };
+                        if started_unprompted {
+                            self.sink.work_started();
+                        }
                         match delivery {
                             Delivery::Drop => return,
                             Delivery::Many(drained) => {
@@ -400,7 +471,7 @@ impl Reads for Driver {
     }
 
     fn closed(&mut self) {
-        let was_compacting = {
+        let (was_compacting, ended_unprompted) = {
             let mut turns = self.turns.locked();
             turns.gone = true;
             turns.clear_post_compact_drain();
@@ -413,13 +484,19 @@ impl Reads for Driver {
             turns.network_retry_attempt = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
+            let acted = std::mem::take(&mut turns.compact_acted);
+            let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
             if was {
                 turns.compact_done.notify_waiters();
             }
-            was
+            (was, ended_unprompted)
         };
         if was_compacting {
             self.sink.compaction_over();
+        }
+        self.finish_background_commands(states::Task::Stopped);
+        if ended_unprompted {
+            self.sink.work_ended(StopReason::Cancelled);
         }
         self.asked_questions.clear();
         self.rpc.close();

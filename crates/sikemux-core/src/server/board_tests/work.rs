@@ -89,6 +89,9 @@ fn sample_call(id: &str, agent_id: &str, title: &str, raised_at: u64) -> PersonC
         work_id: None,
         org_project_request: None,
         approval_preview: None,
+        updating: None,
+        replied_version: None,
+        updated_at: None,
     }
 }
 
@@ -126,10 +129,14 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
     needs_you_call.page = Some(CallPage {
         id: "art-contract-diff".to_owned(),
         title: "Redline summary".to_owned(),
+        version: None,
+        updated_at: None,
     });
     needs_you_call.more_pages.push(CallPage {
         id: "art-pricing-sheet".to_owned(),
         title: "Pricing sheet".to_owned(),
+        version: None,
+        updated_at: None,
     });
     needs_you_call.proof = Some(ProofBadge {
         state: ProofState::Verified,
@@ -2483,7 +2490,7 @@ fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() 
     });
     std::fs::write(
         boards_dir.join("test-board.json"),
-        serde_json::to_vec_pretty(&v9_board).unwrap(),
+        sikemux_base::json::to_vec_pretty(&v9_board).unwrap(),
     )
     .unwrap();
 
@@ -2552,7 +2559,7 @@ fn teammate_task_id_never_collides_with_local_board_task_id() {
     });
     std::fs::write(
         boards_dir.join("marketingiq.json"),
-        serde_json::to_vec_pretty(&board_json).unwrap(),
+        sikemux_base::json::to_vec_pretty(&board_json).unwrap(),
     )
     .unwrap();
 
@@ -5298,7 +5305,7 @@ async fn audit_work_wait_barriers_deadlock_free_integrity_pii_and_chaser_cleanup
     for _ in 0..4 {
         let c = core.clone();
         let f = folder.clone();
-        handles.push(tokio::task::spawn_blocking(move || {
+        handles.push(sikemux_base::runtime::spawn_blocking(move || {
             for _ in 0..50 {
                 let _ = work::of_folder(&c, &f);
                 let _ = crate::server::triggers::external_waits(&c, &f);

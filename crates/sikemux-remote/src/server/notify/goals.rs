@@ -117,11 +117,13 @@ pub fn tell(core: &Core, now: u64) {
         agent_id: String::new(),
         goal: Some(goal),
     });
-    alert_phones(core, &draft, now, |phone| {
-        !core
-            .clients()
-            .iter()
-            .any(|client| client.peer.is_device(phone) && client.in_front())
+    alert_phones(core, &draft, now, |server, phone| {
+        !core.clients().iter().any(|client| {
+            client
+                .peer
+                .is_device_on(server.server_id.as_str(), Some(phone))
+                && client.in_front()
+        })
     });
 }
 
@@ -164,5 +166,6 @@ fn draft(core: &Core, gathered: &Gathered, now: u64) -> Draft {
         expires_at: now + GOAL_LIFE_MS,
         call_id: None,
         options: Vec::new(),
+        server_id: None,
     }
 }

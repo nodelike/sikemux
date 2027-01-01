@@ -22,6 +22,10 @@ pub fn listening() -> Vec<Socket> {
     sockets(TCP_TABLE_OWNER_PID_LISTENER)
 }
 
+pub fn try_listening() -> Option<Vec<Socket>> {
+    try_sockets(TCP_TABLE_OWNER_PID_LISTENER)
+}
+
 pub fn connected() -> Vec<Socket> {
     sockets(TCP_TABLE_OWNER_PID_CONNECTIONS)
 }
@@ -29,24 +33,48 @@ pub fn connected() -> Vec<Socket> {
 fn sockets(class: TCP_TABLE_CLASS) -> Vec<Socket> {
     let v4 = rows::<MIB_TCPROW_OWNER_PID>(&table(AF_INET, class))
         .into_iter()
-        .map(|row| Socket {
-            pid: row.dwOwningPid,
-            address: IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes())),
-            port: port(row.dwLocalPort),
-            remote_port: port(row.dwRemotePort),
-        });
+        .map(v4_socket);
     let v6 = rows::<MIB_TCP6ROW_OWNER_PID>(&table(AF_INET6, class))
         .into_iter()
-        .map(|row| Socket {
-            pid: row.dwOwningPid,
-            address: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
-            port: port(row.dwLocalPort),
-            remote_port: port(row.dwRemotePort),
-        });
+        .map(v6_socket);
     v4.chain(v6).collect()
 }
 
+fn try_sockets(class: TCP_TABLE_CLASS) -> Option<Vec<Socket>> {
+    let v4_table = try_table(AF_INET, class)?;
+    let v6_table = try_table(AF_INET6, class)?;
+    let v4 = rows::<MIB_TCPROW_OWNER_PID>(&v4_table)
+        .into_iter()
+        .map(v4_socket);
+    let v6 = rows::<MIB_TCP6ROW_OWNER_PID>(&v6_table)
+        .into_iter()
+        .map(v6_socket);
+    Some(v4.chain(v6).collect())
+}
+
+fn v4_socket(row: MIB_TCPROW_OWNER_PID) -> Socket {
+    Socket {
+        pid: row.dwOwningPid,
+        address: IpAddr::V4(Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes())),
+        port: port(row.dwLocalPort),
+        remote_port: port(row.dwRemotePort),
+    }
+}
+
+fn v6_socket(row: MIB_TCP6ROW_OWNER_PID) -> Socket {
+    Socket {
+        pid: row.dwOwningPid,
+        address: IpAddr::V6(Ipv6Addr::from(row.ucLocalAddr)),
+        port: port(row.dwLocalPort),
+        remote_port: port(row.dwRemotePort),
+    }
+}
+
 fn table(family: u16, class: TCP_TABLE_CLASS) -> Vec<u32> {
+    try_table(family, class).unwrap_or_default()
+}
+
+fn try_table(family: u16, class: TCP_TABLE_CLASS) -> Option<Vec<u32>> {
     let mut size = 0u32;
     let mut table: Vec<u32> = Vec::new();
     for _ in 0..4 {
@@ -62,12 +90,12 @@ fn table(family: u16, class: TCP_TABLE_CLASS) -> Vec<u32> {
             )
         };
         match result {
-            NO_ERROR => return table,
+            NO_ERROR => return Some(table),
             ERROR_INSUFFICIENT_BUFFER => table = vec![0; (size as usize).div_ceil(4)],
-            _ => return Vec::new(),
+            _ => return None,
         }
     }
-    Vec::new()
+    None
 }
 
 fn rows<Row: Copy>(table: &[u32]) -> Vec<Row> {

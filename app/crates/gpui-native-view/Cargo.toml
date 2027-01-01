@@ -33,7 +33,16 @@ gpui-clicks = { path = "../gpui-clicks" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSScrollView", "NSText", "NSTextView", "NSView", "NSWindow", "NSClipView"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSClipView", "NSResponder", "NSScrollView", "NSText", "NSTextView", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSDate", "NSRunLoop"] }
+
+[[test]]
+name = "native_key_routing"
+harness = false
+
+[[test]]
+name = "pdf_scroll"
+harness = false
 
 [lints]
 workspace = true

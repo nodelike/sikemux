@@ -189,7 +189,8 @@ pub(crate) fn build_dream_messages(
 pub(crate) fn parse_dream_plan(raw: &str) -> Result<DreamPlan, String> {
     let slice =
         extract_json_object(raw).ok_or_else(|| "no JSON object in dream output".to_owned())?;
-    serde_json::from_str::<DreamPlan>(slice).map_err(|e| format!("invalid DreamPlan JSON: {e}"))
+    sikemux_base::json::from_str::<DreamPlan>(slice)
+        .map_err(|e| format!("invalid DreamPlan JSON: {e}"))
 }
 
 /// Selects overlapping existing entries for `candidates` strictly from `held` (same store/org).

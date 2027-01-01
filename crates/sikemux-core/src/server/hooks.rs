@@ -19,7 +19,7 @@ use sikemux_crypto::hook_seal::{open_hook_payload, HookSealContext, HookSealKeyP
 use sikemux_process::sync::Locked;
 use tokio::task::JoinHandle;
 
-use super::account::api::{as_host, host_request};
+use super::account::api::{as_host_on, host_request_on};
 use super::triggers::{self, HookDelivery};
 use super::{Core, CoreError, CoreResult};
 use crate::accounts::hooks::{
@@ -142,6 +142,14 @@ fn find_scope_seal_key(
 }
 
 pub(crate) async fn register_hook(core: &Arc<Core>) -> CoreResult<AddedHook> {
+    let server = super::shares::default_personal_server(core);
+    register_hook_on(core, &server).await
+}
+
+pub(crate) async fn register_hook_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+) -> CoreResult<AddedHook> {
     let mut secret = [0u8; 32];
     SystemRandom::new()
         .fill(&mut secret)
@@ -156,14 +164,15 @@ pub(crate) async fn register_hook(core: &Arc<Core>) -> CoreResult<AddedHook> {
         required_capabilities: None,
         ttl_seconds: None,
     };
-    let hook: Hook = as_host(
+    let hook: Hook = as_host_on(
         core,
+        server,
         Method::POST,
         "/v1/hooks",
         Some(serde_json::to_value(add)?),
     )
     .await?;
-    connect(core);
+    connect_on(core, server.clone());
     Ok(AddedHook {
         hook_id: hook.id,
         url: hook.url,
@@ -175,12 +184,14 @@ pub(crate) async fn register_scope_hook(
     core: &Arc<Core>,
     reg: ScopeHookRegistration,
 ) -> CoreResult<AddedHook> {
+    let scope_id = reg.scope_id;
+    let server = super::shares::server_for_scope(core, &scope_id)
+        .ok_or_else(|| CoreError::from("no connected server owns that webhook scope"))?;
     let mut secret = [0u8; 32];
     SystemRandom::new()
         .fill(&mut secret)
         .map_err(|_| CoreError::from("could not make a webhook's secret"))?;
     let token = hex::encode(secret);
-    let scope_id = reg.scope_id;
     let add = HookAdd {
         token,
         scope_id: Some(scope_id.clone()),
@@ -191,15 +202,16 @@ pub(crate) async fn register_scope_hook(
             .then_some(reg.required_capabilities),
         ttl_seconds: reg.ttl_seconds,
     };
-    let hook: Hook = as_host(
+    let hook: Hook = as_host_on(
         core,
+        &server,
         Method::POST,
         "/v1/hooks",
         Some(serde_json::to_value(add)?),
     )
     .await?;
     add_scope_subscription(core, scope_id);
-    connect(core);
+    connect_on(core, server);
     Ok(AddedHook {
         hook_id: hook.id,
         url: hook.url,
@@ -208,6 +220,15 @@ pub(crate) async fn register_scope_hook(
 
 /// Takes one of this host's webhooks away, with the requests the server still holds for it.
 pub(crate) async fn remove_hook(core: &Core, hook_id: &str) -> CoreResult<()> {
+    let server = super::shares::default_personal_server(core);
+    remove_hook_on(core, &server, hook_id).await
+}
+
+pub(crate) async fn remove_hook_on(
+    core: &Core,
+    server: &ServerContext,
+    hook_id: &str,
+) -> CoreResult<()> {
     let is_id = hook_id.len() == 32
         && hook_id
             .bytes()
@@ -215,8 +236,26 @@ pub(crate) async fn remove_hook(core: &Core, hook_id: &str) -> CoreResult<()> {
     if !is_id {
         return Err(CoreError::from("that is not one of this host's webhooks"));
     }
-    host_request(core, Method::DELETE, &format!("/v1/hooks/{hook_id}"), None).await?;
+    host_request_on(
+        core,
+        server,
+        Method::DELETE,
+        &format!("/v1/hooks/{hook_id}"),
+        None,
+    )
+    .await?;
     Ok(())
+}
+
+/// Returns the subscribed `scope_ids` belonging strictly to `server` for `HookHello`.
+pub(crate) fn scopes_for_server(core: &Core, server: &ServerContext) -> Vec<String> {
+    core.hooks()
+        .scope_ids
+        .locked()
+        .iter()
+        .filter(|scope| super::shares::scope_belongs_to_server(core, scope, server))
+        .cloned()
+        .collect()
 }
 
 /// Makes sure the connection runs while each signed-in server has this host connected.
@@ -240,7 +279,11 @@ pub(crate) fn connect_on(core: &Arc<Core>, server: Arc<ServerContext>) {
     link.running = true;
     link.again = false;
     let url = socket_url(&base, "/v1/hooks/live");
-    link.task = Some(tokio::spawn(run(Arc::downgrade(core), server, url)));
+    link.task = Some(sikemux_base::runtime::spawn_task(run(
+        Arc::downgrade(core),
+        server,
+        url,
+    )));
 }
 
 /// Tears down any active `/v1/hooks/live` socket for `server_id`.
@@ -348,7 +391,7 @@ fn delivery(core: &Core, received: Received) -> Result<HookDelivery, DeliveryErr
         let plain = open_hook_payload(&sealed, &keypair, &ctx).ok_or_else(|| {
             DeliveryError::Drop("failed to unseal its edge-encrypted payload".into())
         })?;
-        let parsed: SealedHookPayload = serde_json::from_slice(&plain)
+        let parsed: SealedHookPayload = sikemux_base::json::from_slice(&plain)
             .map_err(|_| DeliveryError::Drop("its unsealed payload is not valid JSON".into()))?;
         (
             hook_method_name(parsed.method)?,
@@ -426,7 +469,7 @@ fn handle(core: &Arc<Core>, received: Received) -> bool {
     }
 }
 
-async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
+async fn session(core: &Arc<Core>, server: &Arc<ServerContext>, url: &str) -> Ended {
     let retry = |hint, was_open| Ended::Retry { hint, was_open };
     let Some(mut socket) = socket::connect_with_tls(url, server.tls_config().ok()).await else {
         return retry(None, false);
@@ -442,7 +485,7 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
         return Ended::Done;
     };
     let scope_ids = {
-        let scopes = core.hooks().scope_ids.locked().clone();
+        let scopes = scopes_for_server(core, server);
         (!scopes.is_empty()).then_some(scopes)
     };
     let capabilities = {
@@ -509,7 +552,8 @@ async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
                 let id = delivered.delivery.id.clone();
                 let fencing_epoch = delivered.delivery.fencing_epoch;
                 let handled =
-                    triggers::cloud::handle_trigger_delivery(core, delivered.delivery).await;
+                    triggers::cloud::handle_trigger_delivery_on(core, server, delivered.delivery)
+                        .await;
                 send(
                     &mut socket,
                     &HookClientMessage::TriggerDone(TriggerDone {

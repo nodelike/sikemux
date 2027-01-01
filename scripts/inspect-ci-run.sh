@@ -24,6 +24,7 @@ jq -r '
     (.name == "GPUI app tests") or
     (.name == "Notch and voice helpers") or
     (.name == "iOS Simulator helper") or
+    (.name == "macOS checks (sikemux-release)") or
     ((.labels // []) | any(startswith("macos")));
 
   def is_green_or_skipped:
@@ -43,6 +44,8 @@ jq -r '
   . as $all
   | ($all | map(select(is_macos | not))) as $linux
   | ($all | map(select(is_macos))) as $macos
+  | (job("macOS checks (sikemux-release)")) as $orch
+  | ($orch != null and ($orch.status != "completed" or $orch.conclusion != "skipped")) as $uses_orch
   | (
       ((job("What changed") | . != null and .status == "completed" and .conclusion == "success")) and
       ((job("Frontend quality, build, and tests") | . != null and .status == "completed" and .conclusion == "success")) and
@@ -55,14 +58,17 @@ jq -r '
       )
     ) as $has_required_linux
   | ($has_required_linux and ($linux | all(is_green_or_skipped))) as $linux_passed
-  | ((job("GPUI app tests") | . != null and is_green_or_skipped) | not) as $need_gpui
+  | (if $uses_orch then ($orch.status == "completed" and $orch.conclusion == "success") | not
+     else ((job("GPUI app tests") | . != null and is_green_or_skipped) | not) end) as $need_gpui
   | $need_gpui as $need_backdrop
-  | ((job("Notch and voice helpers") | . != null and is_green_or_skipped) | not) as $need_helpers
-  | ((job("iOS Simulator helper") | . != null and is_green_or_skipped) | not) as $need_simulator
+  | (if $uses_orch then ($orch.status == "completed" and $orch.conclusion == "success") | not
+     else ((job("Notch and voice helpers") | . != null and is_green_or_skipped) | not) end) as $need_helpers
+  | (if $uses_orch then ($orch.status == "completed" and $orch.conclusion == "success") | not
+     else ((job("iOS Simulator helper") | . != null and is_green_or_skipped) | not) end) as $need_simulator
   | (($need_gpui | not) and ($need_helpers | not) and ($need_simulator | not)) as $macos_passed
   | ($macos | any(.status == "completed" and (is_green_or_skipped | not) and (is_unacquired_cancel | not))) as $macos_real_failure
-  | ($macos | any(.status == "in_progress")) as $macos_active
-  | ($macos | any(is_unacquired_queued or is_unacquired_cancel)) as $macos_any_starved
+  | ($macos | any(.status == "in_progress" or (.name == "macOS checks (sikemux-release)" and (.status == "queued" or .status == "waiting" or .status == "pending")))) as $macos_active
+  | ($macos | any((.name != "macOS checks (sikemux-release)") and (is_unacquired_queued or is_unacquired_cancel))) as $macos_any_starved
   | ($linux_passed and ($macos_real_failure | not) and ($macos_active | not) and $macos_any_starved) as $macos_starved
   | "linux_passed=\($linux_passed)\nmacos_passed=\($macos_passed)\nmacos_starved=\($macos_starved)\nneed_gpui=\($need_gpui)\nneed_backdrop=\($need_backdrop)\nneed_helpers=\($need_helpers)\nneed_simulator=\($need_simulator)"
 ' <<<"$jobs_json"

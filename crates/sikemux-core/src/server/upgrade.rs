@@ -59,7 +59,7 @@ pub(crate) async fn answer(
     writer: &mut FrameWriter,
 ) {
     let trusted = *peer == Peer::App || sikemux_binary;
-    match serde_json::from_slice::<FrozenRequest>(payload) {
+    match sikemux_base::json::from_slice::<FrozenRequest>(payload) {
         Ok(FrozenRequest::Upgrade { .. }) if *peer != Peer::App => {
             reply(writer, &refused(APP_ONLY)).await;
         }

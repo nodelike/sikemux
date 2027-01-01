@@ -336,8 +336,16 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
         .add_link(nexus.clone(), AdmittedBy::Ticket)
         .unwrap();
 
@@ -487,8 +495,18 @@ async fn sign_in_tool_reauth_forces_waiting_card_for_own_linked_host() {
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
+        .add_link(temple, AdmittedBy::Ticket)
+        .unwrap();
 
     // Even without an auth_expired flag, reauth: true emits an open card targeting temple.
     let request = HarnessRequest {
@@ -548,8 +566,18 @@ async fn add_account_validates_harnesses_and_emits_waiting_card_for_local_and_re
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
+        .add_link(temple, AdmittedBy::Ticket)
+        .unwrap();
 
     // Missing harnesses must fail clearly.
     let no_harnesses = HarnessRequest {
@@ -678,8 +706,16 @@ async fn add_account_card_ignores_passive_ready_and_completes_on_added_account_s
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
         .add_link(temple.clone(), AdmittedBy::Ticket)
         .unwrap();
 
@@ -1058,4 +1094,1115 @@ async fn follow_up_prompt_keeps_sign_in_card_open_until_signed_in_or_dismissed()
         .expect("dismissed card stays in transcript");
     assert!(dismissed.skipped);
     assert!(!dismissed.open());
+}
+
+struct MultiFakePlugins {
+    manifests: Vec<super::super::plugins::Manifest>,
+    disabled: std::sync::Mutex<Vec<String>>,
+    signed_in: std::sync::atomic::AtomicBool,
+    tool_failure: std::sync::Mutex<Option<PluginFailure>>,
+    tool_failures_by_name: std::sync::Mutex<std::collections::HashMap<String, PluginFailure>>,
+    configured_remotes: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl super::super::plugins::Plugins for MultiFakePlugins {
+    fn manifests(&self) -> Vec<&super::super::plugins::Manifest> {
+        self.manifests.iter().collect()
+    }
+
+    fn set_disabled(&self, ids: Vec<String>) {
+        *self.disabled.lock().unwrap() = ids;
+    }
+
+    fn disabled(&self) -> Vec<String> {
+        self.disabled.lock().unwrap().clone()
+    }
+
+    fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn offers_agent_tools(&self, _plugin: &str) -> bool {
+        true
+    }
+
+    fn agent_environment(
+        &self,
+        _project: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        Default::default()
+    }
+
+    fn call<'a>(
+        &'a self,
+        plugin: &'a str,
+        method: &'a str,
+        _params: Value,
+    ) -> super::super::plugins::Answer<'a, Value> {
+        let authed = self.signed_in.load(std::sync::atomic::Ordering::SeqCst);
+        let plugin = plugin.to_owned();
+        let method = method.to_owned();
+        Box::pin(async move {
+            if method == "status" {
+                Ok(json!({
+                    "configured": authed,
+                    "ok": authed,
+                    "authFailed": !authed,
+                    "message": null,
+                }))
+            } else {
+                Err(PluginFailure::new(
+                    &plugin,
+                    FailureCategory::UnknownMethod,
+                    "unknown",
+                ))
+            }
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        plugin: &'a str,
+        _method: &'a str,
+        _params: Value,
+        _sink: super::super::plugins::Sink,
+    ) -> super::super::plugins::Answer<'a, ()> {
+        let plugin = plugin.to_owned();
+        Box::pin(async move {
+            Err(PluginFailure::new(
+                &plugin,
+                FailureCategory::UnknownMethod,
+                "unknown",
+            ))
+        })
+    }
+
+    fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> super::super::plugins::Listing<'a> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn gated(&self, _name: &str) -> Option<super::super::plugins::Gated> {
+        None
+    }
+
+    fn call_agent_tool<'a>(
+        &'a self,
+        name: &'a str,
+        _arguments: Value,
+    ) -> super::super::plugins::Answer<'a, Value> {
+        let failure = self
+            .tool_failures_by_name
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .or_else(|| self.tool_failure.lock().unwrap().clone());
+        Box::pin(async move {
+            match failure {
+                Some(err) => Err(err),
+                None => Ok(json!({ "ok": true })),
+            }
+        })
+    }
+
+    fn remote_names(&self) -> Vec<String> {
+        // Includes unconfigured curated presets (like Neon, Stripe, WorkOS, Cloudflare, Slack MCP)
+        // to verify ask() auto-detection ignores unconfigured presets.
+        let mut names = vec![
+            "Atlassian".into(),
+            "Neon".into(),
+            "Stripe".into(),
+            "WorkOS".into(),
+            "Cloudflare".into(),
+            "Slack MCP".into(),
+        ];
+        for (_, name) in self.configured_remotes.lock().unwrap().iter() {
+            if !names.iter().any(|existing| existing == name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    fn configured_remotes(&self) -> Vec<(String, String)> {
+        self.configured_remotes.lock().unwrap().clone()
+    }
+
+    fn remote_lookup(&self, named: &str) -> Option<(String, String)> {
+        let lower = named.trim().to_lowercase();
+        for (id, name) in self.configured_remotes.lock().unwrap().iter() {
+            if id.eq_ignore_ascii_case(&lower) || name.eq_ignore_ascii_case(&lower) {
+                return Some((id.clone(), name.clone()));
+            }
+        }
+        match lower.as_str() {
+            "mcp.atlassian" | "atlassian" => Some(("mcp.atlassian".into(), "Atlassian".into())),
+            "mcp.neon" | "neon" => Some(("mcp.neon".into(), "Neon".into())),
+            "mcp.stripe" | "stripe" => Some(("mcp.stripe".into(), "Stripe".into())),
+            "mcp.workos" | "workos" => Some(("mcp.workos".into(), "WorkOS".into())),
+            "mcp.cloudflare" | "cloudflare" => Some(("mcp.cloudflare".into(), "Cloudflare".into())),
+            "mcp.slack" | "slack mcp" => Some(("mcp.slack".into(), "Slack MCP".into())),
+            _ => None,
+        }
+    }
+}
+
+fn multi_plugin_core() -> (tempfile::TempDir, Arc<Core>, &'static MultiFakePlugins) {
+    use super::super::plugins::{Manifest, Provided};
+    use super::super::{socket, ServerConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifests: Vec<Manifest> = serde_json::from_value(json!([
+        {
+            "id": "sikemux.aws",
+            "name": "AWS",
+            "accountMethods": ["setDefaultAccount", "signIn"],
+            "tools": [
+                {
+                    "name": "aws_ecs",
+                    "method": "ecs",
+                    "description": "Inspect ECS services",
+                    "properties": {},
+                    "required": [],
+                    "row": { "kind": "read" }
+                }
+            ]
+        },
+        {
+            "id": "sikemux.rundeck",
+            "name": "Rundeck",
+            "accountMethods": ["login", "signInWithToken", "signOut"]
+        },
+        {
+            "id": "sikemux.github",
+            "name": "GitHub",
+            "accountMethods": ["setDefaultAccount", "signIn", "signOut"]
+        },
+        {
+            "id": "sikemux.slack",
+            "name": "Slack",
+            "accountMethods": ["signInWithBrowser", "signOut"]
+        },
+        {
+            "id": "sikemux.database",
+            "name": "Database"
+        }
+    ]))
+    .unwrap();
+    let fake = Box::leak(Box::new(MultiFakePlugins {
+        manifests,
+        disabled: std::sync::Mutex::new(Vec::new()),
+        signed_in: std::sync::atomic::AtomicBool::new(false),
+        tool_failure: std::sync::Mutex::new(None),
+        tool_failures_by_name: std::sync::Mutex::new(std::collections::HashMap::new()),
+        configured_remotes: std::sync::Mutex::new(vec![(
+            "mcp.atlassian".into(),
+            "Atlassian".into(),
+        )]),
+    }));
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        plugins: Some(Provided(fake)),
+        ..ServerConfig::new(std::path::PathBuf::new())
+    };
+    let core = Core::built(config, socket::not_listening(), 0).unwrap();
+    (dir, core, fake)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_mentioning_expired_aws_sso_auto_sends_aws_sign_in_card_only() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let (dir, core, fake) = multi_plugin_core();
+    let repo = dir.path().join("terraform");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+
+    let chief_id = "agent-infra-chief";
+    let draft = json!({
+        "id": chief_id,
+        "provider": "antigravity",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Chief of staff",
+        "permissionMode": "bypass",
+        "asleep": true,
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    // Exact CIQ-1622 / PR #124 incident payload: mentions AWS SSO expired AND Rundeck SSM checks blocked.
+    let ask_req = HarnessRequest {
+        id: "ask-1".into(),
+        method: "agent.ask".into(),
+        params: json!({
+            "title": "CIQ-1622 PR #124 Ready",
+            "question": "PR #124 (`7ea32273`, excludes `1dd9bc2`, $0 extra AWS spend, zero prod edits) passed Terraform validate and all 10 shell + 22 Python CI/CD tests. AWS SSO (`DatabaseAdministrator-680864288876`) is expired so live DEV/PROD plan and Rundeck SSM checks are blocked. Refresh SSO and pick how to proceed?",
+            "choices": [
+                { "label": "SSO refreshed: run live DEV+PROD plan & check Rundeck" },
+                { "label": "Hold PR #124 for manual review first" }
+            ]
+        }),
+        agent_id: Some(chief_id.into()),
+        project: project.path.to_string_lossy().into_owned(),
+    };
+
+    let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
+    assert_eq!(reply["signInShown"], json!(true));
+    assert_eq!(reply["signInConnectors"], json!(["AWS"]));
+    assert!(
+        reply["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in-chat sign-in card for AWS"),
+        "unexpected note: {reply}"
+    );
+
+    let (card, _) = waiting(&core, chief_id).expect("AWS sign-in card should be open");
+    assert_eq!(card.connectors.len(), 1, "must not falsely add Rundeck");
+    assert_eq!(card.connectors[0].id, "sikemux.aws");
+    assert_eq!(card.connectors[0].state, SignInState::Waiting);
+
+    // Completing AWS sign-in resolves the card and wakes @Chief.
+    fake.signed_in.store(true, Ordering::SeqCst);
+    moved(&core, "sikemux.aws", None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, chief_id).is_none()
+                && !super::super::messages::waiting_texts(&core, chief_id).is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("AWS sign-in completion should resolve auto-emitted card and wake @Chief");
+
+    let mail = super::super::messages::waiting_texts(&core, chief_id);
+    assert!(
+        mail.iter()
+            .any(|text| text.contains("The person signed in to AWS")),
+        "expected AWS wakeup message, got: {mail:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connector_tool_auth_failure_auto_emits_sign_in_card_but_forbidden_does_not() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let agent_id = "agent-worker-aws";
+
+    // Auth failure on aws_ecs auto-emits an AWS sign-in card.
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure::new(
+        "sikemux.aws",
+        FailureCategory::Auth,
+        "the sign-in for profile DatabaseAdministrator-680864288876 expired",
+    ));
+    let req = HarnessRequest {
+        id: "call-1".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "aws_ecs", "arguments": {} }),
+        agent_id: Some(agent_id.into()),
+        project: String::new(),
+    };
+    let first = super::super::plugins::call_agent_tool(&core, &req)
+        .await
+        .expect("auth failure should emit sign-in card reply");
+    assert_eq!(first["needsSignIn"], json!(true));
+    assert_eq!(first["shown"], json!(true));
+    assert_eq!(first["connectorId"], json!("sikemux.aws"));
+    let (card, _) = waiting(&core, agent_id).expect("AWS sign-in card should be open");
+    assert_eq!(card.connectors.len(), 1);
+    assert_eq!(card.connectors[0].id, "sikemux.aws");
+
+    // Repeated auth failure reuses the existing open card without churning its id.
+    let second = super::super::plugins::call_agent_tool(&core, &req)
+        .await
+        .expect("second auth failure should reuse open card");
+    assert_eq!(second["cardId"], json!(card.id));
+
+    // HTTP 403 Forbidden (ACL) on Rundeck must NOT emit a sign-in card.
+    let rundeck_agent = "agent-worker-rundeck";
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure {
+        status: Some(403),
+        ..PluginFailure::new(
+            "sikemux.rundeck",
+            FailureCategory::Forbidden,
+            "not authorized for /api/44/project/demo/jobs/export",
+        )
+    });
+    let rundeck_req = HarnessRequest {
+        id: "call-2".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "rundeck_jobs", "arguments": {} }),
+        agent_id: Some(rundeck_agent.into()),
+        project: String::new(),
+    };
+    let err = super::super::plugins::call_agent_tool(&core, &rundeck_req)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not authorized"), "unexpected error: {err}");
+    assert!(
+        waiting(&core, rundeck_agent).is_none(),
+        "403 Forbidden must never emit a sign-in card"
+    );
+}
+
+#[test]
+fn detect_connectors_needing_sign_in_matches_auth_requests_without_false_positives() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let detect = |text: &str| -> Vec<String> {
+        detect_connectors_needing_sign_in(&core, &[text])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+
+    // Real auth / SSO expiry requests must match exact connector(s).
+    assert_eq!(
+        detect("AWS SSO (`DatabaseAdministrator-680864288876`) is expired so live DEV/PROD plan and Rundeck SSM checks are blocked."),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(
+        detect("Waiting on your AWS SSO refresh (DatabaseAdministrator-680864288876)"),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(
+        detect("Please sign in to GitHub so I can check PR status."),
+        vec!["sikemux.github"]
+    );
+    assert_eq!(
+        detect("Jira token has expired; please re-authenticate Atlassian."),
+        vec!["mcp.atlassian"]
+    );
+    assert_eq!(
+        detect("Rundeck session expired; sign back in to Rundeck to run the check."),
+        vec!["sikemux.rundeck"]
+    );
+    assert_eq!(
+        detect("Please run `aws sso login` to continue."),
+        vec!["sikemux.aws"]
+    );
+
+    // Non-auth discussions, feature asks, secrets, 403s, and database must NOT match.
+    for benign in [
+        "Should we migrate CI from IAM keys to AWS SSO?",
+        "Pick which AWS SSO role to grant to the staging deploy bot.",
+        "Should we add GitHub OAuth sign-in or magic links to our login page?",
+        "Users can sign in with GitHub or Google — which should be default?",
+        "Refresh the GitHub PR list and re-run CI?",
+        "Rundeck returned 403 Forbidden (not authorized for /jobs/export). Ask admin for ACL?",
+        "Should we rotate the expired GitHub Actions deploy secret in Vault?",
+        "Approve PR #124 that fixes expired AWS token handling in our SDK?",
+        "Database credentials expired on staging; rotate the Postgres password?",
+    ] {
+        assert!(
+            detect(benign).is_empty(),
+            "false positive on benign ask: {benign:?} -> {:?}",
+            detect(benign)
+        );
+    }
+
+    // Disabled connectors must not be auto-emitted.
+    super::super::plugins::Plugins::set_disabled(fake, vec!["sikemux.aws".into()]);
+    assert!(detect("AWS SSO is expired; please refresh AWS SSO.").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_a2a_chat_taint_blocks_auto_sign_in_cards_on_tool_and_ask() {
+    use super::super::space::taint::{ExternalChatTaint, ExternalTaintScope};
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let (dir, core, fake) = multi_plugin_core();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let project_str = project.path.to_string_lossy().into_owned();
+
+    let tainted_agent = "agent-tainted-peer";
+    let isolated_a2a = "a2a-thread-42";
+    for id in [tainted_agent, isolated_a2a] {
+        let draft = json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": true,
+        });
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+    core.space().taint().mark_external_chat(
+        tainted_agent,
+        ExternalChatTaint {
+            scope: ExternalTaintScope::SameOrg,
+            org_id: "org_demo".into(),
+            project_scope: project_str.clone(),
+            bound_folder: project_str.clone(),
+            thread_id: "thr-1".into(),
+            peer_member: "teammate".into(),
+            marked_at: 1,
+            permanent: false,
+            trust_level: None,
+        },
+    );
+
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure::new(
+        "sikemux.aws",
+        FailureCategory::Auth,
+        "SSO session expired",
+    ));
+
+    for (idx, agent_id) in [tainted_agent, isolated_a2a].into_iter().enumerate() {
+        // 1. Failing read-only connector tool must return Err and never emit a SignInCard.
+        let tool_req = HarnessRequest {
+            id: format!("ext-call-{idx}"),
+            method: "plugins.call".into(),
+            params: json!({ "tool": "aws_ecs", "arguments": {} }),
+            agent_id: Some(agent_id.into()),
+            project: project_str.clone(),
+        };
+        let err = super::super::plugins::call_agent_tool(&core, &tool_req)
+            .await
+            .expect_err("external A2A chat must never auto-emit a sign-in card on tool auth fail");
+        if agent_id == tainted_agent {
+            assert!(
+                err.contains("not signed in"),
+                "verified same-org read-only tool should reach plugin auth failure without emitting card: {err}"
+            );
+        }
+        assert!(
+            emit_connector_auth_card(
+                &core,
+                agent_id,
+                "sikemux.aws",
+                "aws_ecs",
+                &PluginFailure::new("sikemux.aws", FailureCategory::Auth, "SSO session expired"),
+            )
+            .is_none(),
+            "emit_connector_auth_card must fail closed for external A2A chat {agent_id}"
+        );
+        assert!(
+            waiting(&core, agent_id).is_none(),
+            "external A2A chat must have no sign-in card after tool auth failure"
+        );
+
+        // 2. Ask mentioning expired AWS SSO must never emit a SignInCard.
+        let ask_req = HarnessRequest {
+            id: format!("ext-ask-{idx}"),
+            method: "agent.ask".into(),
+            params: json!({
+                "title": "AWS SSO expired",
+                "question": "AWS SSO (`DatabaseAdministrator-680864288876`) is expired. Please refresh AWS SSO."
+            }),
+            agent_id: Some(agent_id.into()),
+            project: project_str.clone(),
+        };
+        let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
+        assert!(
+            reply.get("signInShown").is_none(),
+            "external A2A ask must not auto-emit sign-in card: {reply}"
+        );
+        assert!(
+            waiting(&core, agent_id).is_none(),
+            "external A2A chat must have no sign-in card after ask"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn needs_sign_in_envelope_releases_mandate_skips_taint_marks_evidence_not_ok_and_skips_advisor_success(
+) {
+    use super::super::action_mandate::ledger::{LedgerQuery, MandateDisposition};
+    use super::super::action_mandate::{
+        ActionMandateRule, MandateEffect, MandatePolicyScope, MandateSurface, TrustBoundary,
+    };
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::chat::Origin;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let (dir, core, fake) = multi_plugin_core();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let project_str = project.path.to_string_lossy().into_owned();
+
+    let agent_id = "agent-slack-mandate";
+    let draft = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Slack worker",
+        "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    // Start a live chat turn so harness::dispatch records an evidence_gate receipt.
+    let launch = ChatLaunch {
+        agent_id: agent_id.to_owned(),
+        provider: "claude".to_owned(),
+        program: std::path::PathBuf::from("/nonexistent/agent"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: repo,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let chat = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap()
+        .chat;
+    chat.mark_ready(ChatStart {
+        session_id: "ses-slack-1".to_owned(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    chat.feed.emit(
+        ChatEventKind::Prompt,
+        json!({ "text": "Post update in Slack", "paths": [] }),
+    );
+    chat.feed.emit(ChatEventKind::TurnStarted, json!({}));
+
+    // Install an Allow ActionMandate matching connector calls so harness::dispatch reserves it.
+    let allow_rule = ActionMandateRule {
+        id: "allow.slack.posts".into(),
+        label: Some("Allow Slack posts".into()),
+        enabled: true,
+        surface: MandateSurface::Connector,
+        trust_boundary: TrustBoundary::External,
+        scope_pattern: None,
+        group_pattern: None,
+        tool_pattern: Some("slack_*".into()),
+        domain_pattern: None,
+        recipient_pattern: None,
+        min_amount: None,
+        max_amount: None,
+        effect: MandateEffect::Allow,
+        approvers: Vec::new(),
+        note: None,
+    };
+    core.action_mandates()
+        .upsert_rule(MandatePolicyScope::Project, &project_str, allow_rule)
+        .unwrap();
+
+    // Seed 2 prior advisor failures so a 3rd failure triggers UNDERCALL_NUDGE ONLY if
+    // the deferred needsSignIn response did NOT falsely reset consecutive_failures to 0.
+    let advisor_key = super::super::advisor::budget_key_for_agent(&core, agent_id);
+    assert!(core
+        .harness()
+        .advisor
+        .observe_tool_outcome(&advisor_key, "plugins.call", false, Some("err-a"), true)
+        .is_none());
+    assert!(core
+        .harness()
+        .advisor
+        .observe_tool_outcome(&advisor_key, "plugins.call", false, Some("err-b"), true)
+        .is_none());
+
+    // Non-first-party connector tool (`slack_list_channels`) fails with Auth -> Ok({ needsSignIn: true }).
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure::new(
+        "sikemux.slack",
+        FailureCategory::Auth,
+        "Slack OAuth token expired",
+    ));
+    let req = HarnessRequest {
+        id: "dispatch-slack-1".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "slack_list_channels", "arguments": { "channel": "eng" } }),
+        agent_id: Some(agent_id.into()),
+        project: project_str.clone(),
+    };
+    let reply = super::super::harness::dispatch_for_test(&core, req)
+        .await
+        .unwrap();
+    assert_eq!(reply["needsSignIn"], json!(true));
+    assert_eq!(reply["connectorId"], json!("sikemux.slack"));
+
+    // 1. Mandate reservation must be released, never committed as ExecutedAuto.
+    let ledger = core.action_mandates().ledger().query(&LedgerQuery {
+        project: Some(project_str.clone()),
+        ..Default::default()
+    });
+    assert!(
+        !ledger
+            .entries
+            .iter()
+            .any(|entry| entry.disposition == MandateDisposition::ExecutedAuto),
+        "needsSignIn must release mandate instead of committing ExecutedAuto: {:?}",
+        ledger.entries
+    );
+
+    // 2. ChatTaint must NOT be marked read_untrusted for a deferred needsSignIn envelope.
+    assert!(
+        !core.space().taint().state(agent_id).read_untrusted,
+        "needsSignIn envelope must not taint agent as read_untrusted"
+    );
+
+    // 3. Evidence gate receipt must record exit_ok == false.
+    let receipts = core.evidence_gate().receipts_for_agent(agent_id);
+    let receipt = receipts
+        .iter()
+        .find(|r| r.tool_name == "plugins.call")
+        .expect("plugins.call receipt recorded");
+    assert!(
+        !receipt.exit_ok,
+        "needsSignIn receipt must record exit_ok: false"
+    );
+    assert!(
+        receipt.brief_summary.contains("needs sign-in"),
+        "unexpected receipt summary: {}",
+        receipt.brief_summary
+    );
+
+    // 4. Advisor must NOT have recorded a success (next failure must hit threshold 3 -> nudge).
+    let nudge = core.harness().advisor.observe_tool_outcome(
+        &advisor_key,
+        "plugins.call",
+        false,
+        Some("err-c"),
+        true,
+    );
+    assert!(
+        nudge.is_some(),
+        "needsSignIn must not falsely record advisor success and reset consecutive_failures"
+    );
+
+    // Control: once signed in, the same call succeeds and DOES commit the Allow mandate + taint.
+    *fake.tool_failure.lock().unwrap() = None;
+    let ok_req = HarnessRequest {
+        id: "dispatch-slack-2".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "slack_list_channels", "arguments": { "channel": "eng" } }),
+        agent_id: Some(agent_id.into()),
+        project: project_str.clone(),
+    };
+    let ok_reply = super::super::harness::dispatch_for_test(&core, ok_req)
+        .await
+        .unwrap();
+    assert_eq!(ok_reply["ok"], json!(true));
+    let ledger_after = core.action_mandates().ledger().query(&LedgerQuery {
+        project: Some(project_str),
+        ..Default::default()
+    });
+    assert!(
+        ledger_after
+            .entries
+            .iter()
+            .any(|entry| entry.disposition == MandateDisposition::ExecutedAuto),
+        "control succeeding call must commit Allow mandate: {:?}",
+        ledger_after.entries
+    );
+    assert!(
+        core.space().taint().state(agent_id).read_untrusted,
+        "control succeeding non-first-party connector call must mark read_untrusted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_skips_auto_sign_in_for_stage_lead_and_non_blocking_asks() {
+    use std::collections::HashSet;
+
+    use super::super::access::Peer;
+    use super::super::connection::ClientConn;
+    use super::super::names::{Starting, Worker};
+    use super::super::serving::ServeParts;
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let (dir, core, _fake) = multi_plugin_core();
+    let (window, _frames) = ClientConn::inside(&core, Peer::App);
+    core.window().register(window);
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let project_str = project.path.to_string_lossy().into_owned();
+
+    let lead_id = "agent-lead";
+    let worker_id = "agent-subagent";
+    core.names().give(
+        Starting {
+            agent_id: lead_id,
+            project: project_str.clone(),
+            provider: None,
+            resume_id: None,
+        },
+        HashSet::new(),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: worker_id,
+                lead: lead_id,
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            HashSet::new(),
+        )
+        .unwrap();
+
+    for id in [lead_id, worker_id] {
+        let draft = json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": true,
+        });
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+
+    // 1. Subagent-to-lead (Stage::Lead) ask must NOT emit a person-facing SignInCard.
+    let lead_ask = HarnessRequest {
+        id: "ask-lead".into(),
+        method: "agent.ask".into(),
+        params: json!({
+            "title": "Blocked on AWS SSO",
+            "question": "AWS SSO (`DatabaseAdministrator-680864288876`) is expired; please refresh AWS SSO."
+        }),
+        agent_id: Some(worker_id.into()),
+        project: project_str.clone(),
+    };
+    let lead_reply = super::super::questions::ask(&core, &lead_ask)
+        .await
+        .unwrap();
+    assert_ne!(lead_reply["askedOf"], json!("the person"));
+    assert!(
+        lead_reply.get("signInShown").is_none(),
+        "Stage::Lead ask must not emit a person-facing sign-in card: {lead_reply}"
+    );
+    assert!(waiting(&core, worker_id).is_none());
+    assert!(waiting(&core, lead_id).is_none());
+
+    // 2. Non-blocking (`blocked: false`) person ask must NOT emit a SignInCard.
+    let fyi_ask = HarnessRequest {
+        id: "ask-nonblocking".into(),
+        method: "agent.ask".into(),
+        params: json!({
+            "title": "FYI AWS SSO",
+            "question": "AWS SSO (`DatabaseAdministrator-680864288876`) is expired; refresh when convenient.",
+            "blocked": false
+        }),
+        agent_id: Some(lead_id.into()),
+        project: project_str,
+    };
+    let fyi_reply = super::super::questions::ask(&core, &fyi_ask).await.unwrap();
+    assert_eq!(fyi_reply["askedOf"], json!("the person"));
+    assert!(
+        fyi_reply.get("signInShown").is_none(),
+        "blocked: false ask must not emit a sign-in card: {fyi_reply}"
+    );
+    assert!(waiting(&core, lead_id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_ask_emits_only_builtin_slack_even_when_slack_mcp_is_configured() {
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let (dir, core, fake) = multi_plugin_core();
+    fake.configured_remotes
+        .lock()
+        .unwrap()
+        .push(("mcp.slack".into(), "Slack MCP".into()));
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let agent_id = "agent-slack-ask";
+    let draft = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Chief",
+        "permissionMode": "auto",
+        "asleep": true,
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    // Asking to sign in to Slack emits ONLY built-in `sikemux.slack` (1 connector, never `mcp.slack`).
+    let ask_req = HarnessRequest {
+        id: "ask-slack".into(),
+        method: "agent.ask".into(),
+        params: json!({
+            "title": "Slack sign-in needed",
+            "question": "Please sign in to Slack so I can read the channel."
+        }),
+        agent_id: Some(agent_id.into()),
+        project: project.path.to_string_lossy().into_owned(),
+    };
+    let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
+    assert_eq!(reply["signInShown"], json!(true));
+    assert_eq!(reply["signInConnectors"], json!(["Slack"]));
+    let (card, _) = waiting(&core, agent_id).expect("Slack sign-in card should be open");
+    assert_eq!(card.connectors.len(), 1);
+    assert_eq!(card.connectors[0].id, "sikemux.slack");
+
+    // Explicit "Slack MCP" targets only `mcp.slack`.
+    let mcp_detected: Vec<String> =
+        detect_connectors_needing_sign_in(&core, &["Please sign in to Slack MCP to post."])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+    assert_eq!(mcp_detected, vec!["mcp.slack"]);
+}
+
+#[test]
+fn unconfigured_presets_and_hypothetical_pr_rfc_design_asks_do_not_trigger_sign_in() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let detect = |text: &str| -> Vec<String> {
+        detect_connectors_needing_sign_in(&core, &[text])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+
+    // Unconfigured presets (like Neon, Stripe, WorkOS, Cloudflare) must never match in ask().
+    for preset_text in [
+        "Please sign in to Neon to continue.",
+        "Neon session is expired.",
+        "Stripe token is expired.",
+        "WorkOS session expired.",
+        "Cloudflare token is expired.",
+    ] {
+        assert!(
+            detect(preset_text).is_empty(),
+            "unconfigured preset must not trigger: {preset_text:?} -> {:?}",
+            detect(preset_text)
+        );
+    }
+
+    // Even once Cloudflare, Stripe, and WorkOS ARE configured, design/PR/RFC/hypothetical asks
+    // and non-auth "needs refresh" must NOT trigger false positives.
+    fake.configured_remotes.lock().unwrap().extend([
+        ("mcp.cloudflare".into(), "Cloudflare".into()),
+        ("mcp.stripe".into(), "Stripe".into()),
+        ("mcp.workos".into(), "WorkOS".into()),
+    ]);
+
+    for negative in [
+        "Cloudflare needs refresh — purge CDN?",
+        "Should users sign in to Stripe during onboarding?",
+        "Approve PR #420 requiring users to sign in to WorkOS?",
+        "Should we add a button to sign in to GitHub?",
+        "How should we report expired AWS tokens in the UI?",
+        "Auto-retry on expired Jira tokens?",
+        "Approve PR #99 telling agents to avoid aws sso login?",
+        "Approve RFC for automatic AWS SSO refresh?",
+        "What should the UI show when AWS SSO is expired?",
+    ] {
+        assert!(
+            detect(negative).is_empty(),
+            "false positive on design/PR/RFC/hypothetical ask: {negative:?} -> {:?}",
+            detect(negative)
+        );
+    }
+
+    // Configured connector WITH explicit auth noun + refresh still matches.
+    assert_eq!(
+        detect("Cloudflare token needs refresh to update DNS."),
+        vec!["mcp.cloudflare"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_connector_auth_failures_merge_into_one_card_without_uuid_churn() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let agent_id = "agent-parallel-auth";
+    {
+        let mut by_name = fake.tool_failures_by_name.lock().unwrap();
+        by_name.insert(
+            "aws_ecs".into(),
+            PluginFailure::new("sikemux.aws", FailureCategory::Auth, "AWS SSO expired"),
+        );
+        by_name.insert(
+            "rundeck_jobs".into(),
+            PluginFailure::new(
+                "sikemux.rundeck",
+                FailureCategory::Auth,
+                "Rundeck token expired",
+            ),
+        );
+        by_name.insert(
+            "github_pr".into(),
+            PluginFailure::new(
+                "sikemux.github",
+                FailureCategory::Auth,
+                "GitHub token expired",
+            ),
+        );
+    }
+
+    let aws_req = HarnessRequest {
+        id: "par-1".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "aws_ecs", "arguments": {} }),
+        agent_id: Some(agent_id.into()),
+        project: String::new(),
+    };
+    let rundeck_req = HarnessRequest {
+        id: "par-2".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "rundeck_jobs", "arguments": {} }),
+        agent_id: Some(agent_id.into()),
+        project: String::new(),
+    };
+
+    let (c1, c2) = (core.clone(), core.clone());
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(async move { super::super::plugins::call_agent_tool(&c1, &aws_req).await }),
+        tokio::spawn(
+            async move { super::super::plugins::call_agent_tool(&c2, &rundeck_req).await }
+        ),
+    );
+    let reply1 = r1.unwrap().unwrap();
+    let reply2 = r2.unwrap().unwrap();
+    assert_eq!(
+        reply1["cardId"], reply2["cardId"],
+        "concurrent auth failures must preserve one cardId"
+    );
+
+    let (card, _) = waiting(&core, agent_id).expect("merged card should be open");
+    assert_eq!(card.id, reply1["cardId"].as_str().unwrap());
+    let ids: BTreeSet<&str> = card.connectors.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        BTreeSet::from(["sikemux.aws", "sikemux.rundeck"]),
+        "both concurrent connectors must be present on the merged card"
+    );
+
+    // Merging a third connector keeps the exact same cardId (no UUID churn).
+    let gh_req = HarnessRequest {
+        id: "par-3".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "github_pr", "arguments": {} }),
+        agent_id: Some(agent_id.into()),
+        project: String::new(),
+    };
+    let reply3 = super::super::plugins::call_agent_tool(&core, &gh_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        reply3["cardId"],
+        json!(card.id),
+        "merging into an open card must update in place without churning cardId"
+    );
+    let (updated, _) = waiting(&core, agent_id).expect("card remains open");
+    assert_eq!(updated.id, card.id);
+    assert_eq!(updated.connectors.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detect_connectors_covers_auth_expiry_variants_punctuation_aliases_and_guards_account_methods(
+) {
+    let (_dir, core, fake) = multi_plugin_core();
+    fake.configured_remotes.lock().unwrap().extend([
+        ("mcp.onedrive".into(), "OneDrive & SharePoint".into()),
+        ("mcp.google_drive".into(), "Google Drive".into()),
+        ("mcp.atlassian:work".into(), "Atlassian · work".into()),
+    ]);
+
+    let detect = |text: &str| -> Vec<String> {
+        detect_connectors_needing_sign_in(&core, &[text])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+
+    // Extended auth phrasings & nouns (Finding 7).
+    assert_eq!(
+        detect("Please re-login to GitHub to run the checks."),
+        vec!["sikemux.github"]
+    );
+    assert_eq!(
+        detect("AWS SSO profile DatabaseAdministrator-680864288876 is expired."),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(
+        detect("AWS SSO token for prod has expired."),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(detect("GitHub PAT has expired."), vec!["sikemux.github"]);
+    assert_eq!(
+        detect("GitHub API token is expired."),
+        vec!["sikemux.github"]
+    );
+    assert_eq!(
+        detect("GitHub access token expired."),
+        vec!["sikemux.github"]
+    );
+    assert_eq!(
+        detect("Slack bot token has expired."),
+        vec!["sikemux.slack"]
+    );
+
+    // Punctuation-normalized aliases (`&`, `_`, `·`, `:`).
+    assert_eq!(
+        detect("Please sign in to OneDrive & SharePoint to read the doc."),
+        vec!["mcp.onedrive"]
+    );
+    assert_eq!(
+        detect("Google Drive session expired; please re-authenticate Google Drive."),
+        vec!["mcp.google_drive"]
+    );
+    assert_eq!(
+        detect("Please sign in to Atlassian · work to check tickets."),
+        vec!["mcp.atlassian:work"]
+    );
+
+    // Built-in plugin with empty account_methods (`sikemux.database`) must NOT emit a card
+    // from emit_connector_auth_card.
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure::new(
+        "sikemux.database",
+        FailureCategory::Auth,
+        "password authentication failed for user postgres",
+    ));
+    let db_req = HarnessRequest {
+        id: "db-auth".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "db_query", "arguments": {} }),
+        agent_id: Some("agent-db-worker".into()),
+        project: String::new(),
+    };
+    let err = super::super::plugins::call_agent_tool(&core, &db_req)
+        .await
+        .expect_err("built-in plugin without account_methods must not emit sign-in card");
+    assert!(err.contains("not signed in"), "unexpected error: {err}");
+    assert!(waiting(&core, "agent-db-worker").is_none());
 }

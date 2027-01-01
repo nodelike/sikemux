@@ -506,7 +506,9 @@ fn prune_superseded_rules(held: &mut Held, now: u64) -> usize {
     if superseded.is_empty() {
         return 0;
     }
-    superseded.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut superseded, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let cutoff = now.saturating_sub(SUPERSEDED_RETENTION_MS);
     let mut drop_indices = HashSet::new();
     for (rank, (idx, ts, _)) in superseded.into_iter().enumerate() {
@@ -544,7 +546,9 @@ fn prune_superseded_knowledge(held: &mut Held, now: u64) -> usize {
     if superseded.is_empty() {
         return 0;
     }
-    superseded.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut superseded, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let cutoff = now.saturating_sub(SUPERSEDED_RETENTION_MS);
     let mut drop_indices = HashSet::new();
     for (rank, (idx, ts, _)) in superseded.into_iter().enumerate() {
@@ -582,7 +586,9 @@ fn prune_superseded_decisions(held: &mut Held, now: u64) -> usize {
     if superseded.is_empty() {
         return 0;
     }
-    superseded.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut superseded, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let cutoff = now.saturating_sub(SUPERSEDED_RETENTION_MS);
     let mut drop_indices = HashSet::new();
     for (rank, (idx, ts, _)) in superseded.into_iter().enumerate() {
@@ -620,7 +626,9 @@ fn prune_stale_agent_entries(held: &mut Held, now: u64) -> usize {
                 .map(|stale| (idx, stale_since(stale), rule.id))
         })
         .collect();
-    stale_rules.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut stale_rules, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let mut drop_rule_indices = HashSet::new();
     for (rank, (idx, since, _)) in stale_rules.into_iter().enumerate() {
         if rank >= MAX_STALE_RETAINED || since <= cutoff {
@@ -659,7 +667,9 @@ fn prune_stale_agent_entries(held: &mut Held, now: u64) -> usize {
                 .map(|stale| (idx, stale_since(stale), known.id))
         })
         .collect();
-    stale_knowledge.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut stale_knowledge, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let mut drop_known_indices = HashSet::new();
     for (rank, (idx, since, _)) in stale_knowledge.into_iter().enumerate() {
         if rank >= MAX_STALE_RETAINED || since <= cutoff {
@@ -702,7 +712,9 @@ fn prune_retired_decisions(held: &mut Held, now: u64) -> usize {
     if retired.is_empty() {
         return 0;
     }
-    retired.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    sikemux_base::sort::by(&mut retired, |a, b| {
+        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+    });
     let mut drop_indices = HashSet::new();
     for (rank, (idx, at, _)) in retired.into_iter().enumerate() {
         if rank >= MAX_RETIRED_DECISIONS_RETAINED || at <= cutoff {
@@ -772,7 +784,9 @@ fn prune_auxiliary_metadata(held: &mut Held, now: u64) -> (usize, usize) {
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        by_age.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        sikemux_base::sort::by(&mut by_age, |a, b| {
+            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
         by_age.truncate(MAX_TOMBSTONES);
         held.tombstones = by_age.into_iter().collect();
     }

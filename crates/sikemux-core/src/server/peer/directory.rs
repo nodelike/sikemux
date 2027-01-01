@@ -91,6 +91,8 @@ pub(crate) struct TeammateInfo {
     pub org_id: String,
     pub org_name: String,
     pub status: TeammateStatus,
+    pub has_host: bool,
+    pub org_online: bool,
     pub last_heard: Option<u64>,
     pub shared_repos: Vec<String>,
     pub shared_keys: Vec<String>,
@@ -227,6 +229,15 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                         (list.org.clone(), member.id.clone()),
                         member.online == Some(true),
                     );
+                    if member
+                        .hosts
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|host| !host.trim().is_empty())
+                    {
+                        member_has_host.insert((list.org.clone(), member.id.clone()));
+                    }
                     (
                         member.id.as_str(),
                         Teammate {
@@ -239,7 +250,7 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                 })
                 .collect();
             for share in &list.shares {
-                if !share.host.is_empty() {
+                if !share.host.trim().is_empty() {
                     member_has_host.insert((list.org.clone(), share.member.clone()));
                 }
                 if !share_keys.contains(&share.project) {
@@ -289,7 +300,12 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
         .map(|builder| {
             let shared_keys: Vec<String> = builder.shared_keys.into_iter().collect();
             let member_key = (builder.org_id.clone(), builder.person.member.clone());
-            let has_host = member_has_host.contains(&member_key);
+            let reading_has_host = reading.iter().any(|(open, session)| {
+                shares::orgs_equal(core, &open.org, &builder.org_id)
+                    && session.member == builder.person.member
+                    && !open.host.trim().is_empty()
+            });
+            let has_host = member_has_host.contains(&member_key) || reading_has_host;
             let has_overlap = !shared_keys.is_empty();
             let reading_online = has_overlap
                 && reading.iter().any(|(open, session)| {
@@ -299,10 +315,9 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
                         && !session.task.is_finished()
                         && session.connected.load(Ordering::Acquire)
                 });
-            let is_online = reading_online
-                || (has_overlap
-                    && has_host
-                    && member_online.get(&member_key).copied().unwrap_or(false));
+            let member_is_online = member_online.get(&member_key).copied().unwrap_or(false);
+            let is_online = reading_online || (has_overlap && has_host && member_is_online);
+            let org_online = is_online || (has_host && member_is_online);
             let status = if is_online {
                 TeammateStatus::Online
             } else if has_overlap {
@@ -313,13 +328,17 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
             let ask_target = preferred_ask_target(&people, &builder.person);
             let mut tasks: Vec<TeammateTaskRow> =
                 builder.tasks.into_values().map(|(_, row)| row).collect();
-            tasks.sort_by(|a, b| a.section.cmp(&b.section).then(a.id.cmp(&b.id)));
+            sikemux_base::sort::by(&mut tasks, |a, b| {
+                a.section.cmp(&b.section).then(a.id.cmp(&b.id))
+            });
             TeammateInfo {
                 person: builder.person,
                 ask_target,
                 org_id: builder.org_id,
                 org_name: builder.org_name,
                 status,
+                has_host,
+                org_online,
                 last_heard: builder.last_heard,
                 shared_repos: builder.shared_repos.into_iter().collect(),
                 shared_keys,
@@ -328,7 +347,7 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
             }
         })
         .collect();
-    out.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut out, |a, b| {
         a.status.cmp(&b.status).then_with(|| {
             a.person
                 .name
@@ -357,6 +376,8 @@ pub(crate) fn teammates_summary(
                             if info.status < existing.status {
                                 existing.status = info.status;
                             }
+                            existing.has_host |= info.has_host;
+                            existing.org_online |= info.org_online;
                             existing.last_heard = match (existing.last_heard, info.last_heard) {
                                 (Some(a), Some(b)) => Some(a.max(b)),
                                 (a, b) => a.or(b),
@@ -397,7 +418,7 @@ pub(crate) fn teammates_summary(
                     info
                 })
                 .collect();
-            list.sort_by(|a, b| {
+            sikemux_base::sort::by(&mut list, |a, b| {
                 a.status.cmp(&b.status).then_with(|| {
                     a.person
                         .name
@@ -412,15 +433,22 @@ pub(crate) fn teammates_summary(
         return None;
     }
     let now = epoch_ms();
-    let example = list
+    let sharing_example = list
         .iter()
         .find(|t| t.status != TeammateStatus::NotSharing)
         .map(|t| t.ask_target.as_str());
-    let hint = match example {
-        Some(target) => format!(
+    let reachable_example = list
+        .iter()
+        .find(|t| t.has_host)
+        .map(|t| t.ask_target.as_str());
+    let hint = match (sharing_example, reachable_example) {
+        (Some(target), _) => format!(
             "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\")."
         ),
-        None => "Teammates in your org become reachable once they connect this org project or share a repository."
+        (None, Some(target)) => format!(
+            "Coordinate via active A2A: agent_send(to: \"{target}#@Chief\", text: \"...\"), agent(action: \"teammate\", to: \"{target}\", ...), or ask(to: \"{target}\", ...)."
+        ),
+        (None, None) => "Teammates in your org become reachable once they connect this org project or share a repository."
             .to_owned(),
     };
     if !full {
@@ -442,6 +470,12 @@ pub(crate) fn teammates_summary(
                 "status": tm.status.as_str(),
             });
             if let Some(fields) = obj.as_object_mut() {
+                if tm.has_host && tm.status == TeammateStatus::NotSharing {
+                    fields.insert("hasHost".into(), true.into());
+                    if tm.org_online {
+                        fields.insert("online".into(), true.into());
+                    }
+                }
                 if let Some(last) = since_label(tm.last_heard, now) {
                     fields.insert("lastHeard".into(), last.into());
                 }
@@ -502,6 +536,17 @@ fn format_teammate_line(tm: &TeammateInfo, now: u64) -> String {
         format!(", {}", tm.org_name)
     };
     if tm.status == TeammateStatus::NotSharing {
+        if tm.has_host {
+            let state = if tm.org_online {
+                "online (not sharing this project yet)"
+            } else {
+                "reachable via org A2A (not sharing this project yet)"
+            };
+            return format!(
+                "{} (ask: \"{}\"), {state}{org_suffix}",
+                tm.person.name, tm.ask_target
+            );
+        }
         return format!(
             "{}{org_suffix}, not sharing overlapping repos yet",
             tm.person.name

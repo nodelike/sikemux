@@ -161,7 +161,7 @@ pub(super) fn codex_sessions(cwd: &str, config_path: Option<&str>) -> Vec<AgentS
             .map(|found| found.session)
         })
         .collect();
-    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    sikemux_base::sort::by_key(&mut out, |item| std::cmp::Reverse(item.mtime));
     out
 }
 

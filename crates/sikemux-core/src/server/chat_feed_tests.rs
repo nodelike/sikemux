@@ -577,6 +577,9 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         capabilities: json!({}),
         setup: json!({}),
     });
+    // Watch the turn live so the client holds the turn's original opening row IDs (`m0`, `m2`)
+    // even as the raw JSONL exceeds `MAX_REPLAY_BYTES` (8 MB) and trims earlier events to disk.
+    feed.subscribe(&client);
     feed.prompted(
         None,
         "build the connector",
@@ -586,8 +589,8 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         None,
     );
     feed.emit(ChatEventKind::TurnStarted, json!({}));
-    let blob = "x".repeat(60_000);
-    for n in 0..24 {
+    let blob = "x".repeat(500_000);
+    for n in 0..20 {
         feed.emit(
             ChatEventKind::SessionUpdate,
             json!({
@@ -609,6 +612,7 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         ChatEventKind::TurnCompleted,
         json!({ "stopReason": "end_turn" }),
     );
+    while frames.try_recv().is_ok() {}
 
     let initial = attached(&feed, &client, &mut frames, None);
     let left_at = mark_of(&initial);
@@ -668,6 +672,107 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         matches!(unshelved, ChatAttachment::Live { .. }),
         "reattaching an unshelved mid-turn chat with a prior mark must send Live"
     );
+}
+
+#[tokio::test]
+async fn reattaching_an_asleep_turn_within_replay_budget_reloads_whole_turn_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    feed.prompted(
+        None,
+        "build the connector",
+        &[],
+        &[],
+        sikemux_chat::server::chat::Whose::PERSON,
+        None,
+    );
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    // ~1.44 MB raw JSONL: exceeds the old 1 MB cap, but fits inside MAX_REPLAY_BYTES (8 MB),
+    // so resting and reloading must keep the whole turn intact with identical row IDs and fold.
+    let blob = "x".repeat(60_000);
+    for n in 0..24 {
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call-{n}"),
+                    "title": format!("Read file {n}"),
+                    "rawInput": { "data": blob },
+                },
+            }),
+        );
+    }
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        text("agent_message_chunk", None, "All done and verified."),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    let initial = attached(&feed, &client, &mut frames, None);
+    let left_at = mark_of(&initial);
+    let ChatAttachment::Live { view, .. } = initial else {
+        panic!("initial attach sends the view");
+    };
+    let live_view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert_eq!(live_view.rows.len(), 2);
+    let live_ids: Vec<String> = live_view.rows.iter().map(|row| row.id.clone()).collect();
+    let live_fold = live_view.rows[1]
+        .fold
+        .clone()
+        .expect("completed turn folds its tool calls");
+
+    feed.unsubscribe(client.id);
+    assert!(feed.rest() > 0);
+    assert!(feed.unfolded());
+
+    let reopened = attached(&feed, &client, &mut frames, Some(left_at));
+    let ChatAttachment::Resumed { changes, .. } = reopened else {
+        panic!(
+            "reattaching an intact reloaded asleep turn resumes cleanly without mismatched keep"
+        );
+    };
+    let changes: Vec<ChatChange> = serde_json::from_value(changes).unwrap();
+    let kept_ids = changes.iter().find_map(|change| match change {
+        ChatChange::Keep { rows } => Some(rows.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        kept_ids,
+        Some(live_ids.clone()),
+        "Resumed Keep IDs must match the client's existing row IDs 1:1"
+    );
+
+    feed.unsubscribe(client.id);
+    let fresh = attached(&feed, &client, &mut frames, None);
+    let ChatAttachment::Live { view, .. } = fresh else {
+        panic!("fresh attach sends the view");
+    };
+    let view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert_eq!(
+        view.rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        live_ids
+    );
+    assert_eq!(view.older_before, None);
+    assert_eq!(view.rows[1].fold, Some(live_fold));
 }
 
 #[tokio::test]
@@ -1013,4 +1118,89 @@ async fn antigravity_degraded_session_retired_model_and_asleep_picker_stay_popul
     let effort = effort.expect("effort restored");
     assert_eq!(effort.current, "xhigh");
     assert_eq!(effort.choices.len(), 4);
+}
+
+#[tokio::test]
+async fn racing_warm_fold_with_attach_subscribe_and_hold_clears_warm_cleanly() {
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client_a, mut frames_a) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let (client_b, _frames_b) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new("warm-race".into(), PermissionMode::WorkspaceWrite, None);
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    // Seed enough turns so attach JSON serialization takes noticeable time while emitters race.
+    for n in 0..8 {
+        said_turn(&feed, n);
+    }
+
+    // 1. Direct attach / subscribe / hold after detaching into warm state must clear `warm_fold`.
+    let _ = attached(&feed, &client_a, &mut frames_a, None);
+    assert!(!feed.is_warm(), "attach must clear warm_fold");
+    feed.unsubscribe(client_a.id);
+    assert!(feed.is_warm(), "detaching last subscriber marks feed warm");
+
+    feed.subscribe(&client_b);
+    assert!(!feed.is_warm(), "subscribe must clear warm_fold");
+    feed.drop_fold();
+    assert!(!feed.is_warm(), "drop_fold clears warm_fold");
+    assert!(
+        !feed.unfolded(),
+        "drop_fold keeps fold while client is subscribed"
+    );
+    feed.unsubscribe(client_b.id);
+    assert!(feed.is_warm());
+
+    feed.hold();
+    assert!(!feed.is_warm(), "hold must clear warm_fold");
+    feed.let_out();
+    assert!(feed.is_warm(), "let_out without subscribers restores warm");
+
+    // 2. Race concurrent emitters (calling `keep_warm` via `let_go`) against `attach`, `subscribe`,
+    // `unsubscribe`, and `hold`/`let_out` across tasks.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let emitter_feed = feed.clone();
+    let emitter_stop = stop.clone();
+    let emitter = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while !emitter_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            emitter_feed.emit(
+                ChatEventKind::Prompt,
+                json!({ "text": format!("race {seq}"), "paths": [] }),
+            );
+            seq += 1;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for round in 0..25 {
+        let _ = attached(&feed, &client_a, &mut frames_a, None);
+        assert!(
+            !feed.is_warm(),
+            "attach must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.unsubscribe(client_a.id);
+
+        feed.subscribe(&client_b);
+        assert!(
+            !feed.is_warm(),
+            "subscribe must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.hold();
+        assert!(
+            !feed.is_warm(),
+            "hold must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.let_out();
+        feed.unsubscribe(client_b.id);
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    emitter.await.unwrap();
+    feed.drop_fold();
+    assert!(!feed.is_warm());
+    assert!(feed.unfolded());
 }

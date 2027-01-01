@@ -38,7 +38,7 @@ pub(crate) enum SyncDoc {
 impl SyncDoc {
     fn from_value(doc: &Value) -> Option<Self> {
         let raw = doc.get(VALUE_KEY)?.as_str()?;
-        serde_json::from_str(raw).ok()
+        sikemux_base::json::from_str(raw).ok()
     }
 
     fn to_map(&self) -> Option<Map<String, Value>> {

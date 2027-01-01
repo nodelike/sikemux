@@ -34,7 +34,7 @@ pub(crate) fn post_removed(core: &Core, key: &str) {
 }
 
 fn to_each_link(core: &Core, about: &str, method: &'static str, params: &Value) {
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if link.id != about {
             let sending = Sending::new(method, params.clone()).kept().about(LANE);
             super::post(core, &link.id, sending);
@@ -43,8 +43,8 @@ fn to_each_link(core: &Core, about: &str, method: &'static str, params: &Value) 
 }
 
 pub(super) fn heard(core: &Core, host: &str, admission: Admission) -> Answer {
-    let name = (core.remote().link(host)).map_or_else(|| host.to_owned(), |link| link.name);
-    answered(remote::heard_admitted(core, name, admission))
+    let name = (core.servers().find_link(host)).map_or_else(|| host.to_owned(), |link| link.name);
+    answered(remote::heard_admitted(core, host, name, admission))
 }
 
 pub(super) fn heard_removed(core: &Core, removed: &Removed) -> Answer {

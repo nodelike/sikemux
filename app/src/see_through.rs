@@ -2,12 +2,13 @@
 //! lets the desktop through, blurred by the radius they chose, and surfaces follow a
 //! shared four-tier opacity ladder: window ground at `t`, primary panes slightly deeper
 //! (`pane_alpha`), lifted in-pane controls and bubbles one step denser (`lifted_alpha`),
-//! and floating overlays kept dense (`overlay_alpha`) for legibility.
+//! and floating overlays kept dense (`overlay_alpha`) for legibility. Over a backdrop, the
+//! chat's own boxes (bubbles, the message box, one-line notices) fade further on their own.
 
 use std::cell::Cell;
 
 use gpui::{App, Global, Hsla, Window, WindowBackgroundAppearance};
-use sikemux_view::prefs::Preferences;
+use sikemux_view::prefs::{PaneBackdrop, Preferences};
 
 use crate::theme::Tokens;
 
@@ -15,6 +16,7 @@ use crate::theme::Tokens;
 pub struct SeeThrough {
     opacity: f32,
     blur: i32,
+    chat_boxes: f32,
 }
 
 impl Global for SeeThrough {}
@@ -24,17 +26,23 @@ thread_local! {
     static SHOWN: Cell<Option<SeeThrough>> = const { Cell::new(None) };
 }
 
-/// Takes the window's opacity and blur from the preferences, redrawing when they change.
+/// Takes how see-through the window and the chat's boxes are from the preferences, redrawing
+/// when they change.
 pub fn set(preferences: &Preferences, cx: &mut App) {
     let next = SeeThrough {
         opacity: preferences.window_opacity.clamp(0., 1.) as f32,
         blur: preferences.window_blur.round() as i32,
+        chat_boxes: match preferences.pane_backdrop {
+            PaneBackdrop::None => 1.,
+            _ => preferences.chat_box_opacity.clamp(0.5, 1.) as f32,
+        },
     };
     let prev = cx.try_global::<SeeThrough>().copied();
     if prev != Some(next) {
-        let opacity_changed = prev.map_or(1., |shown| shown.opacity) != next.opacity;
+        let surfaces = |shown: SeeThrough| (shown.opacity, shown.chat_boxes);
+        let surfaces_changed = prev.map_or((1., 1.), surfaces) != surfaces(next);
         cx.set_global(next);
-        if opacity_changed {
+        if surfaces_changed {
             crate::theme::refresh_see_through(cx);
         }
         cx.refresh_windows();
@@ -83,6 +91,9 @@ pub fn overlay_alpha(t: f32) -> f32 {
 
 /// Scales the surface tokens along the see-through opacity ladder when `window_opacity < 1.0`.
 pub fn apply(tokens: &mut Tokens, cx: &App) {
+    tokens.chat_boxes = cx
+        .try_global::<SeeThrough>()
+        .map_or(1., |shown| shown.chat_boxes);
     let t = opacity(cx);
     if t >= 1. {
         return;
@@ -96,6 +107,40 @@ pub fn apply(tokens: &mut Tokens, cx: &App) {
     tokens.surface_composer.a *= lifted;
     tokens.surface_overlay.a *= overlay;
     tokens.surface_tooltip.a *= overlay;
+}
+
+/// `fill` as a chat box over a backdrop: as solid as the person set the chat's boxes.
+pub fn chat_box(fill: Hsla, t: &Tokens) -> Hsla {
+    Hsla {
+        a: fill.a * t.chat_boxes,
+        ..fill
+    }
+}
+
+/// Whether the chat's boxes are thin enough to need an outline and stronger grey text.
+pub fn chat_boxes_thin(t: &Tokens) -> bool {
+    t.chat_boxes < 1.
+}
+
+/// How much ink outlines a chat box, growing as the box thins.
+fn chat_box_ink(t: &Tokens) -> f32 {
+    (1. - t.chat_boxes) * 0.24
+}
+
+/// The outline of a chat box that has none while it is solid.
+pub fn chat_box_outline(t: &Tokens) -> Hsla {
+    Hsla {
+        a: chat_box_ink(t),
+        ..t.text_primary
+    }
+}
+
+/// The `border` a chat box always has, firmer as the box thins.
+pub fn chat_box_border(border: Hsla, t: &Tokens) -> Hsla {
+    match chat_boxes_thin(t) {
+        true => mix_on_tier(t.text_primary, border, chat_box_ink(t)),
+        false => border,
+    }
 }
 
 /// Places `color` on Tier 2 (lifted/inset in-pane surface), matching `surface_composer.a`.

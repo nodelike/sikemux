@@ -311,6 +311,7 @@ input[type="search"]::-webkit-search-cancel-button {
   padding-left: 4px;
   color: var(--text-tertiary);
   white-space: nowrap;
+  flex: none;
 }
 .meter {
   display: block;
@@ -538,6 +539,9 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 .who .phone {
   display: none;
+}
+.who .phone > .also {
+  display: block;
 }
 .go {
   overflow: hidden;
@@ -890,6 +894,17 @@ input[type="search"]::-webkit-search-cancel-button {
 .label > .field,
 .label > :is(.segmented, .select) {
   margin-top: 6px;
+}
+.label.beside {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.label.beside > .select {
+  justify-content: space-between;
+  width: 160px;
+  margin-top: 0;
 }
 .label > .stepper {
   display: flex;
@@ -1358,6 +1373,33 @@ dialog {
   opacity: 0.65;
 }
 
+/* Filters take their own line under the search and the seat count, so neither is cut */
+@container stage (max-width: 1120px) {
+  .toolbar:has(> .filters):has(> .seats) {
+    flex-wrap: wrap;
+    row-gap: 5px;
+  }
+  .toolbar:has(> .filters):has(> .seats)::after {
+    content: "";
+    order: 2;
+    flex: 0 0 100%;
+  }
+  .toolbar:has(> .seats) > .filters {
+    order: 3;
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
+@container stage (max-width: 600px) {
+  .toolbar > .filters {
+    flex: 0 1 auto;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+}
 @container stage (max-width: 900px) {
   .toolbar .meter,
   .filters button span {
@@ -1386,15 +1428,6 @@ dialog {
   }
   .toolbar > .seats {
     padding-left: 0;
-  }
-}
-@container stage (max-width: 600px) {
-  .toolbar > .filters {
-    order: 3;
-    flex: 0 1 auto;
-    max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
   }
 }
 @container stage (max-width: 660px) {

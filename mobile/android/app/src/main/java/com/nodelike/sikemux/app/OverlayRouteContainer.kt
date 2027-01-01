@@ -1,5 +1,8 @@
 package com.nodelike.sikemux.app
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -26,13 +29,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.artifacts.ArtifactItem
 import com.nodelike.sikemux.artifacts.ArtifactLife
 import com.nodelike.sikemux.artifacts.ArtifactScreen
 import com.nodelike.sikemux.asks.CallScreen
+import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.auth.DeleteAccountScreen
+import com.nodelike.sikemux.auth.HostSignInRequest
 import com.nodelike.sikemux.auth.HostSignInScreen
+import com.nodelike.sikemux.auth.ServerPlane
+import com.nodelike.sikemux.auth.ServerRegistry
+import com.nodelike.sikemux.auth.planeForOrigin
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.PairingScreen
@@ -206,17 +215,18 @@ internal fun OverlayRoute(
                         identityStore = container.identityStore,
                         hostJoins = container.hostJoins,
                         onBack = goBack,
-                        onHostSignInCode = { _ -> container.router.push(Route.HostSignIn()) },
-                    )
-                is Route.HostSignIn ->
-                    HostSignInScreen(
-                        store = container.accountStore,
-                        onBack = goBack,
-                        onDone = {
-                            container.accountStore.hosts.read()
-                            container.router.pop()
+                        onHostSignInCode = { code, pastedServerOrigin ->
+                            val ownerOrigin =
+                                pastedServerOrigin
+                                    ?: container.hub
+                                        .device(currentRoute.core)
+                                        ?.owningServerId
+                                        ?.let(container.serverRegistry::plane)
+                                        ?.origin
+                            container.router.push(Route.HostSignIn(code = code, serverOrigin = ownerOrigin))
                         },
                     )
+                is Route.HostSignIn -> HostSignInOverlayRoute(currentRoute, container, goBack)
                 Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
                 is Route.ShareChat -> ShareChatRoute(currentRoute, container)
                 is Route.SignIn -> SignInRoute(currentRoute, container, goBack)
@@ -227,6 +237,54 @@ internal fun OverlayRoute(
     }
 }
 
+@Composable
+private fun HostSignInOverlayRoute(
+    currentRoute: Route.HostSignIn,
+    container: AppContainer,
+    goBack: () -> Unit,
+) {
+    val plane =
+        remember(currentRoute.serverOrigin, container) {
+            resolveHostSignInPlane(container.serverRegistry, currentRoute.serverOrigin)
+        }
+    val elsewhere =
+        remember(plane) {
+            plane?.let(HostSignInRequest::elsewhereFor) ?: HostSignInRequest.ELSEWHERE
+        }
+    val unregisteredProblem =
+        remember(plane, currentRoute.serverOrigin) {
+            if (plane == null) unregisteredServerProblem(currentRoute.serverOrigin) else null
+        }
+    val context = LocalContext.current
+    val reverifyOidc: (suspend () -> Unit)? =
+        remember(container, plane, elsewhere, context) {
+            plane?.let { target ->
+                {
+                    val activity =
+                        container.foregroundActivity()
+                            ?: context.findActivity()
+                            ?: throw AccountProblem(
+                                null,
+                                null,
+                                "This account can't confirm it's you in the app. $elsewhere",
+                            )
+                    target.accountStore.signInWithOidc(activity, prompt = "login")
+                }
+            }
+        }
+    HostSignInScreen(
+        store = plane?.accountStore,
+        onBack = goBack,
+        onDone = {
+            plane?.accountStore?.hosts?.read()
+            container.router.pop()
+        },
+        elsewhere = elsewhere,
+        onReverifyOidc = reverifyOidc,
+        unregisteredProblem = unregisteredProblem,
+    )
+}
+
 private fun hostCoreOf(route: Route): String? =
     when (route) {
         is Route.Chat -> route.core
@@ -234,6 +292,31 @@ private fun hostCoreOf(route: Route): String? =
         is Route.Call -> route.core
         is Route.Artifact -> route.core
         is Route.Pairing -> route.core
+        else -> null
+    }
+
+internal fun resolveHostSignInPlane(
+    serverRegistry: ServerRegistry,
+    serverOrigin: String?,
+): ServerPlane? = serverRegistry.planeForOrigin(serverOrigin)
+
+internal fun unregisteredServerProblem(serverOrigin: String?): String {
+    val label =
+        serverOrigin
+            ?.let { runCatching { java.net.URI(it) }.getOrNull() }
+            ?.let { uri ->
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return@let null
+                if (uri.port > 0) "$host:${uri.port}" else host
+            }
+            ?: serverOrigin
+            ?: "this server"
+    return "Server $label is not added on this phone. Add it in Servers first."
+}
+
+private tailrec fun Context.findActivity(): Activity? =
+    when (this) {
+        is Activity -> this
+        is ContextWrapper -> baseContext.findActivity()
         else -> null
     }
 

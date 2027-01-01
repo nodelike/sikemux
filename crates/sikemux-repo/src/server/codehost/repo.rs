@@ -767,6 +767,19 @@ pub async fn run_fresh(repo: &Repo, id: &Value) -> Result<Value, String> {
         .await?)
 }
 
+/// One pull or merge request by its number.
+pub async fn pull(repo: &Repo, number: u64) -> Result<Value, String> {
+    Ok(repo.call("pull", json!({ "number": number })).await?)
+}
+
+/// The commits on pull or merge request `number`, oldest first.
+pub async fn pull_commits(repo: &Repo, number: u64) -> Result<Vec<Value>, String> {
+    let found = repo
+        .call("pullCommits", json!({ "number": number }))
+        .await?;
+    Ok(found.as_array().cloned().unwrap_or_default())
+}
+
 /// The last `lines` lines of a job's log.
 pub async fn log_tail(
     repo: &Repo,
@@ -853,6 +866,20 @@ fn parse_run_url_with_paths<'a>(
         });
     }
     None
+}
+
+/// URL path markers for CI runs across all loaded code-host plugins (e.g. `/actions/runs/`).
+pub fn run_paths(core: &Core) -> Vec<&'static str> {
+    hosts(core)
+        .map(|host| host.spec.run_path.as_str())
+        .collect()
+}
+
+/// URL path markers for CI jobs across all loaded code-host plugins (e.g. `/job/`).
+pub fn job_paths(core: &Core) -> Vec<&'static str> {
+    hosts(core)
+        .filter_map(|host| host.spec.job_path.as_deref())
+        .collect()
 }
 
 /// A run's id as its code host takes it from an address on it, such as

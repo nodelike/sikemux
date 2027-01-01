@@ -309,7 +309,7 @@ pub async fn refresh(core: Arc<Core>, asked: u64) {
         .offered()
         .into_iter()
         .map(|launcher| {
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task_value(async move {
                 let program = match status::find(&launcher.agent).await {
                     Ok(program) => program,
                     Err(status::AgentStatus::Broken { reason }) => {

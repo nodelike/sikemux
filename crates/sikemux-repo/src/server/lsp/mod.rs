@@ -172,7 +172,7 @@ pub fn published_by(project: &str, tool: &str) -> Vec<LspDiagnosticsPayload> {
         .filter(|set| set.project == project && set.language == tool)
         .cloned()
         .collect();
-    found.sort_by(|a, b| a.path.cmp(&b.path));
+    sikemux_base::sort::by(&mut found, |a, b| a.path.cmp(&b.path));
     found
 }
 
@@ -180,7 +180,7 @@ fn close_all(keys: Vec<held::DocKey>) {
     if keys.is_empty() {
         return;
     }
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for key in keys {
             let _ = lsp_close(key.project, key.language, key.path).await;
         }
@@ -202,7 +202,7 @@ impl super::part::Part for Lsp {
         if handles.is_empty() {
             return;
         }
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(CLAIM_GRACE).await;
             close_all(held::expire(&handles));
         });
@@ -221,7 +221,7 @@ pub fn adopt(core: &Arc<Core>, carried: Vec<held::Carried>) {
     }
     held::adopt(&carried);
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut started = std::collections::HashSet::new();
         for document in &carried {
             let server = (document.key.project.clone(), document.key.language.clone());

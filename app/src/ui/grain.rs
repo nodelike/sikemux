@@ -671,7 +671,7 @@ fn bake(path: &Path, glow_size: f32) -> Option<Arc<RenderImage>> {
     let bytes = std::fs::read(path)
         .inspect_err(|error| eprintln!("sikemux: the pane picture does not open: {error}"))
         .ok()?;
-    let decoded = image::load_from_memory(&bytes)
+    let decoded = crate::picture::decode_bytes(&bytes, None)
         .inspect_err(|error| eprintln!("sikemux: the pane picture does not open: {error}"))
         .ok()?;
     let fitted = match decoded.width().max(decoded.height()) > PICTURE_LONGEST {
@@ -1132,7 +1132,7 @@ fn mark_shape() -> Option<Arc<RenderImage>> {
     static SHAPE: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
     SHAPE
         .get_or_init(|| {
-            let pixels = image::load_from_memory(MARK_PNG)
+            let pixels = crate::picture::decode_slice(MARK_PNG, Some(image::ImageFormat::Png))
                 .inspect_err(|error| eprintln!("sikemux: the mark does not decode: {error}"))
                 .ok()?
                 .into_rgba8();

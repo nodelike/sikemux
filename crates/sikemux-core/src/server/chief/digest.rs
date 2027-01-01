@@ -205,13 +205,15 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     const GIB: u64 = 1 << 30;
     const HOSTS_CHARS: usize = 900;
 
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() {
         core.chiefs().seat(chief, |seat| {
             seat.hosts_told = None;
         });
         return None;
     }
+    let has_git = project_of_chief(core, chief)
+        .is_none_or(|project| crate::server::launching::project_has_git(core, &project.path));
     let band_line = |name: &str, status: &HostStatus| -> String {
         let total_gb = (status.memory_total + GIB / 2) / GIB;
         let mut parts = vec![
@@ -222,19 +224,21 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         if !status.capabilities.is_empty() {
             parts.push(status.capabilities.join("/"));
         }
-        let key_tools: Vec<&str> = status
-            .tools
-            .iter()
-            .filter(|tool| {
-                matches!(
-                    tool.as_str(),
-                    "cargo" | "node" | "docker" | "kache" | "sccache"
-                )
-            })
-            .map(String::as_str)
-            .collect();
-        if !key_tools.is_empty() {
-            parts.push(format!("tools:{}", key_tools.join("/")));
+        if has_git {
+            let key_tools: Vec<&str> = status
+                .tools
+                .iter()
+                .filter(|tool| {
+                    matches!(
+                        tool.as_str(),
+                        "cargo" | "node" | "docker" | "kache" | "sccache"
+                    )
+                })
+                .map(String::as_str)
+                .collect();
+            if !key_tools.is_empty() {
+                parts.push(format!("tools:{}", key_tools.join("/")));
+            }
         }
         if !status.clis.is_empty() {
             let clis = status
@@ -257,7 +261,13 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
             parts.push(format!("clis:{clis}"));
         }
         if let Some(hint) = status.pressure_hint() {
-            parts.push(format!("pressure:{hint}"));
+            let qualified =
+                if status.pressure.disk > super::super::hosts::machine::PressureLevel::None {
+                    format!("{hint} [disk applies to builds/own checkouts, shared read-only ok]")
+                } else {
+                    hint
+                };
+            parts.push(format!("pressure:{qualified}"));
         }
         if status.protocol_gen != PROTOCOL_GEN {
             parts.push(format!("update-peer:gen{}", status.protocol_gen));
@@ -266,7 +276,7 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     };
     let mut lines = vec![band_line("this", &status_here(core))];
     let mut sorted_links = links;
-    sorted_links.sort_by(|a, b| a.name.cmp(&b.name));
+    sikemux_base::sort::by(&mut sorted_links, |a, b| a.name.cmp(&b.name));
     for link in sorted_links {
         if core.hosts().is_connected(&link.id) {
             if let Some(status) = core.hosts().machines.get(&link.id) {
@@ -345,7 +355,7 @@ pub(crate) fn format_workspace_directory(
         return None;
     }
 
-    siblings.sort_by(|(a_ov, _, a), (b_ov, _, b)| {
+    sikemux_base::sort::by(&mut siblings, |(a_ov, _, a), (b_ov, _, b)| {
         a_ov.cmp(b_ov)
             .then_with(|| {
                 a.name
@@ -702,7 +712,7 @@ fn digest_text<const N: usize>(sections: [(&str, Vec<(u64, String)>); N]) -> Opt
     if all.is_empty() {
         return None;
     }
-    all.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
+    sikemux_base::sort::by_key(&mut all, |(at, _, _)| std::cmp::Reverse(*at));
     let headings: usize = (sections.iter())
         .map(|(heading, _)| heading.chars().count() + 2)
         .sum();
@@ -718,7 +728,7 @@ fn digest_text<const N: usize>(sections: [(&str, Vec<(u64, String)>); N]) -> Opt
             _ => left_out += 1,
         }
     }
-    kept.sort_by_key(|(at, _, _)| *at);
+    sikemux_base::sort::by_key(&mut kept, |(at, _, _)| *at);
     let mut text = HEAD.to_owned();
     if left_out > 0 {
         text.push_str(&format!("\n({left_out} earlier lines left out.)"));

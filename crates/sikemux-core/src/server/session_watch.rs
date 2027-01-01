@@ -125,7 +125,7 @@ pub(crate) fn follow(core: &Arc<Core>) {
     drop(watching);
     for group in fresh {
         let owner = Arc::downgrade(core);
-        tokio::spawn(async move { scan(&owner, &group).await });
+        sikemux_base::runtime::spawn_task(async move { scan(&owner, &group).await });
     }
 }
 
@@ -174,7 +174,7 @@ fn start(core: &Arc<Core>) -> WatchHandle {
             let _ = changed.send(event.paths.clone());
         }
     });
-    tokio::spawn(listen(Arc::downgrade(core), heard));
+    sikemux_base::runtime::spawn_task(listen(Arc::downgrade(core), heard));
     watcher
 }
 
@@ -459,12 +459,12 @@ async fn settle(core: &Arc<Core>, group: &Group, rows: Vec<AgentSession>) {
         .iter()
         .filter(|agent| agent.resume_id.is_none() && agent.pty_id.is_some())
         .collect();
-    fresh.sort_by_key(|agent| std::cmp::Reverse(agent.created_at));
+    sikemux_base::sort::by_key(&mut fresh, |agent| std::cmp::Reverse(agent.created_at));
     let mut candidates: Vec<&AgentSession> = rows
         .iter()
         .filter(|row| !claimed.contains(&row.id))
         .collect();
-    candidates.sort_by_key(|row| std::cmp::Reverse(row.mtime));
+    sikemux_base::sort::by_key(&mut candidates, |row| std::cmp::Reverse(row.mtime));
     for agent in fresh {
         let baseline = core
             .session_watch()

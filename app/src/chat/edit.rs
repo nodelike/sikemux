@@ -228,9 +228,9 @@ pub fn editor(agent: &str, editing: &Editing, looks: &Drawn) -> gpui_kit::AnyEle
         .px(SPACE_3)
         .py(SPACE_2)
         .border(crate::theme::border())
-        .border_color(looks.line)
+        .border_color(looks.edit_border)
         .rounded(theme::radius_3())
-        .bg(looks.bubble)
+        .bg(looks.bubble_fill)
         .child(
             Textarea::new(&editing.draft)
                 .token(attach::chip(looks.bench.clone(), numbers))

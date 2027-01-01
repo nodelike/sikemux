@@ -190,7 +190,7 @@ impl VaultStore {
             let sealed = std::fs::read(&entries_path)
                 .map_err(|error| format!("could not read Agentic Vault: {error}"))?;
             let plain = open(&key, ENTRIES_AAD, &sealed)?;
-            let parsed: EntriesFile = serde_json::from_slice(&plain)
+            let parsed: EntriesFile = sikemux_base::json::from_slice(&plain)
                 .map_err(|error| format!("could not parse Agentic Vault: {error}"))?;
             self.entries = parsed.entries;
             self.personal = parsed.personal;
@@ -200,7 +200,7 @@ impl VaultStore {
         let audit_path = root.join(AUDIT_FILE);
         if audit_path.is_file() {
             if let Ok(bytes) = std::fs::read(&audit_path) {
-                if let Ok(audit) = serde_json::from_slice::<Vec<VaultAuditEntry>>(&bytes) {
+                if let Ok(audit) = sikemux_base::json::from_slice::<Vec<VaultAuditEntry>>(&bytes) {
                     self.audit = audit;
                 }
             }
@@ -242,7 +242,7 @@ impl VaultStore {
         if std::fs::create_dir_all(root).is_err() {
             return;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.audit) {
+        if let Ok(bytes) = sikemux_base::json::to_vec_pretty(&self.audit) {
             let _ = sikemux_process::files::write_atomic(&root.join(AUDIT_FILE), &bytes, true);
         }
     }
@@ -391,7 +391,8 @@ impl VaultStore {
                 let Some(ref target) = domain else {
                     return true;
                 };
-                entry.domains.is_empty()
+                entry.category == VaultCategory::Payments
+                    || entry.domains.is_empty()
                     || entry
                         .domains
                         .iter()
@@ -413,7 +414,7 @@ impl VaultStore {
             })
             .map(StoredEntry::summary)
             .collect();
-        out.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut out, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.title.cmp(&b.title))
@@ -802,7 +803,7 @@ impl VaultStore {
             .take(limit)
             .cloned()
             .collect();
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+        sikemux_base::sort::by_key(&mut entries, |entry| std::cmp::Reverse(entry.at));
         Ok(entries)
     }
 
@@ -831,7 +832,9 @@ impl VaultStore {
                 }
             }
         }
-        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sikemux_base::sort::by(&mut tokens, |a, b| {
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
         tokens.dedup();
         tokens
     }
@@ -917,7 +920,7 @@ impl VaultStore {
             })
             .collect();
 
-        matched.sort_by(|(a, ca), (b, cb)| {
+        sikemux_base::sort::by(&mut matched, |(a, ca), (b, cb)| {
             cb.username_matches
                 .cmp(&ca.username_matches)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
@@ -1061,7 +1064,9 @@ impl VaultStore {
                 }
             }
         }
-        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sikemux_base::sort::by(&mut tokens, |a, b| {
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
         tokens.dedup();
         tokens
     }

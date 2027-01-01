@@ -23,6 +23,9 @@ const MAX_WARM_FOLDS: usize = 24;
 /// Unwatched folded rows stay warm this long before being dropped to keep idle memory lean.
 const WARM_FOLD_TTL_MS: u64 = 180_000;
 
+/// Minimum wait between warm-fold sweep retries so the sweeper never tight-loops without awaiting.
+const WARM_SWEEP_MIN_WAIT_MS: u64 = 250;
+
 /// Every feed, and what their replays hold in memory together.
 #[derive(Default)]
 struct Resident {
@@ -34,6 +37,46 @@ struct Resident {
 }
 
 static RESIDENT: LazyLock<Resident> = LazyLock::new(Resident::default);
+
+async fn run_warm_sweep_loop(
+    warm_sweep: &AtomicBool,
+    min_wait: Duration,
+    drift_wait: Duration,
+    mut trim: impl FnMut() -> Option<u64>,
+    mut has_warm: impl FnMut() -> bool,
+) {
+    let min_wait_ms = min_wait.as_millis() as u64;
+    let mut empty_retries: u32 = 0;
+    let mut warned_drift = false;
+    loop {
+        if let Some(until) = trim() {
+            empty_retries = 0;
+            let wait = until
+                .saturating_sub(epoch_ms())
+                .clamp(min_wait_ms, WARM_FOLD_TTL_MS);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            continue;
+        }
+        warm_sweep.store(false, Ordering::Release);
+        if has_warm() && !warm_sweep.swap(true, Ordering::AcqRel) {
+            empty_retries = empty_retries.saturating_add(1);
+            if empty_retries >= 2 && !warned_drift {
+                warned_drift = true;
+                eprintln!(
+                    "sikemux core: warm fold sweep saw warm_fold set after trim returned none; backing off"
+                );
+            }
+            let backoff = if empty_retries == 1 {
+                min_wait
+            } else {
+                drift_wait
+            };
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+        break;
+    }
+}
 
 impl Resident {
     fn live_feeds(&self) -> Vec<Arc<Feed>> {
@@ -61,8 +104,8 @@ impl Resident {
         let mut warm: Vec<(u64, Arc<Feed>)> = self
             .live_feeds()
             .into_iter()
-            .filter(|feed| feed.warm_fold.load(Ordering::Relaxed))
-            .map(|feed| (feed.detached_at.load(Ordering::Relaxed), feed))
+            .filter(|feed| feed.warm_fold.load(Ordering::Acquire))
+            .map(|feed| (feed.detached_at.load(Ordering::Acquire), feed))
             .collect();
         let mut kept = Vec::with_capacity(warm.len());
         for (detached_at, feed) in warm.drain(..) {
@@ -87,7 +130,18 @@ impl Resident {
     fn has_warm_folds(&self) -> bool {
         self.live_feeds()
             .iter()
-            .any(|feed| feed.warm_fold.load(Ordering::Relaxed))
+            .any(|feed| feed.warm_fold.load(Ordering::Acquire))
+    }
+
+    async fn run_warm_sweep(&self) {
+        run_warm_sweep_loop(
+            &self.warm_sweep,
+            Duration::from_millis(WARM_SWEEP_MIN_WAIT_MS),
+            Duration::from_millis(WARM_FOLD_TTL_MS),
+            || self.trim_warm_folds(),
+            || self.has_warm_folds(),
+        )
+        .await;
     }
 }
 
@@ -135,48 +189,40 @@ impl Feed {
         self.viewed.store(epoch_ms(), Ordering::Relaxed);
     }
 
-    pub(super) fn clear_warm(&self) {
-        self.warm_fold.store(false, Ordering::Relaxed);
-        self.detached_at.store(0, Ordering::Relaxed);
+    #[cfg(any(test, feature = "testing"))]
+    pub fn is_warm(&self) -> bool {
+        self.warm_fold.load(Ordering::Acquire)
+    }
+
+    /// Clears warm-fold tracking while holding `self.inner` so `warm_fold` can never stay set
+    /// while subscribers or `holding` are active.
+    pub(super) fn clear_warm(&self, _inner: &Inner) {
+        self.warm_fold.store(false, Ordering::Release);
+        self.detached_at.store(0, Ordering::Release);
     }
 
     pub(super) fn drop_warm_fold(&self) {
         let mut inner = self.inner.locked();
         if inner.subscribers.is_empty() && !inner.holding {
             inner.fold = None;
-            self.clear_warm();
         }
+        self.clear_warm(&inner);
     }
 
     /// Marks this feed's fold warm for bounded reuse after its last subscriber leaves.
     pub(super) fn keep_warm(&self, inner: &mut Inner) {
-        if inner.fold.is_none() {
-            self.clear_warm();
+        if inner.fold.is_none() || !inner.subscribers.is_empty() || inner.holding {
+            self.clear_warm(inner);
             return;
         }
-        self.detached_at.store(epoch_ms(), Ordering::Relaxed);
+        self.detached_at.store(epoch_ms(), Ordering::Release);
         let became_warm = !self.warm_fold.swap(true, Ordering::AcqRel);
         if !became_warm {
             return;
         }
         if !RESIDENT.warm_sweep.swap(true, Ordering::AcqRel) {
             self.runtime.spawn(async {
-                loop {
-                    if let Some(until) = RESIDENT.trim_warm_folds() {
-                        let wait = until
-                            .saturating_sub(epoch_ms())
-                            .clamp(250, WARM_FOLD_TTL_MS);
-                        tokio::time::sleep(Duration::from_millis(wait)).await;
-                        continue;
-                    }
-                    RESIDENT.warm_sweep.store(false, Ordering::Release);
-                    if RESIDENT.has_warm_folds()
-                        && !RESIDENT.warm_sweep.swap(true, Ordering::AcqRel)
-                    {
-                        continue;
-                    }
-                    break;
-                }
+                RESIDENT.run_warm_sweep().await;
             });
         } else {
             self.runtime.spawn(async {
@@ -195,11 +241,88 @@ impl Feed {
             || inner.holding
             || !inner.replay.keeps_history();
         if busy {
+            if !inner.subscribers.is_empty() || inner.holding {
+                self.clear_warm(&inner);
+            }
             return;
         }
         inner.fold = None;
-        self.clear_warm();
+        self.clear_warm(&inner);
         inner.replay.evict_to_disk();
         self.account(&inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_wire::protocol::PermissionMode;
+
+    use super::{run_warm_sweep_loop, Feed, Resident};
+
+    #[tokio::test]
+    async fn hold_and_drop_warm_fold_always_clear_warm_flag() {
+        let feed = Feed::new("warm-hold".into(), PermissionMode::WorkspaceWrite, None);
+        feed.emit(
+            ChatEventKind::Prompt,
+            json!({ "text": "hello", "paths": [] }),
+        );
+        let _ = feed.snapshot_view();
+        {
+            let mut inner = feed.inner.lock().unwrap();
+            feed.keep_warm(&mut inner);
+        }
+        assert!(feed.is_warm());
+
+        // `hold()` must clear `warm_fold` while keeping the fold intact.
+        feed.hold();
+        assert!(!feed.is_warm(), "hold must clear warm_fold under lock");
+        assert!(!feed.unfolded(), "hold must preserve active fold");
+
+        // Even if `warm_fold` were ever set while `holding` is true, `drop_warm_fold` must still
+        // clear `warm_fold` while preserving `inner.fold` so the sweeper can never spin.
+        feed.warm_fold.store(true, Ordering::Release);
+        feed.detached_at.store(0, Ordering::Release);
+        let resident = Resident::default();
+        resident.feeds.lock().unwrap().push(Arc::downgrade(&feed));
+        assert_eq!(resident.trim_warm_folds(), None);
+        assert!(
+            !feed.is_warm(),
+            "drop_warm_fold must clear warm_fold even while holding"
+        );
+        assert!(!resident.has_warm_folds());
+        assert!(!feed.unfolded(), "held feed fold must stay intact");
+
+        feed.let_out();
+    }
+
+    #[tokio::test]
+    async fn warm_sweep_backs_off_instead_of_tight_looping_on_invariant_drift() {
+        let warm_sweep = AtomicBool::new(true);
+        let passes = AtomicUsize::new(0);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(90),
+            run_warm_sweep_loop(
+                &warm_sweep,
+                Duration::from_millis(15),
+                Duration::from_millis(45),
+                || {
+                    passes.fetch_add(1, Ordering::Relaxed);
+                    None
+                },
+                || true,
+            ),
+        )
+        .await;
+        let seen = passes.load(Ordering::Relaxed);
+        assert!(
+            (1..=4).contains(&seen),
+            "warm sweep must back off instead of busy-spinning (saw {seen} passes in 90ms)"
+        );
     }
 }

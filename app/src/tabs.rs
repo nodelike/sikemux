@@ -144,7 +144,7 @@ impl StripFit {
         let mut known: Vec<f32> = (tabs.iter())
             .filter_map(|tab| natural.get(tab).copied())
             .collect();
-        known.sort_by(f32::total_cmp);
+        sikemux_base::sort::by(&mut known, f32::total_cmp);
         let mut wanting = tabs.len();
         for width in known {
             if width * wanting as f32 > left {
@@ -219,7 +219,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                         .children(crate::tasks::cards(bench, cx))
                         .children(crate::team_presence::pile(bench, cx))
                         .children(crate::calls::chip(bench, cx))
-                        .child(crate::swarm::chip(bench, cx))
+                        .children(crate::freeze::chip(bench, cx))
                         .child(crate::hosts::bar::devices(bench, cx))
                         .children(crate::process_share::chip(bench, roomy, cx))
                         .children(crate::overload::chip(bench, roomy, cx))
@@ -349,11 +349,13 @@ fn window_grip() -> impl IntoElement {
         .inset_0()
         .window_control_area(WindowControlArea::Drag)
         .when(!cfg!(target_os = "windows"), |grip| {
-            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| match event
+            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, cx| match event
                 .click_count
             {
                 2 => window.titlebar_double_click(),
-                _ => window.start_window_move(),
+                // GPUI's TestWindow panics `unimplemented!()` on `start_window_move`.
+                _ if !cx.is_test() => window.start_window_move(),
+                _ => {}
             })
         })
 }
@@ -1446,14 +1448,14 @@ pub(crate) mod tests {
     use crate::core::{Ask, Link, Update};
     use crate::hosts::Place;
 
-    fn settle(window: &mut VisualTestContext) {
+    pub(crate) fn settle(window: &mut VisualTestContext) {
         for _ in 0..3 {
             window.update(|window, _| window.refresh());
             window.run_until_parked();
         }
     }
 
-    fn link() -> (
+    pub(crate) fn link() -> (
         Link,
         mpsc::UnboundedSender<Update>,
         mpsc::UnboundedReceiver<Ask>,
@@ -1993,5 +1995,29 @@ pub(crate) mod tests {
             );
         });
         drop(pending_replies);
+    }
+
+    #[gpui::test]
+    fn clicking_window_grip_in_test_window_does_not_panic(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, _asked) = link();
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        window.simulate_resize(size(px(1440.), px(900.)));
+        updates
+            .send(Update::View(Place::This, Box::new(view_with_project())))
+            .expect("window listens");
+        settle(window);
+
+        window.simulate_click(
+            point(px(500.), px(bar_height() / 2.)),
+            gpui_kit::Modifiers::none(),
+        );
+        settle(window);
     }
 }

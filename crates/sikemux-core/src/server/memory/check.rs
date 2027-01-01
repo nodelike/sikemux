@@ -85,7 +85,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     for due in due {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let result = run(&due.place, &due.check).await;
             record(&core, &due, result);
         });

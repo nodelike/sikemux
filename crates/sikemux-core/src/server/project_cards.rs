@@ -149,7 +149,7 @@ impl ProjectCards {
         if guard.mtime != mtime {
             guard.overrides = mtime
                 .and_then(|_| read_capped(path))
-                .and_then(|raw| serde_json::from_str::<SavedOverrides>(&raw).ok())
+                .and_then(|raw| sikemux_base::json::from_str::<SavedOverrides>(&raw).ok())
                 .map(|saved| saved.overrides)
                 .unwrap_or_default();
             guard.mtime = mtime;
@@ -243,7 +243,7 @@ impl ProjectCards {
             let payload = SavedOverrides {
                 overrides: guard.overrides.clone(),
             };
-            let bytes = serde_json::to_vec_pretty(&payload)
+            let bytes = sikemux_base::json::to_vec_pretty(&payload)
                 .map_err(|error| format!("failed to serialize project card overrides: {error}"))?;
             sikemux_process::files::write_atomic(path, &bytes, false)
                 .map_err(|error| format!("failed to write {OVERRIDES_FILE}: {error}"))?;
@@ -271,7 +271,7 @@ impl ProjectCards {
                 let payload = SavedOverrides {
                     overrides: guard.overrides.clone(),
                 };
-                if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+                if let Ok(bytes) = sikemux_base::json::to_vec_pretty(&payload) {
                     if sikemux_process::files::write_atomic(path, &bytes, false).is_ok() {
                         guard.mtime = file_mtime(path);
                     }
@@ -446,7 +446,7 @@ pub(crate) fn build_space_context(
     };
 
     let mut members = core.workspaces().projects_in_space(&space.id);
-    members.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut members, |a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())

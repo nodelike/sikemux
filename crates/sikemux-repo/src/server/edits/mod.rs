@@ -592,7 +592,7 @@ impl Store {
                         let mut log = Log::default();
                         for line in text.lines() {
                             log.lines_on_disk += 1;
-                            if let Ok(edit) = serde_json::from_str(line) {
+                            if let Ok(edit) = sikemux_base::json::from_str(line) {
                                 log.edits.push_back(edit);
                             }
                         }
@@ -879,7 +879,7 @@ pub async fn read_edits(core: &Arc<Core>, filter: Filter) -> CoreResult<Vec<Edit
                 }
             }
         }
-        all.sort_by_key(|edit| edit.at);
+        sikemux_base::sort::by_key(&mut all, |edit| edit.at);
         Ok(all)
     })
     .await

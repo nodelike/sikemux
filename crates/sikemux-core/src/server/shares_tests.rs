@@ -10,6 +10,75 @@ use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::workspace::{org_project_identity, ProjectInfo, SpaceInfo};
 
+#[test]
+fn org_space_and_project_keys_isolate_non_cloud_servers_and_preserve_cloud_compatibility() {
+    let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let upper_uuid = "550E8400-E29B-41D4-A716-446655440000";
+    let expected_cloud_space = key(&format!("org-space:{raw_uuid}"));
+    assert_eq!(org_space_key_str(raw_uuid), expected_cloud_space);
+    assert_eq!(org_space_key_str(upper_uuid), expected_cloud_space);
+    assert_eq!(
+        org_space_key_str(&format!("cloud/{raw_uuid}")),
+        expected_cloud_space
+    );
+
+    let raw = RawOrgId::parse(upper_uuid).unwrap();
+    let ee_a = ServerId::parse_id("srv_2a722a2712da58dc").unwrap();
+    let ee_b = ServerId::parse_id("srv_9b811c0034fe11ab").unwrap();
+
+    // Non-Cloud EE servers include server_id in the SHA-256 preimage and normalize UUID case.
+    let expected_ee_a_space = key(&format!("org-space:{}:{raw_uuid}", ee_a.as_str()));
+    let expected_ee_b_space = key(&format!("org-space:{}:{raw_uuid}", ee_b.as_str()));
+    assert_eq!(
+        org_space_key_str(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
+        expected_ee_a_space
+    );
+    assert_eq!(
+        org_space_key_str(&format!("srv_2a722a2712da58dc/{upper_uuid}")),
+        expected_ee_a_space
+    );
+    assert_eq!(org_space_key(&raw, &ee_a), expected_ee_a_space);
+    assert_eq!(
+        org_space_key_for_canonical(&CanonicalOrgId::from_parts(&ee_a, &raw)),
+        expected_ee_a_space
+    );
+    assert_eq!(org_space_key(&raw, &ee_b), expected_ee_b_space);
+
+    // Two EE servers with identical raw org IDs MUST produce distinct org_space_key hashes,
+    // and neither collides with Cloud.
+    assert_ne!(expected_ee_a_space, expected_ee_b_space);
+    assert_ne!(expected_ee_a_space, expected_cloud_space);
+    assert_ne!(expected_ee_b_space, expected_cloud_space);
+
+    // org_project_key stays pinned to the cross-repo server/protocol golden vector
+    // (`sha256("orgproj:<normalized_raw_org>:<id>")`) so MIT TS, EE TS, and Rust derive
+    // identical per-server vault entry IDs while local stores prefix canonical `ServerId`.
+    let cloud_proj = org_project_key_str(raw_uuid, "op-shared");
+    let ee_a_proj = org_project_key(&raw, &ee_a, "op-shared");
+    assert_eq!(cloud_proj, key(&format!("orgproj:{raw_uuid}:op-shared")));
+    assert_eq!(ee_a_proj, cloud_proj);
+
+    // Non-UUID EE org IDs normalize case while Cloud Clerk org IDs stay case-sensitive.
+    assert_eq!(
+        org_project_key_str(&format!("{}/ORG_Mixed", ee_a.as_str()), "op-shared"),
+        org_project_key_str(&format!("{}/org_mixed", ee_a.as_str()), "op-shared")
+    );
+    assert_ne!(
+        org_project_key_str("ORG_Mixed", "op-shared"),
+        org_project_key_str("org_mixed", "op-shared")
+    );
+
+    // Cloud Clerk org IDs preserve case for compatibility with existing Cloud peers.
+    assert_ne!(
+        org_space_key_str("org_2AbCdEf"),
+        org_space_key_str("org_2abcdef")
+    );
+    assert_eq!(
+        org_space_key_str("org_2AbCdEf"),
+        key("org-space:org_2AbCdEf")
+    );
+}
+
 fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLink {
     OrgProjectLink {
         org_id: org_id.into(),
@@ -34,11 +103,12 @@ fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLi
         last_synced_at: Some(100),
         paused: false,
         discoverable: false,
+        pending_server_move: None,
     }
 }
 
 fn stand_in_org(core: &Core, org_id: &str, name: &str) {
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -135,6 +205,7 @@ async fn uncataloged_revoked_and_archived_org_repos_never_auto_connect_or_share(
                 image_url: None,
                 you: false,
                 online: Some(true),
+                hosts: None,
             }],
             shares: vec![
                 SharedProject {
@@ -143,12 +214,12 @@ async fn uncataloged_revoked_and_archived_org_repos_never_auto_connect_or_share(
                     host: "host-alex".into(),
                 },
                 SharedProject {
-                    project: org_project_key("org-acme", "op-revoked"),
+                    project: org_project_key_str("org-acme", "op-revoked"),
                     member: "member-alex".into(),
                     host: "host-alex".into(),
                 },
                 SharedProject {
-                    project: org_project_key("org-acme", "op-archived"),
+                    project: org_project_key_str("org-acme", "op-archived"),
                     member: "member-alex".into(),
                     host: "host-alex".into(),
                 },
@@ -241,9 +312,10 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
                 image_url: None,
                 you: false,
                 online: Some(true),
+                hosts: None,
             }],
             shares: vec![SharedProject {
-                project: org_project_key("org-acme", "op-studio"),
+                project: org_project_key_str("org-acme", "op-studio"),
                 member: "member-alex".into(),
                 host: "host-alex".into(),
             }],
@@ -283,6 +355,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
     let local_inspect = crate::server::harness::call(
         &core,
         local_req("workspace.inspect"),
+        None,
         "127.0.0.1:0".parse().unwrap(),
         0,
     )
@@ -324,6 +397,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
     let active_inspect = crate::server::harness::call(
         &core,
         active_req("workspace.inspect"),
+        None,
         "127.0.0.1:0".parse().unwrap(),
         0,
     )
@@ -517,7 +591,7 @@ async fn org_project_uses_orgproj_share_key_preserves_identity_and_purges_plaint
 
     // Even with 0 repos, share_keys emits the orgproj:<org>:<id> share key.
     let keys = share_keys(&core, &managed);
-    assert_eq!(keys, vec![org_project_key("org-acme", "op-launch")]);
+    assert_eq!(keys, vec![org_project_key_str("org-acme", "op-launch")]);
     assert_eq!(keys[0], key(&stable_id));
 
     // git::set_identities MUST NOT clobber orgproj:<org>:<id> back to a git remote identity.
@@ -570,4 +644,25 @@ async fn org_project_uses_orgproj_share_key_preserves_identity_and_purges_plaint
         })
         .unwrap();
     assert!(share_keys(&core, &managed).is_empty());
+}
+
+#[test]
+fn shared_golden_vector_org_project_share_keys() {
+    let raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../server/protocol/vectors/org-share-keys.json"
+    ));
+    let vec: serde_json::Value =
+        serde_json::from_str(raw).expect("parse shared org-share-keys.json");
+    for case in vec["projectShareKeys"].as_array().unwrap() {
+        let label = case["label"].as_str().unwrap();
+        let org_id = case["orgId"].as_str().unwrap();
+        let project_id = case["projectId"].as_str().unwrap();
+        let expected_share_key = case["shareKey"].as_str().unwrap();
+        assert_eq!(
+            org_project_key_str(org_id, project_id),
+            expected_share_key,
+            "org_project_key drifted for {label}"
+        );
+    }
 }

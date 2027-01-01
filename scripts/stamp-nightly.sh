@@ -7,15 +7,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO=nodelike/sikemux
 
-from="$(node -p 'require("./package.json").version')"
-core="${from%%-*}"
-while git rev-parse -q --verify "refs/tags/v$core" >/dev/null; do
-  IFS=. read -r major minor patch <<<"$core"
-  core="$major.$minor.$((patch + 1))"
-done
-stable="$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -v -- - | head -1)"
-version="$core-nightly.$(git rev-list --count "$(git merge-base HEAD "$stable")..HEAD")"
-last="$(git tag -l 'v*-nightly.*' --merged HEAD --sort=-v:refname | head -1)"
+version="${1:-}"
+if [[ -z "$version" ]]; then
+  from="$(node -p 'require("./package.json").version')"
+  core="${from%%-*}"
+  while git rev-parse -q --verify "refs/tags/v$core" >/dev/null; do
+    IFS=. read -r major minor patch <<<"$core"
+    core="$major.$minor.$((patch + 1))"
+  done
+  stable="$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -v -- - | head -1)"
+  version="$core-nightly.$(git rev-list --count "$(git merge-base HEAD "$stable")..HEAD")"
+fi
+last="$(
+  git tag -l 'v*-nightly.*' --merged HEAD --no-contains HEAD --sort=-v:refname \
+    | awk -v self="v$version" '!found && $0 != self { print; found = 1 }'
+)"
 
 scripts/set-version.sh "$version"
 
@@ -33,19 +39,8 @@ scripts/set-version.sh "$version"
   fi
 } >RELEASE_NOTES.md
 
-# Every change since the last stable release, grouped by the nightly that first shipped it,
-# so the build can show the notes since any of them without asking GitHub.
-base="$(git merge-base HEAD "$stable")"
-{
-  printf '# Changes since %s\n' "$stable"
-  from="$base"
-  for tag in $(git tag -l 'v*-nightly.*' --merged HEAD --no-merged "$base" --sort=v:refname) HEAD; do
-    name="$tag"
-    [[ "$tag" == HEAD ]] && name="v$version"
-    printf '\n## %s · %s commits\n\n' "$name" "$(git rev-list --count "$from..$tag")"
-    node scripts/release-notes.mjs app "$from" "$tag" --nightly
-    from="$tag"
-  done
-} >RELEASE_CHANGES.md
+# Multi-release changelog, per-release contributor counts, and compact inline avatars so
+# What's new opens in 0ms across any installed-version range without asking GitHub.
+node scripts/release-history.mjs "$version" HEAD --nightly >RELEASE_CHANGES.md
 
 echo "$version"

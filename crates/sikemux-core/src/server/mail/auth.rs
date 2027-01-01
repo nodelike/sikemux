@@ -283,7 +283,7 @@ fn load_configured_accounts(data_dir: Option<&Path>) -> Vec<MailAccount> {
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    serde_json::from_slice::<AccountsFile>(&bytes)
+    sikemux_base::json::from_slice::<AccountsFile>(&bytes)
         .map(|file| file.accounts)
         .unwrap_or_default()
 }
@@ -297,7 +297,7 @@ fn discover_remote_mcp_mail_accounts(data_dir: &Path) -> Vec<MailAccount> {
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_slice::<RemoteMcpFile>(&bytes) else {
+    let Ok(parsed) = sikemux_base::json::from_slice::<RemoteMcpFile>(&bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();

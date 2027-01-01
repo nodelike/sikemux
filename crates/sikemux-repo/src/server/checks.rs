@@ -285,7 +285,7 @@ impl Checks {
                 .get(project)
                 .map_or(0, |standing| standing.started_at)
         };
-        ready.sort_by_key(last_started);
+        sikemux_base::sort::by_key(&mut ready, last_started);
         let limit = most_running();
         for project in ready {
             if self.slots_taken() >= limit {
@@ -358,7 +358,13 @@ pub fn settle(core: &Arc<Core>) {
         let command = match project_check(&project) {
             Ok(ProjectCheck::Command(command)) => command,
             Ok(ProjectCheck::Ci { ci }) => {
-                tokio::spawn(wait_for_ci(core.clone(), project, dir, commits, ci));
+                sikemux_base::runtime::spawn_task(wait_for_ci(
+                    core.clone(),
+                    project,
+                    dir,
+                    commits,
+                    ci,
+                ));
                 continue;
             }
             Err(_) => {
@@ -370,14 +376,14 @@ pub fn settle(core: &Arc<Core>) {
             state.running.remove(&project);
             continue;
         }
-        tokio::spawn(run_batch(core.clone(), project, dir, commits, command));
+        sikemux_base::runtime::spawn_task(run_batch(core.clone(), project, dir, commits, command));
     }
     let notes = std::mem::take(&mut state.notes);
     let publish = std::mem::take(&mut state.publish);
     drop(guard);
     for (to, text) in notes {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = (core.repo_above().messages_from_sikemux)(&core, to, text).await {
                 eprintln!("sikemux core: a note about a check did not reach its agent: {error}");
             }
@@ -1072,7 +1078,7 @@ fn newest_with(dir: &Path, commits: Vec<Commit>) -> (Vec<Commit>, Vec<Commit>) {
     let (mut held, others): (Vec<Commit>, Vec<Commit>) = commits
         .into_iter()
         .partition(|commit| holds(&newest, &commit.sha));
-    held.sort_by_key(|commit| commit.sha == newest);
+    sikemux_base::sort::by_key(&mut held, |commit| commit.sha == newest);
     (held, others)
 }
 
@@ -1103,7 +1109,7 @@ fn record_check_receipt(
         ])
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|out| sikemux_base::json::from_slice(&out.stdout).ok())
         .and_then(|value| crate::tasks::config::validate(&value).ok())
         .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
             high_risk_paths: config.high_risk_paths,
@@ -1118,7 +1124,7 @@ fn record_check_receipt(
         ])
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|out| sikemux_base::json::from_slice(&out.stdout).ok())
         .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
     {
         if checks.high_risk_paths.is_some() {

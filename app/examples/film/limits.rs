@@ -24,8 +24,13 @@ struct Account {
     name: String,
     /// The name its agent gives for the account.
     advertised: Option<String>,
-    /// Signed out when it has none.
+    /// The team it belongs to.
+    organization: Option<String>,
+    /// Never signed in when it has none.
     email: Option<String>,
+    /// Signed out since, so its name and email are the last ones known.
+    #[serde(default)]
+    signed_out: bool,
     /// The account new chats of its agent start on.
     #[serde(default)]
     picked: bool,
@@ -69,6 +74,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
     let (mut statuses, mut usage) = (Vec::new(), Vec::new());
     for (at, account) in listed.accounts.into_iter().enumerate() {
         let id = format!("film-{at}");
+        let signed_in = account.email.is_some() && !account.signed_out;
         if account.picked {
             (book.selected).insert(account.provider.clone(), id.clone());
         }
@@ -88,7 +94,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
             label: account.name.clone(),
             name: account.advertised.clone(),
             email: account.email.clone(),
-            signed_in: account.email.is_some(),
+            signed_in,
             usage: Some(Usage {
                 provider: account.provider.clone(),
                 plan: None,
@@ -118,11 +124,11 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
             kept: Vec::new(),
         });
         statuses.push(AccountStatus {
-            signed_in: account.email.is_some(),
+            signed_in,
             name: account.advertised,
             email: account.email,
             plan: None,
-            organization: None,
+            organization: account.organization,
             method: Some("subscription".to_owned()),
             sessions: None,
         });

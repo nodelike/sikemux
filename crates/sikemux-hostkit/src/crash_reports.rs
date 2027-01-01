@@ -316,7 +316,7 @@ fn write_crash_autopsy_to(
         process.name(),
         event_id.simple(),
     ));
-    if let Ok(json) = serde_json::to_vec_pretty(&report) {
+    if let Ok(json) = sikemux_base::json::to_vec_pretty(&report) {
         let _ = sikemux_process::files::create_private(&file)
             .and_then(|mut written| std::io::Write::write_all(&mut written, &json));
     }
@@ -775,7 +775,7 @@ fn run_macos_reporter(dsn: &'static str, process: Process) -> ! {
                 }
                 IPC_PONG => {}
                 k if k >= IPC_USER => {
-                    if let Ok(update) = serde_json::from_slice::<ScopeUpdate>(&body) {
+                    if let Ok(update) = sikemux_base::json::from_slice::<ScopeUpdate>(&body) {
                         let hub = Hub::main();
                         match update {
                             ScopeUpdate::AddBreadcrumb(b) => {
@@ -849,7 +849,7 @@ fn send_crashed_session() {
 
 /// In the crash reporter: the session of the process it watches.
 fn crashed_session() -> Option<SessionUpdate<'static>> {
-    serde_json::from_str(&std::env::var(SESSION_VARIABLE).ok()?).ok()
+    sikemux_base::json::from_str(&std::env::var(SESSION_VARIABLE).ok()?).ok()
 }
 
 fn ended(mut session: SessionUpdate<'static>, status: SessionStatus) -> SessionUpdate<'static> {

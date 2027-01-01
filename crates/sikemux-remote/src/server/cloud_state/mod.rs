@@ -16,7 +16,10 @@ pub use blob::{
     parse_chunked_envelope_header, project_memory_object_id, seal_chunked_envelope,
     source_blob_object_id, verify_content_hmac, ChunkedEnvelopeHeader, ENVELOPE_HEADER_PROBE_BYTES,
 };
-pub use client::{CloudStateApi, HttpCloudStateClient};
+pub use client::{
+    cloud_state_conflict, cloud_state_http_status, is_cloud_state_forbidden,
+    is_cloud_state_not_found, CloudStateApi, HttpCloudStateClient,
+};
 pub use keybag::{
     approve_device_slot, enroll_first_host, unlock_from_local_keychain, unlock_with_device_slot,
     unlock_with_passphrase, unlock_with_recovery_key, EnrollmentResult, HostDeviceKey,

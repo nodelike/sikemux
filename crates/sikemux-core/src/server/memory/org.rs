@@ -38,7 +38,7 @@ pub(super) struct Shared {
     /// Catalog org project ID when synced over `cloud_state` `scope_epochs` (`project:<org>:<id>`).
     pub(super) org_project_id: Option<String>,
     /// Server-raw org UUID used in HTTP `cloud_state` scope IDs (`project:<raw_org>:<id>`).
-    pub(super) cloud_scope_org: Option<String>,
+    pub(super) cloud_scope_org: Option<sikemux_accounts::RawOrgId>,
     /// True when this project's E2EE sync converges onto `cloud_state` `scope_epochs`.
     pub(super) use_cloud_state: bool,
     /// This account's membership in the org.
@@ -95,10 +95,11 @@ impl Shared {
         if !self.use_cloud_state {
             return None;
         }
-        let raw_org = self.cloud_scope_org.as_deref()?;
+        let raw_org = self.cloud_scope_org.as_ref()?;
         let op_id = self.org_project_id.as_deref()?;
         Some(sikemux_remote::server::cloud_state::org_project_scope_id(
-            raw_org, op_id,
+            raw_org.as_str(),
+            op_id,
         ))
     }
 
@@ -485,11 +486,18 @@ pub(super) async fn serve(core: Arc<Core>) {
     }
 }
 
+fn sync_readiness(core: &Core) -> (bool, bool) {
+    let servers = core.servers().list();
+    let loaded = servers.iter().any(|server| server.remote.loaded());
+    let signed_in = servers.iter().any(|server| server.remote.owner().is_some());
+    (loaded, signed_in)
+}
+
 async fn sync(core: &Arc<Core>) {
-    if !core.remote().loaded() {
+    let (loaded, signed_in) = sync_readiness(core);
+    if !loaded {
         return;
     }
-    let signed_in = core.remote().owner().is_some();
     let sharing = match signed_in {
         true => sharing(core).await,
         false => Some(Sharing::default()),
@@ -643,14 +651,19 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     );
     let mut promotions: Vec<LegacyPromotion> = Vec::new();
     let mut shared_orgs = HashMap::new();
-    let mut approves_cache: HashMap<String, bool> = HashMap::new();
-    let mut cloud_raw_org_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut approves_cache: HashMap<sikemux_accounts::CanonicalOrgId, bool> = HashMap::new();
+    let mut cloud_raw_org_cache: HashMap<
+        sikemux_accounts::CanonicalOrgId,
+        Option<sikemux_accounts::RawOrgId>,
+    > = HashMap::new();
     for list in &registry.orgs {
-        let canonical = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical) = crate::server::shares::canonical_org_id_typed(core, &list.org) else {
+            continue;
+        };
         if cloud_raw_org_cache.contains_key(&canonical) {
             continue;
         }
-        let raw_org = super::org_cloud_state::session_for_org(core, &list.org)
+        let raw_org = super::org_cloud_state::session_for_org(core, &canonical)
             .await
             .map(|(_, raw, _)| raw);
         cloud_raw_org_cache.insert(canonical, raw_org);
@@ -668,10 +681,13 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         else {
             continue;
         };
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         shared_orgs
             .entry(local_key.clone())
-            .or_insert_with(|| canonical_org.clone());
+            .or_insert_with(|| canonical_org.as_str().to_owned());
         let (Some(me), Some(org)) = (
             list.members.iter().find(|member| member.you),
             orgs.iter()
@@ -680,7 +696,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             continue;
         };
         if org.hidden {
-            aside.insert(canonical_org);
+            aside.insert(canonical_org.as_str().to_owned());
             continue;
         }
         let cloud_scope_org = cloud_raw_org_cache.get(&canonical_org).cloned().flatten();
@@ -694,7 +710,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
                     continue;
                 }
                 None => {
-                    aside.insert(canonical_org);
+                    aside.insert(canonical_org.as_str().to_owned());
                     continue;
                 }
             }
@@ -703,7 +719,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         let approves = match approves_cache.get(&canonical_org).copied() {
             Some(value) => value,
             None => {
-                let value = crate::server::account::org_policy(core, &list.org)
+                let value = crate::server::account::org_policy(core, &canonical_org)
                     .await
                     .admins_approve_rules;
                 approves_cache.insert(canonical_org.clone(), value);
@@ -711,9 +727,12 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             }
         };
         let writes = org.active && !link.is_viewer() && (manages || !approves);
-        let project = crate::server::shares::org_project_key(&canonical_org, &link.org_project_id);
+        let project = crate::server::shares::org_project_key_for_canonical(
+            &canonical_org,
+            &link.org_project_id,
+        );
         let unified = Shared {
-            org: canonical_org.clone(),
+            org: canonical_org.as_str().to_owned(),
             name: org.name.clone(),
             project: project.clone(),
             org_project_id: Some(link.org_project_id.clone()),
@@ -768,19 +787,29 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if org.hidden || vault::holds_key(core, &list.org) != Some(true) {
             continue;
         }
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         let approves = match approves_cache.get(&canonical_org).copied() {
             Some(value) => value,
             None => {
-                (crate::server::account::org_policy(core, &list.org).await).admins_approve_rules
+                (crate::server::account::org_policy(core, &canonical_org).await)
+                    .admins_approve_rules
             }
         };
         let manages = vault::manages_org(core, &list.org);
         let writes = org.active && (manages || !approves);
-        let shared_wide = Shared::wide(&canonical_org, &org.name, &me.id, org.active, writes);
+        let shared_wide = Shared::wide(
+            canonical_org.as_str(),
+            &org.name,
+            &me.id,
+            org.active,
+            writes,
+        );
         let members = first_names(list);
         wide.insert(
-            canonical_org,
+            canonical_org.into_inner(),
             Shared {
                 members,
                 ..shared_wide
@@ -801,7 +830,10 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if org.hidden || !org.active {
             continue;
         }
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         let cloud_scope_org = cloud_raw_org_cache.get(&canonical_org).cloned().flatten();
         let use_cloud_state = cloud_scope_org.is_some();
         if !use_cloud_state && vault::holds_key(core, &list.org) != Some(true) {
@@ -809,19 +841,24 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         }
         let members = first_names(list);
         let mut seen_projects: HashSet<String> = HashSet::new();
-        for cproj in core.org_catalog_sync().cached_projects(&canonical_org) {
+        for cproj in core
+            .org_catalog_sync()
+            .cached_projects(canonical_org.as_str())
+        {
             if cproj.status != sikemux_view::org_catalog::OrgProjectStatus::Active {
                 continue;
             }
-            let project_key = crate::server::shares::org_project_key(&canonical_org, &cproj.id);
-            if local_shared_keys.contains(&(canonical_org.clone(), project_key.clone())) {
+            let project_key =
+                crate::server::shares::org_project_key_for_canonical(&canonical_org, &cproj.id);
+            if local_shared_keys.contains(&(canonical_org.as_str().to_owned(), project_key.clone()))
+            {
                 continue;
             }
             if !seen_projects.insert(project_key.clone()) {
                 continue;
             }
             admin_review.push(Shared {
-                org: canonical_org.clone(),
+                org: canonical_org.as_str().to_owned(),
                 name: org.name.clone(),
                 project: project_key,
                 org_project_id: Some(cproj.id.clone()),
@@ -1063,12 +1100,12 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
 /// without copying org entries into the local project store.
 pub(crate) fn purge_cached_plaintext(core: &Core, org_id: &str, org_project_id: &str) {
     let canonical = crate::server::shares::canonical_org_id(core, org_id);
-    let mut hashes = vec![crate::server::shares::org_project_key(
+    let mut hashes = vec![crate::server::shares::org_project_key_str(
         &canonical,
         org_project_id,
     )];
     if canonical != org_id {
-        hashes.push(crate::server::shares::org_project_key(
+        hashes.push(crate::server::shares::org_project_key_str(
             org_id,
             org_project_id,
         ));
@@ -1186,7 +1223,11 @@ async fn mirror(core: &Arc<Core>, shared: &Shared) {
 }
 
 async fn mirror_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
-    let Some((api, _raw, mgr)) = super::org_cloud_state::session_for_org(core, &shared.org).await
+    let Some(canonical_org) = sikemux_accounts::CanonicalOrgId::parse(&shared.org) else {
+        return;
+    };
+    let Some((api, _raw, mgr)) =
+        super::org_cloud_state::session_for_org(core, &canonical_org).await
     else {
         return;
     };
@@ -1700,7 +1741,11 @@ pub(super) async fn push(core: &Arc<Core>, shared: &Shared) {
 }
 
 async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
-    let Some((api, _raw, mgr)) = super::org_cloud_state::session_for_org(core, &shared.org).await
+    let Some(canonical_org) = sikemux_accounts::CanonicalOrgId::parse(&shared.org) else {
+        return;
+    };
+    let Some((api, _raw, mgr)) =
+        super::org_cloud_state::session_for_org(core, &canonical_org).await
     else {
         return;
     };
@@ -1712,8 +1757,9 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
         let mut scopes = mgr.lock().await;
         super::org_cloud_state::pull_org_project_memory(api.as_ref(), &mut scopes, scope_id).await
     };
-    match remote_pull {
+    let expected_version = match remote_pull {
         Ok(Some(pulled)) => {
+            let remote_ver = pulled.object_version;
             let needs_rebase = {
                 let state = core.memory().state.locked();
                 state
@@ -1735,8 +1781,9 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
                     },
                 );
             }
+            remote_ver
         }
-        Ok(None) => {}
+        Ok(None) => 0,
         Err(super::org_cloud_state::CloudOrgMemoryError::Revoked(_)) => {
             if let Some(op_id) = shared.org_project_id.as_deref() {
                 purge_cached_plaintext(core, &shared.org, op_id);
@@ -1750,7 +1797,7 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
             );
             return;
         }
-    }
+    };
 
     let (next_revision, body, checked) = {
         let memory = core.memory();
@@ -1787,29 +1834,29 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
 
     let pushed = {
         let mut scopes = mgr.lock().await;
-        super::org_cloud_state::push_org_project_memory(
+        super::org_cloud_state::push_org_project_memory_cas(
             api.as_ref(),
             &mut scopes,
             scope_id,
             next_revision,
             &body,
+            Some(expected_version),
         )
         .await
     };
     match pushed {
         Ok(pushed) => {
-            let memory = core.memory();
-            let mut state = memory.state.locked();
-            if let Some(held) = state.held.get_mut(&key) {
-                held.base = Some(Base {
+            apply_pushed_cloud_base(
+                core,
+                shared,
+                &body,
+                &checked,
+                Base {
                     revision: pushed.revision,
-                    body,
+                    body: pushed.body.shared_part(),
                     made: Some(made),
-                });
-                held.refused.clear();
-                held.keeps.retain(|keep| !checked.contains(keep));
-            }
-            memory.save(&mut state, &key);
+                },
+            );
         }
         Err(super::org_cloud_state::CloudOrgMemoryError::Revoked(_)) => {
             if let Some(op_id) = shared.org_project_id.as_deref() {
@@ -1826,6 +1873,139 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
             );
         }
     }
+}
+
+fn remap_body_ids(body: &mut Body, moves: &[(u64, u64)]) {
+    let map: HashMap<u64, u64> = moves
+        .iter()
+        .copied()
+        .filter(|(old_id, new_id)| old_id != new_id)
+        .collect();
+    if map.is_empty() {
+        return;
+    }
+    for rule in &mut body.rules {
+        if let Some(&new_id) = map.get(&rule.id) {
+            rule.id = new_id;
+        }
+    }
+    for known in &mut body.knowledge {
+        if let Some(&new_id) = map.get(&known.id) {
+            known.id = new_id;
+        }
+    }
+    let moved_writers: Vec<(u64, String)> = map
+        .iter()
+        .filter_map(|(&old_id, &new_id)| body.writers.remove(&old_id).map(|w| (new_id, w)))
+        .collect();
+    for (new_id, writer) in moved_writers {
+        body.writers.insert(new_id, writer);
+    }
+    if let Some(max_new) = map.values().copied().max() {
+        body.next = body.next.max(max_new.saturating_add(1));
+    }
+}
+
+/// Applies the committed Cloud State body back into live `held` after a push (including any
+/// concurrent teammate rules merged during a 409 CAS retry), rebasing any in-flight local edits
+/// made while the async push was running against `pre_push_body`, persisting, and notifying
+/// connected clients.
+fn apply_pushed_cloud_base(
+    core: &Core,
+    shared: &Shared,
+    pre_push_body: &Body,
+    checked: &[super::waiting::Keep],
+    remote: Base,
+) {
+    let memory = core.memory();
+    let mut state = memory.state.locked();
+    let key = shared.key();
+    let Some(held) = state.held.get_mut(&key) else {
+        return;
+    };
+    held.keeps.retain(|keep| !checked.contains(keep));
+
+    let mut diff_base = pre_push_body.clone().shared_part();
+    let mut mine = Body::of(held);
+
+    let remote_entries = remote.body.entries();
+    let pre_entries = diff_base.entries();
+    let mut claimed_targets: HashSet<u64> = pre_entries
+        .iter()
+        .filter_map(|(old_id, pre_entry)| {
+            (remote_entries.get(old_id) == Some(pre_entry)).then_some(*old_id)
+        })
+        .collect();
+    let mut id_moves: Vec<(u64, u64)> = Vec::new();
+    for (old_id, pre_entry) in &pre_entries {
+        if remote_entries.get(old_id) == Some(pre_entry) {
+            continue;
+        }
+        if let Some((new_id, _)) = remote_entries.iter().find(|(rid, re)| {
+            *rid != old_id && !claimed_targets.contains(rid) && re.same_words(pre_entry)
+        }) {
+            claimed_targets.insert(*new_id);
+            id_moves.push((*old_id, *new_id));
+        }
+    }
+
+    let final_body = if mine.same_entries(&diff_base) {
+        moving::renumbered_batch(held, &id_moves);
+        remote.body.clone()
+    } else {
+        // Move any newly added in-flight local entries out of target IDs that pre-push entries
+        // were remapped to during a 409 merge, then apply all remappings simultaneously so
+        // chained shifts (e.g. `[(2, 3), (3, 4)]`) never collide or drop in-flight edits.
+        let mut temp_next = mine
+            .next
+            .max(remote.body.next)
+            .max(diff_base.next)
+            .max(held.next);
+        let move_targets: HashSet<u64> = id_moves.iter().map(|&(_, new_id)| new_id).collect();
+        let in_flight_colliders: Vec<u64> = mine
+            .entries()
+            .keys()
+            .copied()
+            .filter(|id| !pre_entries.contains_key(id) && move_targets.contains(id))
+            .collect();
+        let mut all_moves = id_moves.clone();
+        for id in in_flight_colliders {
+            let fresh = temp_next;
+            temp_next = temp_next.saturating_add(1);
+            all_moves.push((id, fresh));
+        }
+        remap_body_ids(&mut diff_base, &id_moves);
+        remap_body_ids(&mut mine, &all_moves);
+        moving::renumbered_batch(held, &all_moves);
+        held.next = held.next.max(remote.body.next).max(temp_next);
+        let (rebased_body, moved) =
+            rebased(&remote.body, &diff_base, &mine, || state.next_id(&key));
+        if let Some(held) = state.held.get_mut(&key) {
+            moving::renumbered_batch(held, &moved);
+        }
+        rebased_body
+    };
+
+    let Some(held) = state.held.get_mut(&key) else {
+        return;
+    };
+    held.next = final_body.next.max(remote.body.next).max(held.next);
+    held.rules = final_body.rules;
+    held.knowledge = with_local_checks(final_body.knowledge, &held.knowledge);
+    held.writers = final_body.writers;
+    held.base = Some(remote);
+    held.refused.clear();
+
+    let mut touched = renumber_clashes(&mut state, shared);
+    touched.extend(drop_copies(&mut state, shared));
+    touched.sort();
+    touched.dedup();
+    memory.save(&mut state, &key);
+    for local in touched {
+        memory.save(&mut state, &local);
+    }
+    drop(state);
+    tell_clients(core, false);
 }
 
 /// Why the store under `key` cannot take what it holds now: the org's vault would refuse it.
@@ -1959,7 +2139,7 @@ mod wave_a3_tests {
         let org_id = "org-acme";
         let op_id = "op-studio";
         let legacy_hash = crate::server::shares::key("github.com/acme/studio");
-        let unified_hash = crate::server::shares::org_project_key(org_id, op_id);
+        let unified_hash = crate::server::shares::org_project_key_str(org_id, op_id);
         let legacy_key = format!("org:{org_id}:{legacy_hash}");
         let target_key = format!("org:{org_id}:{unified_hash}");
 
@@ -1989,7 +2169,7 @@ mod wave_a3_tests {
             name: "Acme".into(),
             project: unified_hash.clone(),
             org_project_id: Some(op_id.into()),
-            cloud_scope_org: Some(org_id.into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse(org_id).unwrap()),
             use_cloud_state: true,
             member: "member-me".into(),
             writes: true,
@@ -2042,5 +2222,487 @@ mod wave_a3_tests {
             promoted.writers.get(&teammate_known.id).map(String::as_str),
             Some("member-teammate")
         );
+    }
+
+    #[test]
+    fn org_memory_sync_readiness_unblocks_ee_only_without_cloud_sign_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let ee_cfg: sikemux_accounts::auth_config::AuthConfig =
+            serde_json::from_value(serde_json::json!({
+                "provider": "oidc",
+                "apiOrigin": "https://ee.acme.internal",
+                "appOrigin": "https://app.acme.internal",
+                "serverName": "Acme EE",
+                "oidc": {
+                    "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                    "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                    "clientId": "client-1",
+                    "scopes": ["openid"],
+                    "providerKind": "microsoft",
+                    "label": "Entra"
+                }
+            }))
+            .expect("valid auth config");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee");
+
+        // Neither Cloud nor EE loaded/signed in yet.
+        assert_eq!(sync_readiness(&core), (false, false));
+
+        // Only EE is loaded and signed in; Cloud remains unloaded & signed out.
+        ee.remote.inner.locked().path = Some(dir.path().join("ee-remote.json"));
+        ee.remote.inner.locked().stored.owner = Some("ee-user-1".into());
+        assert!(!core.servers().primary().remote.loaded());
+        assert!(core.servers().primary().remote.owner().is_none());
+        assert_eq!(sync_readiness(&core), (true, true));
+    }
+
+    #[test]
+    fn p0_1_apply_pushed_cloud_base_updates_live_held_so_next_tick_preserves_teammate_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-hash-1".into(),
+            org_project_id: Some("proj-1".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Baseline shared rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        // Local host added rule #2 locally on top of rev 1 base.
+        let pre_push_body = {
+            let memory = core.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 3;
+            held.rules.push(test_rule(1, "Baseline shared rule"));
+            held.rules.push(test_rule(2, "Host A concurrent rule"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        // 409 CAS merge on push committed rev 3: Host B's rule took #2, Host A's rule renumbered to #3.
+        let committed_v3 = Body::from_parts(
+            4,
+            vec![
+                test_rule(1, "Baseline shared rule"),
+                test_rule(2, "Host B concurrent rule"),
+                test_rule(3, "Host A concurrent rule"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core,
+            &shared,
+            &pre_push_body,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:40Z".into()),
+            },
+        );
+
+        // Live `held` must now reflect rev 3 AND match `held.base.body` so the next sync tick
+        // does NOT push a stale v4 that drops Host B's rule.
+        let state = core.memory().state.locked();
+        let held = state.held.get(&key).expect("org store present");
+        let base = held.base.as_ref().expect("base set");
+        assert_eq!(base.revision, 3);
+        let texts: Vec<&str> = held.rules.iter().map(|r| r.text.as_str()).collect();
+        assert!(texts.contains(&"Baseline shared rule"));
+        assert!(texts.contains(&"Host B concurrent rule"));
+        assert!(texts.contains(&"Host A concurrent rule"));
+        assert!(
+            Body::of(held).same_entries(&base.body),
+            "next sync tick must see zero diff after 409 CAS merge and must not push stale v4"
+        );
+    }
+
+    #[test]
+    fn p0_1_apply_pushed_cloud_base_rebases_in_flight_local_edit_onto_409_merge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-hash-2".into(),
+            org_project_id: Some("proj-2".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Baseline shared rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        let pre_push_body = {
+            let memory = core.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 3;
+            held.rules.push(test_rule(1, "Baseline shared rule"));
+            held.rules.push(test_rule(2, "Host A pushed rule"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            // Simulate an in-flight local edit added while the async push was in flight,
+            // colliding with ID #3 that the 409 merge assigns to Host A's pushed rule.
+            held.rules.push(test_rule(3, "Host A in-flight local rule"));
+            held.writers.insert(3, "member-a".into());
+            held.next = 4;
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        let committed_v3 = Body::from_parts(
+            4,
+            vec![
+                test_rule(1, "Baseline shared rule"),
+                test_rule(2, "Host B concurrent rule"),
+                test_rule(3, "Host A pushed rule"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core,
+            &shared,
+            &pre_push_body,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:40Z".into()),
+            },
+        );
+
+        let state = core.memory().state.locked();
+        let held = state.held.get(&key).expect("org store present");
+        let texts: Vec<&str> = held.rules.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(held.rules.len(), 4);
+        assert!(texts.contains(&"Baseline shared rule"));
+        assert!(texts.contains(&"Host B concurrent rule"));
+        assert!(texts.contains(&"Host A pushed rule"));
+        assert!(texts.contains(&"Host A in-flight local rule"));
+        let unique_ids: HashSet<u64> = held.rules.iter().map(|r| r.id).collect();
+        assert_eq!(
+            unique_ids.len(),
+            4,
+            "all rebased rules must have unique IDs"
+        );
+        assert!(
+            !Body::of(held).same_entries(&held.base.as_ref().unwrap().body),
+            "in-flight local rule remains pending for next push without dropping Host B's rule"
+        );
+    }
+
+    #[test]
+    fn p1_2_apply_pushed_cloud_base_handles_chained_id_shifts_and_metadata() {
+        // Case A: no in-flight edits, chained shift [(2, 3), (3, 4)] must move metadata
+        // simultaneously without collapsing entry #2's metadata onto entry #4.
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let core_a = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir_a.path()),
+        )
+        .expect("core a");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-chain".into(),
+            org_project_id: Some("proj-chain".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Base rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        let pre_push_a = {
+            let memory = core_a.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 4;
+            held.rules.push(test_rule(1, "Base rule"));
+            held.rules.push(test_rule(2, "Local rule two"));
+            held.rules.push(test_rule(3, "Local rule three"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.writers.insert(3, "member-a".into());
+            held.renumbered.insert(10, 2);
+            held.renumbered.insert(20, 3);
+            held.not_now.insert(2);
+            held.waiting.insert(2);
+            held.waiting.insert(3);
+            held.dropped.insert(2, "alice".into());
+            held.dropped.insert(3, "bob".into());
+            held.absorbed.push(moving::Absorbed::for_test(
+                2,
+                "proj:other",
+                test_rule(91, "Absorbed for two"),
+            ));
+            held.absorbed.push(moving::Absorbed::for_test(
+                3,
+                "proj:other",
+                test_rule(92, "Absorbed for three"),
+            ));
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body.clone(),
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        // 409 merge inserts Host B at #2, shifting Local #2 -> #3 and Local #3 -> #4.
+        let committed_v3 = Body::from_parts(
+            5,
+            vec![
+                test_rule(1, "Base rule"),
+                test_rule(2, "Host B inserted at two"),
+                test_rule(3, "Local rule two"),
+                test_rule(4, "Local rule three"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+                (4, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core_a,
+            &shared,
+            &pre_push_a,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.clone().shared_part(),
+                made: Some("2026-12-30T00:01:00Z".into()),
+            },
+        );
+
+        {
+            let state = core_a.memory().state.locked();
+            let held = state.held.get(&key).expect("held a");
+            assert_eq!(held.renumbered.get(&2), Some(&3));
+            assert_eq!(held.renumbered.get(&3), Some(&4));
+            assert_eq!(held.renumbered.get(&10), Some(&3));
+            assert_eq!(held.renumbered.get(&20), Some(&4));
+            assert!(held.not_now.contains(&3) && !held.not_now.contains(&4));
+            assert!(held.waiting.contains(&3) && held.waiting.contains(&4));
+            assert_eq!(held.dropped.get(&3).map(String::as_str), Some("alice"));
+            assert_eq!(held.dropped.get(&4).map(String::as_str), Some("bob"));
+            let absorbed_intos: Vec<u64> = held.absorbed.iter().map(|a| a.target_id()).collect();
+            assert_eq!(absorbed_intos, vec![3, 4]);
+        }
+
+        // Case B: with in-flight edit to #2, in-flight delete of #3, and in-flight new rule #4
+        // colliding with the target of (3 -> 4), chained shift [(2, 3), (3, 4)] must preserve
+        // #2's edit on #3, apply #3's delete to #4, preserve #4's new rule on #5, and keep
+        // metadata exact.
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let core_b = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir_b.path()),
+        )
+        .expect("core b");
+
+        let pre_push_b = {
+            let memory = core_b.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 4;
+            held.rules.push(test_rule(1, "Base rule"));
+            held.rules.push(test_rule(2, "Local rule two"));
+            held.rules.push(test_rule(3, "Local rule three"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.writers.insert(3, "member-c".into());
+            held.renumbered.insert(10, 2);
+            held.renumbered.insert(20, 3);
+            held.not_now.insert(2);
+            held.waiting.insert(2);
+            held.dropped.insert(2, "alice".into());
+            held.dropped.insert(3, "bob".into());
+            held.absorbed.push(moving::Absorbed::for_test(
+                2,
+                "proj:other",
+                test_rule(91, "Absorbed for two"),
+            ));
+            held.absorbed.push(moving::Absorbed::for_test(
+                3,
+                "proj:other",
+                test_rule(92, "Absorbed for three"),
+            ));
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+
+            // In-flight local mutations while push is running:
+            // 1) edit #2 in place
+            held.rules
+                .iter_mut()
+                .find(|r| r.id == 2)
+                .expect("rule 2")
+                .text = "Local rule two edited in flight".into();
+            // 2) delete #3
+            held.rules.retain(|r| r.id != 3);
+            held.writers.remove(&3);
+            // 3) add new #4 (colliding with 3 -> 4 target)
+            held.rules.push(test_rule(4, "In-flight new rule four"));
+            held.writers.insert(4, "member-a".into());
+            held.next = 5;
+
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        apply_pushed_cloud_base(
+            &core_b,
+            &shared,
+            &pre_push_b,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:00Z".into()),
+            },
+        );
+
+        let state = core_b.memory().state.locked();
+        let held = state.held.get(&key).expect("held b");
+        let by_id: BTreeMap<u64, &str> =
+            held.rules.iter().map(|r| (r.id, r.text.as_str())).collect();
+        assert_eq!(by_id.get(&1), Some(&"Base rule"));
+        assert_eq!(by_id.get(&2), Some(&"Host B inserted at two"));
+        assert_eq!(
+            by_id.get(&3),
+            Some(&"Local rule two edited in flight"),
+            "in-flight edit to #2 must land on #3 without being dropped or duplicated"
+        );
+        assert!(
+            !by_id.contains_key(&4),
+            "in-flight delete of #3 must delete #4 (not #3)"
+        );
+        assert_eq!(
+            by_id.get(&5),
+            Some(&"In-flight new rule four"),
+            "in-flight #4 must shift cleanly to #5"
+        );
+        assert_eq!(held.rules.len(), 4);
+        assert_eq!(held.renumbered.get(&2), Some(&3));
+        assert_eq!(held.renumbered.get(&3), Some(&4));
+        assert_eq!(held.renumbered.get(&10), Some(&3));
+        assert_eq!(held.renumbered.get(&20), Some(&4));
+        assert!(held.not_now.contains(&3) && !held.not_now.contains(&4));
+        assert!(held.waiting.contains(&3) && !held.waiting.contains(&4));
+        assert_eq!(held.dropped.get(&3).map(String::as_str), Some("alice"));
+        assert_eq!(held.dropped.get(&4).map(String::as_str), Some("bob"));
+        let absorbed_intos: Vec<u64> = held.absorbed.iter().map(|a| a.target_id()).collect();
+        assert_eq!(absorbed_intos, vec![3, 4]);
     }
 }

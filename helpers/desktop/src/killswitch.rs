@@ -73,7 +73,7 @@ impl Drop for KillSwitchGuard {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{mpsc, Arc};
 
     use super::KillSwitchGuard;
@@ -82,12 +82,24 @@ mod macos {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
     const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const ESCAPE_KEYCODE: i64 = 53;
     const SYNTHETIC_TAG: i64 = 0x5349_4B45; // "SIKE"
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
 
     type CGEventTapCallback = unsafe extern "C" fn(
         proxy: *mut c_void,
@@ -109,6 +121,7 @@ mod macos {
         ) -> *mut c_void;
         fn CGEventTapEnable(tap: *mut c_void, enable: bool);
         fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -137,6 +150,8 @@ mod macos {
     struct TapContext {
         abort: AbortSignal,
         own_pid: i64,
+        tap: AtomicPtr<c_void>,
+        stop: Arc<AtomicBool>,
     }
 
     unsafe extern "C" fn callback(
@@ -145,22 +160,52 @@ mod macos {
         event: *mut c_void,
         user_info: *mut c_void,
     ) -> *mut c_void {
-        if event_type == K_CG_EVENT_KEY_DOWN && !event.is_null() && !user_info.is_null() {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            if !user_info.is_null() {
+                // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
+                let ctx = unsafe { &*(user_info as *const TapContext) };
+                if !ctx.stop.load(Ordering::Acquire) {
+                    let tap = ctx.tap.load(Ordering::Acquire);
+                    if !tap.is_null() {
+                        // SAFETY: tap is a valid CFMachPortRef until shutdown invalidates it.
+                        unsafe { CGEventTapEnable(tap, true) };
+                    }
+                }
+            }
+            return event;
+        }
+        if !event.is_null() && !user_info.is_null() {
             // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
             let ctx = unsafe { &*(user_info as *const TapContext) };
-            // SAFETY: event is a valid CGEventRef passed by CoreGraphics.
-            let keycode =
-                unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-            if keycode == ESCAPE_KEYCODE {
-                // SAFETY: reading standard CGEvent integer fields from a valid event.
-                let src_pid = unsafe {
-                    CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID)
-                };
-                // SAFETY: reading user data tag to ignore our own synthetic keystrokes.
-                let user_data =
-                    unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
-                if src_pid != ctx.own_pid && user_data != SYNTHETIC_TAG {
-                    ctx.abort.trigger_escape();
+            // SAFETY: reading standard CGEvent integer fields from a valid event.
+            let src_pid =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID) };
+            // SAFETY: reading user data tag to ignore our own synthetic events.
+            let user_data =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+            if src_pid != ctx.own_pid && user_data != SYNTHETIC_TAG {
+                match event_type {
+                    K_CG_EVENT_KEY_DOWN => {
+                        ctx.abort.note_human_key();
+                        // SAFETY: event is a valid CGEventRef passed by CoreGraphics.
+                        let keycode = unsafe {
+                            CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE)
+                        };
+                        if keycode == ESCAPE_KEYCODE {
+                            ctx.abort.trigger_escape();
+                        }
+                    }
+                    K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN => {
+                        ctx.abort.note_human_click();
+                    }
+                    K_CG_EVENT_MOUSE_MOVED => {
+                        // SAFETY: event is a valid mouse CGEventRef.
+                        let pt = unsafe { CGEventGetLocation(event) };
+                        ctx.abort.note_human_mouse_move(pt.x, pt.y);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -182,9 +227,14 @@ mod macos {
             let ctx = Box::new(TapContext {
                 abort,
                 own_pid: i64::from(std::process::id()),
+                tap: AtomicPtr::new(std::ptr::null_mut()),
+                stop: Arc::clone(&stop_thread),
             });
             let ctx_ptr = Box::into_raw(ctx);
-            let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
+            let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
+                | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+                | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+                | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN);
             // SAFETY: valid CGEventTapCreate parameters; callback only reads ctx_ptr while tap is valid.
             let tap = unsafe {
                 CGEventTapCreate(
@@ -202,12 +252,17 @@ mod macos {
                 let _ = unsafe { Box::from_raw(ctx_ptr) };
                 return;
             }
+            // SAFETY: ctx_ptr is exclusively owned here before enabling the tap.
+            unsafe { (*ctx_ptr).tap.store(tap, Ordering::Release) };
             // SAFETY: tap is non-null CFMachPortRef.
             let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
             if source.is_null() {
                 let _ = tx.send(None);
                 // SAFETY: invalidating and releasing tap before reclaiming Box.
                 unsafe {
+                    (*ctx_ptr)
+                        .tap
+                        .store(std::ptr::null_mut(), Ordering::Release);
                     CFMachPortInvalidate(tap);
                     CFRelease(tap);
                     let _ = Box::from_raw(ctx_ptr);
@@ -232,6 +287,9 @@ mod macos {
             }
             // SAFETY: disable, detach, and invalidate tap before freeing TapContext.
             unsafe {
+                (*ctx_ptr)
+                    .tap
+                    .store(std::ptr::null_mut(), Ordering::Release);
                 CGEventTapEnable(tap, false);
                 CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
                 CFMachPortInvalidate(tap);

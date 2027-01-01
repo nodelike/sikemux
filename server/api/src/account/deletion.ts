@@ -2,6 +2,7 @@ import release from "@sikemux/protocol/release.json" with { type: "json" };
 import { sql, type Kysely } from "kysely";
 
 import { audit, type Actor } from "../audit.ts";
+import { invalidateStandingCache, type StandingCache } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { removeDevice } from "../devices/removal.ts";
 import { appendEvent, notifyAccount } from "../events/log.ts";
@@ -160,10 +161,54 @@ export async function markDeleted(
         storedRequestUploads,
       };
     });
+  invalidateStandingCache(db, userId);
   if (storedPages.length && stash) await removePageFiles(stash, storedPages);
   if (storedRequestUploads.length && stash)
     await removeStashFiles(stash, storedRequestUploads);
   return deletion;
+}
+
+/**
+ * Freezes an account immediately and broadcasts a `notifyAccount` wake so open `/v1/live`
+ * connections close and standing caches invalidate without waiting for a sweep.
+ */
+export async function freezeAccount(
+  db: Kysely<Tables>,
+  userId: string,
+  {
+    actor,
+    detail,
+    standingCache,
+  }: {
+    actor: Actor;
+    detail?: Record<string, unknown>;
+    standingCache?: StandingCache | undefined;
+  },
+): Promise<Date> {
+  const frozenAt = await db.transaction().execute(async (trx) => {
+    await trx
+      .insertInto("users")
+      .values({ id: userId })
+      .onConflict((oc) => oc.column("id").doNothing())
+      .execute();
+    const row = await trx
+      .updateTable("users")
+      .set({ frozen_at: sql<Date>`coalesce(frozen_at, now())` })
+      .where("id", "=", userId)
+      .returning("frozen_at")
+      .executeTakeFirstOrThrow();
+    await notifyAccount(trx, userId);
+    await audit(trx, {
+      userId,
+      actor,
+      action: "account.frozen",
+      ...(detail ? { detail } : {}),
+    });
+    return row.frozen_at ?? new Date();
+  });
+  standingCache?.changed(userId);
+  invalidateStandingCache(db, userId);
+  return frozenAt;
 }
 
 /**

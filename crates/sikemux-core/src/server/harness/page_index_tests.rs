@@ -255,6 +255,11 @@ fn promoted_artifacts_never_auto_expire_after_sixty_days() {
                 key: "share-key".into(),
                 theme: String::new(),
                 told: true,
+                access_level: None,
+                org_id: None,
+                project_id: None,
+                server_id: None,
+                app_origin: None,
             },
             None,
         )
@@ -323,6 +328,11 @@ fn cross_agent_same_project_versions_group_pin_share_and_migrate_cleanly() {
                 key: "k1".into(),
                 theme: String::new(),
                 told: true,
+                access_level: None,
+                org_id: None,
+                project_id: None,
+                server_id: None,
+                app_origin: None,
             },
             None,
         )
@@ -515,7 +525,7 @@ fn v7_to_v8_migration_backfills_starred_versions_and_creates_anchor_tables() {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, DERIVED_FROM_VERSION);
+        assert_eq!(user_version, PAGE_SHARE_SERVER_VERSION);
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap()
@@ -949,7 +959,7 @@ fn v8_to_v9_migration_adds_derived_from_json_and_preserves_provenance_across_rev
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, DERIVED_FROM_VERSION);
+        assert_eq!(user_version, PAGE_SHARE_SERVER_VERSION);
     }
 
     // Store provenance references (with deduplication) and verify roundtrip.
@@ -1238,4 +1248,280 @@ fn listed_page_staleness_fields_are_optional_and_wire_compatible() {
     );
     let roundtrip: ListedPage = serde_json::from_value(encoded_stale).expect("roundtrip");
     assert_eq!(roundtrip, stale_page);
+}
+
+#[test]
+fn v10_to_v11_migration_adds_share_server_columns_and_uses_stored_app_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+
+    // Seed a v10 database (like v0.6.11-nightly) without server_id/app_origin columns.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL,
+                ask INTEGER,
+                call TEXT,
+                kept INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                settled INTEGER,
+                seen INTEGER NOT NULL DEFAULT 0,
+                from_teammate TEXT,
+                starred INTEGER NOT NULL DEFAULT 0,
+                work_id INTEGER,
+                version_group TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                asset_kind TEXT NOT NULL DEFAULT 'artifact',
+                source_path TEXT,
+                media_meta_json TEXT,
+                derived_from_json TEXT
+            );
+            CREATE TABLE page_shares (
+                scope TEXT NOT NULL,
+                title TEXT NOT NULL,
+                id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                anyone INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                theme TEXT NOT NULL,
+                behind INTEGER NOT NULL DEFAULT 0,
+                problem TEXT,
+                told INTEGER NOT NULL DEFAULT 0,
+                access_level TEXT,
+                org_id TEXT,
+                project_id TEXT,
+                PRIMARY KEY (scope, title)
+            );
+            CREATE TABLE deliverable_shares (
+                target_key TEXT PRIMARY KEY,
+                share_id TEXT NOT NULL UNIQUE,
+                key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_count INTEGER NOT NULL,
+                items_json TEXT NOT NULL,
+                told INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                problem TEXT,
+                access_level TEXT,
+                org_id TEXT,
+                project_id TEXT
+            );
+            PRAGMA user_version = 10;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pages (id, title, project, agent, name, at, seen, version_group, version, asset_kind)
+             VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'Legacy Share', '/proj/swishx', 'a1', 'Bot', 1000, 1000, 'project:/proj/swishx::Legacy Share', 1, 'artifact')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, told)
+             VALUES ('project:/proj/swishx', 'Legacy Share', 'legacy123', 'klegacy', 1, 0, '', 0, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let index = PageIndex::new(Some(dir.path()));
+    let legacy = index
+        .share_by_id("legacy123")
+        .unwrap()
+        .expect("legacy share readable after v10 -> v11 migration");
+    assert_eq!(legacy.server_id, None);
+    assert_eq!(legacy.app_origin, None);
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, PAGE_SHARE_SERVER_VERSION);
+    }
+
+    // Storing a share with explicit server_id & app_origin returns that origin right from list()/get().
+    index
+        .add(&Shown {
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            title: "EE Share".into(),
+            project: "/proj/swishx".into(),
+            agent: "a1".into(),
+            name: "Bot".into(),
+            ask: None,
+        })
+        .unwrap();
+    index
+        .shared(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &Link {
+                id: "ee456".into(),
+                key: "kee".into(),
+                theme: String::new(),
+                told: false,
+                access_level: Some("org".into()),
+                org_id: Some("org_swishx".into()),
+                project_id: None,
+                server_id: Some("srv_aae0550a1b664088".into()),
+                app_origin: Some("https://app.sikemux.swishx.com".into()),
+            },
+            None,
+        )
+        .unwrap();
+
+    let listed = index
+        .get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &HashSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        listed.shared.as_ref().map(|s| s.url.as_str()),
+        Some("https://app.sikemux.swishx.com/p/ee456#kee")
+    );
+    let batch = index
+        .share_servers_by_ids(&["ee456".into(), "legacy123".into()])
+        .unwrap();
+    assert_eq!(
+        batch.get("ee456"),
+        Some(&(
+            Some("srv_aae0550a1b664088".into()),
+            Some("https://app.sikemux.swishx.com".into()),
+        ))
+    );
+    assert_eq!(batch.get("legacy123"), Some(&(None, None)));
+}
+
+#[test]
+fn synced_share_preserves_server_metadata_on_pre_v11_sync_and_rejects_untrusted_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = PageIndex::new(Some(dir.path()));
+    index
+        .add(&Shown {
+            id: "cccccccccccccccccccccccccccccccc".into(),
+            title: "Design Doc".into(),
+            project: "/proj/swishx".into(),
+            agent: "a1".into(),
+            name: "Bot".into(),
+            ask: None,
+        })
+        .unwrap();
+
+    // Record a v11 share with server_id + app_origin.
+    index
+        .record_synced_share(
+            "cccccccccccccccccccccccccccccccc",
+            "a1",
+            "Design Doc",
+            &Link {
+                id: "share_same".into(),
+                key: "ksame".into(),
+                theme: String::new(),
+                told: false,
+                access_level: Some("org".into()),
+                org_id: Some("org_swishx".into()),
+                project_id: None,
+                server_id: Some("srv_swishx".into()),
+                app_origin: Some("https://APP.SIKEMUX.SWISHX.COM/".into()),
+            },
+        )
+        .unwrap();
+
+    // Canonicalized on ingest.
+    let saved = index.share_by_id("share_same").unwrap().unwrap();
+    assert_eq!(saved.server_id.as_deref(), Some("srv_swishx"));
+    assert_eq!(
+        saved.app_origin.as_deref(),
+        Some("https://app.sikemux.swishx.com")
+    );
+
+    // An older pre-v11 host re-syncs the SAME share ID with server_id/app_origin = None.
+    // Must preserve our recorded server_id and app_origin.
+    index
+        .record_synced_share(
+            "cccccccccccccccccccccccccccccccc",
+            "a1",
+            "Design Doc",
+            &Link {
+                id: "share_same".into(),
+                key: "ksame".into(),
+                theme: String::new(),
+                told: true,
+                access_level: Some("org".into()),
+                org_id: Some("org_swishx".into()),
+                project_id: None,
+                server_id: None,
+                app_origin: None,
+            },
+        )
+        .unwrap();
+    let after_old_sync = index.share_by_id("share_same").unwrap().unwrap();
+    assert_eq!(after_old_sync.server_id.as_deref(), Some("srv_swishx"));
+    assert_eq!(
+        after_old_sync.app_origin.as_deref(),
+        Some("https://app.sikemux.swishx.com")
+    );
+
+    // A DIFFERENT share ID replacing the group must NOT inherit stale server metadata, and
+    // invalid app_origin values are stripped to None on ingest.
+    index
+        .record_synced_share(
+            "cccccccccccccccccccccccccccccccc",
+            "a1",
+            "Design Doc",
+            &Link {
+                id: "share_new".into(),
+                key: "knew".into(),
+                theme: String::new(),
+                told: false,
+                access_level: Some("public".into()),
+                org_id: None,
+                project_id: None,
+                server_id: None,
+                app_origin: Some("javascript:alert(1)".into()),
+            },
+        )
+        .unwrap();
+    let replaced = index.share_by_id("share_new").unwrap().unwrap();
+    assert_eq!(replaced.server_id, None);
+    assert_eq!(replaced.app_origin, None);
+
+    // Even if a malicious/corrupt app_origin is written directly to SQLite, listed_row ignores it
+    // and falls back to the default origin instead of emitting it verbatim.
+    let db_path = dir.path().join(DATABASE);
+    let default_url = crate::server::share::page::url("share_new", "knew");
+    for bad_origin in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://evil.tld",
+        "https://user:pass@evil.tld",
+        "https://evil.tld/r?u=foo",
+    ] {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE page_shares SET app_origin = ?1 WHERE id = 'share_new'",
+            [bad_origin],
+        )
+        .unwrap();
+        let listed = index
+            .get("cccccccccccccccccccccccccccccccc", &HashSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            listed.shared.as_ref().map(|s| s.url.as_str()),
+            Some(default_url.as_str()),
+            "listed_row must reject untrusted app_origin {bad_origin:?}"
+        );
+    }
+
+    // Chunked share_servers_by_ids works cleanly above 500 IDs.
+    let mut ids: Vec<String> = (0..550).map(|i| format!("missing_{i}")).collect();
+    ids.push("share_new".into());
+    let batch = index.share_servers_by_ids(&ids).unwrap();
+    assert!(batch.contains_key("share_new"));
 }

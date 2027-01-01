@@ -33,7 +33,6 @@ const COMMANDS: &[&str] = &[
     "window.git",
     "window.agents",
     "window.hosts",
-    "window.swarm",
     "window.thoughts",
     "window.playbook",
     "window.pages",

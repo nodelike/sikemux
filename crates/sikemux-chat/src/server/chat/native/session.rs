@@ -4,6 +4,7 @@
 
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -47,8 +48,229 @@ use super::process::Released;
 use super::process::{AgentRecord, Process};
 use crate::server::activity_log::{Compaction, ModelCall};
 pub use sikemux_drivers::server::chat::native::session::{
-    slim, Backend, Prompt, RestartReason, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
+    slim, Backend, Opened, Prompt, RestartReason, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
 };
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Type-erased [`Backend`] so [`run`] and [`Running`] compile once rather than
+/// once per driver (`Acp`, `Claude`, `Codex`, `Muse`, `Opencode`, `Pi`).
+trait DynBackend: Send {
+    fn prompt<'a>(&'a mut self, turn: u64, prompt: Prompt) -> BoxFut<'a, Result<(), String>>;
+    fn steer(&mut self, prompt: Prompt) -> BoxFut<'static, Result<Steered, String>>;
+    fn cancel<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn set_permission_mode<'a>(
+        &'a mut self,
+        mode: PermissionMode,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn needs_permission_sync(&self) -> bool;
+    fn sync_permission_mode<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn set_config<'a>(
+        &'a mut self,
+        config_id: &'a str,
+        value: &'a str,
+    ) -> BoxFut<'a, Result<Value, String>>;
+    fn stop_task<'a>(&'a mut self, task_id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn supports_handoff(&self) -> bool;
+    fn supports_compact(&self) -> bool;
+    fn compact<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn suggest(&mut self);
+    fn handoff<'a>(&'a mut self) -> BoxFut<'a, Result<String, String>>;
+    fn end_handoff<'a>(&'a mut self) -> BoxFut<'a, ()>;
+    fn mcp_app(
+        &mut self,
+        request: crate::server::mcp_apps::ServerRequest,
+    ) -> BoxFut<'static, Result<Value, String>>;
+    fn answer_dialog(&mut self, id: &str, answer: String, choice: Option<usize>);
+    fn authenticate<'a>(&'a mut self, method_id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn rewind<'a>(&'a mut self, message_id: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
+    fn closed<'a>(&'a self) -> BoxFut<'a, String>;
+    fn pid(&self) -> u32;
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>>;
+    fn reloadable(&self) -> bool;
+    fn reach(&self) -> Option<Reach>;
+    fn stop<'a>(self: Box<Self>) -> BoxFut<'a, ()>
+    where
+        Self: 'a;
+    fn release<'a>(self: Box<Self>) -> BoxFut<'a, Result<(Value, Released), String>>
+    where
+        Self: 'a;
+    fn responder_from_value(&self, reply: Value) -> Result<Respond, String>;
+}
+
+struct BoxedBackend<B>(B);
+
+impl<B: Backend> DynBackend for BoxedBackend<B> {
+    fn prompt<'a>(&'a mut self, turn: u64, prompt: Prompt) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.prompt(turn, prompt))
+    }
+    fn steer(&mut self, prompt: Prompt) -> BoxFut<'static, Result<Steered, String>> {
+        Box::pin(self.0.steer(prompt))
+    }
+    fn cancel<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.cancel())
+    }
+    fn set_permission_mode<'a>(
+        &'a mut self,
+        mode: PermissionMode,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.set_permission_mode(mode))
+    }
+    fn needs_permission_sync(&self) -> bool {
+        self.0.needs_permission_sync()
+    }
+    fn sync_permission_mode<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.sync_permission_mode())
+    }
+    fn set_config<'a>(
+        &'a mut self,
+        config_id: &'a str,
+        value: &'a str,
+    ) -> BoxFut<'a, Result<Value, String>> {
+        Box::pin(self.0.set_config(config_id, value))
+    }
+    fn stop_task<'a>(&'a mut self, task_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.stop_task(task_id))
+    }
+    fn supports_handoff(&self) -> bool {
+        self.0.supports_handoff()
+    }
+    fn supports_compact(&self) -> bool {
+        self.0.supports_compact()
+    }
+    fn compact<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.compact())
+    }
+    fn suggest(&mut self) {
+        self.0.suggest()
+    }
+    fn handoff<'a>(&'a mut self) -> BoxFut<'a, Result<String, String>> {
+        Box::pin(self.0.handoff())
+    }
+    fn end_handoff<'a>(&'a mut self) -> BoxFut<'a, ()> {
+        Box::pin(self.0.end_handoff())
+    }
+    fn mcp_app(
+        &mut self,
+        request: crate::server::mcp_apps::ServerRequest,
+    ) -> BoxFut<'static, Result<Value, String>> {
+        Box::pin(self.0.mcp_app(request))
+    }
+    fn answer_dialog(&mut self, id: &str, answer: String, choice: Option<usize>) {
+        self.0.answer_dialog(id, answer, choice)
+    }
+    fn authenticate<'a>(&'a mut self, method_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.authenticate(method_id))
+    }
+    fn rewind<'a>(&'a mut self, message_id: &'a str) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(self.0.rewind(message_id))
+    }
+    fn closed<'a>(&'a self) -> BoxFut<'a, String> {
+        Box::pin(self.0.closed())
+    }
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.0.exit_watch()
+    }
+    fn reloadable(&self) -> bool {
+        self.0.reloadable()
+    }
+    fn reach(&self) -> Option<Reach> {
+        self.0.reach()
+    }
+    fn stop<'a>(self: Box<Self>) -> BoxFut<'a, ()>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.0.stop())
+    }
+    fn release<'a>(self: Box<Self>) -> BoxFut<'a, Result<(Value, Released), String>>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.0.release())
+    }
+    fn responder_from_value(&self, reply: Value) -> Result<Respond, String> {
+        serde_json::from_value::<B::Reply>(reply)
+            .map(|reply| self.0.responder(reply))
+            .map_err(|error| error.to_string())
+    }
+}
+
+type StartedBackend<'b> = Result<(Box<dyn DynBackend + 'b>, Opened), String>;
+
+trait BackendFactory<'b>: Send + Sync {
+    fn supports_instructions(&self, launch: &ChatLaunch) -> bool;
+    fn effort_mid_turn(&self) -> bool;
+    fn start<'a>(
+        &'a self,
+        launch: &'a ChatLaunch,
+        brief: Option<&'a str>,
+        sink: Sink,
+    ) -> BoxFut<'a, StartedBackend<'b>>
+    where
+        'b: 'a;
+    #[cfg(unix)]
+    fn adopt(
+        &self,
+        launch: &ChatLaunch,
+        sink: Sink,
+        state: Value,
+        agent: (
+            Process,
+            sikemux_drivers::server::chat::native::process::Writer,
+            sikemux_drivers::server::chat::native::process::Lines,
+        ),
+    ) -> Result<Box<dyn DynBackend + 'b>, String>;
+}
+
+struct Factory<B>(PhantomData<fn() -> B>);
+
+impl<'b, B: Backend + 'b> BackendFactory<'b> for Factory<B> {
+    fn supports_instructions(&self, launch: &ChatLaunch) -> bool {
+        B::supports_instructions(launch)
+    }
+    fn effort_mid_turn(&self) -> bool {
+        B::EFFORT_MID_TURN
+    }
+    fn start<'a>(
+        &'a self,
+        launch: &'a ChatLaunch,
+        brief: Option<&'a str>,
+        sink: Sink,
+    ) -> BoxFut<'a, StartedBackend<'b>>
+    where
+        'b: 'a,
+    {
+        Box::pin(async move {
+            let (backend, opened) = B::start(launch, brief, sink).await?;
+            Ok((
+                Box::new(BoxedBackend(backend)) as Box<dyn DynBackend + 'b>,
+                opened,
+            ))
+        })
+    }
+    #[cfg(unix)]
+    fn adopt(
+        &self,
+        launch: &ChatLaunch,
+        sink: Sink,
+        state: Value,
+        agent: (
+            Process,
+            sikemux_drivers::server::chat::native::process::Writer,
+            sikemux_drivers::server::chat::native::process::Lines,
+        ),
+    ) -> Result<Box<dyn DynBackend + 'b>, String> {
+        let backend = B::adopt(launch, sink, state, agent)?;
+        Ok(Box::new(BoxedBackend(backend)))
+    }
+}
 
 impl From<&Replay> for Prompt {
     fn from(replay: &Replay) -> Self {
@@ -146,6 +368,10 @@ struct PendingNetworkRetry {
     needs_catalog_rebind: bool,
 }
 
+/// Delay before running a deferred backend process restart for a permission
+/// mode switch, so rapid toggles coalesce without spawning throwaway processes.
+const PERMISSION_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+
 enum Woke {
     Command(Option<ChatCommand>),
     Closed(String),
@@ -153,6 +379,7 @@ enum Woke {
     Failed(Failed),
     Stalled(u64),
     Settled(Settled),
+    SyncPermissionMode,
     RetryNetwork,
 }
 
@@ -602,14 +829,7 @@ enum Sent {
 }
 
 fn after_turn(chat: Arc<Chat>, command: ChatCommand) {
-    tokio::spawn(async move {
-        tokio::select! {
-            () = chat.turn_ended() => {
-                let _ = chat.send(command);
-            }
-            () = chat.commands.closed() => {}
-        }
-    });
+    chat.queue_after_turn(command);
 }
 
 /// A chat's brief as context handed over with its first message, titled by its first line.
@@ -701,6 +921,17 @@ pub async fn run<B: Backend>(
     commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
     opening: Begin,
 ) -> Result<Outcome, String> {
+    let factory = Factory::<B>(PhantomData);
+    run_dyn(&factory, chat, launch, commands, opening).await
+}
+
+async fn run_dyn<'b>(
+    factory: &'b dyn BackendFactory<'b>,
+    chat: Arc<Chat>,
+    launch: ChatLaunch,
+    commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+    opening: Begin,
+) -> Result<Outcome, String> {
     chat.at_rest.store(false, Ordering::Release);
     let provider = launch.provider.clone();
     let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<Failed>();
@@ -731,7 +962,10 @@ pub async fn run<B: Backend>(
                 )
                 .await
             }
-            None => sikemux_corekit::cli::manifest::instructions(false),
+            None => sikemux_corekit::cli::manifest::instructions_for_project(
+                false,
+                launch.cwd.ancestors().any(|dir| dir.join(".git").exists()),
+            ),
         };
         Some(instructions)
     } else {
@@ -784,7 +1018,7 @@ pub async fn run<B: Backend>(
             if first && chat.history_in_place() {
                 chat.feed.let_out();
             }
-            let supports_instructions = B::supports_instructions(&launch);
+            let supports_instructions = factory.supports_instructions(&launch);
             let brief = supports_instructions.then(|| chat.brief()).flatten();
             let start_rev = chat
                 .core
@@ -793,7 +1027,7 @@ pub async fn run<B: Backend>(
             let reaching_provider = chat.with_model_token(&launch)?;
             let started = tokio::time::timeout(
                 super::super::START_TIMEOUT,
-                B::start(&reaching_provider, brief.as_deref(), sink.clone()),
+                factory.start(&reaching_provider, brief.as_deref(), sink.clone()),
             )
             .await
             .unwrap_or_else(|_| {
@@ -881,7 +1115,7 @@ pub async fn run<B: Backend>(
             if replay.is_some() {
                 chat.start_prompted();
             }
-            chat.note_agent(backend.pid());
+            chat.note_agent(backend.pid(), backend.exit_watch());
             let start = state.start();
             let shown = (chat.core.upgrade())
                 .filter(|_| first && launch.resume_id.is_none())
@@ -909,13 +1143,13 @@ pub async fn run<B: Backend>(
             let [stdin, stdout, stderr] = pipes;
             let adopted = Process::adopt(&launch, &agent, stdin, stdout, stderr)
                 .inspect_err(|_| super::process::kill_and_reap(agent.pid))
-                .and_then(|process| B::adopt(&launch, sink(false), kept, process));
+                .and_then(|process| factory.adopt(&launch, sink(false), kept, process));
             match adopted {
                 Ok(backend) => {
-                    chat.note_agent(backend.pid());
+                    chat.note_agent(backend.pid(), backend.exit_watch());
                     for asked in asked {
-                        match serde_json::from_value(asked.reply.clone()) {
-                            Ok(reply) => chat.hold_again(asked, backend.responder(reply)),
+                        match backend.responder_from_value(asked.reply.clone()) {
+                            Ok(responder) => chat.hold_again(asked, responder),
                             Err(error) => eprintln!(
                                 "sikemux core: a question handed over could not be read: {error}"
                             ),
@@ -938,6 +1172,7 @@ pub async fn run<B: Backend>(
         chat,
         launch: &launch,
         provider: &provider,
+        factory,
         backend,
         state,
         stalled: stalled_tx,
@@ -945,96 +1180,183 @@ pub async fn run<B: Backend>(
         sink: telling,
     };
     rotation::runs_on(&running.chat, running.footing());
-    running.opened(replay).await;
-    let end = loop {
-        if !running.chat.prompted() && commands.is_empty() {
-            running.ready_rotation(commands).await;
-            if !running.chat.working() && !running.chat.prompted() && commands.is_empty() {
-                running.compact_over_cap().await;
-            }
-        }
-        running.rest();
-        // What the agent already said is taken in before the next command,
-        // so a turn's failure or end is never cut off by letting go of the
-        // agent.
-        let retry_at = running
-            .state
-            .network_retry_wait
-            .as_ref()
-            .map(|wait| wait.next_at);
-        let woke = tokio::select! {
-            biased;
-            Some(reason) = running.broken.recv() => Woke::Broken(reason),
-            Some(failed) = failed_rx.recv() => Woke::Failed(failed),
-            Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
-            Some(settled) = settled_rx.recv() => Woke::Settled(settled),
-            reason = running.backend.closed() => Woke::Closed(reason),
-            command = commands.recv() => Woke::Command(command),
-            () = async {
-                match retry_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => Woke::RetryNetwork,
-        };
-        running.chat.at_rest.store(false, Ordering::Release);
-        let next = match woke {
-            Woke::Command(Some(ChatCommand::HandOver { reply })) => {
-                return Ok(running.hand_over(reply).await);
-            }
-            Woke::Command(Some(ChatCommand::TakeHandoff)) => {
-                if running.chat.working()
-                    || running.chat.prompted()
-                    || running.chat.feed.has_queued()
-                    || !commands.is_empty()
+    let mut deferred = VecDeque::new();
+    let mut pending_permission_sync: Option<tokio::time::Instant> = None;
+    let end = match running.opened(replay).await {
+        ControlFlow::Break(end) => end,
+        ControlFlow::Continue(()) => loop {
+            if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
+                running.ready_rotation(commands).await;
+                if !running.chat.working()
+                    && !running.chat.prompted()
+                    && deferred.is_empty()
+                    && commands.is_empty()
                 {
-                    running.chat.meter.compaction_failed();
-                } else if running.backend.supports_handoff() {
-                    match running.take_note(commands).await {
-                        Ok(note) => {
-                            running.chat.rotation.note_handoff(note);
-                            running.chat.meter.compaction_over();
+                    running.compact_over_cap().await;
+                }
+            }
+            let woke = if let Some(command) = deferred.pop_front() {
+                Woke::Command(Some(command))
+            } else {
+                running.rest();
+                // What the agent already said is taken in before the next command,
+                // so a turn's failure or end is never cut off by letting go of the
+                // agent.
+                let retry_at = running
+                    .state
+                    .network_retry_wait
+                    .as_ref()
+                    .map(|wait| wait.next_at);
+                let sync_at = pending_permission_sync.filter(|_| {
+                    !running.chat.prompted() && running.backend.needs_permission_sync()
+                });
+                tokio::select! {
+                    biased;
+                    Some(reason) = running.broken.recv() => Woke::Broken(reason),
+                    Some(failed) = failed_rx.recv() => Woke::Failed(failed),
+                    Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
+                    Some(settled) = settled_rx.recv() => Woke::Settled(settled),
+                    reason = running.backend.closed() => Woke::Closed(reason),
+                    command = commands.recv() => Woke::Command(command),
+                    () = async {
+                        match sync_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
                         }
-                        Err(error) => {
-                            running.chat.meter.compaction_failed();
-                            eprintln!("sikemux core: no handoff note was taken: {error}");
+                    } => Woke::SyncPermissionMode,
+                    () = async {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Woke::RetryNetwork,
+                }
+            };
+            running.chat.at_rest.store(false, Ordering::Release);
+            let next = match woke {
+                Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
+                    let mut replies = vec![reply];
+                    while matches!(
+                        deferred.front(),
+                        Some(ChatCommand::SetPermissionMode { .. })
+                    ) {
+                        if let Some(ChatCommand::SetPermissionMode {
+                            mode: newer,
+                            reply: newer_reply,
+                        }) = deferred.pop_front()
+                        {
+                            mode = newer;
+                            replies.push(newer_reply);
                         }
                     }
-                } else if running.backend.supports_compact() {
-                    if let Err(error) = running.backend.compact().await {
+                    if deferred.is_empty() {
+                        while let Ok(queued) = commands.try_recv() {
+                            match queued {
+                                ChatCommand::SetPermissionMode {
+                                    mode: newer,
+                                    reply: newer_reply,
+                                } => {
+                                    mode = newer;
+                                    replies.push(newer_reply);
+                                }
+                                other => {
+                                    deferred.push_back(other);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let flow = running.set_permission_mode(mode, replies).await;
+                    if flow.is_continue() {
+                        pending_permission_sync = running
+                            .backend
+                            .needs_permission_sync()
+                            .then(|| tokio::time::Instant::now() + PERMISSION_SYNC_DEBOUNCE);
+                    }
+                    flow
+                }
+                Woke::SyncPermissionMode => {
+                    if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
+                        pending_permission_sync = None;
+                        if running.backend.needs_permission_sync() {
+                            match running.backend.sync_permission_mode().await {
+                                Ok(()) => running.chat.note_agent(
+                                    running.backend.pid(),
+                                    running.backend.exit_watch(),
+                                ),
+                                Err(error) => {
+                                    eprintln!(
+                                        "sikemux core: deferred permission sync failed: {error}"
+                                    );
+                                }
+                            }
+                        }
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+                Woke::Command(Some(ChatCommand::HandOver { reply })) => {
+                    return Ok(running.hand_over(reply).await);
+                }
+                Woke::Command(Some(ChatCommand::TakeHandoff)) => {
+                    if running.chat.working()
+                        || running.chat.prompted()
+                        || running.chat.feed.has_queued()
+                        || !deferred.is_empty()
+                        || !commands.is_empty()
+                    {
+                        running.chat.meter.compaction_failed();
+                    } else if running.backend.supports_handoff() {
+                        match running.take_note(commands).await {
+                            Ok(note) => {
+                                running.chat.rotation.note_handoff(note);
+                                running.chat.meter.compaction_over();
+                            }
+                            Err(error) => {
+                                running.chat.meter.compaction_failed();
+                                eprintln!("sikemux core: no handoff note was taken: {error}");
+                            }
+                        }
+                    } else if running.backend.supports_compact() {
+                        if let Err(error) = running.compact_backend().await {
+                            running.chat.meter.compaction_failed();
+                            eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                        }
+                    } else {
+                        running.chat.meter.compaction_failed();
+                    }
+                    ControlFlow::Continue(())
+                }
+                Woke::Command(Some(ChatCommand::Compact)) => {
+                    if running.chat.working()
+                        || running.chat.prompted()
+                        || running.chat.feed.has_queued()
+                        || !deferred.is_empty()
+                        || !commands.is_empty()
+                    {
+                        running.chat.meter.compaction_failed();
+                    } else if let Err(error) = running.compact_backend().await {
                         running.chat.meter.compaction_failed();
                         eprintln!("sikemux core: an idle chat was not compacted: {error}");
                     }
-                } else {
-                    running.chat.meter.compaction_failed();
+                    ControlFlow::Continue(())
                 }
-                ControlFlow::Continue(())
-            }
-            Woke::Command(Some(ChatCommand::Compact)) => {
-                if running.chat.working()
-                    || running.chat.prompted()
-                    || running.chat.feed.has_queued()
-                    || !commands.is_empty()
-                {
-                    running.chat.meter.compaction_failed();
-                } else if let Err(error) = running.backend.compact().await {
-                    running.chat.meter.compaction_failed();
-                    eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                Woke::Command(Some(command)) => {
+                    running.command(command, commands, &mut deferred).await
                 }
-                ControlFlow::Continue(())
+                Woke::Command(None) => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
+                Woke::Closed(reason) => ControlFlow::Break(running.stopped(false, reason).await),
+                Woke::Broken(reason) => ControlFlow::Break(running.stopped(true, reason).await),
+                Woke::Failed(failed) => running.failed(failed).await,
+                Woke::Settled(settled) => running.settled(settled),
+                Woke::Stalled(stalled) => running.stalled(stalled).await,
+                Woke::RetryNetwork => running.execute_network_retry(false).await,
+            };
+            if let ControlFlow::Break(end) = next {
+                break end;
             }
-            Woke::Command(Some(command)) => running.command(command).await,
-            Woke::Command(None) => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
-            Woke::Closed(reason) => ControlFlow::Break(running.stopped(false, reason).await),
-            Woke::Broken(reason) => ControlFlow::Break(running.stopped(true, reason).await),
-            Woke::Failed(failed) => running.failed(failed).await,
-            Woke::Settled(settled) => running.settled(settled),
-            Woke::Stalled(stalled) => running.stalled(stalled).await,
-            Woke::RetryNetwork => running.execute_network_retry(false).await,
-        };
-        if let ControlFlow::Break(end) = next {
-            break end;
-        }
+        },
     };
     running.tell_reach();
     running.backend.stop().await;
@@ -1042,11 +1364,12 @@ pub async fn run<B: Backend>(
 }
 
 /// A chat's loop while its agent runs, which takes what woke it one at a time.
-struct Running<'a, B> {
+struct Running<'a, 'b> {
     chat: Arc<Chat>,
     launch: &'a ChatLaunch,
     provider: &'a str,
-    backend: B,
+    factory: &'b dyn BackendFactory<'b>,
+    backend: Box<dyn DynBackend + 'b>,
     state: SessionState,
     stalled: mpsc::UnboundedSender<u64>,
     broken: mpsc::UnboundedReceiver<String>,
@@ -1057,13 +1380,20 @@ struct Running<'a, B> {
 enum Summarise {
     Ready,
     Cancelled,
+    Ended,
     Stopped { broke: bool, reason: String },
 }
 
-impl<B: Backend> Running<'_, B> {
+impl<'a, 'b> Running<'a, 'b> {
+    fn empty_antigravity_catalog(&self) -> bool {
+        self.provider == "antigravity"
+            && self.state.setup.get("configOptions").is_some()
+            && !crate::acp::pickers::offers_any(&self.state.setup, "model")
+    }
+
     /// Waits out a stop asked before this core took the chat over, and sends the prompt the
     /// agent was started again to carry on with.
-    async fn opened(&mut self, replay: Option<Replay>) {
+    async fn opened(&mut self, replay: Option<Replay>) -> ControlFlow<Outcome> {
         if let Some(turn) = self.state.stopping.filter(|turn| *turn == self.state.turn) {
             if self.chat.prompted() {
                 stall_later(turn, &self.stalled);
@@ -1074,11 +1404,31 @@ impl<B: Backend> Running<'_, B> {
                 self.take_calm_reports(&mut replay);
                 self.show(&replay);
             }
+            if self.state.catalog_restarted && self.empty_antigravity_catalog() {
+                if replay.announce {
+                    self.chat.begin_turn();
+                }
+                self.state.last_prompt = Some(Replay {
+                    announce: false,
+                    ..replay
+                });
+                if self.schedule_network_retry(true) {
+                    return ControlFlow::Continue(());
+                }
+                self.fail_network_permanently(
+                    Failure::lost_connection(
+                        "Antigravity could not load its model catalog while offline",
+                    ),
+                    None,
+                );
+                return ControlFlow::Continue(());
+            }
             if !crate::server::chat::prompt::is_command(&replay.text) {
                 self.rotate_if_due().await;
             }
-            self.send(replay).await;
+            return self.send(replay).await;
         }
+        ControlFlow::Continue(())
     }
 
     /// The session the chat runs on now, and its model and account.
@@ -1121,6 +1471,15 @@ impl<B: Backend> Running<'_, B> {
         rotation::readied(&self.chat, &session, note);
     }
 
+    async fn compact_backend(&mut self) -> Result<(), String> {
+        if self.backend.needs_permission_sync() {
+            self.backend.sync_permission_mode().await?;
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
+        }
+        self.backend.compact().await
+    }
+
     /// Compacts an Antigravity chat that finished a turn at or past its cap while its
     /// prompt cache is still hot.
     async fn compact_over_cap(&mut self) {
@@ -1130,7 +1489,7 @@ impl<B: Backend> Running<'_, B> {
         if !cap::compact_over_cap(&core, &self.chat, sikemux_process::clock::epoch_ms()) {
             return;
         }
-        if let Err(error) = self.backend.compact().await {
+        if let Err(error) = self.compact_backend().await {
             self.chat.meter.compaction_failed();
             eprintln!("sikemux core: an Antigravity chat over cap was not compacted: {error}");
         }
@@ -1185,7 +1544,11 @@ impl<B: Backend> Running<'_, B> {
             )
         });
         let brief_rev = (core.chat_above().memory_revision)(&core);
-        let brief = rotation::brief_for(&core, &self.chat, B::supports_instructions(self.launch));
+        let brief = rotation::brief_for(
+            &core,
+            &self.chat,
+            self.factory.supports_instructions(self.launch),
+        );
         if !rotation::pays(&core, &self.chat, reason, &brief.whole) {
             rotation::stays(&self.chat, self.footing());
             return;
@@ -1197,7 +1560,8 @@ impl<B: Backend> Running<'_, B> {
         let started = match self.chat.model_token(&launch) {
             Ok((grant, launch)) => tokio::time::timeout(
                 STARTING,
-                B::start(&launch, Some(&brief.instructions), self.sink.clone()),
+                self.factory
+                    .start(&launch, Some(&brief.instructions), self.sink.clone()),
             )
             .await
             .unwrap_or_else(|_| Err("it took too long to start".to_owned()))
@@ -1219,7 +1583,7 @@ impl<B: Backend> Running<'_, B> {
         };
         self.sink.loaded();
         self.chat.set_seen_mem_rev(brief_rev);
-        if B::supports_instructions(self.launch) {
+        if self.factory.supports_instructions(self.launch) {
             let rotated_brief =
                 (!brief.instructions.is_empty()).then(|| brief.instructions.clone());
             self.chat.set_brief(rotated_brief.clone());
@@ -1236,7 +1600,8 @@ impl<B: Backend> Running<'_, B> {
         let old = std::mem::replace(&mut self.backend, backend);
         old.stop().await;
         self.state.reloadable = self.backend.reloadable();
-        self.chat.note_agent(self.backend.pid());
+        self.chat
+            .note_agent(self.backend.pid(), self.backend.exit_watch());
         // Until the fresh session has answered, a restart takes the old one up again.
         rotation::rotated(&self.chat, from.clone(), self.footing());
         let at = sikemux_process::clock::epoch_ms();
@@ -1269,8 +1634,15 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Waits for any in-flight backend compaction to finish before starting a turn, so
-    /// messages never race with compaction or miss post-compaction context.
-    async fn wait_for_compaction(&mut self) -> Summarise {
+    /// messages never race with compaction or miss post-compaction context. Keeps servicing
+    /// inbound commands (steers, queued prompts, mailbox letters, cancel) so user messages
+    /// render immediately instead of stalling behind compaction.
+    async fn wait_for_compaction(
+        &mut self,
+        mut replay: Option<&mut Replay>,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> Summarise {
         const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
         if !self.chat.meter.compacting() {
             return Summarise::Ready;
@@ -1293,6 +1665,156 @@ impl<B: Backend> Running<'_, B> {
                     self.chat.meter.compaction_over();
                     return Summarise::Stopped { broke: false, reason };
                 }
+                command = commands.recv() => match command {
+                    None => {
+                        let _ = self.backend.cancel().await;
+                        self.chat.meter.compaction_over();
+                        return Summarise::Ended;
+                    }
+                    Some(ChatCommand::Cancel) => {
+                        let _ = self.backend.cancel().await;
+                        self.chat.meter.compaction_over();
+                        return Summarise::Cancelled;
+                    }
+                    Some(ChatCommand::Steer {
+                        text,
+                        paths,
+                        context,
+                        shown,
+                        whose,
+                        reply,
+                    }) => {
+                        if let Some(pending) = replay.as_deref_mut().filter(|_| self.chat.prompted()) {
+                            let non_empty = !text.trim().is_empty()
+                                || !paths.is_empty()
+                                || !context.is_empty();
+                            if non_empty {
+                                if !shown {
+                                    self.chat.record_prompt(None, &text, &paths, &context, whose);
+                                }
+                                if crate::server::chat::prompt::is_command(&pending.text)
+                                    || crate::server::chat::prompt::is_command(&text)
+                                    || self.chat.has_after_turn()
+                                {
+                                    after_turn(
+                                        self.chat.clone(),
+                                        ChatCommand::Prompt {
+                                            message_id: None,
+                                            text,
+                                            paths,
+                                            context,
+                                            shown: true,
+                                            whose,
+                                        },
+                                    );
+                                } else {
+                                    merge_steer_into_replay(pending, text, paths, context, whose);
+                                }
+                            }
+                            let _ = reply.send(Ok(Steered::Injected));
+                        } else {
+                            let _ = reply.send(Ok(Steered::PromptRequired));
+                        }
+                    }
+                    Some(ChatCommand::Prompt {
+                        message_id,
+                        text,
+                        paths,
+                        context,
+                        shown,
+                        whose,
+                    }) if self.chat.prompted() => {
+                        if shown {
+                            after_turn(
+                                self.chat.clone(),
+                                ChatCommand::Prompt {
+                                    message_id,
+                                    text,
+                                    paths,
+                                    context,
+                                    shown,
+                                    whose,
+                                },
+                            );
+                        } else if !self.chat.feed.enqueue(super::super::queue::Queued::new(
+                            message_id, text, paths, context, whose,
+                        )) {
+                            self.chat.error(error_message(
+                                "too many messages are waiting for this turn",
+                            ));
+                        }
+                    }
+                    Some(ChatCommand::Letter {
+                        text,
+                        paths,
+                        person,
+                        reply,
+                    }) => {
+                        let can_merge = self.chat.prompted()
+                            && self.chat.can_steer()
+                            && !self.chat.has_after_turn()
+                            && !crate::server::chat::prompt::is_command(&text);
+                        if let Some(pending) = replay.as_deref_mut().filter(|pending| {
+                            can_merge && !crate::server::chat::prompt::is_command(&pending.text)
+                        }) {
+                            let whose = Whose::of(person);
+                            let non_empty = !text.trim().is_empty() || !paths.is_empty();
+                            if non_empty {
+                                self.chat.record_prompt(None, &text, &paths, &[], whose);
+                                merge_steer_into_replay(pending, text, paths, Vec::new(), whose);
+                            }
+                            let _ = reply.send(Delivery::Steered);
+                        } else if self.chat.prompted() && !self.chat.can_steer() {
+                            let _ = reply.send(Delivery::Refused);
+                        } else {
+                            let _ = reply.send(Delivery::Busy);
+                        }
+                    }
+                    Some(
+                        ChatCommand::Compact
+                        | ChatCommand::TakeHandoff
+                        | ChatCommand::Suggest,
+                    ) => {}
+                    Some(ChatCommand::Edit { reply, .. }) if self.chat.prompted() => {
+                        let _ = reply.send(Err(
+                            "Stop the current turn before editing a message".into(),
+                        ));
+                    }
+                    Some(ChatCommand::SetPermissionMode { reply, .. }) if self.chat.prompted() => {
+                        let _ = reply.send(Err(
+                            "Stop the current turn before changing permissions".into(),
+                        ));
+                    }
+                    Some(ChatCommand::SetConfig {
+                        config_id,
+                        value,
+                        reply,
+                    }) => {
+                        if self.chat.prompted()
+                            && !(self.factory.effort_mid_turn() && self.is_effort(&config_id))
+                        {
+                            let _ = reply.send(Err(
+                                "Stop the current turn before changing the model".into(),
+                            ));
+                        } else {
+                            deferred.push_back(ChatCommand::SetConfig {
+                                config_id,
+                                value,
+                                reply,
+                            });
+                        }
+                    }
+                    Some(ChatCommand::AnswerDialog { id, answer, choice }) => {
+                        self.backend.answer_dialog(&id, answer, choice);
+                    }
+                    Some(ChatCommand::McpApp { request, reply }) => {
+                        let asking = self.backend.mcp_app(request);
+                        tokio::spawn(async move {
+                            let _ = reply.send(asking.await);
+                        });
+                    }
+                    Some(other) => deferred.push_back(other),
+                },
                 () = notified => {}
                 () = tokio::time::sleep(LOOK) => {}
             }
@@ -1307,17 +1829,23 @@ impl<B: Backend> Running<'_, B> {
 
     /// Summarises a big chat whose prompt cache expired before its message goes, unless the
     /// person keeps the full history, so the message reads the summary rather than all of it.
-    async fn summarise_first(&mut self) -> Summarise {
+    async fn summarise_first(
+        &mut self,
+        replay: &mut Replay,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> Summarise {
         if !self.backend.supports_compact() || !cap::summarises_first(&self.chat) {
             return Summarise::Ready;
         }
         cap::summarising(&self.chat);
-        if let Err(error) = self.backend.compact().await {
+        if let Err(error) = self.compact_backend().await {
             eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
             self.chat.meter.compaction_failed();
             return Summarise::Ready;
         }
-        self.wait_for_compaction().await
+        self.wait_for_compaction(Some(replay), commands, deferred)
+            .await
     }
 
     /// Writes down where the chat stands before the loop waits for what comes next.
@@ -1362,7 +1890,7 @@ impl<B: Backend> Running<'_, B> {
 
     /// Starts the next turn with `replay`, which is kept to go again should the agent be
     /// started again under the chat, or says why it could not start.
-    async fn send(&mut self, mut replay: Replay) {
+    async fn send(&mut self, mut replay: Replay) -> ControlFlow<Outcome> {
         self.state.turn += 1;
         self.chat.begin_turn();
         let mut pending_mem_rev: Option<(u64, u64)> = None;
@@ -1394,7 +1922,7 @@ impl<B: Backend> Running<'_, B> {
                 }
                 // Attach the frozen PinnedBrief before any dynamic per-turn sideband (`memory-delta`,
                 // `memory-jit`, `turn_digest`) so the prompt cache prefix stays 100% hot on Turn 1.
-                let carries = !B::supports_instructions(self.launch)
+                let carries = !self.factory.supports_instructions(self.launch)
                     && replay.context.len() < MAX_CONTEXT_ITEMS
                     && !replay.context.iter().any(rotation::is_brief);
                 if carries {
@@ -1445,7 +1973,7 @@ impl<B: Backend> Running<'_, B> {
                         .await,
                 );
             } else {
-                let carries = !B::supports_instructions(self.launch)
+                let carries = !self.factory.supports_instructions(self.launch)
                     && replay.context.len() < MAX_CONTEXT_ITEMS
                     && !replay.context.iter().any(rotation::is_brief);
                 if carries {
@@ -1455,10 +1983,22 @@ impl<B: Backend> Running<'_, B> {
                 }
             }
         }
-        let prompt_res = self
-            .backend
-            .prompt(self.state.turn, Prompt::from(&replay))
-            .await;
+        let prompt_res = if self.backend.needs_permission_sync() {
+            match self.backend.sync_permission_mode().await {
+                Ok(()) => {
+                    self.chat
+                        .note_agent(self.backend.pid(), self.backend.exit_watch());
+                    self.backend
+                        .prompt(self.state.turn, Prompt::from(&replay))
+                        .await
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            self.backend
+                .prompt(self.state.turn, Prompt::from(&replay))
+                .await
+        };
         if let Some((old_rev, new_rev)) = pending_mem_rev {
             if prompt_res.is_ok() {
                 self.chat.set_seen_mem_rev(new_rev);
@@ -1475,7 +2015,7 @@ impl<B: Backend> Running<'_, B> {
         });
         if let Err(error) = prompt_res {
             if sounds_offline(&error) && self.schedule_network_retry(false) {
-                return;
+                return ControlFlow::Continue(());
             }
             if sounds_offline(&error) {
                 self.fail_network_permanently(Failure::lost_connection(error), None);
@@ -1483,6 +2023,7 @@ impl<B: Backend> Running<'_, B> {
                 self.chat.fail_turn(error_message(error));
             }
         }
+        ControlFlow::Continue(())
     }
 
     fn network_retry_policy(&self) -> NetworkRetryPolicy {
@@ -1650,6 +2191,15 @@ impl<B: Backend> Running<'_, B> {
         );
         self.chat.clear_open_tools();
         self.state.turn += 1;
+        if self.backend.needs_permission_sync() {
+            if let Err(error) = self.backend.sync_permission_mode().await {
+                self.state.network_retry_active = None;
+                self.chat.fail_turn(error_message(error));
+                return ControlFlow::Continue(());
+            }
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
+        }
         if let Err(error) = self
             .backend
             .prompt(self.state.turn, Prompt::from(&prompt))
@@ -1683,8 +2233,8 @@ impl<B: Backend> Running<'_, B> {
         );
     }
 
-    async fn stopped(&self, broke: bool, reason: String) -> Outcome {
-        stopped(&self.chat, self.launch, &self.state, broke, reason).await
+    fn stopped(&self, broke: bool, reason: String) -> impl Future<Output = Outcome> + Send + '_ {
+        stopped(&self.chat, self.launch, &self.state, broke, reason)
     }
 
     /// A turn failed: the agent is started again signed in anew or on another account when
@@ -1986,7 +2536,12 @@ impl<B: Backend> Running<'_, B> {
         ControlFlow::Break(Outcome::Ended(SessionEnd::Exited))
     }
 
-    async fn command(&mut self, command: ChatCommand) -> ControlFlow<Outcome> {
+    async fn command(
+        &mut self,
+        command: ChatCommand,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         match command {
             ChatCommand::Letter {
                 text,
@@ -1996,7 +2551,15 @@ impl<B: Backend> Running<'_, B> {
             } if !self.chat.prompted() => {
                 let _ = reply.send(Delivery::NewTurn);
                 return self
-                    .prompt(None, text, paths, Vec::new(), Sent::Letter { person })
+                    .prompt(
+                        None,
+                        text,
+                        paths,
+                        Vec::new(),
+                        Sent::Letter { person },
+                        commands,
+                        deferred,
+                    )
                     .await;
             }
             ChatCommand::Letter {
@@ -2020,6 +2583,8 @@ impl<B: Backend> Running<'_, B> {
                         paths,
                         context,
                         Sent::Prompt { shown, whose },
+                        commands,
+                        deferred,
                     )
                     .await;
             }
@@ -2029,18 +2594,22 @@ impl<B: Backend> Running<'_, B> {
                 paths,
                 context,
                 reply,
-            } => return self.edit(message_id, text, paths, context, reply).await,
+            } => {
+                return self
+                    .edit(message_id, text, paths, context, reply, commands, deferred)
+                    .await;
+            }
             ChatCommand::SwitchAccount { account, moved } => {
                 return self.switch_account(account, moved).await;
             }
             ChatCommand::SetPermissionMode { mode, reply } => {
-                self.set_permission_mode(mode, reply).await
+                return self.set_permission_mode(mode, vec![reply]).await;
             }
             ChatCommand::SetConfig {
                 config_id,
                 value,
                 reply,
-            } => self.set_config(config_id, value, reply).await,
+            } => return self.set_config(config_id, value, reply).await,
             ChatCommand::Steer {
                 text,
                 paths,
@@ -2056,10 +2625,10 @@ impl<B: Backend> Running<'_, B> {
             }
             ChatCommand::Resume { prompt } => {
                 if !self.chat.start_prompted() {
-                    return self.again(prompt).await;
+                    return self.again(prompt, commands, deferred).await;
                 }
             }
-            ChatCommand::RetryFailed => return self.retry_failed().await,
+            ChatCommand::RetryFailed => return self.retry_failed(commands, deferred).await,
             ChatCommand::Authenticate { method_id, reply } => {
                 let answer = if offers_sign_in(&self.state.capabilities, &method_id) {
                     self.backend.authenticate(&method_id).await
@@ -2109,7 +2678,7 @@ impl<B: Backend> Running<'_, B> {
         reply: tokio::sync::oneshot::Sender<Delivery>,
     ) {
         if self.state.network_retry_wait.is_some() {
-            let _ = reply.send(Delivery::Refused);
+            let _ = reply.send(Delivery::Busy);
             return;
         }
         let prompt = Prompt {
@@ -2136,6 +2705,7 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Starts a turn with what was sent, or holds it for after the running turn.
+    #[allow(clippy::too_many_arguments)]
     async fn prompt(
         &mut self,
         message_id: Option<String>,
@@ -2143,6 +2713,8 @@ impl<B: Backend> Running<'_, B> {
         paths: Vec<String>,
         context: Vec<ChatContext>,
         sent: Sent,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
     ) -> ControlFlow<Outcome> {
         let (shown, whose, by_letter) = match sent {
             Sent::Prompt { shown, whose } => (shown, whose, false),
@@ -2183,9 +2755,7 @@ impl<B: Backend> Running<'_, B> {
         let sign_in_changed = changed.is_some()
             && self.state.signed_in_at_start.is_some()
             && changed != self.state.signed_in_at_start;
-        let empty_antigravity_catalog = self.provider == "antigravity"
-            && self.state.setup.get("configOptions").is_some()
-            && !crate::acp::pickers::offers_any(&self.state.setup, "model");
+        let empty_antigravity_catalog = self.empty_antigravity_catalog();
         if self.state.reloadable
             && (sign_in_changed || self.state.rebind_for_mcp || empty_antigravity_catalog)
         {
@@ -2208,11 +2778,17 @@ impl<B: Backend> Running<'_, B> {
             self.take_calm_reports(&mut replay);
             self.show(&replay);
         }
-        match self.wait_for_compaction().await {
+        match self
+            .wait_for_compaction(Some(&mut replay), commands, deferred)
+            .await
+        {
             Summarise::Ready => {}
             Summarise::Cancelled => {
                 self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                 return ControlFlow::Continue(());
+            }
+            Summarise::Ended => {
+                return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
             }
             Summarise::Stopped { broke, reason } => {
                 return ControlFlow::Break(self.stopped(broke, reason).await);
@@ -2224,23 +2800,26 @@ impl<B: Backend> Running<'_, B> {
         }
         if !crate::server::chat::prompt::is_command(&replay.text) {
             self.rotate_if_due().await;
-            match self.summarise_first().await {
+            match self.summarise_first(&mut replay, commands, deferred).await {
                 Summarise::Ready => {}
                 Summarise::Cancelled => {
                     self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                     return ControlFlow::Continue(());
+                }
+                Summarise::Ended => {
+                    return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
                 }
                 Summarise::Stopped { broke, reason } => {
                     return ControlFlow::Break(self.stopped(broke, reason).await);
                 }
             }
         }
-        self.send(replay).await;
-        ControlFlow::Continue(())
+        self.send(replay).await
     }
 
     /// Takes the conversation back to before the person's message `message_id` and sends
     /// its new text in its place.
+    #[allow(clippy::too_many_arguments)]
     async fn edit(
         &mut self,
         message_id: String,
@@ -2248,16 +2827,23 @@ impl<B: Backend> Running<'_, B> {
         paths: Vec<String>,
         mut context: Vec<ChatContext>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
     ) -> ControlFlow<Outcome> {
         if self.chat.prompted() {
             let _ = reply.send(Err("Stop the current turn before editing a message".into()));
             return ControlFlow::Continue(());
         }
-        match self.wait_for_compaction().await {
+        let editing = self.chat.hold_editing();
+        match self.wait_for_compaction(None, commands, deferred).await {
             Summarise::Ready => {}
             Summarise::Cancelled => {
                 let _ = reply.send(Err("Compaction was stopped before editing".into()));
                 return ControlFlow::Continue(());
+            }
+            Summarise::Ended => {
+                let _ = reply.send(Err("The chat ended before editing".into()));
+                return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
             }
             Summarise::Stopped { broke, reason } => {
                 let _ = reply.send(Err(reason.clone()));
@@ -2295,8 +2881,8 @@ impl<B: Backend> Running<'_, B> {
         self.take_calm_reports(&mut replay);
         self.show(&replay);
         self.chat.start_prompted();
-        self.send(replay).await;
-        ControlFlow::Continue(())
+        drop(editing);
+        self.send(replay).await
     }
 
     /// Moves the chat to `account`, once the running turn has stopped. Asked for the account
@@ -2382,17 +2968,29 @@ impl<B: Backend> Running<'_, B> {
     async fn set_permission_mode(
         &mut self,
         mode: PermissionMode,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
-    ) {
-        let result = if self.chat.prompted() {
-            Err("Stop the current turn before changing permissions".into())
-        } else {
-            self.backend.set_permission_mode(mode).await
+        replies: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ) -> ControlFlow<Outcome> {
+        let send_all = |replies: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
+                        result: Result<(), String>| {
+            for reply in replies {
+                let _ = reply.send(result.clone());
+            }
         };
+        if self.chat.prompted() {
+            send_all(
+                replies,
+                Err("Stop the current turn before changing permissions".into()),
+            );
+            return ControlFlow::Continue(());
+        }
+        let result = self.backend.set_permission_mode(mode).await;
         if result.is_ok() {
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
             self.chat.set_permission_mode(mode);
         }
-        let _ = reply.send(result);
+        send_all(replies, result);
+        ControlFlow::Continue(())
     }
 
     async fn set_config(
@@ -2400,8 +2998,9 @@ impl<B: Backend> Running<'_, B> {
         config_id: String,
         value: String,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
-    ) {
-        let blocked = self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id));
+    ) -> ControlFlow<Outcome> {
+        let blocked =
+            self.chat.prompted() && !(self.factory.effort_mid_turn() && self.is_effort(&config_id));
         let mut result = if blocked {
             Err("Stop the current turn before changing the model".into())
         } else {
@@ -2463,6 +3062,7 @@ impl<B: Backend> Running<'_, B> {
             self.chat.tell_options(&self.state.session_id, options);
         }
         let _ = reply.send(result.map(|options| json!({ "configOptions": options })));
+        ControlFlow::Continue(())
     }
 
     fn is_effort(&self, config_id: &str) -> bool {
@@ -2511,24 +3111,34 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Sends a prompt that ran before as a new turn.
-    async fn again(&mut self, prompt: Replay) -> ControlFlow<Outcome> {
+    async fn again(
+        &mut self,
+        mut prompt: Replay,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         self.state.fresh_turn(&self.chat);
-        match self.wait_for_compaction().await {
-            Summarise::Ready => {
-                self.send(prompt).await;
-                ControlFlow::Continue(())
-            }
+        match self
+            .wait_for_compaction(Some(&mut prompt), commands, deferred)
+            .await
+        {
+            Summarise::Ready => self.send(prompt).await,
             Summarise::Cancelled => {
                 self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                 ControlFlow::Continue(())
             }
+            Summarise::Ended => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
             Summarise::Stopped { broke, reason } => {
                 ControlFlow::Break(self.stopped(broke, reason).await)
             }
         }
     }
 
-    async fn retry_failed(&mut self) -> ControlFlow<Outcome> {
+    async fn retry_failed(
+        &mut self,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         if self.state.network_retry_wait.is_some() {
             return self.execute_network_retry(true).await;
         }
@@ -2559,7 +3169,7 @@ impl<B: Backend> Running<'_, B> {
                 })));
             }
         }
-        self.again(prompt).await
+        self.again(prompt, commands, deferred).await
     }
 
     async fn cancel(&mut self) {
@@ -2816,6 +3426,39 @@ fn offers_sign_in(capabilities: &Value, method_id: &str) -> bool {
 
 /// Whether `replay` is a raw message typed by the person (not a slash command,
 /// agent-message envelope, system prompt, trigger, or wrapped tool output).
+fn merge_steer_into_replay(
+    replay: &mut Replay,
+    text: String,
+    paths: Vec<String>,
+    context: Vec<ChatContext>,
+    whose: Whose,
+) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        if !replay.text.trim().is_empty() {
+            replay.text.push_str("\n\n");
+        } else {
+            replay.text.clear();
+        }
+        replay.text.push_str(trimmed);
+    }
+    for path in paths {
+        if !replay.paths.contains(&path) {
+            replay.paths.push(path);
+        }
+    }
+    for item in context {
+        if !replay
+            .context
+            .iter()
+            .any(|existing| existing.uri == item.uri)
+        {
+            replay.context.push(item);
+        }
+    }
+    replay.person |= whose.person;
+}
+
 pub(crate) fn is_raw_user_message(replay: &Replay) -> bool {
     if !replay.person {
         return false;

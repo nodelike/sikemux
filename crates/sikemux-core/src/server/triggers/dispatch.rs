@@ -20,7 +20,8 @@ use super::super::workspace::HeldChat;
 use super::super::Core;
 use super::api::unhook;
 use super::{
-    check, ci, on_mod, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger, MAX_HELD_REQUESTS,
+    check, ci, on_mod, push_reminders, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger,
+    MAX_HELD_REQUESTS,
 };
 
 /// Computes the next fire timestamp after `now` for a trigger due at `due`.
@@ -152,11 +153,14 @@ pub(crate) fn resume(core: &Arc<Core>) {
         }
     }
     for firing in missed {
-        tokio::spawn(fire(core.clone(), firing));
+        if let Some(Late::ChatClosed(due)) = firing.late {
+            push_reminders::sync_ack_async(core, &firing.trigger, due, None);
+        }
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     }
     if !held.is_empty() {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             for firing in held {
                 fire(core.clone(), firing).await;
             }
@@ -184,18 +188,22 @@ pub(crate) fn settle(core: &Arc<Core>) {
         looking,
         moved,
         next,
+        acked_reminders,
     } = core.triggers().take_due(Some(core), epoch_ms());
     if let Some(next) = next {
         core.triggers().wake.at(next);
     }
+    for (trigger, due, next_fire) in acked_reminders {
+        push_reminders::sync_ack_async(core, &trigger, due, next_fire);
+    }
     for id in looking {
-        tokio::spawn(look(core.clone(), id));
+        sikemux_base::runtime::spawn_task(look(core.clone(), id));
     }
     for trigger in firing.iter().map(|firing| &firing.trigger).chain(&moved) {
         show(core, trigger);
     }
     for firing in firing {
-        tokio::spawn(fire(core.clone(), firing));
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     }
 }
 
@@ -216,7 +224,7 @@ pub(super) fn project_lease_epoch_for_firing(
     let Some(identity) = identity else {
         return Some(0);
     };
-    let host_id = core.remote().core_id().unwrap_or_default();
+    let host_id = core.servers().any_core_id().unwrap_or_default();
     match core
         .leases()
         .can_fire_or_unmanaged(&identity, &host_id, now)
@@ -252,7 +260,7 @@ pub(super) async fn on_board(
         }
         None => trigger.prompt.clone(),
     };
-    let here = core.remote().core_id().unwrap_or_default();
+    let here = core.servers().any_core_id().unwrap_or_default();
     let fired = (trigger.id, here.as_str());
     let title = derive_board_trigger_title(trigger, request, subject.as_ref());
     match super::super::board::add_for_trigger(&core, project, fired, &title, &details, subject) {
@@ -545,12 +553,19 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         && trigger.park.is_none()
         && trigger.rundeck.is_none())
     .then(|| format!("trigger:{}", trigger.id));
-    if let Err(error) = messages::from_trigger_coalescing(
+    let prompt_wake = firing.last
+        || trigger.ci.is_some()
+        || trigger.park.is_some()
+        || trigger.rundeck.is_some()
+        || trigger.external_request.is_some()
+        || trigger.by_person();
+    if let Err(error) = messages::from_trigger_delivery(
         &core,
         trigger.agent_id.clone(),
         text,
         note.trim().to_owned(),
         coalesce,
+        prompt_wake,
     )
     .await
     {

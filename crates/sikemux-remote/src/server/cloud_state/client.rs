@@ -126,21 +126,17 @@ impl HttpCloudStateClient {
         Self { server }
     }
 
-    async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+    async fn send_value(
         &self,
         method: Method,
         path: &str,
-        body: Option<&Req>,
-    ) -> CoreResult<Resp> {
-        let upload = body
-            .map(|payload| {
-                serde_json::to_vec(payload).map(|bytes| Upload {
-                    bytes,
-                    content_type: "application/json".into(),
-                    headers: Vec::new(),
-                })
-            })
-            .transpose()?;
+        body: Option<Vec<u8>>,
+    ) -> CoreResult<serde_json::Value> {
+        let upload = body.map(|bytes| Upload {
+            bytes,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+        });
         let response = host_send_any_on(&self.server, method, path, upload).await?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|error| {
@@ -152,18 +148,18 @@ impl HttpCloudStateClient {
         if !status.is_success() {
             return Err(http_error(status, &bytes));
         }
-        serde_json::from_slice(&bytes).map_err(|error| {
+        sikemux_base::json::from_slice(&bytes).map_err(|error| {
             CoreError::from(format!(
                 "cloud state response for {path} could not be parsed: {error}"
             ))
         })
     }
 
-    async fn send_json_optional<Resp: DeserializeOwned>(
+    async fn send_value_optional(
         &self,
         method: Method,
         path: &str,
-    ) -> CoreResult<Option<Resp>> {
+    ) -> CoreResult<Option<serde_json::Value>> {
         let response = host_send_any_on(&self.server, method, path, None).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
@@ -178,7 +174,58 @@ impl HttpCloudStateClient {
         if !status.is_success() {
             return Err(http_error(status, &bytes));
         }
-        let parsed = serde_json::from_slice(&bytes).map_err(|error| {
+        let parsed = sikemux_base::json::from_slice(&bytes).map_err(|error| {
+            CoreError::from(format!(
+                "cloud state response for {path} could not be parsed: {error}"
+            ))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    async fn send_empty_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> CoreResult<()> {
+        let upload = body.map(|bytes| Upload {
+            bytes,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+        });
+        let response = host_send_any_on(&self.server, method, path, upload).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response.bytes().await.unwrap_or_default();
+            return Err(http_error(status, &bytes));
+        }
+        Ok(())
+    }
+
+    async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+    ) -> CoreResult<Resp> {
+        let body = body.map(serde_json::to_vec).transpose()?;
+        let value = self.send_value(method, path, body).await?;
+        serde_json::from_value(value).map_err(|error| {
+            CoreError::from(format!(
+                "cloud state response for {path} could not be parsed: {error}"
+            ))
+        })
+    }
+
+    async fn send_json_optional<Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> CoreResult<Option<Resp>> {
+        let Some(value) = self.send_value_optional(method, path).await? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_value(value).map_err(|error| {
             CoreError::from(format!(
                 "cloud state response for {path} could not be parsed: {error}"
             ))
@@ -192,22 +239,8 @@ impl HttpCloudStateClient {
         path: &str,
         body: Option<&Req>,
     ) -> CoreResult<()> {
-        let upload = body
-            .map(|payload| {
-                serde_json::to_vec(payload).map(|bytes| Upload {
-                    bytes,
-                    content_type: "application/json".into(),
-                    headers: Vec::new(),
-                })
-            })
-            .transpose()?;
-        let response = host_send_any_on(&self.server, method, path, upload).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let bytes = response.bytes().await.unwrap_or_default();
-            return Err(http_error(status, &bytes));
-        }
-        Ok(())
+        let body = body.map(serde_json::to_vec).transpose()?;
+        self.send_empty_bytes(method, path, body).await
     }
 }
 
@@ -215,19 +248,87 @@ fn encode_segment(raw: &str) -> String {
     url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 
+/// Extracts the HTTP status code recorded on a Cloud State client error, if any.
+pub fn cloud_state_http_status(error: &CoreError) -> Option<u16> {
+    if let Some(status) = error
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("httpStatus"))
+        .and_then(|val| val.as_u64())
+        .and_then(|code| u16::try_from(code).ok())
+    {
+        return Some(status);
+    }
+    let msg = error.message.as_str();
+    for code in [401u16, 403, 404, 409, 412, 429, 500, 502, 503] {
+        let needle = code.to_string();
+        if msg.contains(&format!(" {needle} "))
+            || msg.contains(&format!("({needle} "))
+            || msg.contains(&format!(" {needle}:"))
+            || msg.ends_with(&format!(" {needle}"))
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Extracts the structured CAS `409 Conflict` payload returned by `/v1/cloud-state/objects/*`.
+pub fn cloud_state_conflict(error: &CoreError) -> Option<CloudStateObjectConflictDetail> {
+    let conflict = error
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("conflict"))?;
+    serde_json::from_value(conflict.clone()).ok()
+}
+
+/// Returns `true` when `error` is an HTTP `403 Forbidden` / scope access denial from Cloud State.
+pub fn is_cloud_state_forbidden(error: &CoreError) -> bool {
+    if cloud_state_http_status(error) == Some(403) {
+        return true;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("not allowed")
+        || lower.contains("revoked")
+}
+
+/// Returns `true` when `error` is an HTTP `404 Not Found` from Cloud State.
+pub fn is_cloud_state_not_found(error: &CoreError) -> bool {
+    cloud_state_http_status(error) == Some(404)
+        || error.message.to_ascii_lowercase().contains("not found")
+}
+
 fn http_error(status: StatusCode, body: &[u8]) -> CoreError {
     let text = String::from_utf8_lossy(body);
-    if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(&text) {
+    let mut detail = serde_json::Map::new();
+    detail.insert(
+        "httpStatus".to_owned(),
+        serde_json::Value::from(status.as_u16()),
+    );
+    if status == StatusCode::CONFLICT {
+        if let Ok(parsed) = sikemux_base::json::from_str::<CloudStateObjectConflictError>(&text) {
+            if let Some(conflict) = parsed.conflict {
+                if let Ok(val) = serde_json::to_value(conflict) {
+                    detail.insert("conflict".to_owned(), val);
+                }
+            }
+        }
+    }
+    let detail_val = serde_json::Value::Object(detail);
+    if let Ok(parsed) = sikemux_base::json::from_str::<crate::accounts::protocol::ApiError>(&text) {
         let msg = parsed.error.message.trim();
         if !msg.is_empty() {
-            return CoreError::from(format!("cloud state {status}: {msg}"));
+            return CoreError::from(format!("cloud state {status}: {msg}")).with_detail(detail_val);
         }
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        CoreError::from(format!("cloud state server answered {status}"))
+        CoreError::from(format!("cloud state server answered {status}")).with_detail(detail_val)
     } else {
         CoreError::from(format!("cloud state server answered {status}: {trimmed}"))
+            .with_detail(detail_val)
     }
 }
 
@@ -579,6 +680,7 @@ pub mod mock {
         epoch: u32,
         r2_key: String,
         size_bytes: u64,
+        expected_version: Option<u32>,
     }
 
     #[derive(Default)]
@@ -597,9 +699,12 @@ pub mod mock {
         pending_uploads: BTreeMap<String, PendingUpload>,
         deltas: BTreeMap<String, Vec<CloudStateDelta>>,
         revoked_members: std::collections::BTreeSet<(String, String)>,
+        read_only_members: std::collections::BTreeSet<(String, String)>,
         next_upload_seq: u64,
         range_download_calls: usize,
         range_download_bytes: u64,
+        commit_expected_versions: Vec<(String, Option<u32>)>,
+        conflict_409_count: usize,
     }
 
     #[derive(Clone)]
@@ -663,6 +768,26 @@ pub mod mock {
             self.state.locked().objects.get(object_id).cloned()
         }
 
+        /// Returns the current server CAS version for `object_id`, if active.
+        pub fn raw_object_version(&self, object_id: &str) -> Option<u32> {
+            self.state
+                .locked()
+                .objects
+                .get(object_id)
+                .filter(|obj| obj.deleted_at.is_none())
+                .map(|obj| obj.version)
+        }
+
+        /// Returns the sequence of `(object_id, expected_version)` pairs observed on commit/compact.
+        pub fn commit_expected_versions(&self) -> Vec<(String, Option<u32>)> {
+            self.state.locked().commit_expected_versions.clone()
+        }
+
+        /// Returns the number of HTTP 409 CAS conflicts returned by this mock server.
+        pub fn conflict_409_count(&self) -> usize {
+            self.state.locked().conflict_409_count
+        }
+
         /// Returns whether `noExpiry` was explicitly requested on commit for `object_id`.
         pub fn object_no_expiry(&self, object_id: &str) -> Option<bool> {
             self.state.locked().object_no_expiry.get(object_id).copied()
@@ -672,6 +797,14 @@ pub mod mock {
         pub fn range_download_stats(&self) -> (usize, u64) {
             let st = self.state.locked();
             (st.range_download_calls, st.range_download_bytes)
+        }
+
+        /// Marks `user_id` as a read-only viewer on `scope_id` (reads succeed; writes return 403).
+        pub fn set_scope_read_only(&self, scope_id: &str, user_id: &str) {
+            self.state
+                .locked()
+                .read_only_members
+                .insert((scope_id.to_owned(), user_id.to_owned()));
         }
 
         /// Sets the exact authorized member set for `scope_id`, mirroring EE's
@@ -790,21 +923,79 @@ pub mod mock {
         "2026-12-26T00:00:00Z".into()
     }
 
+    fn forbidden_error(msg: String) -> CoreError {
+        CoreError::from(msg).with_detail(serde_json::json!({ "httpStatus": 403 }))
+    }
+
+    fn build_conflict_error(
+        st: &mut MockState,
+        object_id: &str,
+        scope_id: &str,
+        expected_version: u32,
+    ) -> CoreError {
+        st.conflict_409_count += 1;
+        let existing = st
+            .objects
+            .get(object_id)
+            .filter(|obj| obj.deleted_at.is_none())
+            .cloned();
+        let current_version = existing.as_ref().map(|obj| obj.version).unwrap_or(0);
+        let download_url = existing
+            .as_ref()
+            .map(|obj| format!("mock-r2://{}", obj.r2_key));
+        let download_expires_at = download_url.as_ref().map(|_| now_iso());
+        let uncompacted_delta_count = st
+            .deltas
+            .get(object_id)
+            .map(|list| list.len() as u64)
+            .unwrap_or(0);
+        let detail = CloudStateObjectConflictDetail {
+            object_id: object_id.to_owned(),
+            scope_id: scope_id.to_owned(),
+            expected_version,
+            current_version,
+            object: existing,
+            download_url,
+            download_expires_at,
+            uncompacted_delta_count,
+        };
+        CoreError::from(format!(
+            "cloud state 409 Conflict: object {object_id} expected version {expected_version}, current version {current_version}"
+        ))
+        .with_detail(serde_json::json!({
+            "httpStatus": 409,
+            "conflict": detail,
+        }))
+    }
+
     fn check_acl(st: &MockState, scope_id: &str, user_id: &str) -> CoreResult<()> {
         if st
             .revoked_members
             .contains(&(scope_id.to_owned(), user_id.to_owned()))
         {
-            return Err(CoreError::from(format!(
+            return Err(forbidden_error(format!(
                 "cloud state error (403 Forbidden): member {user_id} revoked from {scope_id}"
             )));
         }
         if let Some(acl) = st.scope_acls.get(scope_id) {
             if !acl.contains_key(user_id) {
-                return Err(CoreError::from(format!(
+                return Err(forbidden_error(format!(
                     "cloud state 403 Forbidden: user {user_id} is not an active member of scope {scope_id}"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn check_write_acl(st: &MockState, scope_id: &str, user_id: &str) -> CoreResult<()> {
+        check_acl(st, scope_id, user_id)?;
+        if st
+            .read_only_members
+            .contains(&(scope_id.to_owned(), user_id.to_owned()))
+        {
+            return Err(forbidden_error(format!(
+                "cloud state 403 Forbidden: read-only viewer {user_id} cannot write to scope {scope_id}"
+            )));
         }
         Ok(())
     }
@@ -817,7 +1008,7 @@ pub mod mock {
         if let Some(acl) = st.scope_acls.get(scope_id) {
             for wrap in wraps {
                 if !acl.contains_key(&wrap.member_user_id) {
-                    return Err(CoreError::from(format!(
+                    return Err(forbidden_error(format!(
                         "cloud state 403 Forbidden: user {} is not authorized for scope {scope_id}",
                         wrap.member_user_id
                     )));
@@ -1349,7 +1540,36 @@ pub mod mock {
             let body = body.clone();
             Box::pin(async move {
                 let mut st = self.server.state.locked();
-                check_acl(&st, &body.scope_id, &user_id)?;
+                check_write_acl(&st, &body.scope_id, &user_id)?;
+                if let Some(existing_id) = body.object_id.as_deref() {
+                    if let Some(existing) = st.objects.get(existing_id).cloned() {
+                        if existing.deleted_at.is_some() {
+                            return Err(CoreError::from(
+                                "cloud state 409 Conflict: object has been crypto-shredded",
+                            )
+                            .with_detail(serde_json::json!({ "httpStatus": 409 })));
+                        }
+                        if let Some(expected) = body.expected_version {
+                            if expected != existing.version {
+                                return Err(build_conflict_error(
+                                    &mut st,
+                                    existing_id,
+                                    &body.scope_id,
+                                    expected,
+                                ));
+                            }
+                        }
+                    } else if let Some(expected) = body.expected_version {
+                        if expected > 0 {
+                            return Err(build_conflict_error(
+                                &mut st,
+                                existing_id,
+                                &body.scope_id,
+                                expected,
+                            ));
+                        }
+                    }
+                }
                 st.next_upload_seq += 1;
                 let object_id = body
                     .object_id
@@ -1371,6 +1591,7 @@ pub mod mock {
                         epoch: body.epoch,
                         r2_key: r2_key.clone(),
                         size_bytes: body.size_bytes,
+                        expected_version: body.expected_version,
                     },
                 );
                 Ok(CloudStateObjectUploadTicket {
@@ -1414,10 +1635,43 @@ pub mod mock {
                 if pending.object_id != object_id {
                     return Err(CoreError::from("upload ticket objectId mismatch"));
                 }
-                check_acl(&st, &pending.scope_id, &user_id)?;
+                check_write_acl(&st, &pending.scope_id, &user_id)?;
                 if !st.blobs.contains_key(&pending.r2_key) {
                     return Err(CoreError::from("uploaded blob missing from mock R2"));
                 }
+                let effective_expected = body.expected_version.or(pending.expected_version);
+                st.commit_expected_versions
+                    .push((object_id.clone(), effective_expected));
+                let existing = st.objects.get(&object_id).cloned();
+                if existing
+                    .as_ref()
+                    .is_some_and(|obj| obj.deleted_at.is_some())
+                {
+                    return Err(CoreError::from(
+                        "cloud state 409 Conflict: object has been crypto-shredded",
+                    )
+                    .with_detail(serde_json::json!({ "httpStatus": 409 })));
+                }
+                let current_version = existing.as_ref().map(|obj| obj.version).unwrap_or(0);
+                if let Some(expected) = effective_expected {
+                    if expected != current_version {
+                        return Err(build_conflict_error(
+                            &mut st,
+                            &object_id,
+                            &pending.scope_id,
+                            expected,
+                        ));
+                    }
+                }
+                let next_version = if current_version == 0 {
+                    1
+                } else {
+                    current_version.saturating_add(1)
+                };
+                let created_at = existing
+                    .as_ref()
+                    .map(|obj| obj.created_at.clone())
+                    .unwrap_or_else(now_iso);
                 let ttl_expires_at =
                     if pending.tier == CloudStateTier::Brain || body.no_expiry == Some(true) {
                         None
@@ -1433,12 +1687,13 @@ pub mod mock {
                     scope_id: pending.scope_id,
                     tier: pending.tier,
                     epoch: pending.epoch,
+                    version: next_version,
                     wrapped_dek: Some(body.wrapped_dek),
                     r2_key: pending.r2_key,
                     size_bytes: pending.size_bytes,
                     content_hmac: body.content_hmac,
                     ttl_expires_at,
-                    created_at: now_iso(),
+                    created_at,
                     updated_at: now_iso(),
                     deleted_at: None,
                 };
@@ -1609,7 +1864,7 @@ pub mod mock {
                     created_at: now_iso(),
                 };
                 list.push(delta.clone());
-                list.sort_by_key(|d| d.seq);
+                sikemux_base::sort::by_key(list, |d| d.seq);
                 Ok(delta)
             })
         }
@@ -1672,18 +1927,52 @@ pub mod mock {
                 if !st.blobs.contains_key(&pending.r2_key) {
                     return Err(CoreError::from("compacted blob missing from mock R2"));
                 }
-                let previous_r2_deleted = st.objects.contains_key(&object_id);
+                let effective_expected = body.expected_version.or(pending.expected_version);
+                st.commit_expected_versions
+                    .push((object_id.clone(), effective_expected));
+                let existing = st.objects.get(&object_id).cloned();
+                if existing
+                    .as_ref()
+                    .is_some_and(|obj| obj.deleted_at.is_some())
+                {
+                    return Err(CoreError::from(
+                        "cloud state 409 Conflict: object has been crypto-shredded",
+                    )
+                    .with_detail(serde_json::json!({ "httpStatus": 409 })));
+                }
+                let current_version = existing.as_ref().map(|obj| obj.version).unwrap_or(0);
+                if let Some(expected) = effective_expected {
+                    if expected != current_version {
+                        return Err(build_conflict_error(
+                            &mut st,
+                            &object_id,
+                            &pending.scope_id,
+                            expected,
+                        ));
+                    }
+                }
+                let next_version = if current_version == 0 {
+                    1
+                } else {
+                    current_version.saturating_add(1)
+                };
+                let created_at = existing
+                    .as_ref()
+                    .map(|obj| obj.created_at.clone())
+                    .unwrap_or_else(now_iso);
+                let previous_r2_deleted = existing.is_some();
                 let meta = CloudStateObjectMeta {
                     object_id: object_id.clone(),
                     scope_id: pending.scope_id,
                     tier: pending.tier,
                     epoch: body.epoch,
+                    version: next_version,
                     wrapped_dek: Some(body.wrapped_dek),
                     r2_key: pending.r2_key,
                     size_bytes: pending.size_bytes,
                     content_hmac: body.content_hmac,
                     ttl_expires_at: None,
-                    created_at: now_iso(),
+                    created_at,
                     updated_at: now_iso(),
                     deleted_at: None,
                 };

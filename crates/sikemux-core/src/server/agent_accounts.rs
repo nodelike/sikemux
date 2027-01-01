@@ -244,7 +244,10 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
         .filter(|profile| by_hand(&profile.provider))
         .and_then(|profile| profile.config_path.clone());
     let (Some(folder), Some(profile)) = (folder, book.profile(&removing.id).cloned()) else {
-        return change(core, |book| book.remove(&removing.id)).await;
+        let gone = book.profile(&removing.id).cloned();
+        let book = change(core, |book| book.remove(&removing.id)).await?;
+        forget_person(&book, gone.as_ref());
+        return Ok(book);
     };
     let in_use = || {
         (core.chats().all().iter()).any(|chat| {
@@ -257,6 +260,7 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
     if in_use() {
         return Err(IN_USE.into());
     }
+    let gone = profile.clone();
     let account = agent_sign_in::Account {
         agent: sikemux_view::agent_catalog::AgentKind::Antigravity,
         executable_path: None,
@@ -287,9 +291,22 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
         .await?;
         return Err(IN_USE.into());
     }
-    let removed = tokio::task::spawn_blocking(move || antigravity::remove(&folder)).await;
+    let removed = sikemux_base::runtime::spawn_blocking(move || antigravity::remove(&folder)).await;
     removed.map_err(|error| error.to_string())??;
+    forget_person(&book, Some(&gone));
     Ok(book)
+}
+
+/// Lets go of who a removed account was, unless another in `book` is the same sign-in.
+fn forget_person(book: &Book, gone: Option<&Profile>) {
+    let Some(gone) = gone else {
+        return;
+    };
+    let shared = (book.profiles.iter())
+        .any(|kept| kept.provider == gone.provider && kept.config_path == gone.config_path);
+    if !shared {
+        crate::agent_accounts::last_known::forget(&gone.provider, gone.config_path.as_deref());
+    }
 }
 
 pub(super) async fn select(core: &Arc<Core>, choosing: Choosing) -> CoreResult<Book> {
@@ -652,7 +669,7 @@ pub(crate) async fn freshen(core: Arc<Core>, book: Book, provider: String) {
         .filter(|(_, reading)| old(reading))
         .map(|(profile, _)| {
             let (core, provider) = (core.clone(), provider.to_owned());
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let account = Account {
                     provider: provider.clone(),
                     config_path: profile.config_path.clone(),
@@ -716,6 +733,9 @@ async fn recheck(
             }
             core.changed(What::View);
             core.changed(What::Read(Topic::AgentStatus));
+            if checked.account.is_some() {
+                core.changed(What::Read(Topic::Usage));
+            }
         }
         checked
     })
@@ -808,11 +828,20 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
         .into_iter()
         .filter_map(|launcher| {
             let program = launcher.program?;
-            let cached = status::cached(
+            let known = status::known(
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
             );
-            if cached.is_some_and(|cached| !cached.is_signed_out()) {
+            let needs_account = crate::agent_catalog::agent(&launcher.agent.provider)
+                .is_some_and(|agent| agent.accounts)
+                && known
+                    .as_ref()
+                    .is_none_or(|(checked, _)| checked.account.is_none());
+            if !needs_account
+                && known
+                    .as_ref()
+                    .is_some_and(|(checked, _)| !checked.status.is_signed_out())
+            {
                 return None;
             }
             let core = core.clone();
@@ -943,6 +972,11 @@ pub(super) async fn account_status(
     let (provider, config_path) = (&account.provider, account.config_path.as_deref());
     let mut known = checked(core, provider, config_path, &program).await;
     if known.account.is_none() {
+        // Its agent may still think it is signed in, so it is not asked again here.
+        if known.status.is_signed_out() {
+            let whose = crate::agent_accounts::last_known::signed_out(provider, config_path);
+            return Ok(whose);
+        }
         known = recheck(core.clone(), provider.clone(), account.config_path, program).await;
     }
     Ok(known
@@ -1360,18 +1394,22 @@ fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
 
 /// Who the agent says the account is, asked of its own files when its sign-in was not checked yet.
 fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Identity {
-    let known = status::known(provider, config_path)
-        .and_then(|(checked, _)| checked.account)
-        .and_then(Result::ok);
-    let status = known.unwrap_or_else(|| {
-        let (name, email) = status::person(provider, config_path);
-        status::AccountStatus {
-            signed_in: true,
-            name,
-            email,
-            ..Default::default()
+    if let Some((checked, _)) = status::known(provider, config_path) {
+        if checked.status.is_signed_out() {
+            return Identity::new(agent.to_owned(), None);
         }
-    });
+        if let Some(Ok(status)) = checked.account {
+            return Identity::new(agent.to_owned(), Some(&status));
+        }
+    }
+    let (name, email) = status::person(provider, config_path);
+    let mut status = status::AccountStatus {
+        signed_in: true,
+        name,
+        email,
+        ..Default::default()
+    };
+    crate::agent_accounts::last_known::fill(provider, config_path, &mut status);
     Identity::new(agent.to_owned(), Some(&status))
 }
 
@@ -2215,5 +2253,67 @@ mod tests {
                 "Grok must stay visible when cached reading exists (problem={problem:?})"
             );
         }
+    }
+
+    #[test]
+    fn signed_in_as_uses_local_email_when_account_not_checked_and_hides_signed_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cli_dir = dir.path().join("antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).expect("cli dir");
+        std::fs::write(dir.path().join(".sikemux-account"), "").expect("marker");
+        std::fs::write(
+            cli_dir.join("antigravity-oauth-token"),
+            r#"{"id_token_email":"member@example.com"}"#,
+        )
+        .expect("token");
+        let path = dir.path().to_string_lossy().into_owned();
+
+        status::forget(Some("antigravity"), Some(&path));
+        let before_check = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(before_check.email.as_deref(), Some("member@example.com"));
+
+        // Remembered sign-out must not leak local email from files.
+        status::remember(
+            "antigravity",
+            Some(&path),
+            status::AgentStatus::signed_out(),
+        );
+        let signed_out = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(signed_out.email, None);
+        assert_eq!(signed_out.name, None);
+
+        // Remembered sign-out after a prior checked identity must clear and never leak it.
+        let generation = status::generation();
+        status::keep(
+            "antigravity",
+            Some(&path),
+            &status::Checked {
+                status: status::AgentStatus::Ready { account: None },
+                account: Some(Ok(status::AccountStatus {
+                    signed_in: true,
+                    name: Some("Alex Mercer".into()),
+                    email: Some("member@example.com".into()),
+                    ..Default::default()
+                })),
+            },
+            generation,
+        );
+        let checked = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(checked.name.as_deref(), Some("Alex Mercer"));
+        assert_eq!(checked.email.as_deref(), Some("member@example.com"));
+
+        status::remember(
+            "antigravity",
+            Some(&path),
+            status::AgentStatus::signed_out(),
+        );
+        let after_sign_out = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(after_sign_out.email, None);
+        assert_eq!(after_sign_out.name, None);
+        let (known_checked, _) = status::known("antigravity", Some(&path)).expect("known");
+        assert!(known_checked.status.is_signed_out());
+        assert!(known_checked.account.is_none());
+
+        status::forget(Some("antigravity"), Some(&path));
     }
 }

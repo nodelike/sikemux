@@ -31,7 +31,7 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
         .collect();
     let mut rows: Vec<TaskRow> = open_calls
         .iter()
-        .filter(|call| !call.snoozed())
+        .filter(|call| call.waits_on_person())
         .map(call_row)
         .collect();
     let peer = super::peer::folder_snapshot(core, folder);
@@ -50,7 +50,9 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
             holder.cli = (core.names().ran_session(&holder.agent_id)).map(|ran| ran.provider);
         }
     }
-    rows.sort_by(|one, other| (one.section.cmp(&other.section)).then(other.since.cmp(&one.since)));
+    sikemux_base::sort::by(&mut rows, |one, other| {
+        (one.section.cmp(&other.section)).then(other.since.cmp(&one.since))
+    });
     ProjectTasks {
         project: folder.to_owned(),
         rows,

@@ -2,6 +2,7 @@
 //! the same row: what the call did, to what, and the file it opens. Clients
 //! keep only their own words, icons and colours for each action.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
@@ -13,7 +14,11 @@ use super::kinds;
 use super::own;
 use super::servers;
 use super::tool_rows::SPECS;
-use super::tools::{sikemux_tool_name, sikemux_tool_of};
+use super::tools::{proxied_mcp_target, sikemux_tool_name, sikemux_tool_of};
+
+#[cfg(test)]
+#[path = "row_tests.rs"]
+mod row_tests;
 
 /// How a row of one of our tools reads, declared beside the tool's schema in
 /// tools/tools.json or its plugin's manifest. The first template whose every
@@ -34,18 +39,20 @@ const MAX_VERB_CHARS: usize = 12;
 
 pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
     let args = arguments(tool.raw_input.as_ref());
-    let mut row = match spec(&sikemux_tool_of(
-        &tool.title,
-        tool.raw_input.as_ref(),
-        &args,
-    ))
-    .or_else(|| browser_spec(&tool.title))
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
+    let mut row = match spec(called.as_ref())
+        .map(|spec| (called.as_ref(), spec))
+        .or_else(|| browser_spec(&tool.title))
     {
-        Some(spec) => ours(spec, &args),
+        Some((name, spec)) => ours(name, spec, &args),
         None => {
-            let mut row = theirs(tool, &args);
-            own::reword(tool, &args, &mut row, full_input);
-            row
+            if let Some(safe) = malformed_sensitive_ours(tool, called.as_ref(), &args) {
+                safe
+            } else {
+                let mut row = theirs(tool, &args);
+                own::reword(tool, &args, &mut row, full_input);
+                row
+            }
         }
     };
     let kind = kinds::kind(tool, &args, row.action, row.server.as_deref(), full_input);
@@ -216,6 +223,19 @@ pub(super) fn agent_arg_value(args: &Map<String, Value>) -> Option<&Value> {
         .map(|(_, value)| value)
 }
 
+fn agent_arg_value_for<'a>(tool_name: &str, args: &'a Map<String, Value>) -> Option<&'a Value> {
+    agent_arg_value(args).or_else(|| {
+        let extra: &[&str] = match tool_name {
+            "agent_read" => &["name", "id"],
+            "agent_send" | "agent_close" | "agent_stop" | "agent_wait" | "agent_account" => {
+                &["id", "ids"]
+            }
+            _ => &[],
+        };
+        lookup_alias(args, extra)
+    })
+}
+
 fn agent_arg_names(args: &Map<String, Value>) -> Vec<&str> {
     let Some(value) = agent_arg_value(args) else {
         return Vec::new();
@@ -373,16 +393,71 @@ fn spec(title: &str) -> Option<&'static Spec> {
 }
 
 /// Our browser's tools reached through a browser server of its own, such as `sikemux-browser`.
-fn browser_spec(title: &str) -> Option<&'static Spec> {
+fn browser_spec(title: &str) -> Option<(&str, &'static Spec)> {
     match label(title) {
-        (Some(server), name) if servers::is_browser(server) => spec(name),
+        (Some(server), name) if servers::is_browser(server) => {
+            spec(name).map(|spec| (sikemux_tool_name(name), spec))
+        }
         _ => None,
     }
 }
 
-fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
-    let filled = fill(spec.target, args).unwrap_or_default();
-    let file = is_path(&filled).then(|| filled.clone());
+/// Malformed or un-specced calls to our sensitive tool families (`vault`, `browser`, `sim`)
+/// must never fall through into `servers::any` and leak `note`/`text`/`value`/`toolSummary`.
+fn malformed_sensitive_ours(
+    tool: &ToolCall,
+    called: &str,
+    args: &Map<String, Value>,
+) -> Option<ToolRow> {
+    let is_ours = sikemux_tool_name(&tool.title) != tool.title.trim()
+        || matches!(
+            proxied_mcp_target(tool.raw_input.as_ref()),
+            Some(("sikemux-tools", _))
+        );
+    if !is_ours {
+        return None;
+    }
+    if called == "vault" || called.starts_with("vault_") {
+        let mut row = said(
+            ToolAction::Other,
+            "vault",
+            Some("lock"),
+            String::new(),
+            None,
+        );
+        row.activity = None;
+        return Some(row);
+    }
+    if called == "browser" || called.starts_with("browser_") {
+        let target = meaningful_argument_no_text(args).unwrap_or_default();
+        let mut row = said(ToolAction::Other, "browser", Some("globe"), target, None);
+        if row.target.is_empty() {
+            row.activity = None;
+        }
+        return Some(row);
+    }
+    if called == "sim" || called.starts_with("sim_") {
+        let target = meaningful_argument_no_text(args).unwrap_or_default();
+        let mut row = said(ToolAction::Other, "sim", Some("device"), target, None);
+        if row.target.is_empty() {
+            row.activity = None;
+        }
+        return Some(row);
+    }
+    None
+}
+
+fn ours(tool_name: &str, spec: &Spec, args: &Map<String, Value>) -> ToolRow {
+    let (filled, may_be_file) = match fill_with_template(tool_name, spec.target, args) {
+        Some((filled, template)) => (
+            filled,
+            template.contains("{path}")
+                || template.contains("{outputPath}")
+                || template.contains("{file}"),
+        ),
+        None => (fallback_target(tool_name, args).unwrap_or_default(), false),
+    };
+    let file = (may_be_file && is_path(&filled)).then(|| filled.clone());
     let (target, lines) = match &file {
         Some(file) => {
             let named = basename(without_line(file)).to_owned();
@@ -398,12 +473,7 @@ fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
         }
         None => (filled, None),
     };
-    let detail = fill(spec.detail, args)
-        .or_else(|| {
-            (spec.verb == "message" && spec.detail == ["{text}"])
-                .then(|| fill(&["{message}", "{content}", "{body}", "{value}"], args))
-                .flatten()
-        })
+    let detail = fill(tool_name, spec.detail, args)
         .or(lines)
         .filter(|detail| !detail.is_empty() && *detail != target);
     ToolRow {
@@ -450,11 +520,21 @@ pub(super) fn activity(verb: &str, target: &str) -> String {
 /// A process run or a background command's output file by what started it rather than
 /// its id or path, and a wait on one by what it waits to see.
 pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
+    if tool.row.plugin.is_some() {
+        return;
+    }
     let args = arguments(tool.raw_input.as_ref());
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let row = &mut tool.row;
     let task = || text("task_id").or_else(|| text("shell_id"));
-    let named = match (text("executionId"), text("file")) {
+    let exec_id = matches!(
+        called.as_ref(),
+        "process_read" | "process_stop" | "events_wait"
+    )
+    .then(|| resolve_arg_text(called.as_ref(), "executionId", &args))
+    .flatten();
+    let named = match (exec_id.as_deref(), text("file")) {
         (Some(id), _) => Some((id, runs.get(id).map_or("a process", String::as_str))),
         (None, Some(file)) => Some((
             file,
@@ -477,7 +557,7 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
             row.activity = Some(activity(verb, &row.target));
         }
     }
-    if sikemux_tool_name(&tool.title) != "events_wait" {
+    if called.as_ref() != "events_wait" {
         return;
     }
     row.detail = match (text("until"), text("file"), text("text")) {
@@ -493,6 +573,9 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
 
 fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
     if let (Some(server), name) = label(&tool.title) {
+        return servers::row(server, name, args);
+    }
+    if let Some((server, name)) = proxied_mcp_target(tool.raw_input.as_ref()) {
         return servers::row(server, name, args);
     }
     let name = tool.title.as_str();
@@ -721,55 +804,1038 @@ fn fits(text: &str, most: usize) -> bool {
     text.encode_utf16().count() <= most
 }
 
+const MAX_JSON_ARGUMENTS_BYTES: usize = 65_536;
+
+fn unwrap_arguments_once(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let args = obj.get("arguments").or_else(|| obj.get("Arguments"))?;
+    if let Some(map) = args.as_object() {
+        return Some(map.clone());
+    }
+    if let Some(raw) = args.as_str() {
+        if raw.len() <= MAX_JSON_ARGUMENTS_BYTES && raw.trim_start().starts_with('{') {
+            if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
+                return Some(map);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn arguments(input: Option<&Value>) -> Map<String, Value> {
     let Some(obj) = input.and_then(Value::as_object) else {
         return Map::new();
     };
-    if let Some(args) = obj.get("arguments") {
-        if let Some(map) = args.as_object() {
-            return map.clone();
-        }
-        if let Some(raw) = args.as_str() {
-            if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
-                return map;
-            }
-        }
-    }
-    obj.clone()
+    let Some(first) = unwrap_arguments_once(obj) else {
+        return obj.clone();
+    };
+    unwrap_arguments_once(&first).unwrap_or(first)
 }
 
 /// Some agents hand over the server and tool beside the arguments rather than the arguments alone.
 pub(super) fn arguments_in(input: Option<&Value>) -> Option<&Map<String, Value>> {
     let input = input?.as_object()?;
-    Some((input.get("arguments").and_then(Value::as_object)).unwrap_or(input))
+    let inner = input
+        .get("arguments")
+        .or_else(|| input.get("Arguments"))
+        .and_then(Value::as_object)
+        .unwrap_or(input);
+    Some(
+        inner
+            .get("arguments")
+            .or_else(|| inner.get("Arguments"))
+            .and_then(Value::as_object)
+            .unwrap_or(inner),
+    )
 }
 
-pub(super) fn first_short_argument(args: &Map<String, Value>) -> Option<String> {
-    let first = args
-        .values()
-        .filter_map(Value::as_str)
-        .find(|text| !text.trim().is_empty() && !text.contains('\n'))?;
-    fits(first, MAX_DETAIL_CHARS).then(|| first.trim().to_owned())
+/// A short, safe, human-readable subject from an argument map when no template filled.
+/// Picks identifying keys in semantic order and skips secrets, PII, and boilerplate.
+pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
+    meaningful_argument_with(args, false)
+}
+
+/// Same as [`meaningful_argument`], excluding `text` so browser tools never surface typed input.
+pub(super) fn meaningful_argument_no_text(args: &Map<String, Value>) -> Option<String> {
+    meaningful_argument_with(args, true)
+}
+
+/// Safe field-identifying argument for typing/input tools (`field`, `selector`, `element`, etc.).
+pub(super) fn safe_field_argument(args: &Map<String, Value>) -> Option<String> {
+    const FIELD_KEYS: &[&str] = &[
+        "field",
+        "selector",
+        "element",
+        "label",
+        "placeholder",
+        "ref",
+        "name",
+    ];
+    for key in FIELD_KEYS {
+        if let Some((actual_key, value)) = args
+            .get_key_value(*key)
+            .or_else(|| args.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        {
+            if is_sensitive_key(actual_key) {
+                continue;
+            }
+            if let Some(formatted) = safe_fallback_value(actual_key, value) {
+                return Some(formatted);
+            }
+        }
+    }
+    None
+}
+
+fn is_input_content_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "text" | "keys" | "chars" | "input" | "string" | "content"
+    )
+}
+
+fn meaningful_argument_with(args: &Map<String, Value>, exclude_input_args: bool) -> Option<String> {
+    const PRIORITY_KEYS: &[&str] = &[
+        "title",
+        "summary",
+        "subject",
+        "name",
+        "field",
+        "selector",
+        "element",
+        "label",
+        "placeholder",
+        "job",
+        "jobId",
+        "job_id",
+        "execution",
+        "executionId",
+        "execution_id",
+        "issueIdOrKey",
+        "issueKey",
+        "issue_key",
+        "issue",
+        "pr",
+        "pull",
+        "prId",
+        "pr_id",
+        "pull_request_id",
+        "number",
+        "run",
+        "runId",
+        "run_id",
+        "stepId",
+        "step_id",
+        "service",
+        "project",
+        "repo",
+        "repository",
+        "repo_slug",
+        "cluster",
+        "database",
+        "db",
+        "table",
+        "sql",
+        "query",
+        "jql",
+        "expression",
+        "filter",
+        "search",
+        "url",
+        "href",
+        "link",
+        "path",
+        "file",
+        "file_path",
+        "paths",
+        "id",
+        "ids",
+        "ref",
+        "channel",
+        "traceId",
+        "trace_id",
+        "group",
+        "zone",
+        "target",
+        "command",
+        "script",
+        "code",
+        "question",
+        "what",
+        "text",
+        "message",
+        "prompt",
+        "description",
+        "why",
+        "reason",
+        "edit",
+    ];
+    for key in PRIORITY_KEYS {
+        if exclude_input_args && is_input_content_key(key) {
+            continue;
+        }
+        if let Some((actual_key, value)) = args
+            .get_key_value(*key)
+            .or_else(|| args.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        {
+            if is_sensitive_key(actual_key) {
+                continue;
+            }
+            if let Some(formatted) = safe_fallback_value(actual_key, value) {
+                return Some(formatted);
+            }
+        }
+    }
+    for (key, value) in args {
+        if exclude_input_args && is_input_content_key(key) {
+            continue;
+        }
+        if is_sensitive_key(key) || is_noise_key(key) {
+            continue;
+        }
+        if let Some(formatted) = safe_fallback_value(key, value) {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+pub(super) fn tool_summary_fallback(args: &Map<String, Value>) -> Option<String> {
+    let value = args
+        .get("toolSummary")
+        .or_else(|| args.get("tool_summary"))?;
+    safe_fallback_value("toolSummary", value)
+}
+
+fn key_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | '.' | ' ' | ':' | '/') {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+        let next = chars.get(i + 1).copied();
+        let split_before = !word.is_empty()
+            && ch.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase)));
+        if split_before {
+            words.push(std::mem::take(&mut word));
+        }
+        word.extend(ch.to_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| !matches!(*c, '_' | '-' | '.' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    const EXACT: &[&str] = &[
+        "auth",
+        "authorization",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "cookie",
+        "cookies",
+        "credential",
+        "credentials",
+        "apikey",
+        "bearer",
+        "jwt",
+        "totp",
+        "otp",
+        "mfa",
+        "pin",
+        "headers",
+        "env",
+        "passwordfile",
+        "dsn",
+        "value",
+        "values",
+        "cvv",
+        "cvc",
+        "cvv2",
+        "cvc2",
+        "ssn",
+        "iban",
+        "pan",
+        "email",
+        "phone",
+        "mobile",
+        "telephone",
+    ];
+    if EXACT.contains(&normalized.as_str()) {
+        return true;
+    }
+    const PARTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "signingkey",
+        "sshkey",
+        "credential",
+        "authorization",
+        "basicauth",
+        "authheader",
+        "cookie",
+        "bearer",
+        "totp",
+        "otpcode",
+        "mfacode",
+        "pincode",
+        "jwt",
+        "connectionstring",
+        "databaseurl",
+        "dburl",
+        "connectionurl",
+        "connstr",
+        "cardnumber",
+        "creditcard",
+        "debitcard",
+        "securitycode",
+        "socialsecurity",
+        "emailaddress",
+        "email",
+        "phonenumber",
+        "mobilenumber",
+        "cellphone",
+        "telephone",
+    ];
+    if PARTS.iter().any(|part| normalized.contains(part)) {
+        return true;
+    }
+    key_words(key).into_iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "auth"
+                | "otp"
+                | "mfa"
+                | "pin"
+                | "jwt"
+                | "cvv"
+                | "cvc"
+                | "ssn"
+                | "iban"
+                | "dsn"
+                | "phone"
+                | "mobile"
+        )
+    })
+}
+
+fn is_noise_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "action"
+            | "toolsummary"
+            | "tool_summary"
+            | "wait"
+            | "tail"
+            | "last"
+            | "limit"
+            | "max"
+            | "offset"
+            | "format"
+            | "plain"
+            | "raw"
+            | "verbose"
+            | "quiet"
+            | "background"
+            | "timeout"
+            | "timeoutms"
+            | "timeout_ms"
+            | "report"
+            | "cloudid"
+            | "allprojects"
+            | "fullpage"
+            | "annotate"
+            | "newtab"
+            | "hard"
+            | "force"
+            | "blocked"
+            | "updating"
+            | "withdraw"
+            | "tab"
+            | "tabid"
+            | "tab_id"
+    )
+}
+
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn percent_decode_ascii(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                let hex = |c: u8| match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                };
+                if let (Some(hi), Some(lo)) = (hex(h1), hex(h2)) {
+                    let decoded = (hi << 4) | lo;
+                    if decoded.is_ascii() {
+                        out.push(decoded);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
+fn looks_auth_header(trimmed: &str) -> bool {
+    for prefix in ["bearer ", "basic ", "token "] {
+        if starts_with_ascii_ci(trimmed, prefix) {
+            if let Some(rest) = trimmed.get(prefix.len()..) {
+                let rest = rest.trim_start();
+                if rest.len() >= 6
+                    && !rest.contains(char::is_whitespace)
+                    && rest.bytes().all(|b| b.is_ascii_graphic())
+                    && (!rest.bytes().all(|b| b.is_ascii_lowercase()) || rest.len() >= 16)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_secret_token_shape(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "-----BEGIN ",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
+        "glpat-",
+        "ATATT",
+        "ATCTT",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "xoxa-",
+        "AIza",
+    ];
+    if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return true;
+    }
+    if (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
+        && trimmed.len() >= 12
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() > 40
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("://") {
+        let authority = after
+            .split(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_sensitive_url_params(text: &str) -> bool {
+    const SENSITIVE_PARAMS: &[&str] = &[
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "apikey",
+        "secret",
+        "clientsecret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "authorization",
+        "sig",
+        "signature",
+        "xamzsecuritytoken",
+        "xamzsignature",
+        "xamzcredential",
+        "session",
+        "sessionid",
+        "cookie",
+        "jwt",
+        "bearer",
+        "passphrase",
+        "privatekey",
+        "accesskey",
+    ];
+    for chunk in text.split_whitespace() {
+        let Some(pos) = chunk.find(['?', '#']) else {
+            continue;
+        };
+        let Some(tail) = chunk.get(pos + 1..) else {
+            continue;
+        };
+        for pair in tail.split(['&', ';', '#', '?']) {
+            let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                continue;
+            };
+            let raw_v = raw_v.trim();
+            if raw_v.is_empty() {
+                continue;
+            }
+            let norm_k: String = raw_k
+                .trim()
+                .chars()
+                .filter(|c| !matches!(*c, '_' | '-' | '.'))
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if SENSITIVE_PARAMS.contains(&norm_k.as_str()) {
+                return true;
+            }
+            let decoded_v = percent_decode_ascii(raw_v);
+            let val = decoded_v.trim();
+            if has_secret_token_shape(val) || looks_auth_header(val) {
+                return true;
+            }
+            if norm_k == "key" && val.len() >= 12 && !val.contains(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_secret(text: &str) -> bool {
+    let trimmed = text.trim();
+    looks_auth_header(trimmed)
+        || has_secret_token_shape(trimmed)
+        || has_url_userinfo(trimmed)
+        || has_sensitive_url_params(trimmed)
+}
+
+fn is_email_address(token: &str) -> bool {
+    let token = token.trim_matches('.');
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+        && local
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
+    if !local_ok {
+        return false;
+    }
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+fn is_git_scp_remote(chunk: &str) -> bool {
+    starts_with_ascii_ci(chunk, "git@")
+        && chunk
+            .split_once(':')
+            .is_some_and(|(host, path)| !host.contains('/') && path.contains('/'))
+}
+
+fn has_email_token(text: &str) -> bool {
+    let decoded = percent_decode_ascii(text);
+    decoded.split_whitespace().any(|chunk| {
+        if is_git_scp_remote(chunk) {
+            return false;
+        }
+        chunk
+            .split([
+                ':', '=', '?', '&', '/', ',', ';', '<', '>', '"', '\'', '(', ')', '[', ']',
+            ])
+            .any(is_email_address)
+    })
+}
+
+fn has_phone_pattern(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_sep = |b: u8| matches!(b, b' ' | b'-' | b'.' | b'(' | b')');
+    let is_explicit_sep = |b: u8| matches!(b, b'-' | b'.' | b'(' | b')');
+    for (i, &ch) in bytes.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+        // International phone: +<digit>... with 10..=15 digits and phone-only separators.
+        if ch == b'+'
+            && prev.is_none_or(|b| !b.is_ascii_alphanumeric())
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            let mut digits = 0usize;
+            let mut last_digit_end = i + 1;
+            for (offset, &b) in bytes.get(i + 1..).unwrap_or_default().iter().enumerate() {
+                if offset >= 28 {
+                    break;
+                }
+                if b.is_ascii_digit() {
+                    digits += 1;
+                    if digits > 15 {
+                        break;
+                    }
+                    last_digit_end = i + 1 + offset + 1;
+                } else if !is_sep(b) {
+                    break;
+                }
+            }
+            if (10..=15).contains(&digits)
+                && bytes
+                    .get(last_digit_end)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+        // Formatted local phone: requires explicit phone formatting (-, (, ), .) to avoid
+        // redacting space-separated numeric IDs like "Run 10049 10050" or "Port 8080 443 844".
+        let at_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-');
+        if at_boundary && (ch.is_ascii_digit() || ch == b'(') {
+            let mut digits = 0usize;
+            let mut last_digit_end = i;
+            let mut has_explicit_sep = false;
+            let mut dots = 0usize;
+            let mut groups = [0usize; 5];
+            let mut group_count = 0usize;
+            let mut cur_group = 0usize;
+            let mut too_many_groups = false;
+            for (offset, &b) in bytes.get(i..).unwrap_or_default().iter().enumerate() {
+                if offset >= 24 {
+                    break;
+                }
+                if b.is_ascii_digit() {
+                    digits += 1;
+                    if digits > 11 {
+                        break;
+                    }
+                    cur_group += 1;
+                    last_digit_end = i + offset + 1;
+                } else if is_sep(b) {
+                    if cur_group > 0 {
+                        if let Some(slot) = groups.get_mut(group_count) {
+                            *slot = cur_group;
+                            group_count += 1;
+                        } else {
+                            too_many_groups = true;
+                            break;
+                        }
+                        cur_group = 0;
+                    }
+                    if b == b'.' {
+                        dots += 1;
+                        if dots >= 3 {
+                            break;
+                        }
+                    }
+                    if is_explicit_sep(b) {
+                        has_explicit_sep = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if cur_group > 0 {
+                if let Some(slot) = groups.get_mut(group_count) {
+                    *slot = cur_group;
+                    group_count += 1;
+                } else {
+                    too_many_groups = true;
+                }
+            }
+            let end_boundary = bytes
+                .get(last_digit_end)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-');
+            let is_phone_groups = !too_many_groups
+                && matches!(
+                    groups.get(..group_count).unwrap_or_default(),
+                    [3, 3, 4] | [1, 3, 3, 4] | [5, 5] | [3, 4, 4] | [4, 3, 3]
+                );
+            if end_boundary
+                && has_explicit_sep
+                && dots < 3
+                && (10..=11).contains(&digits)
+                && is_phone_groups
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_pii(text: &str) -> bool {
+    has_email_token(text) || has_phone_pattern(text)
+}
+
+fn truncate_subject(text: &str) -> String {
+    let trimmed = text.trim();
+    if fits(trimmed, MAX_DETAIL_CHARS) {
+        return trimmed.to_owned();
+    }
+    let mut units = 0;
+    for (at, ch) in trimmed.char_indices() {
+        units += ch.len_utf16();
+        if units >= MAX_DETAIL_CHARS {
+            let prefix = trimmed.get(..at).unwrap_or(trimmed).trim_end();
+            return format!("{prefix}…");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn safe_fallback_value(key: &str, value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+            if looks_secret(line) || looks_pii(line) {
+                return None;
+            }
+            let shown =
+                if key.to_ascii_lowercase().contains("path") || key.eq_ignore_ascii_case("file") {
+                    basename(line)
+                } else {
+                    line
+                };
+            (!shown.is_empty()).then(|| truncate_subject(shown))
+        }
+        Value::Number(number) => Some(if key == "ms" || key.ends_with("Ms") {
+            number.as_f64().map_or_else(|| number.to_string(), duration)
+        } else {
+            number.to_string()
+        }),
+        Value::Array(items) if !items.is_empty() => {
+            let texts: Vec<String> = items
+                .iter()
+                .take(3)
+                .filter_map(|item| match item {
+                    Value::String(text) => {
+                        let line = text.lines().next()?.trim();
+                        (!line.is_empty() && !looks_secret(line) && !looks_pii(line)).then(|| {
+                            if key.to_ascii_lowercase().contains("path")
+                                || key.eq_ignore_ascii_case("files")
+                            {
+                                basename(line).to_owned()
+                            } else {
+                                line.to_owned()
+                            }
+                        })
+                    }
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if texts.is_empty() {
+                return None;
+            }
+            let mut joined = texts.join(", ");
+            if items.len() > 3 {
+                joined.push_str(", …");
+            }
+            Some(truncate_subject(&joined))
+        }
+        _ => None,
+    }
+}
+
+fn lookup_alias<'a>(args: &'a Map<String, Value>, aliases: &[&str]) -> Option<&'a Value> {
+    for alias in aliases {
+        if let Some(value) = args.get(*alias).or_else(|| {
+            args.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(alias))
+                .map(|(_, v)| v)
+        }) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn is_codehost_tool(tool_name: &str) -> bool {
+    tool_name.starts_with("bitbucket_")
+        || tool_name.starts_with("gitlab_")
+        || tool_name.starts_with("forgejo_")
+        || tool_name.starts_with("github_")
+}
+
+fn aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
+    match key {
+        "executionId" => &["execution", "execution_id", "executionid", "id"],
+        "processId" => &[
+            "process",
+            "process_id",
+            "processid",
+            "name",
+            "task",
+            "taskid",
+            "task_id",
+            "id",
+        ],
+        "job" => &["jobid", "job_id", "id"],
+        "number" => &[
+            "pr",
+            "pull",
+            "prid",
+            "pr_id",
+            "pull_request_id",
+            "pullrequestid",
+            "issue",
+            "issue_number",
+            "mr",
+            "iid",
+            "id",
+        ],
+        "runId" => &[
+            "run",
+            "run_id",
+            "runid",
+            "pipeline",
+            "pipeline_id",
+            "pipelineid",
+            "id",
+        ],
+        "jobId" => &["stepid", "step_id", "step", "job_id", "jobid", "id"],
+        "head" => &["source", "source_branch", "branch"],
+        "base" => &["destination", "destination_branch", "target_branch"],
+        "database" => &["db", "db_name", "dbname"],
+        "sql" => &["query"],
+        "table" => &["table_name", "tablename"],
+        "group" => &["loggroup", "log_group", "loggroupname", "log_group_name"],
+        "cluster" => &["clustername", "cluster_name"],
+        "service" => &["servicename", "service_name"],
+        "traceId" => &["trace_id", "traceid", "trace"],
+        "loadBalancer" => &["load_balancer", "loadbalancer", "lb"],
+        "targetGroup" => &["target_group", "targetgroup", "tg"],
+        "zone" => &[
+            "hostedzoneid",
+            "hosted_zone_id",
+            "zoneid",
+            "zone_id",
+            "domain",
+        ],
+        "channel" => &["channel_id", "channelid"],
+        "package" => &["packagename", "package_name", "appid", "applicationid"],
+        "bundleId" => &["bundle_id", "bundleid", "app", "appid", "app_id"],
+        "script" => &["expression", "code", "js", "javascript", "function"],
+        "selector" => &["query", "css"],
+        "expression" => &["query", "filter", "where"],
+        "url" => &["href", "link"],
+        "paths" => &["files", "file", "path"],
+        "path" => &["file", "file_path", "filepath"],
+        "file" => &["path", "file_path", "filepath"],
+        "index" => &["element", "ref", "number"],
+        "tabId" => &["tab", "tab_id", "tabid"],
+        "trigger" => &["id", "triggerid", "trigger_id"],
+        "task" => &["id", "taskid", "task_id"],
+        "decision" => &["id", "decision_id", "decisionid"],
+        "target" if tool_name == "who_wrote" => &[
+            "run", "commit", "test", "path", "url", "file", "runid", "run_id", "what", "query",
+        ],
+        "words" => &["query", "what", "question"],
+        "query" => &["q", "search", "words"],
+        "process" => &["processid", "process_id", "executionid", "execution_id"],
+        "result" => &["note"],
+        "device" => &["udid"],
+        "label" => &["name"],
+        "title"
+            if matches!(
+                tool_name,
+                "trigger_add" | "ask" | "page_show" | "page_share"
+            ) =>
+        {
+            &["label"]
+        }
+        "text"
+            if matches!(
+                tool_name,
+                "agent_send" | "decide" | "memory_add" | "memory_update" | "signoz_logs"
+            ) =>
+        {
+            &["message", "content", "body", "value", "what"]
+        }
+        _ => &[],
+    }
+}
+
+fn resolve_arg_text(tool_name: &str, key: &str, args: &Map<String, Value>) -> Option<String> {
+    if let Some(value) = args.get(key) {
+        if let Some(text) = value_text(key, value) {
+            return Some(text);
+        }
+    }
+    if key == "name" && is_codehost_tool(tool_name) {
+        if let Some(slug) = lookup_alias(
+            args,
+            &["repo", "repository", "repo_slug", "reposlug", "slug"],
+        )
+        .and_then(Value::as_str)
+        {
+            let trimmed = slug.trim().trim_matches('/');
+            let repo = trimmed
+                .rsplit_once('/')
+                .map_or(trimmed, |(_, repo)| repo)
+                .trim();
+            if !repo.is_empty() {
+                return Some(repo.to_owned());
+            }
+        }
+    }
+    if matches!(key, "agent" | "agents") || (key == "to" && tool_name.starts_with("agent_")) {
+        if let Some(value) = agent_arg_value_for(tool_name, args) {
+            if let Some(text) = value_text(key, value) {
+                return Some(text);
+            }
+        }
+    }
+    let aliases = aliases_for(tool_name, key);
+    if !aliases.is_empty() {
+        if let Some(value) = lookup_alias(args, aliases) {
+            if let Some(text) = value_text(key, value) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn fallback_target(tool_name: &str, args: &Map<String, Value>) -> Option<String> {
+    if tool_name.starts_with("vault_") {
+        return None;
+    }
+    match tool_name {
+        "browser_type" | "sim_type" => return Some("into the focused field".to_owned()),
+        "browser_dialog" => return Some("the dialog".to_owned()),
+        "db_connect" => return Some("database".to_owned()),
+        _ => {}
+    }
+    if args.is_empty() {
+        return None;
+    }
+    match tool_name {
+        "git_commit" => {
+            let flags: Vec<&str> = ["sync", "land", "push"]
+                .into_iter()
+                .filter(|flag| args.get(*flag).and_then(Value::as_bool) == Some(true))
+                .collect();
+            if !flags.is_empty() {
+                return Some(flags.join(" & "));
+            }
+        }
+        "browser_wait" => {
+            if args.get("networkIdle").and_then(Value::as_bool) == Some(true) {
+                return Some("for network idle".to_owned());
+            }
+            if args.contains_key("timeoutMs") || args.contains_key("tabId") {
+                return Some("for page".to_owned());
+            }
+        }
+        "browser_screenshot" => {
+            if args.get("fullPage").and_then(Value::as_bool) == Some(true) {
+                return Some("full page".to_owned());
+            }
+            if args.contains_key("tabId") || args.contains_key("annotate") {
+                return Some("the page".to_owned());
+            }
+        }
+        "ask" if args.get("withdraw").and_then(Value::as_bool) == Some(true) => {
+            return Some("withdraw".to_owned());
+        }
+        "decide" => match args.get("retire") {
+            Some(Value::Number(id)) => return Some(format!("retire #{id}")),
+            Some(Value::String(id)) if !id.trim().is_empty() => {
+                return Some(format!("retire #{}", id.trim()));
+            }
+            Some(Value::Bool(true)) => return Some("retire".to_owned()),
+            _ => {}
+        },
+        _ => {}
+    }
+    meaningful_argument(args).or_else(|| tool_summary_fallback(args))
 }
 
 /// The first template whose every argument the call was given, filled in.
-fn fill(templates: &[&str], args: &Map<String, Value>) -> Option<String> {
+fn fill(tool_name: &str, templates: &[&str], args: &Map<String, Value>) -> Option<String> {
+    fill_with_template(tool_name, templates, args).map(|(filled, _)| filled)
+}
+
+fn fill_with_template<'a>(
+    tool_name: &str,
+    templates: &[&'a str],
+    args: &Map<String, Value>,
+) -> Option<(String, &'a str)> {
     templates.iter().find_map(|template| {
         let mut filled = String::new();
         let mut rest = *template;
         while let Some((before, after_open)) = rest.split_once('{') {
             let (key, after) = after_open.split_once('}')?;
             filled.push_str(before);
-            let value = args.get(key).or_else(|| {
-                matches!(key, "agent" | "agents" | "to")
-                    .then(|| agent_arg_value(args))
-                    .flatten()
-            })?;
-            filled.push_str(&value_text(key, value)?);
+            filled.push_str(&resolve_arg_text(tool_name, key, args)?);
             rest = after;
         }
         filled.push_str(rest);
-        Some(filled)
+        Some((filled, *template))
     })
 }
 

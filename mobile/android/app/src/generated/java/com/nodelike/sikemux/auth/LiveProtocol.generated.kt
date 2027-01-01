@@ -46,6 +46,12 @@ data class AccountEvent(
     val stashId: StashItemId? = null,
     /** The fold that finished, on orgs.changed. */
     val foldId: String? = null,
+    /** The person-scoped ask that changed, on ask_inbox.changed. */
+    val askId: String? = null,
+    /** Monotonic version of the person-scoped ask after the change, on ask_inbox.changed. */
+    val askVersion: Long? = null,
+    /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
+    val askStatus: String? = null,
 )
 
 @Immutable
@@ -69,6 +75,7 @@ enum class AccountEventType(
     CatalogChanged("catalog.changed"),
     FederationChanged("federation.changed"),
     DeadDropReady("dead_drop.ready"),
+    AskInboxChanged("ask_inbox.changed"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),
@@ -146,6 +153,12 @@ object LiveCloseCode {
 
     /** A newer connection for the same device took over. Reconnecting at once would push that one off. */
     const val REPLACED: Int = 4409
+
+    /**
+     * The device is registered on the account but awaits organization admin approval. Keep local credentials and
+     * retry with backoff.
+     */
+    const val PENDING_APPROVAL: Int = 4423
 
     /**
      * Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a

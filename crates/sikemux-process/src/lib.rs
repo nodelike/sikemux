@@ -22,6 +22,7 @@ pub mod line;
 pub mod machine;
 pub mod memory_pressure;
 pub mod names;
+pub mod pasted;
 pub mod paths;
 #[cfg(unix)]
 pub mod private_socket;
@@ -29,9 +30,10 @@ pub mod procs;
 pub mod sync;
 mod tree;
 pub mod user_environment;
+pub mod user_shell;
 pub mod vars;
 
-pub use tree::{spawn_tree, terminate_tree};
+pub use tree::{owned_tree_running, spawn_tree, terminate_owned_tree, terminate_tree};
 
 #[derive(Debug)]
 pub enum ProcessRunError {

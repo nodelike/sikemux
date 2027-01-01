@@ -149,19 +149,41 @@ struct OidcSession: Codable, Equatable, Sendable {
     }
 }
 
-enum OidcAuthError: LocalizedError, Equatable, Sendable {
+enum OidcAuthError: LocalizedError, Equatable, Sendable, TokenStatusError {
     case notConfigured
     case invalidEndpoint
     case callbackFailed(String)
-    case exchangeFailed(status: Int?, message: String)
+    case exchangeFailed(status: Int?, code: String? = nil, message: String)
     case signedOut
+
+    var isTerminalAuthFailure: Bool {
+        switch self {
+        case .signedOut:
+            true
+        case .exchangeFailed(let status, let code, _):
+            status == 401 || code?.lowercased() == "invalid_grant"
+        case .notConfigured, .invalidEndpoint, .callbackFailed:
+            false
+        }
+    }
+
+    var tokenErrorStatus: Int? {
+        if case .exchangeFailed(let status, _, _) = self { return status }
+        return nil
+    }
+
+    var tokenErrorMessage: String {
+        errorDescription ?? String(localized: "Sign in again.")
+    }
+
+    var isTerminalTokenFailure: Bool { isTerminalAuthFailure }
 
     var errorDescription: String? {
         switch self {
         case .notConfigured: String(localized: "This server does not have OIDC sign-in configured.")
         case .invalidEndpoint: String(localized: "This server returned an invalid OIDC address.")
         case .callbackFailed(let detail): detail
-        case .exchangeFailed(_, let message): message
+        case .exchangeFailed(_, _, let message): message
         case .signedOut: String(localized: "Sign in again.")
         }
     }
@@ -194,6 +216,19 @@ enum OidcSessionDecoder {
             user: user,
             providerLabel: providerLabel
         )
+    }
+
+    static func parseError(status: Int, data: Data) -> (code: String?, message: String) {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let nested = object?["error"] as? [String: Any]
+        let code =
+            nested.flatMap { stringField($0, ["code"]) }
+            ?? object.flatMap { stringField($0, ["error", "code"]) }
+        let message =
+            nested.flatMap { stringField($0, ["message", "error_description"]) }
+            ?? object.flatMap { stringField($0, ["message", "error_description"]) }
+            ?? String(localized: "Sign-in failed (\(status)).")
+        return (code, message)
     }
 
     private static func stringField(_ object: [String: Any], _ keys: [String]) -> String? {

@@ -16,9 +16,10 @@ use serde_json::{json, Map};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
-use super::super::super::account::api::{host_send_any, retry_after, Upload};
+use super::super::super::account::api::{host_send_any_on, retry_after, Upload};
 use super::super::super::connection::blocking;
 use super::super::super::parts::Parts;
+use super::super::super::remote_state::RemoteParts;
 use super::super::super::vault::{open_bytes, seal_bytes, Key};
 use super::super::super::{Core, CoreError, CoreResult};
 use super::super::data::{host_key, OWN};
@@ -463,7 +464,8 @@ async fn fetch_into(
         let fid = file_id(&naming, &hash);
         let place = format!("/v1/mods/{id}/files/{fid}");
         super::same_account(core)?;
-        let response = host_send_any(core, Method::GET, &place, None).await?;
+        let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+        let response = host_send_any_on(&server, Method::GET, &place, None).await?;
         if !response.status().is_success() {
             return Ok(false);
         }
@@ -536,7 +538,8 @@ async fn upload(
                 headers: Vec::new(),
             };
             super::same_account(core)?;
-            let response = host_send_any(core, Method::PUT, &place, Some(body)).await?;
+            let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+            let response = host_send_any_on(&server, Method::PUT, &place, Some(body)).await?;
             match response.status().as_u16() {
                 200 => {}
                 413 => {
@@ -595,7 +598,8 @@ async fn drop_unnamed(core: &Arc<Core>) -> CoreResult<()> {
         let Some(naming) = naming else { continue };
         let place = format!("/v1/mods/{id}/files/{}", file_id(&naming, &hash));
         super::same_account(core)?;
-        let response = host_send_any(core, Method::DELETE, &place, None).await?;
+        let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+        let response = host_send_any_on(&server, Method::DELETE, &place, None).await?;
         if response.status().is_success() {
             let (worker, module) = (core.clone(), id.clone());
             blocking(move || worker.mods().data.dropped(&module, &hash)).await?;

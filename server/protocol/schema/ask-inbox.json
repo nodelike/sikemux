@@ -1,0 +1,521 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ask-inbox.json",
+  "$defs": {
+    "AskInboxId": {
+      "description": "Stable identifier for a person-scoped ask.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "AskInboxStatusFilter": {
+      "description": "Comma-separated status filter or 'active' for GET /v1/ask-inbox.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "AskInboxCursor": {
+      "description": "Opaque base64url keyset cursor for paginating GET /v1/ask-inbox.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "AskInboxTimestamp": {
+      "description": "ISO-8601 timestamp query parameter for incremental GET /v1/ask-inbox sync.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "AskInboxOrgId": {
+      "description": "Optional organization identifier filter for GET /v1/ask-inbox.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "AskInboxLimit": {
+      "description": "Page size (1 to 100) for GET /v1/ask-inbox.",
+      "type": "string",
+      "pattern": "^([1-9][0-9]?|100)$"
+    },
+    "AskInboxStatus": {
+      "description": "Lifecycle state of a person-scoped E2EE ask.",
+      "type": "string",
+      "enum": ["open", "answered", "withdrawn", "snoozed", "expired"]
+    },
+    "AskInboxCloseReason": {
+      "description": "Non-PII reason a person-scoped ask transitioned to a terminal state.",
+      "type": "string",
+      "enum": [
+        "user_answered",
+        "user_withdrawn",
+        "host_revoked",
+        "host_stale",
+        "ttl_expired"
+      ]
+    },
+    "AskInboxKeySlotInput": {
+      "description": "Per-device wrapped 32-byte AES-256-GCM DEK slot sealed with sikemux-crypto envelope format.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recipientDeviceId", "envelopeVersion", "wrappedDek"],
+      "properties": {
+        "recipientDeviceId": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "envelopeVersion": {
+          "description": "sikemux-crypto wrap envelope version: 1 or 2 for X25519, 3 for hybrid X25519 + ML-KEM-768.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "wrappedDek": {
+          "description": "Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId (exact decoded size: 92 B v1, 124 B v2, or 1213 B v3).",
+          "type": "string",
+          "minLength": 123,
+          "maxLength": 1618,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      }
+    },
+    "AskInboxKeySlot": {
+      "description": "Stored wrapped DEK slot for a single device or host on the account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "recipientDeviceId",
+        "recipientRole",
+        "envelopeVersion",
+        "wrappedDek",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "recipientDeviceId": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "recipientRole": {
+          "$ref": "devices.json#/$defs/DeviceRole"
+        },
+        "envelopeVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        },
+        "wrappedDek": {
+          "type": "string",
+          "minLength": 123,
+          "maxLength": 1618,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "AskInboxItem": {
+      "description": "E2EE person-scoped ask envelope stored by the server with zero plaintext ask body, choices, or answer.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "askId",
+        "userId",
+        "originHostId",
+        "originAgentId",
+        "orgId",
+        "version",
+        "status",
+        "closeReason",
+        "snoozedUntil",
+        "expiresAt",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "answerCiphertext",
+        "answerNonce",
+        "answerAad",
+        "keySlots",
+        "answeredByDeviceId",
+        "answeredAt",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "askId": {
+          "$ref": "#/$defs/AskInboxId"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "originHostId": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "originAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "orgId": {
+          "description": "Optional organization identifier when the ask originates in an org workspace.",
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+        },
+        "version": {
+          "description": "Monotonic positive integer used for optimistic CAS state transitions.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "$ref": "#/$defs/AskInboxStatus"
+        },
+        "closeReason": {
+          "anyOf": [
+            { "$ref": "#/$defs/AskInboxCloseReason" },
+            { "type": "null" }
+          ]
+        },
+        "snoozedUntil": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "ciphertext": {
+          "description": "Single AES-256-GCM ciphertext (unpadded base64url) holding the encrypted ask body and choices.",
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 262144,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "nonce": {
+          "description": "12-byte AES-256-GCM nonce encoded as unpadded base64url.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "aad": {
+          "description": "Canonical metadata binding string authenticated with ciphertext.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "answerCiphertext": {
+          "description": "Encrypted answer or settlement payload sealed under the ask DEK.",
+          "type": ["string", "null"],
+          "minLength": 22,
+          "maxLength": 262144,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "answerNonce": {
+          "description": "12-byte AES-256-GCM nonce for answerCiphertext.",
+          "type": ["string", "null"],
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "answerAad": {
+          "description": "Canonical metadata binding string authenticated with answerCiphertext.",
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "keySlots": {
+          "description": "Wrapped DEK slots visible to the caller: caller's own slot on non-origin devices, or all slots for originHostId.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxKeySlot" },
+          "maxItems": 128
+        },
+        "answeredByDeviceId": {
+          "anyOf": [
+            { "$ref": "devices.json#/$defs/DeviceKey" },
+            { "type": "null" }
+          ]
+        },
+        "answeredAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "AskInboxCreateRequest": {
+      "description": "Create or CAS-upsert an E2EE person-scoped ask envelope from an owning host.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "askId",
+        "originHostId",
+        "originAgentId",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "keySlots"
+      ],
+      "properties": {
+        "askId": {
+          "$ref": "#/$defs/AskInboxId"
+        },
+        "originHostId": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "originAgentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "orgId": {
+          "$ref": "#/$defs/AskInboxOrgId"
+        },
+        "expectedVersion": {
+          "description": "When updating an existing ask via upsert, the expected current version for CAS.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "$ref": "#/$defs/AskInboxStatus"
+        },
+        "snoozedUntil": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 262144,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "aad": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "keySlots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxKeySlotInput" },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      }
+    },
+    "AskInboxListResponse": {
+      "description": "Paginated list of E2EE person-scoped asks for the authenticated account.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items", "nextCursor", "serverTime"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxItem" },
+          "maxItems": 100
+        },
+        "nextCursor": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "serverTime": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "AskInboxKeysUpsertRequest": {
+      "description": "Add or rotate wrapped DEK slots for newly paired or online devices on an existing ask.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keySlots"],
+      "properties": {
+        "keySlots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxKeySlotInput" },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      }
+    },
+    "AskInboxKeysUpsertResponse": {
+      "description": "Result of adding or rotating wrapped DEK slots on an ask.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "askId",
+        "version",
+        "addedDeviceIds",
+        "updatedDeviceIds",
+        "keySlots"
+      ],
+      "properties": {
+        "askId": {
+          "$ref": "#/$defs/AskInboxId"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "addedDeviceIds": {
+          "type": "array",
+          "items": { "$ref": "devices.json#/$defs/DeviceKey" },
+          "maxItems": 64
+        },
+        "updatedDeviceIds": {
+          "type": "array",
+          "items": { "$ref": "devices.json#/$defs/DeviceKey" },
+          "maxItems": 64
+        },
+        "keySlots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxKeySlot" },
+          "maxItems": 128
+        }
+      }
+    },
+    "AskInboxTransitionRequest": {
+      "description": "Atomic CAS state transition (answer, snooze, unsnooze, withdraw, expire, or edit) for a person-scoped ask.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expectedVersion"],
+      "properties": {
+        "expectedVersion": {
+          "description": "Required current ask version for Postgres CAS guard.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "status": {
+          "$ref": "#/$defs/AskInboxStatus"
+        },
+        "closeReason": {
+          "$ref": "#/$defs/AskInboxCloseReason"
+        },
+        "snoozedUntil": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "ciphertext": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 262144,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "aad": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "answerCiphertext": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 262144,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "answerNonce": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{16}$"
+        },
+        "answerAad": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "answeredByDeviceId": {
+          "$ref": "devices.json#/$defs/DeviceKey"
+        },
+        "keySlots": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/AskInboxKeySlotInput" },
+          "minItems": 1,
+          "maxItems": 64
+        }
+      }
+    },
+    "AskInboxConflictDetail": {
+      "description": "Authoritative server state returned on HTTP 409 CAS mismatch so losing devices converge immediately.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "askId",
+        "expectedVersion",
+        "currentVersion",
+        "currentStatus",
+        "closeReason",
+        "answeredByDeviceId",
+        "answeredAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "askId": {
+          "$ref": "#/$defs/AskInboxId"
+        },
+        "expectedVersion": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currentVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "currentStatus": {
+          "$ref": "#/$defs/AskInboxStatus"
+        },
+        "closeReason": {
+          "anyOf": [
+            { "$ref": "#/$defs/AskInboxCloseReason" },
+            { "type": "null" }
+          ]
+        },
+        "answeredByDeviceId": {
+          "anyOf": [
+            { "$ref": "devices.json#/$defs/DeviceKey" },
+            { "type": "null" }
+          ]
+        },
+        "answeredAt": {
+          "type": ["string", "null"],
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "AskInboxConflictError": {
+      "description": "HTTP 409 Conflict body for atomic CAS races on person-scoped asks.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "conflict"],
+      "properties": {
+        "error": {
+          "$ref": "common.json#/$defs/ErrorDetail"
+        },
+        "conflict": {
+          "$ref": "#/$defs/AskInboxConflictDetail"
+        }
+      }
+    }
+  }
+}

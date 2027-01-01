@@ -211,6 +211,13 @@ enum class ErrorCode(
     AddressProven("address_proven"),
     SameAccount("same_account"),
     DevicePendingApproval("device_pending_approval"),
+    OrgSignInRequired("org_sign_in_required"),
+    OrgAccessDenied("org_access_denied"),
+    PublicLinksDisabled("public_links_disabled"),
+    AttachedPageNotPublic("attached_page_not_public"),
+    RequestExpired("request_expired"),
+    RequestWithdrawn("request_withdrawn"),
+    RequestForwarded("request_forwarded"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),
@@ -243,6 +250,25 @@ data class ErrorDetail(
     val requestId: String,
     /** Only with reverify_required: how recently the person must have proved their first factor. */
     val reverifyWithinMinutes: Long? = null,
+    /**
+     * Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the
+     * sign-in gate.
+     */
+    val org: ErrorOrg? = null,
+    /** Only with rate_limited: seconds until the caller may try again. */
+    val retryAfterSeconds: Long? = null,
+    /** Only with rate_limited: ISO-8601 instant when the lockout expires. */
+    val lockedUntil: String? = null,
+    /** Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling. */
+    val lockoutReason: LockoutReason? = null,
+)
+
+/** Safe org branding returned on org-gated page auth errors after proof succeeds. */
+@Immutable
+@Serializable
+data class ErrorOrg(
+    val id: String,
+    val name: String,
 )
 
 /** Whether to ask a new account's person if they already have an account. */
@@ -447,6 +473,36 @@ data class JoinTicket(
     val lookOnly: Boolean? = null,
     val signature: String,
 )
+
+/** Why a rate_limited lockout was applied. */
+@Immutable
+@Serializable(with = LockoutReasonSerializer::class)
+enum class LockoutReason(
+    val wire: String,
+) {
+    PasscodeAttempts("passcode_attempts"),
+    RateLimit("rate_limit"),
+
+    /** A value added after this build, which it cannot act on. */
+    Unknown("unknown"),
+    ;
+
+    companion object {
+        fun fromWire(value: String): LockoutReason = entries.firstOrNull { it.wire == value } ?: Unknown
+    }
+}
+
+object LockoutReasonSerializer : KSerializer<LockoutReason> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("com.nodelike.sikemux.auth.LockoutReason", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): LockoutReason = LockoutReason.fromWire(decoder.decodeString())
+
+    override fun serialize(
+        encoder: Encoder,
+        value: LockoutReason,
+    ) = encoder.encodeString(value.wire)
+}
 
 /** The host waiting behind a user code, for the person to check before approving it. */
 @Immutable

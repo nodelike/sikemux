@@ -154,6 +154,15 @@ enum CallResult {
 /// when asked brings a checkout of its own up to the branch it was cut from,
 /// lands them on that branch, and pushes its unpushed commits.
 pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    if let Some((project_name, link)) = crate::server::caller::read_only_org_project(core, request)
+    {
+        return Err(crate::server::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            "`git_commit` (commit, sync, push, land, force)",
+            None,
+        ));
+    }
     let agent_id = crate::server::caller::agent_of(request, "git_commit")?;
     let flag = |name: &str| request.params.get(name).and_then(Value::as_bool) == Some(true);
     let (sync, land, push, force) = (flag("sync"), flag("land"), flag("push"), flag("force"));
@@ -187,6 +196,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && crate::server::worktree::snapshot::in_git(&tree.path)
             });
         if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            if let Some((project_name, link)) =
+                crate::server::caller::read_only_org_project_at(&core, &agent_dir)
+            {
+                return Err(crate::server::caller::read_only_org_project_error(
+                    &project_name,
+                    &link,
+                    "`git_commit` (commit, sync, push, land, force)",
+                    None,
+                )
+                .into());
+            }
             if land {
                 if let Some(sent) = (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push) {
                     return Ok(CallResult::Git(Box::new(Done {
@@ -221,6 +241,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && !in_or_holds_git(&project)
                     && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
             {
+                if let Some((project_name, link)) =
+                    crate::server::caller::read_only_org_project_at(&core, &agent_dir)
+                {
+                    return Err(crate::server::caller::read_only_org_project_error(
+                        &project_name,
+                        &link,
+                        "`git_commit` (commit, sync, push, land, force)",
+                        None,
+                    )
+                    .into());
+                }
                 if land {
                     if let Some(sent) =
                         (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push)
@@ -244,6 +275,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some((project_name, link)) =
+            crate::server::caller::read_only_org_project_at(&core, &dir)
+        {
+            return Err(crate::server::caller::read_only_org_project_error(
+                &project_name,
+                &link,
+                "`git_commit` (commit, sync, push, land, force)",
+                None,
+            )
+            .into());
+        }
         let message = message.or_else(|| Underway::of(&dir).ok()?.message);
         if message.is_none() && !(sync || land || push) {
             return Err("message must be the commit message".to_owned().into());
@@ -687,6 +729,14 @@ pub fn checkout_for(
         .as_ref()
         .map(|info| info.local_repos().map(|(_, p)| p.to_path_buf()).collect())
         .unwrap_or_default();
+    let attached_named: Vec<(String, PathBuf)> = project_info
+        .as_ref()
+        .map(|info| {
+            info.local_repos()
+                .map(|(repo, p)| (repo.name.clone(), p.to_path_buf()))
+                .collect()
+        })
+        .unwrap_or_default();
     let workspace_root =
         workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
     let mut edited: Option<HashSet<String>> = None;
@@ -702,6 +752,7 @@ pub fn checkout_for(
         project,
         workspace_root: workspace_root.as_deref(),
         attached_repos: &attached_repos,
+        attached_named: &attached_named,
     };
     let named: Vec<String> = named
         .iter()
@@ -735,7 +786,7 @@ pub fn checkout_for(
         let raw_top = PathBuf::from(top.trim());
         tops.insert(sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top));
     }
-    match tops.len() {
+    let top = match tops.len() {
         0 => {
             if let Some(folder) = [own.as_path()]
                 .into_iter()
@@ -743,58 +794,67 @@ pub fn checkout_for(
                 .chain([project])
                 .find(|folder| git(folder, &["rev-parse", "--show-toplevel"]).is_ok())
             {
-                let real = sikemux_process::files::real_path(folder)
-                    .unwrap_or_else(|_| folder.to_owned());
-                return Ok((real, found));
-            }
-            let mut holding = holding.unwrap_or_else(|| uncommitted_in(&changed()));
-            match holding.len() {
-                1 => Ok((holding.pop().unwrap_or_default(), found)),
-                0 => {
-                    if let [only] = attached_repos.as_slice() {
-                        if git(only, &["rev-parse", "--show-toplevel"]).is_ok() {
-                            let real = sikemux_process::files::real_path(only)
-                                .unwrap_or_else(|_| only.clone());
-                            return Ok((real, found));
+                sikemux_process::files::real_path(folder).unwrap_or_else(|_| folder.to_owned())
+            } else {
+                let mut holding = holding.unwrap_or_else(|| uncommitted_in(&changed()));
+                match holding.len() {
+                    1 => holding.pop().unwrap_or_default(),
+                    0 => {
+                        if let [only] = attached_repos.as_slice() {
+                            if git(only, &["rev-parse", "--show-toplevel"]).is_ok() {
+                                sikemux_process::files::real_path(only)
+                                    .unwrap_or_else(|_| only.clone())
+                            } else {
+                                return Err(format!(
+                                    "{} is not in a git checkout, and nothing you changed waits to be committed in one; name the paths to commit, inside the repository that holds them",
+                                    own.display()
+                                ));
+                            }
+                        } else if let Some(info) = project_info
+                            .as_ref()
+                            .filter(|info| info.local_repo_count() > 1)
+                        {
+                            return Err(format!(
+                                "Nothing was committed: project \"{}\" has {} attached repositories ({}). Name the paths to commit inside the repository that holds them.",
+                                info.name,
+                                info.local_repo_count(),
+                                info.repo_names_summary()
+                            ));
+                        } else {
+                            return Err(format!(
+                                "{} is not in a git checkout, and nothing you changed waits to be committed in one; name the paths to commit, inside the repository that holds them",
+                                own.display()
+                            ));
                         }
                     }
-                    if let Some(info) = project_info
-                        .as_ref()
-                        .filter(|info| info.local_repo_count() > 1)
-                    {
+                    _ => {
                         return Err(format!(
-                            "Nothing was committed: project \"{}\" has {} attached repositories ({}). Name the paths to commit inside the repository that holds them.",
-                            info.name,
-                            info.local_repo_count(),
-                            info.repo_names_summary()
+                            "Nothing was committed: what you changed lies in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
+                            holding.len(),
+                            holding
+                                .iter()
+                                .map(|top| top.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ));
                     }
-                    Err(format!(
-                        "{} is not in a git checkout, and nothing you changed waits to be committed in one; name the paths to commit, inside the repository that holds them",
-                        own.display()
-                    ))
                 }
-                _ => Err(format!(
-                    "Nothing was committed: what you changed lies in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
-                    holding.len(),
-                    holding
-                        .iter()
-                        .map(|top| top.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
             }
         }
-        1 => Ok((tops.into_iter().next().unwrap_or_default(), found)),
-        _ => Err(format!(
-            "Nothing was committed: the paths lie in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
-            tops.len(),
-            tops.iter()
-                .map(|top| top.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-    }
+        1 => tops.into_iter().next().unwrap_or_default(),
+        _ => {
+            return Err(format!(
+                "Nothing was committed: the paths lie in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
+                tops.len(),
+                tops.iter()
+                    .map(|top| top.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    };
+    validate_multi_repo_target(core, agent_id, project_info.as_ref(), &top)?;
+    Ok((top, found))
 }
 
 fn clean_join(base: &Path, rel: &Path) -> PathBuf {
@@ -858,12 +918,169 @@ fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
     in_git_tree_or_index(top, &super::git_path(inside)).then_some(candidate)
 }
 
+fn repo_common_dir(dir: &Path) -> Option<PathBuf> {
+    let raw = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    Some(sikemux_process::files::real_path(&path).unwrap_or(path))
+}
+
+/// For multi-repo projects (or projects whose root is not a git repo but has attached repos),
+/// ensures `top` is either an exact attached repository main checkout of this project, or a
+/// linked worktree of a project repository not actively owned by another project or lead.
+fn validate_multi_repo_target(
+    core: &Core,
+    agent_id: &str,
+    project_info: Option<&sikemux_view::workspace::ProjectInfo>,
+    top: &Path,
+) -> Result<(), String> {
+    let Some(info) = project_info else {
+        return Ok(());
+    };
+    let enforce = info.local_repo_count() > 1
+        || (info.has_repos() && !crate::server::worktree::snapshot::in_git(&info.path));
+    if !enforce {
+        return Ok(());
+    }
+    let real = |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_path_buf());
+    let top_root = git(top, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|out| PathBuf::from(out.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| top.to_path_buf());
+    let real_top = real(&top_root);
+
+    // Main checkouts of attached project repos (or git project root) match by exact canonical root.
+    if info.local_repos().any(|(_, path)| real(path) == real_top)
+        || (crate::server::worktree::snapshot::in_git(&info.path) && real(&info.path) == real_top)
+    {
+        return Ok(());
+    }
+
+    // For linked worktrees, verify the target is not actively owned by an agent in another
+    // project or under a different lead, and that its git common dir belongs to a project repo.
+    let caller_leads = (core.repo_above().agent_leads)(core, agent_id);
+    for candidate_id in core.workspaces().agent_ids() {
+        let Some(ws_agent) = core.workspaces().agent(&candidate_id) else {
+            continue;
+        };
+        let owns_worktree = ws_agent
+            .worktree
+            .as_ref()
+            .is_some_and(|wt| real(&wt.path) == real_top);
+        if !owns_worktree {
+            continue;
+        }
+        let owner_leads = (core.repo_above().agent_leads)(core, &ws_agent.id);
+        let same_project = ws_agent.project == info.id;
+        let same_lineage = ws_agent.id == agent_id
+            || owner_leads.iter().any(|lead| lead == agent_id)
+            || caller_leads.iter().any(|lead| lead == &ws_agent.id)
+            || owner_leads
+                .first()
+                .is_some_and(|lead| caller_leads.first() == Some(lead));
+        if !same_project {
+            return Err(format!(
+                "{} is a worktree owned by another project outside project \"{}\". Name a path inside this project's attached repositories or your own team's worktrees.",
+                real_top.display(),
+                info.name,
+            ));
+        }
+        if !same_lineage {
+            let owner = core
+                .names()
+                .name(&ws_agent.id)
+                .unwrap_or_else(|| ws_agent.id.clone());
+            return Err(format!(
+                "Not yours: {} is a worktree owned by {} under another lead in project \"{}\". Name a path inside this project's attached repositories or your own team's worktrees.",
+                real_top.display(),
+                owner,
+                info.name,
+            ));
+        }
+    }
+
+    let target_common = repo_common_dir(&real_top);
+    let matches_project_common = target_common.as_ref().is_some_and(|tc| {
+        info.local_repos()
+            .any(|(_, path)| repo_common_dir(path).as_ref() == Some(tc))
+            || (crate::server::worktree::snapshot::in_git(&info.path)
+                && repo_common_dir(&info.path).as_ref() == Some(tc))
+    });
+    if matches_project_common {
+        return Ok(());
+    }
+
+    Err(format!(
+        "{} is outside project \"{}\"'s attached repositories ({}). Name a path inside one of this project's attached repositories or worker worktrees.",
+        real_top.display(),
+        info.name,
+        info.repo_names_summary()
+    ))
+}
+
 struct Placement<'a> {
     own: &'a Path,
     worktree: Option<&'a Path>,
     project: &'a Path,
     workspace_root: Option<&'a Path>,
     attached_repos: &'a [PathBuf],
+    attached_named: &'a [(String, PathBuf)],
+}
+
+fn match_attached_repo_alias(
+    attached_named: &[(String, PathBuf)],
+    given: &Path,
+    own_top: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut normal = Vec::new();
+    for comp in given.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => normal.push(part.to_str()?),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let (&first, rest_parts) = normal.split_first()?;
+    let rest: PathBuf = rest_parts.iter().collect();
+    let mut matches = attached_named.iter().filter(|(name, path)| {
+        name.eq_ignore_ascii_case(first)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(first))
+    });
+    let (_, repo_path) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    if let Some(root_top) = own_top {
+        let local_sub = root_top.join(first);
+        if local_sub.exists() {
+            let real_sub = sikemux_process::files::real_path(&local_sub).unwrap_or(local_sub);
+            let real_repo =
+                sikemux_process::files::real_path(repo_path).unwrap_or_else(|_| repo_path.clone());
+            if real_sub != real_repo {
+                return None;
+            }
+        }
+        if rest.as_os_str().is_empty() {
+            return repo_path.exists().then(|| repo_path.clone());
+        }
+        return exact_in_root(repo_path, &rest);
+    }
+    if rest.as_os_str().is_empty() {
+        Some(repo_path.clone())
+    } else {
+        Some(clean_join(repo_path, &rest))
+    }
 }
 
 /// Where the relative `path` an agent in `own` named lies: in its folder (or
@@ -884,6 +1101,7 @@ fn placed(
         project,
         workspace_root,
         attached_repos,
+        attached_named,
     } = *scope;
     let given = Path::new(path);
     if given.is_absolute() {
@@ -907,26 +1125,33 @@ fn placed(
         }
     }
     let files = changed();
-    if !own_in_git && worktree.is_none() {
-        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
-        if let [top] = tops.as_slice() {
-            if let Some(found) = exact_in_root(top, given) {
-                return found.to_string_lossy().into_owned();
+    if worktree.is_none() {
+        if !own_in_git {
+            let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
+            if let [top] = tops.as_slice() {
+                if let Some(found) = exact_in_root(top, given) {
+                    return found.to_string_lossy().into_owned();
+                }
             }
         }
-        let mut attached_matches = attached_repos
-            .iter()
-            .filter_map(|repo| exact_in_root(repo, given));
-        if let (Some(found), None) = (attached_matches.next(), attached_matches.next()) {
+        if let Some(found) = match_attached_repo_alias(attached_named, given, own_top) {
             return found.to_string_lossy().into_owned();
         }
-        for parent in [Some(project), workspace_root].into_iter().flatten() {
-            match repo_below(parent, given) {
-                Ok(Some(repo)) => {
-                    return clean_join(&repo, given).to_string_lossy().into_owned();
+        if !own_in_git {
+            let mut attached_matches = attached_repos
+                .iter()
+                .filter_map(|repo| exact_in_root(repo, given));
+            if let (Some(found), None) = (attached_matches.next(), attached_matches.next()) {
+                return found.to_string_lossy().into_owned();
+            }
+            for parent in [Some(project), workspace_root].into_iter().flatten() {
+                match repo_below(parent, given) {
+                    Ok(Some(repo)) => {
+                        return clean_join(&repo, given).to_string_lossy().into_owned();
+                    }
+                    Ok(None) => {}
+                    Err(_) => return clean_join(project, given).to_string_lossy().into_owned(),
                 }
-                Ok(None) => {}
-                Err(_) => return clean_join(project, given).to_string_lossy().into_owned(),
             }
         }
     }
@@ -1119,7 +1344,7 @@ pub fn commit(
         let signer = me
             .map(|me| agent(core, me))
             .or_else(|| known(core, dir, agent_id));
-        let key = core.remote().host_key();
+        let key = core.servers().any_host_key();
         let managed = super::footer::in_managed_project(core, dir);
         let attributed = managed && attributed(dir);
         let signed = |commit: &Commit| {
@@ -1222,7 +1447,7 @@ fn format(top: &Path, changes: &mut [Change]) -> Result<Vec<Option<Vec<u8>>>, Re
                 continue;
             }
             let args = [change.path.clone()];
-            let limit = super::queue::LAND_CHECK_LIMIT;
+            let limit = super::queue::land_check_limit(check);
             let written =
                 super::queue::shell(top, format, &check.label, &args, Some(content), limit)
                     .map_err(|why| {

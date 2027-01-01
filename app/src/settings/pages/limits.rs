@@ -1,8 +1,10 @@
-//! When Sikemux and its agents may reach the person, and what agents may send on their
-//! behalf. One policy for every project on this host.
+//! When Sikemux and its agents may reach the person, how much agents may use, and what they may
+//! send on the person's behalf. One policy for every project on this host.
 
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled, Window,
+};
 use sikemux_calls::call;
 use sikemux_view::attention::{AttentionPolicy, OutboundBudgetRule, OutboundScope, OverflowMode};
 use sikemux_view::prefs::PreferenceChange;
@@ -12,10 +14,11 @@ use crate::icons::Icon;
 use crate::playbook::{clickable_pill, quiet_word_pill};
 use crate::settings::index::Page::Notifications;
 use crate::settings::index::{row, section, Entry};
-use crate::settings::rows;
+use crate::settings::rows::{self, Choice};
 use crate::theme::{self, Tokens, SPACE_1, TEXT_XS};
 use crate::toast;
 use crate::ui;
+use crate::ui::numbers::{dollars, money};
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
@@ -74,6 +77,23 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     ),
     section(
         Notifications,
+        "What agents may use",
+        "agent limits workers spending budget cost freeze pause stop",
+    ),
+    row(
+        Notifications,
+        "What agents may use",
+        "Workers at once",
+        "workers at once parallel agents running cap wait in line swarm",
+    ),
+    row(
+        Notifications,
+        "What agents may use",
+        "Pause at",
+        "pause at spend limit dollars budget cost money freeze stop swarm",
+    ),
+    section(
+        Notifications,
         "What agents may send",
         "outbound limits email slack discord stable releases digest reject plan limits",
     ),
@@ -84,6 +104,87 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "outbound limits enabled host-wide external sends caps",
     ),
 ];
+
+/// How many agents may work at once; 0 lets the host size it.
+const WORKERS: [u32; 11] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+
+/// What agents may spend before every one of them stops.
+const PAUSE_AT: [f64; 7] = [25., 50., 100., 200., 500., 1000., 2000.];
+
+/// What agents may use, as the page offers it.
+pub struct Fields {
+    workers: Choice,
+    pause: Choice,
+    /// The limits the dropdowns show, which another window or an agent may change.
+    shown: (u32, Option<f64>),
+}
+
+fn chosen(bench: &Workbench) -> (u32, Option<f64>) {
+    let preferences = bench.preferences();
+    (
+        preferences.swarm_max_workers,
+        preferences.swarm_spend_limit_usd,
+    )
+}
+
+pub fn stale(fields: &Fields, bench: &Workbench) -> bool {
+    fields.shown != chosen(bench)
+}
+
+/// The place of `current` in `offered`, which gains it in order when it is none of them.
+fn place<T: Copy + PartialOrd>(offered: &mut Vec<T>, current: T) -> usize {
+    let at = offered.partition_point(|value| *value < current);
+    if offered.get(at) != Some(&current) {
+        offered.insert(at, current);
+    }
+    at
+}
+
+pub fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let shown @ (workers, limit) = chosen(bench);
+    let mut offered = WORKERS.to_vec();
+    let at = place(&mut offered, workers);
+    let labels = (offered.iter())
+        .map(|workers| match workers {
+            0 => t!("Automatic").to_owned(),
+            workers => workers.to_string(),
+        })
+        .collect();
+    let workers = Choice::new(
+        labels,
+        at,
+        move |bench, at, _| {
+            if let Some(&workers) = offered.get(at) {
+                crate::settings::set(bench, PreferenceChange::SwarmMaxWorkers(workers));
+            }
+        },
+        window,
+        cx,
+    );
+
+    let mut offered = PAUSE_AT.to_vec();
+    let at = limit.map_or(0, |limit| place(&mut offered, limit) + 1);
+    let labels = std::iter::once(t!("Off").to_owned())
+        .chain(offered.iter().map(|limit| dollars(*limit)))
+        .collect();
+    let pause = Choice::new(
+        labels,
+        at,
+        move |bench, at, _| {
+            let limit = at.checked_sub(1).and_then(|at| offered.get(at)).copied();
+            crate::settings::set(bench, PreferenceChange::SwarmSpendLimitUsd(limit));
+        },
+        window,
+        cx,
+    );
+    super::change_pages(bench, cx, |pages, _| {
+        pages.limits = Some(Fields {
+            workers,
+            pause,
+            shown,
+        })
+    });
+}
 
 fn policy(bench: &Workbench) -> AttentionPolicy {
     bench
@@ -132,6 +233,7 @@ fn controls(parts: impl IntoIterator<Item = AnyElement>) -> AnyElement {
 
 pub fn render(
     bench: &Workbench,
+    pages: &super::State,
     lit: &dyn Fn(&str) -> bool,
     this: &Entity<Workbench>,
     cx: &App,
@@ -140,6 +242,7 @@ pub fn render(
     vec![
         notifications(bench, lit, this, cx),
         reaching_you(&policy, lit, this, cx),
+        agent_use(bench, pages.limits.as_ref(), lit, cx),
         outbound(&policy, lit, this, cx),
     ]
 }
@@ -344,6 +447,43 @@ fn reaching_you(
         None,
         lit("Reaching you"),
         div().child(quiet).child(batches).child(daily).child(always),
+        cx,
+    )
+}
+
+/// How many agents may work at once, and what they may spend before they all stop.
+fn agent_use(
+    bench: &Workbench,
+    fields: Option<&Fields>,
+    lit: &dyn Fn(&str) -> bool,
+    cx: &App,
+) -> AnyElement {
+    let spent = (bench.this_view())
+        .and_then(|view| view.swarm_safety.as_ref())
+        .map_or(0., |safety| safety.breaker_spend());
+    let pause = t!(
+        "Once agents here spend this much, every agent on every host stops. {spent} since Sikemux last started.",
+        spent = money(spent)
+    );
+    rows::section(
+        n!("What agents may use"),
+        None,
+        None,
+        lit("What agents may use"),
+        div()
+            .child(rows::row(
+                t!("Workers at once"),
+                Some(t!("The rest wait in line.")),
+                div().children(fields.map(|fields| fields.workers.view())),
+                cx,
+            ))
+            .child(rows::row_with(
+                None,
+                t!("Pause at"),
+                Some(pause.into()),
+                div().children(fields.map(|fields| fields.pause.view())),
+                cx,
+            )),
         cx,
     )
 }

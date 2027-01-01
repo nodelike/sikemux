@@ -72,7 +72,7 @@ impl State {
             (core.data_dir().as_ref())
                 .and_then(|dir| {
                     sikemux_process::files::read_or_set_aside(&dir.join(FEEDS_FILE), |bytes| {
-                        serde_json::from_slice(bytes)
+                        sikemux_base::json::from_slice(bytes)
                     })
                 })
                 .unwrap_or_default()
@@ -115,7 +115,7 @@ pub struct Ci(Mutex<State>);
 /// waits.
 pub fn start(core: &Arc<Core>) {
     if !std::mem::replace(&mut core.ci().0.locked().checking, true) {
-        tokio::spawn(serve(core.clone()));
+        sikemux_base::runtime::spawn_task(serve(core.clone()));
     }
 }
 
@@ -137,7 +137,7 @@ async fn serve(core: Arc<Core>) {
             for repo in &shown {
                 if state.wants_hook(&core, &repo.id) {
                     state.adding.insert(repo.id.clone());
-                    tokio::spawn(add_feed(core.clone(), repo.clone()));
+                    sikemux_base::runtime::spawn_task(add_feed(core.clone(), repo.clone()));
                 }
             }
             let unfed: Vec<Shown> = (shown.into_iter())

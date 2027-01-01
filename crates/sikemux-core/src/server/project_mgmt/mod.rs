@@ -30,7 +30,7 @@ use sikemux_calls::workspace::{
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::device::OrgRole;
-use sikemux_view::org_catalog::OrgSyncState;
+use sikemux_view::org_catalog::{OrgSyncState, ProjectRole};
 use sikemux_view::workspace::{AttachedRepo, ProjectInfo, SpaceInfo};
 use uuid::Uuid;
 
@@ -208,6 +208,8 @@ struct RawOperation {
     description: Option<String>,
     #[serde(default)]
     default_access: Option<String>,
+    #[serde(default)]
+    default_project_role: Option<String>,
     #[serde(default)]
     discoverable: Option<bool>,
     #[serde(default)]
@@ -412,10 +414,14 @@ fn scoped_projects_from(
                 .as_ref()
                 .map(|link| canonical_org_key(&link.org_id))
                 .filter(|s| !s.is_empty());
+            let link_revoked = project
+                .org_project
+                .as_ref()
+                .is_some_and(|link| link.org_sync_state == OrgSyncState::Revoked);
             let shared_org = legacy_shared_org(core, &project.path);
 
             if let Some(org) = space_org.as_deref() {
-                if linked_org.as_deref().is_some_and(|o| o != org) {
+                if linked_org.as_deref().is_some_and(|o| o != org) && !link_revoked {
                     return false;
                 }
                 if shared_org.as_deref().is_some_and(|o| o != org) {
@@ -436,7 +442,7 @@ fn scoped_projects_from(
                 let linked_to_org = linked_org.as_deref() == Some(org);
                 let shared_to_org = shared_org.as_deref() == Some(org);
                 let hinted_to_org = project.space.is_none()
-                    && linked_org.is_none()
+                    && (linked_org.is_none() || link_revoked)
                     && shared_org.is_none()
                     && project
                         .org_match_hint
@@ -453,7 +459,7 @@ fn scoped_projects_from(
         })
         .cloned()
         .collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut list, |a, b| a.id.cmp(&b.id));
     list
 }
 
@@ -590,7 +596,7 @@ fn adoptable_local_projects_from(
         })
         .cloned()
         .collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut list, |a, b| a.id.cmp(&b.id));
     list
 }
 
@@ -731,7 +737,7 @@ impl SpacePathScope {
         }
 
         // Longest path first so the first prefix match is the nearest ancestor; strictest wins ties.
-        project_roots.sort_by(|(a, a_own, _), (b, b_own, _)| {
+        sikemux_base::sort::by(&mut project_roots, |(a, a_own, _), (b, b_own, _)| {
             b.components()
                 .count()
                 .cmp(&a.components().count())
@@ -957,9 +963,10 @@ fn inspect_child_repos_for_publish(
 /// The repositories of a local project in the shape the organization's server takes them.
 pub(crate) async fn repos_for_server(project: &ProjectInfo) -> Vec<Value> {
     let repos = project.repos.clone();
-    let resolved = tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(repos))
-        .await
-        .unwrap_or_default();
+    let resolved =
+        sikemux_base::runtime::spawn_blocking(move || inspect_local_repos_for_publish(repos))
+            .await
+            .unwrap_or_default();
     build_publish_org_repos_payload(&[], &resolved)
 }
 
@@ -1159,7 +1166,7 @@ fn discover_child_repos_sync(
                     Some((name, entry.path()))
                 })
                 .collect();
-            child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            sikemux_base::sort::by(&mut child_dirs, |a, b| a.0.cmp(&b.0));
 
             for (_name, child_path) in child_dirs {
                 if discovered.len() >= CHILD_DISCOVERY_MAX_REPOS {
@@ -1211,7 +1218,9 @@ fn discover_child_repos_sync(
             }
         }
 
-        discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        sikemux_base::sort::by(&mut discovered, |a, b| {
+            a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path))
+        });
         results.insert(input.project_id, discovered);
     }
     results
@@ -1593,9 +1602,18 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     } else {
         Vec::new()
     };
+    let space_org_canon = space
+        .org_id
+        .as_deref()
+        .map(canonical_org_key)
+        .filter(|s| !s.is_empty());
     let linked_org_ids: HashSet<&str> = projects
         .iter()
-        .filter_map(|p| p.org_project.as_ref().map(|l| l.org_project_id.as_str()))
+        .filter_map(|p| {
+            let link = p.org_project.as_ref()?;
+            (space_org_canon.as_deref() == Some(canonical_org_key(&link.org_id).as_str()))
+                .then_some(link.org_project_id.as_str())
+        })
         .collect();
 
     let unlinked_catalog: Vec<&OrgCatalogProject> = catalog_opt
@@ -1639,7 +1657,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         .collect();
     let path_scope =
         SpacePathScope::build(core, &space, &all_projects, &projects, &adoptable_projects);
-    let discovered_by_project = tokio::task::spawn_blocking(move || {
+    let discovered_by_project = sikemux_base::runtime::spawn_blocking(move || {
         discover_child_repos_sync(discovery_inputs, path_scope)
     })
     .await
@@ -1745,6 +1763,8 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "slug": cp.slug,
             "name": cp.name,
             "description": cp.description,
+            "defaultAccess": cp.default_access,
+            "defaultProjectRole": cp.default_project_role,
             "discoverable": cp.discoverable,
             "status": cp.status,
             "repos": cp.repos,
@@ -2212,6 +2232,144 @@ fn format_attach_local_repo_label(raw: &RawOperation, repo_path: &str) -> String
     }
 }
 
+fn validate_default_access(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim() {
+        "all_members" => Ok(Some("all_members")),
+        "assigned_only" => Ok(Some("assigned_only")),
+        other => Err(format!(
+            "Invalid `defaultAccess` `{other}`; expected `all_members` or `assigned_only`."
+        )),
+    }
+}
+
+fn validate_default_project_role(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    match raw.trim() {
+        "viewer" => Ok(Some("viewer")),
+        "contributor" => Ok(Some("contributor")),
+        other => Err(format!(
+            "Invalid `defaultProjectRole` `{other}`; expected `viewer` or `contributor`."
+        )),
+    }
+}
+
+fn default_access_str(access: ProjectDefaultAccess) -> &'static str {
+    match access {
+        ProjectDefaultAccess::AllMembers => "all_members",
+        ProjectDefaultAccess::AssignedOnly => "assigned_only",
+    }
+}
+
+fn project_role_str(role: ProjectRole) -> &'static str {
+    match role {
+        ProjectRole::Viewer => "viewer",
+        ProjectRole::Contributor => "contributor",
+        ProjectRole::Lead => "lead",
+    }
+}
+
+fn format_diff_text_snippet(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        format!(
+            "`{}`",
+            crate::text::clipped(&crate::text::one_line(trimmed), 60)
+        )
+    }
+}
+
+fn format_org_update_diff(
+    proj_name: &str,
+    current: Option<&OrgCatalogProject>,
+    raw: &RawOperation,
+    org_label: &str,
+) -> String {
+    let new_name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let base = match new_name {
+        Some(renamed) if renamed != proj_name => {
+            format!("Update shared org project `{proj_name}` -> `{renamed}` in `{org_label}`")
+        }
+        _ => format!("Update shared org project `{proj_name}` in `{org_label}`"),
+    };
+
+    let mut changes = Vec::new();
+    if let Some(new_desc) = raw.description.as_deref() {
+        match current {
+            Some(c) if c.description == new_desc => {
+                changes.push(format!(
+                    "description: {} (unchanged)",
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+            Some(c) => {
+                changes.push(format!(
+                    "description: {} -> {}",
+                    format_diff_text_snippet(&c.description),
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+            None => {
+                changes.push(format!(
+                    "description: {}",
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+        }
+    }
+    if let Some(new_access) = raw.default_access.as_deref().map(str::trim) {
+        match current.map(|c| default_access_str(c.default_access)) {
+            Some(old) if old == new_access => {
+                changes.push(format!("defaultAccess: {new_access} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("defaultAccess: {old} -> {new_access}"));
+            }
+            None => {
+                changes.push(format!("defaultAccess: {new_access}"));
+            }
+        }
+    }
+    if let Some(new_role) = raw.default_project_role.as_deref().map(str::trim) {
+        match current.map(|c| project_role_str(c.default_project_role)) {
+            Some(old) if old == new_role => {
+                changes.push(format!("defaultProjectRole: {new_role} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("defaultProjectRole: {old} -> {new_role}"));
+            }
+            None => {
+                changes.push(format!("defaultProjectRole: {new_role}"));
+            }
+        }
+    }
+    if let Some(new_disc) = raw.discoverable {
+        match current.map(|c| c.discoverable) {
+            Some(old) if old == new_disc => {
+                changes.push(format!("discoverable: {new_disc} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("discoverable: {old} -> {new_disc}"));
+            }
+            None => {
+                changes.push(format!("discoverable: {new_disc}"));
+            }
+        }
+    }
+
+    if changes.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", changes.join(", "))
+    }
+}
+
 fn format_org_attach_repo_label(raw: &RawOperation) -> String {
     let slug = raw.repo_slug.as_deref().map(str::trim).unwrap_or_default();
     let alias = raw
@@ -2359,6 +2517,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 {
                     if let Some((org_proj_id, _, _, _, _)) = resolve_org_project_for_plan(
                         &scoped,
+                        space.org_id.as_deref(),
                         catalog_opt.as_ref(),
                         raw.project_id.as_deref(),
                         raw.org_project_id.as_deref(),
@@ -2572,6 +2731,24 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         });
                         break 'validate None;
                     };
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
                     let slug = raw
                         .slug
                         .as_deref()
@@ -2580,8 +2757,20 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| slugify_name(name));
                     let org_label = resolve_org_display_name(core, &space, &org_id);
+                    let mut extra = Vec::new();
+                    if let Some(access) = raw.default_access.as_deref().map(str::trim) {
+                        extra.push(format!("defaultAccess: {access}"));
+                    }
+                    if let Some(role) = raw.default_project_role.as_deref().map(str::trim) {
+                        extra.push(format!("defaultProjectRole: {role}"));
+                    }
+                    let suffix = if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra.join(", "))
+                    };
                     format!(
-                        "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in `{org_label}`",
+                        "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in `{org_label}`{suffix}",
                         raw.repos.len()
                     )
                 }
@@ -2684,6 +2873,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     };
                     let target_org_project = resolve_org_project_for_plan(
                         &scoped,
+                        Some(org_id.as_str()),
                         catalog_opt.as_ref(),
                         raw.project_id.as_deref(),
                         raw.org_project_id.as_deref(),
@@ -2736,22 +2926,39 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         .is_none()
                         && raw.description.is_none()
                         && raw.default_access.is_none()
+                        && raw.default_project_role.is_none()
+                        && raw.discoverable.is_none()
                     {
                         refusals.push(PlanRefusal {
                             op_index: Some(idx),
                             code: "missing_field",
-                            reason: "Org update requires at least one of `name`, `description`, or `defaultAccess`.".to_owned(),
+                            reason: "Org update requires at least one of `name`, `description`, `defaultAccess`, `defaultProjectRole`, or `discoverable`.".to_owned(),
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
                         });
                         break 'validate None;
                     }
                     let org_label = resolve_org_display_name(core, &space, &org_id);
-                    let new_name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                    match new_name {
-                        Some(renamed) if renamed != proj_name => format!(
-                            "Update shared org project `{proj_name}` -> `{renamed}` in `{org_label}`"
-                        ),
-                        _ => format!("Update shared org project `{proj_name}` in `{org_label}`"),
-                    }
+                    let current = catalog_opt
+                        .as_ref()
+                        .and_then(|cat| cat.projects.iter().find(|p| p.id == org_proj_id));
+                    format_org_update_diff(&proj_name, current, &raw, &org_label)
                 }
                 ("attach_repo", OpScope::Local) => {
                     let Some(pid) = raw
@@ -3595,6 +3802,24 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         break 'validate None;
                     };
                     let org_label = resolve_org_display_name(core, &space, &org_id);
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
                     let publish_name = raw
                         .name
                         .as_deref()
@@ -3633,7 +3858,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                                 &adoptable,
                             );
                             let project_id_key = project.id.clone();
-                            let discovered_all = tokio::task::spawn_blocking(move || {
+                            let discovered_all = sikemux_base::runtime::spawn_blocking(move || {
                                 discover_child_repos_sync(vec![discovery_input], discovery_scope)
                                     .remove(&project_id_key)
                                     .unwrap_or_default()
@@ -3704,6 +3929,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3790,6 +4016,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3875,6 +4102,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, can_manage, _can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3957,6 +4185,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                                 .as_deref()
                                 .and_then(|pid| find_scoped_project(&scoped, pid))
                                 .and_then(|p| p.org_project.as_ref())
+                                .filter(|l| canonical_org_key(&l.org_id) == org_id)
                                 .map(|l| l.org_project_id.as_str())
                         })
                         .map(str::trim)
@@ -4053,7 +4282,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
     }
 
     // Canonical ordering: stable sort by phase so local creates -> renames -> repos -> merges -> org creates -> connect/publish -> org updates.
-    planned.sort_by_key(|op| (op.phase, op.index));
+    sikemux_base::sort::by_key(&mut planned, |op| (op.phase, op.index));
     let mut has_org_write = false;
     let mut has_merge_or_connect = false;
     let mut local_op_count = 0usize;
@@ -4154,19 +4383,23 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
 fn resolve_org_project_for_plan(
     scoped: &[ProjectInfo],
+    space_org: Option<&str>,
     catalog: Option<&OrgCatalogResponse>,
     local_project_id: Option<&str>,
     explicit_org_project_id: Option<&str>,
 ) -> Option<(String, String, bool, bool, OrgProjectStatus)> {
+    let space_org_canon = space_org.map(canonical_org_key).filter(|s| !s.is_empty());
     let org_project_id = explicit_org_project_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
+            let target_org = space_org_canon.as_deref()?;
             local_project_id
                 .map(str::trim)
                 .and_then(|pid| find_scoped_project(scoped, pid))
                 .and_then(|p| p.org_project.as_ref())
+                .filter(|l| canonical_org_key(&l.org_id) == target_org)
                 .map(|l| l.org_project_id.clone())
         })?;
 
@@ -4955,6 +5188,19 @@ async fn execute_single_op(
                 "description": raw.description.clone().unwrap_or_default(),
                 "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
             });
+            if let Some(role) = raw
+                .default_project_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "defaultProjectRole".to_owned(),
+                        Value::String(role.to_owned()),
+                    );
+                }
+            }
             if let Some(discoverable) = raw.discoverable {
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
@@ -5012,6 +5258,7 @@ async fn execute_single_op(
                     slug: raw.slug.as_deref(),
                     description: raw.description.as_deref(),
                     default_access: raw.default_access.as_deref(),
+                    default_project_role: raw.default_project_role.as_deref(),
                     discoverable: raw.discoverable,
                     repos: &raw.repos,
                 },
@@ -5036,7 +5283,8 @@ async fn execute_single_op(
         }
         ("rename", OpScope::Org) | ("org_update", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let mut patch = Map::new();
             if let Some(name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 patch.insert("name".to_owned(), Value::String(name.to_owned()));
@@ -5045,7 +5293,21 @@ async fn execute_single_op(
                 patch.insert("description".to_owned(), Value::String(desc.clone()));
             }
             if let Some(access) = raw.default_access.as_ref() {
-                patch.insert("defaultAccess".to_owned(), Value::String(access.clone()));
+                patch.insert(
+                    "defaultAccess".to_owned(),
+                    Value::String(access.trim().to_owned()),
+                );
+            }
+            if let Some(role) = raw
+                .default_project_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                patch.insert(
+                    "defaultProjectRole".to_owned(),
+                    Value::String(role.to_owned()),
+                );
             }
             if let Some(discoverable) = raw.discoverable {
                 patch.insert("discoverable".to_owned(), Value::Bool(discoverable));
@@ -5063,7 +5325,8 @@ async fn execute_single_op(
         }
         ("org_attach_repo", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let raw_remote = raw.remote_url.as_deref().unwrap_or_default();
             let normalized = org_catalog::normalize_remote_with_ssh_fallback(raw_remote);
             let ee_remote_url = org_catalog::canonical_remote_url_for_ee(raw_remote, &normalized);
@@ -5119,7 +5382,8 @@ async fn execute_single_op(
         }
         ("org_detach_repo", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let org_repo_id = raw
                 .org_repo_id
                 .as_deref()
@@ -5136,7 +5400,8 @@ async fn execute_single_op(
         }
         ("org_archive", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let archived = org_catalog::archive_org_project(core, &org_id, &org_project_id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5145,7 +5410,8 @@ async fn execute_single_op(
         }
         ("org_restore", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let restored = org_catalog::restore_org_project(core, &org_id, &org_project_id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5164,6 +5430,7 @@ struct Publish<'a> {
     slug: Option<&'a str>,
     description: Option<&'a str>,
     default_access: Option<&'a str>,
+    default_project_role: Option<&'a str>,
     discoverable: Option<bool>,
     repos: &'a [OrgRepoInput],
 }
@@ -5179,7 +5446,8 @@ pub(crate) async fn publish_for_person(
     core: &Arc<Core>,
     params: OrgCatalogPublishParams,
 ) -> CoreResult<ProjectInfo> {
-    let (_, _, org_id) = org_catalog::resolve_org_server(core, &params.org_id)?;
+    let (_, _, canonical_org) = org_catalog::resolve_org_server(core, &params.org_id)?;
+    let org_id = canonical_org.into_inner();
     let project = core
         .workspaces()
         .project_info(&params.project_id)
@@ -5228,6 +5496,7 @@ pub(crate) async fn publish_for_person(
                 ProjectDefaultAccess::AllMembers => "all_members",
                 ProjectDefaultAccess::AssignedOnly => "assigned_only",
             }),
+            default_project_role: None,
             discoverable: Some(params.discoverable),
             repos: &[],
         },
@@ -5257,7 +5526,7 @@ async fn publish_project(
         ));
     }
     let canonical_org = org_catalog::resolve_org_server(core, &org_id)
-        .map(|(_, _, canonical)| canonical)
+        .map(|(_, _, canonical)| canonical.into_inner())
         .unwrap_or_else(|_| canonical_org_key(&org_id));
     let cached_catalog = core
         .org_catalog_sync()
@@ -5304,7 +5573,7 @@ async fn publish_project(
     let local_id_for_discovery = local.id.clone();
 
     let (resolved_local_repos, attachable_children, resolved_child_repos) =
-        tokio::task::spawn_blocking(move || {
+        sikemux_base::runtime::spawn_blocking(move || {
             let resolved_local = inspect_local_repos_for_publish(local_repos_snapshot);
             let attachable: Vec<DiscoveredChildRepo> =
                 if let (Some(input), Some(scope)) = (discovery_input, path_scope) {
@@ -5334,6 +5603,18 @@ async fn publish_project(
         "description": raw.description.unwrap_or_default(),
         "defaultAccess": raw.default_access.unwrap_or("all_members"),
     });
+    if let Some(role) = raw
+        .default_project_role
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "defaultProjectRole".to_owned(),
+                Value::String(role.to_owned()),
+            );
+        }
+    }
     if let Some(discoverable) = raw.discoverable {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
@@ -5388,9 +5669,11 @@ async fn publish_project(
         .map(|p| p.repos)
         .unwrap_or_default();
     let post_attach_resolved = if auto_attached_child_repos > 0 {
-        tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(post_attach_repos))
-            .await
-            .unwrap_or(resolved_local_repos)
+        sikemux_base::runtime::spawn_blocking(move || {
+            inspect_local_repos_for_publish(post_attach_repos)
+        })
+        .await
+        .unwrap_or(resolved_local_repos)
     } else {
         resolved_local_repos
     };
@@ -5440,6 +5723,7 @@ async fn publish_project(
 
 fn resolve_org_project_id_for_apply(
     core: &Core,
+    org_id: &str,
     raw: &RawOperation,
     ref_ids: &HashMap<String, String>,
     ref_org_ids: &HashMap<String, String>,
@@ -5460,7 +5744,11 @@ fn resolve_org_project_id_for_apply(
     {
         let pid = resolve_ref_or_id(pid_raw, ref_ids)?;
         if let Some(project) = core.workspaces().project_info(&pid) {
-            if let Some(link) = project.org_project {
+            let target_org = canonical_org_key(org_id);
+            if let Some(link) = project
+                .org_project
+                .filter(|link| canonical_org_key(&link.org_id) == target_org)
+            {
                 return Ok(link.org_project_id);
             }
         }

@@ -79,11 +79,19 @@ pub(crate) fn mirrors_root_in(cache_base: &Path) -> PathBuf {
 
 pub(crate) fn server_id_for_scope(core: &Core, org_id: Option<&str>) -> String {
     if let Some(org) = org_id {
-        if let Some((server, _)) = core.servers().for_org_str(org) {
-            return server.server_id.as_str().to_owned();
+        if let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org) {
+            if let Some((server, _)) = core.servers().for_org(&canonical) {
+                return server.server_id.as_str().to_owned();
+            }
+            // Keep disconnected org scopes isolated in their own server hash bucket.
+            return canonical.server_id().as_str().to_owned();
         }
+        return org.trim().to_owned();
     }
-    core.servers().primary().server_id.as_str().to_owned()
+    crate::server::shares::default_personal_server(core)
+        .server_id
+        .as_str()
+        .to_owned()
 }
 
 /// Computes the 32-hex opaque server hash (`blake3("sikemux-mirror-v1:server:" || salt || server_id)[..16]`).
@@ -496,7 +504,50 @@ fn is_org_scope(store_key: &str, org_id: Option<&str>) -> bool {
     org_id.is_some() || store_key.starts_with("org:")
 }
 
+/// Restricted non-wide org stores (such as Stripe `org:<org>:billing`) MUST NEVER be mirrored
+/// into general agent `$SIKEMUX_RESEARCH_DIR` workspaces.
+pub(crate) fn is_restricted_billing_store_key(store_key: &str) -> bool {
+    store_key.starts_with("org:") && store_key.ends_with(":billing")
+}
+
+/// Returns true if `resource_id` carries a `research_acls` entry that restricts access below the
+/// general org-wide visibility of an `org:` store (e.g., billing-only or subset-principal ACL).
+pub(crate) fn is_restricted_for_general_org_surface(
+    conn: &Connection,
+    resource_kind: &str,
+    resource_id: &str,
+    store_key: &str,
+    org_id: Option<&str>,
+) -> bool {
+    if is_restricted_billing_store_key(store_key) {
+        return true;
+    }
+    let Some(acl) =
+        crate::server::saas_ingest::store::load_resource_acl_conn(conn, resource_kind, resource_id)
+            .ok()
+            .flatten()
+    else {
+        return false;
+    };
+    if store_key.starts_with("org:") {
+        let Some(org) = org_id.or_else(|| {
+            store_key
+                .strip_prefix("org:")
+                .and_then(|rest| rest.split(':').next())
+        }) else {
+            return true;
+        };
+        let canon = crate::server::space::taint::canonical_org_key(org);
+        let wide_principal = format!("org:{canon}");
+        return !acl.policy.principals.contains(&wide_principal);
+    }
+    false
+}
+
 fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<TopicCard>, String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare(
             "SELECT body FROM entries
@@ -512,13 +563,21 @@ fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<Top
     let mut cards = Vec::new();
     for row in rows {
         let body = row.map_err(|e| format!("failed to read mirror topic row: {e}"))?;
-        if let Ok(card) = serde_json::from_str::<TopicCard>(&body) {
-            if card.deleted_at_ms.is_none() {
+        if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) {
+            if card.deleted_at_ms.is_none()
+                && !is_restricted_for_general_org_surface(
+                    conn,
+                    "topic_card",
+                    &card.card_id,
+                    store_key,
+                    card.org_id.as_deref(),
+                )
+            {
                 cards.push(card);
             }
         }
     }
-    cards.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut cards, |a, b| {
         b.updated_at_ms
             .cmp(&a.updated_at_ms)
             .then_with(|| a.topic_key.cmp(&b.topic_key))
@@ -884,6 +943,11 @@ pub(crate) fn sync_scope_in_with_egress(
     org_id: Option<&str>,
     summary_only: bool,
 ) -> Result<PathBuf, String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Err(format!(
+            "refusing to mirror restricted billing store `{store_key}` into agent workspace"
+        ));
+    }
     let salt = load_or_create_host_salt(conn)?;
     let root = mirrors_root_in(cache_base);
     let server_dir = server_dir_in(cache_base, &salt, server_id);
@@ -906,7 +970,19 @@ pub(crate) fn sync_scope_in_with_egress(
     let cards = load_active_topic_cards(conn, store_key)?;
     let allocated_topics = allocate_topic_filenames(&cards);
 
-    let sources = list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?;
+    let sources: Vec<SourceSummary> =
+        list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?
+            .into_iter()
+            .filter(|src| {
+                !is_restricted_for_general_org_surface(
+                    conn,
+                    "source",
+                    &src.source_id,
+                    store_key,
+                    src.org_id.as_deref(),
+                )
+            })
+            .collect();
 
     let index_md = render_index_md(&allocated_topics, redactor.as_ref());
     write_mirror_file_atomic(
@@ -982,6 +1058,11 @@ pub(crate) fn sync_topic_card_in(
     org_id: Option<&str>,
     card_id: &str,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
+    if is_restricted_billing_store_key(store_key) {
+        return Err(format!(
+            "refusing to mirror restricted billing store `{store_key}` into agent workspace"
+        ));
+    }
     let salt = load_or_create_host_salt(conn)?;
     let root = mirrors_root_in(cache_base);
     let server_dir = server_dir_in(cache_base, &salt, server_id);
@@ -1015,7 +1096,19 @@ pub(crate) fn sync_topic_card_in(
     )?;
 
     if !scope_dir.join("SOURCES.md").exists() {
-        let sources = list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?;
+        let sources: Vec<SourceSummary> =
+            list_sources_conn(conn, store_key, org_id, None, false, MAX_SOURCES_CATALOG)?
+                .into_iter()
+                .filter(|src| {
+                    !is_restricted_for_general_org_surface(
+                        conn,
+                        "source",
+                        &src.source_id,
+                        store_key,
+                        src.org_id.as_deref(),
+                    )
+                })
+                .collect();
         let sources_md = render_sources_md(&sources, redactor.as_ref());
         write_mirror_file_atomic(
             &root,
@@ -1051,6 +1144,9 @@ pub(crate) fn sync_topic_card_for_core(
     org_id: Option<&str>,
     card_id: &str,
 ) -> Option<PathBuf> {
+    if is_restricted_billing_store_key(store_key) {
+        return None;
+    }
     let server_id = server_id_for_scope(core, org_id);
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
@@ -1077,6 +1173,9 @@ pub(crate) fn sync_scope_for_core(
     store_key: &str,
     org_id: Option<&str>,
 ) -> Option<PathBuf> {
+    if is_restricted_billing_store_key(store_key) {
+        return None;
+    }
     let server_id = server_id_for_scope(core, org_id);
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
@@ -1205,7 +1304,7 @@ pub(crate) fn ensure_permitted_scope_dirs_for_project(core: &Core, project: &str
     dirs
 }
 
-fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> {
+pub(crate) fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> {
     let mut scopes: BTreeMap<String, Option<String>> = BTreeMap::new();
     scopes.insert(PERSONAL.to_owned(), None);
 
@@ -1214,7 +1313,7 @@ fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> 
     {
         if let Ok(rows) = stmt.query_map(params![TOPIC_CARD_KIND], |row| row.get::<_, String>(0)) {
             for key in rows.flatten() {
-                if key == MIRROR_HOST_SALT_KEY {
+                if key == MIRROR_HOST_SALT_KEY || is_restricted_billing_store_key(&key) {
                     continue;
                 }
                 let org = org_id_from_store_key(&key);
@@ -1230,7 +1329,8 @@ fn discover_scopes_in_db(conn: &Connection) -> BTreeMap<String, Option<String>> 
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         }) {
             for (store_key, org_id) in rows.flatten() {
-                if store_key == MIRROR_HOST_SALT_KEY {
+                if store_key == MIRROR_HOST_SALT_KEY || is_restricted_billing_store_key(&store_key)
+                {
                     continue;
                 }
                 scopes.insert(store_key, org_id);
@@ -1265,6 +1365,7 @@ pub(crate) fn sync_dirty_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let egress_store =
         crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
     let mut seen = BTreeSet::new();
@@ -1343,6 +1444,7 @@ pub(crate) fn sync_all_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let egress_store =
         crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
     let scopes = discover_scopes_in_db(&conn);
@@ -1512,6 +1614,7 @@ pub(crate) fn wipe_scope_by_data_dir_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return false;
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let effective_server = if server_id.trim().is_empty() {
         DEFAULT_SERVER_ID
     } else {
@@ -1539,13 +1642,19 @@ fn wipe_scope_matching_in(
     let mut keys: BTreeSet<String> = BTreeSet::new();
     keys.insert(scope_id.to_owned());
 
-    // Resolve cloud-state scope IDs (e.g. `org:<id>`, bare `<org_id>`, `user:<uid>`, `personal`)
-    // to every corresponding store_key recorded in `memory.sqlite3`.
+    // Resolve cloud-state scope IDs (`org:<raw>`, `project:<raw>:<proj>`, `user:<uid>`,
+    // `personal:*`) to matching store_keys strictly for `server_id`.
+    // Wiping `org:<raw>` removes ONLY org-wide mirrors (`org:<canon>`, `org:<canon>:wide`) and
+    // NEVER touches granted `org:<canon>:<project_hash>` project mirrors.
     let known = discover_scopes_in_db(conn);
+    let cloud = crate::cloud_state::brain::is_cloud_server_id(server_id);
     if scope_id == PERSONAL || scope_id.starts_with("user:") || scope_id.starts_with("personal:") {
         keys.insert(PERSONAL.to_owned());
         for (store_key, org_id) in known {
-            if org_id.is_none() && !store_key.starts_with("org:") {
+            if org_id.is_none()
+                && !store_key.starts_with("org:")
+                && !crate::cloud_state::brain::is_org_project_store_key(&store_key)
+            {
                 keys.insert(store_key);
             }
         }
@@ -1554,34 +1663,61 @@ fn wipe_scope_matching_in(
             .split_once(':')
             .filter(|(o, p)| !o.is_empty() && !p.is_empty())
         {
-            let project_hash = crate::server::shares::org_project_key(org_id, org_project_id);
-            let canonical_store_key = format!("org:{org_id}:{project_hash}");
-            let hash_suffix = format!(":{project_hash}");
-            keys.insert(canonical_store_key.clone());
+            let project_hash = crate::cloud_state::brain::org_project_key_for_server(
+                org_id,
+                server_id,
+                org_project_id,
+            );
+            let raw_org = org_id
+                .trim()
+                .rsplit_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(org_id.trim());
+            let canonical_org = if cloud {
+                raw_org.to_owned()
+            } else {
+                format!("{}/{raw_org}", server_id.trim())
+            };
+            keys.insert(format!("org:{canonical_org}:{project_hash}"));
             for (store_key, stored_org_id) in known {
-                let same_org = stored_org_id.as_deref() == Some(org_id)
-                    || store_key.starts_with(&format!("org:{org_id}:"))
-                    || store_key.contains(&format!("/{org_id}:"));
-                if store_key == scope_id
-                    || store_key == canonical_store_key
-                    || (same_org && store_key.ends_with(&hash_suffix))
-                {
+                if crate::cloud_state::brain::row_matches_cloud_scope_for_server(
+                    &store_key,
+                    stored_org_id.as_deref(),
+                    scope_id,
+                    server_id,
+                ) {
                     keys.insert(store_key);
                 }
             }
         }
+    } else if crate::cloud_state::brain::is_org_project_store_key(scope_id) {
+        // Caller passed a concrete project store key (`org:<canon>:<project_hash>`):
+        // wipe only that exact project mirror.
     } else {
-        let org_needle = scope_id.strip_prefix("org:").unwrap_or(scope_id);
-        let org_prefix = format!("org:{org_needle}");
-        let org_colon_prefix = format!("org:{org_needle}:");
-        keys.insert(org_prefix.clone());
-        for (store_key, org_id) in known {
-            if store_key == scope_id
-                || store_key == org_prefix
-                || store_key.starts_with(&org_colon_prefix)
-                || org_id.as_deref() == Some(org_needle)
-            {
-                keys.insert(store_key);
+        let stripped = scope_id.strip_prefix("org:").unwrap_or(scope_id);
+        let target_org = stripped.strip_suffix(":wide").unwrap_or(stripped).trim();
+        if !target_org.is_empty() && !target_org.contains(':') {
+            let raw_org = target_org
+                .rsplit_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(target_org);
+            let canonical_org = if cloud {
+                raw_org.to_owned()
+            } else {
+                format!("{}/{raw_org}", server_id.trim())
+            };
+            keys.insert(format!("org:{canonical_org}"));
+            keys.insert(format!("org:{canonical_org}:wide"));
+            let org_wide_scope = format!("org:{target_org}");
+            for (store_key, stored_org_id) in known {
+                if crate::cloud_state::brain::row_matches_cloud_scope_for_server(
+                    &store_key,
+                    stored_org_id.as_deref(),
+                    &org_wide_scope,
+                    server_id,
+                ) {
+                    keys.insert(store_key);
+                }
             }
         }
     }
@@ -1687,6 +1823,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::ExternalUntrusted),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,
@@ -1709,6 +1846,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::InternalAuthored),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,
@@ -1731,6 +1869,7 @@ mod tests {
                 published_at: None,
                 trust_class: Some(TrustClass::HumanCurated),
                 metadata: json!({}),
+                acl_fingerprint: None,
                 topics: vec!["mirror".to_owned()],
                 agent_id: None,
                 caller_space_id: None,
@@ -1887,8 +2026,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
 
         let org_id = "org-acme";
-        let proj_a_hash = crate::server::shares::org_project_key(org_id, "proj-a");
-        let proj_b_hash = crate::server::shares::org_project_key(org_id, "proj-b");
+        let proj_a_hash = crate::server::shares::org_project_key_str(org_id, "proj-a");
+        let proj_b_hash = crate::server::shares::org_project_key_str(org_id, "proj-b");
         let store_a = format!("org:{org_id}:{proj_a_hash}");
         let store_b = format!("org:{org_id}:{proj_b_hash}");
 
@@ -1914,19 +2053,124 @@ mod tests {
             .expect("seed topic");
         }
 
-        let dir_a = sync_scope_in(&conn, tmp.path(), "srv-primary", &store_a, Some(org_id))
-            .expect("sync A");
-        let dir_b = sync_scope_in(&conn, tmp.path(), "srv-primary", &store_b, Some(org_id))
-            .expect("sync B");
-        let dir_p =
-            sync_scope_in(&conn, tmp.path(), "srv-primary", PERSONAL, None).expect("sync personal");
+        let dir_a = sync_scope_in(
+            &conn,
+            tmp.path(),
+            sikemux_accounts::CLOUD_SERVER_ID,
+            &store_a,
+            Some(org_id),
+        )
+        .expect("sync A");
+        let dir_b = sync_scope_in(
+            &conn,
+            tmp.path(),
+            sikemux_accounts::CLOUD_SERVER_ID,
+            &store_b,
+            Some(org_id),
+        )
+        .expect("sync B");
+        let dir_p = sync_scope_in(
+            &conn,
+            tmp.path(),
+            sikemux_accounts::CLOUD_SERVER_ID,
+            PERSONAL,
+            None,
+        )
+        .expect("sync personal");
         assert!(dir_a.exists() && dir_b.exists() && dir_p.exists());
 
-        let wiped =
-            wipe_scope_matching_in(&conn, tmp.path(), "srv-primary", "project:org-acme:proj-a");
+        let wiped = wipe_scope_matching_in(
+            &conn,
+            tmp.path(),
+            sikemux_accounts::CLOUD_SERVER_ID,
+            "project:org-acme:proj-a",
+        );
         assert!(wiped, "Project A mirror should be wiped");
         assert!(!dir_a.exists(), "Project A mirror must be removed");
         assert!(dir_b.exists(), "Project B mirror must stay intact");
         assert!(dir_p.exists(), "Personal mirror must stay intact");
+    }
+
+    #[test]
+    fn p0_5_wipe_org_scope_preserves_project_mirrors_and_isolates_ee_servers() {
+        let mut conn = test_connection();
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let srv_a = "srv_a1a1a1a1a1a1a1a1";
+        let srv_b = "srv_b2b2b2b2b2b2b2b2";
+        let raw_org = "AcmeCorp";
+        let canon_a = format!("{srv_a}/{raw_org}");
+        let canon_b = format!("{srv_b}/{raw_org}");
+
+        let store_org_a = format!("org:{canon_a}");
+        let store_wide_a = format!("org:{canon_a}:wide");
+        let ee_proj_hash =
+            crate::cloud_state::brain::org_project_key_for_server(raw_org, srv_a, "proj-1");
+        let store_proj_a = format!("org:{canon_a}:{ee_proj_hash}");
+        let store_org_b = format!("org:{canon_b}");
+
+        for (store, org, title) in [
+            (store_org_a.as_str(), canon_a.as_str(), "EE A Org Wide"),
+            (store_wide_a.as_str(), canon_a.as_str(), "EE A Wide"),
+            (store_proj_a.as_str(), canon_a.as_str(), "EE A Project 1"),
+            (store_org_b.as_str(), canon_b.as_str(), "EE B Org Wide"),
+        ] {
+            save_topic_card_conn(
+                &mut conn,
+                &SaveCardRequest {
+                    store_key: store.to_owned(),
+                    org_id: Some(org.to_owned()),
+                    topic_key: Some("note".to_owned()),
+                    title: Some(title.to_owned()),
+                    triggers: vec!["note".to_owned()],
+                    add_claims: vec![title.to_owned()],
+                    created_by: "test".to_owned(),
+                    ..Default::default()
+                },
+                1_700_004_000_000,
+            )
+            .expect("seed topic");
+        }
+
+        let dir_org_a = sync_scope_in(&conn, tmp.path(), srv_a, &store_org_a, Some(&canon_a))
+            .expect("sync org A");
+        let dir_wide_a = sync_scope_in(&conn, tmp.path(), srv_a, &store_wide_a, Some(&canon_a))
+            .expect("sync wide A");
+        let dir_proj_a = sync_scope_in(&conn, tmp.path(), srv_a, &store_proj_a, Some(&canon_a))
+            .expect("sync proj A");
+        let dir_org_b = sync_scope_in(&conn, tmp.path(), srv_b, &store_org_b, Some(&canon_b))
+            .expect("sync org B");
+        assert!(
+            dir_org_a.exists() && dir_wide_a.exists() && dir_proj_a.exists() && dir_org_b.exists()
+        );
+
+        // Wiping org-wide scope on srv_a must remove ONLY org-wide mirrors for srv_a,
+        // preserving granted project mirrors (member -> guest downgrade) and srv_b.
+        assert!(wipe_scope_matching_in(
+            &conn,
+            tmp.path(),
+            srv_a,
+            "org:AcmeCorp"
+        ));
+        assert!(!dir_org_a.exists(), "srv_a org-wide mirror must be wiped");
+        assert!(!dir_wide_a.exists(), "srv_a :wide mirror must be wiped");
+        assert!(
+            dir_proj_a.exists(),
+            "srv_a granted project mirror must NOT be wiped by org-wide wipe"
+        );
+        assert!(
+            dir_org_b.exists(),
+            "srv_b org mirror with same raw slug must NOT be wiped"
+        );
+
+        // Wiping the specific mixed-case EE project scope must match lowercased EE hash.
+        assert!(wipe_scope_matching_in(
+            &conn,
+            tmp.path(),
+            srv_a,
+            "project:AcmeCorp:proj-1"
+        ));
+        assert!(!dir_proj_a.exists(), "srv_a project mirror must be wiped");
+        assert!(dir_org_b.exists(), "srv_b org mirror still intact");
     }
 }

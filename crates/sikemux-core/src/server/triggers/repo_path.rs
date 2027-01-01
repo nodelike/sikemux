@@ -35,7 +35,10 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut push = |identity: &str, path: PathBuf| {
         let norm = normalize_identity(identity);
-        if norm.is_empty() {
+        if norm.is_empty()
+            || sikemux_view::workspace::is_workspace_identity(&norm)
+            || sikemux_view::workspace::is_org_project_identity(&norm)
+        {
             return;
         }
         if !out
@@ -46,7 +49,10 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
         }
     };
 
-    for (path, ids) in collect_in_memory_identities(core) {
+    let mut known: Vec<(PathBuf, Vec<String>)> =
+        collect_in_memory_identities(core).into_iter().collect();
+    sikemux_base::sort::by(&mut known, |a, b| a.0.cmp(&b.0));
+    for (path, ids) in known {
         for id in ids {
             push(&id, path.clone());
         }
@@ -54,9 +60,7 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
 
     for project in core.workspaces().projects() {
         if let Some(id) = project.identity.as_deref() {
-            if !sikemux_view::workspace::is_org_project_identity(id) {
-                push(id, project.path.clone());
-            }
+            push(id, project.path.clone());
         }
         for repo in &project.repos {
             let Some(path) = repo.path.as_ref() else {
@@ -67,6 +71,14 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
             }
         }
     }
+
+    let snapshot = out.clone();
+    out.retain(|(id, path)| {
+        !snapshot.iter().any(|(other_id, other_path)| {
+            other_id == id && other_path != path && other_path.starts_with(path)
+        })
+    });
+    out.sort();
 
     out
 }

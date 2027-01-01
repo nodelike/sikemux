@@ -3,6 +3,7 @@ import { sql, type Kysely, type Selectable, type Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import {
+  appHostOf,
   checkStanding,
   holdStanding,
   MAC_SIGN_IN_CODE_MS,
@@ -55,6 +56,7 @@ export async function registerDevice(
   { userId, via, sessionId, issuedAt, deviceKey, macSignIn }: Registrant,
   registration: DeviceRegistration,
   extension?: ServerExtension,
+  options?: { appOrigin?: string | undefined },
 ): Promise<{ row: Selectable<Tables["devices"]>; added: boolean }> {
   if (via === "host" && registration.role !== "client")
     throw forbidden("A host may add only its own app to the account.");
@@ -95,20 +97,24 @@ export async function registerDevice(
   );
 
   return db.transaction().execute(async (trx) => {
-    await holdStanding(trx, userId);
+    await holdStanding(trx, userId, { appOrigin: options?.appOrigin });
     const signInSession =
       via === "host"
         ? (await signInOf(trx, userId, deviceKey)).session
         : (sessionId ?? null);
     const macSignedInAt =
       via === "mac" || via === "code" ? issuedAt : undefined;
-    await checkStanding(trx, {
-      userId,
-      via: via === "code" ? "session" : via,
-      sessionId: signInSession ?? undefined,
-      issuedAt,
-      macSignedInAt,
-    });
+    await checkStanding(
+      trx,
+      {
+        userId,
+        via: via === "code" ? "session" : via,
+        sessionId: signInSession ?? undefined,
+        issuedAt,
+        macSignedInAt,
+      },
+      { appOrigin: options?.appOrigin },
+    );
     const installationId =
       registration.role === "client"
         ? (registration.installationId ?? null)
@@ -163,7 +169,7 @@ export async function registerDevice(
         .executeTakeFirst();
       if (removed?.reason === "removed")
         throw forbidden(
-          "This host was removed from your account, so it cannot add itself back. Run `sikemux login` on it and enter the code it shows at app.sikemux.com/host or in Sikemux on your phone.",
+          `This host was removed from your account, so it cannot add itself back. Run \`sikemux login\` on it and enter the code it shows at ${appHostOf(options?.appOrigin)}/host or in Sikemux on your phone.`,
         );
     }
     const replaces =

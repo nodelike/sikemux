@@ -255,7 +255,7 @@ fn execute_tool(args: &[String]) -> Result<i32, String> {
         return Err("usage: sikemux tool METHOD [JSON_PARAMS]".into());
     };
     let params = params
-        .map(|value| serde_json::from_str(value))
+        .map(|value| sikemux_base::json::from_str(value))
         .transpose()
         .map_err(|_| "invalid JSON params")?
         .unwrap_or(serde_json::json!({}));

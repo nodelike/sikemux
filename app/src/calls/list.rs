@@ -1,16 +1,18 @@
 use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, WeakEntity,
 };
-use sikemux_view::calls::{CallFront, PersonCall};
+use sikemux_view::calls::{CallAsker, CallFront, PersonCall};
 
 use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
-    teammate_chip, TabTakeoverState,
+    teammate_chip, updating, TabTakeoverState,
 };
+use crate::chat::PillFace;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
@@ -214,9 +216,20 @@ pub(crate) fn ask_row(
             Some((profile, action)) => (profile, Some(action)),
             None => (None, None),
         };
+    let updated = updating::row_tag(call, t);
+    let changed = updated.is_some();
+    let pill = |agent: &CallAsker| {
+        Some(agent_pill_in(
+            agent,
+            target,
+            bench,
+            read,
+            11.5_f32.into(),
+            cx,
+        ))
+    };
     let age = div()
-        .absolute()
-        .inset_0()
+        .when(!changed, |age| age.absolute().inset_0())
         .flex()
         .items_center()
         .justify_end()
@@ -225,7 +238,11 @@ pub(crate) fn ask_row(
         .text_color(t.text_tertiary)
         .whitespace_nowrap()
         .group_hover(row_group.clone(), |style| style.opacity(0.))
-        .child(prose::age(call));
+        .map(|age| match (updated, updating::working(call, t)) {
+            (Some(tag), _) => age.child(tag),
+            (None, Some(dots)) => age.child(dots),
+            (None, None) => age.child(prose::age(call)),
+        });
     let snooze = div()
         .absolute()
         .inset_0()
@@ -237,13 +254,35 @@ pub(crate) fn ask_row(
         .child(snooze_icon_control(call, id_prefix, on_snooze));
     let tail = div()
         .relative()
-        .w(px(TAIL_WIDTH))
+        .when(!changed, |tail| tail.w(px(TAIL_WIDTH)))
         .h(px(22.))
         .flex_none()
+        .flex()
+        .items_center()
         .child(age)
         .child(snooze);
 
+    let asker = (!call.asker.agent_id.is_empty())
+        .then(|| asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx));
     let work = super::page::work_tag(call, false, t);
+    let words = updating::row_words(
+        call,
+        div()
+            .line_height(relative(ui::LABEL_LINE))
+            .text_size(theme::ui_text(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .child(title),
+        (work.into_iter().chain(tab_profile))
+            .map(IntoElement::into_any_element)
+            .chain(tab_btn.map(|btn| div().flex_none().child(btn).into_any_element()))
+            .chain(teammate)
+            .chain(asker.map(IntoElement::into_any_element))
+            .collect(),
+        8.,
+        pill,
+        t,
+    );
     div()
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
         .group(row_group)
@@ -256,41 +295,8 @@ pub(crate) fn ask_row(
         .rounded(radius_2())
         .hover(move |style| style.bg(hover))
         .clicks(move |_, _, cx| on_open(&id_open, cx))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .line_height(relative(ui::LABEL_LINE))
-                        .text_size(theme::ui_text(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(title),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .children(work)
-                .children(tab_profile)
-                .children(tab_btn.map(|btn| div().flex_none().child(btn)))
-                .children(teammate)
-                .children(
-                    (!call.asker.agent_id.is_empty()).then(|| {
-                        asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)
-                    }),
-                )
-                .child(tail),
-        )
+        .children(words)
+        .child(tail)
         .into_any_element()
 }
 
@@ -419,7 +425,14 @@ fn asker_pill_slot(
             cx.stop_propagation();
         })
         .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
-        .child(asker_pill_in(call, target, bench, read, cx))
+        .child(asker_pill_in(
+            call,
+            target,
+            bench,
+            read,
+            11.5_f32.into(),
+            cx,
+        ))
 }
 
 fn snooze_icon_control(call: &PersonCall, id_prefix: &str, on_snooze: OnSnooze) -> AnyElement {
@@ -447,6 +460,7 @@ fn snooze_icon_control(call: &PersonCall, id_prefix: &str, on_snooze: OnSnooze) 
         .into_any_element()
 }
 
+/// The pill of who raised `call`, for a strip on a raised surface.
 pub(super) fn asker_pill(
     call: &PersonCall,
     target: &Target,
@@ -463,13 +477,14 @@ pub(super) fn asker_pill(
             );
         }
     }
+    let face = PillFace::on_raised(11.5);
     match bench.upgrade() {
-        Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), cx),
+        Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), face, cx),
         None => crate::chat::unknown_agent_pill(
             &call.asker.agent_id,
             &call.asker.name,
             ui::mark(&call.asker.cli, 12., cx),
-            11.5,
+            face,
             target.clone(),
             bench,
             cx,
@@ -484,6 +499,7 @@ fn asker_pill_in(
     target: &Target,
     bench: &WeakEntity<Workbench>,
     read: &Workbench,
+    face: PillFace,
     cx: &App,
 ) -> AnyElement {
     if call.asker.agent_id.is_empty() {
@@ -491,14 +507,25 @@ fn asker_pill_in(
             return teammate_chip(person, true, Some(read), cx);
         }
     }
-    if let Some(known) = read.agent_by_id(&call.asker.agent_id) {
-        return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
+    agent_pill_in(&call.asker, target, bench, read, face, cx)
+}
+
+pub(super) fn agent_pill_in(
+    agent: &CallAsker,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    read: &Workbench,
+    face: PillFace,
+    cx: &App,
+) -> AnyElement {
+    if let Some(known) = read.agent_by_id(&agent.agent_id) {
+        return crate::chat::agent_pill(&known, face, bench, cx).into_any_element();
     }
     crate::chat::unknown_agent_pill(
-        &call.asker.agent_id,
-        &call.asker.name,
-        asker_mark(read, call, 12., cx),
-        11.5,
+        &agent.agent_id,
+        &agent.name,
+        asker_mark(read, agent, 12., cx),
+        face,
         target.clone(),
         bench,
         cx,

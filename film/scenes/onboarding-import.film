@@ -1,0 +1,22 @@
+# The first run on a Mac where agents already worked: their folders are offered as projects.
+stage 1440 900
+window 1440 900
+worked-in Website 14 40
+worked-in Quarterly-close 6 190
+worked-in Hiring 4 900
+worked-in Notes 1 4000
+prefer themeId aura-noir
+prefer onboardingComplete false
+settle 8
+key right
+key right
+key enter
+settle 3
+key enter
+settle 3
+snap onboarding-import
+prefer themeId aura-day
+settle 1
+snap onboarding-import-light
+prefer themeId aura-noir
+settle 1

@@ -1,0 +1,74 @@
+{
+  "user_id": "user_edon",
+  "answer": {
+    "orgs": [
+      {
+        "org": "org_norden",
+        "members": [
+          {
+            "id": "mem_edon_org_norden",
+            "name": "Edon Ramos",
+            "imageUrl": null,
+            "you": true
+          },
+          {
+            "id": "mem_arjun_org_norden",
+            "name": "Arjun",
+            "imageUrl": null,
+            "you": false,
+            "online": true
+          }
+        ],
+        "shares": [],
+        "mine": []
+      },
+      {
+        "org": "org_lumen",
+        "members": [
+          {
+            "id": "mem_edon_org_lumen",
+            "name": "Edon Ramos",
+            "imageUrl": null,
+            "you": true
+          },
+          {
+            "id": "mem_arjun_org_lumen",
+            "name": "Arjun",
+            "imageUrl": null,
+            "you": false,
+            "online": true
+          }
+        ],
+        "shares": [],
+        "mine": []
+      },
+      {
+        "org": "org_norden_cloud",
+        "members": [
+          {
+            "id": "mem_edon_org_norden_cloud",
+            "name": "Edon Ramos",
+            "imageUrl": null,
+            "you": true
+          },
+          {
+            "id": "mem_arjun_org_norden_cloud",
+            "name": "Arjun",
+            "imageUrl": null,
+            "you": false,
+            "online": true
+          },
+          {
+            "id": "mem_maya_org_norden_cloud",
+            "name": "Maya",
+            "imageUrl": null,
+            "you": false,
+            "online": true
+          }
+        ],
+        "shares": [],
+        "mine": []
+      }
+    ]
+  }
+}

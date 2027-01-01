@@ -544,7 +544,7 @@ async fn create_device(
         })
         .find(|name| devices.iter().all(|device| &device.name != name))
         .unwrap_or(base);
-    let udid = tokio::task::spawn_blocking(move || {
+    let udid = sikemux_base::runtime::spawn_blocking(move || {
         let dir = crate::developer_dir().ok_or("the iOS Simulator needs Xcode")?;
         let runtimes = crate::simctl(&dir, &["list", "runtimes", "--json"])
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())

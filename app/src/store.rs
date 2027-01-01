@@ -201,7 +201,7 @@ impl WindowRegistry {
         let mut listed: Vec<_> = (self.entries.iter())
             .map(|(id, entry)| (*id, entry))
             .collect();
-        listed.sort_by_key(|(_, entry)| (!entry.is_primary, entry.opened));
+        sikemux_base::sort::by_key(&mut listed, |(_, entry)| (!entry.is_primary, entry.opened));
         listed
     }
 
@@ -210,7 +210,9 @@ impl WindowRegistry {
         let mut latest: Vec<_> = (self.entries.iter())
             .map(|(id, entry)| (*id, entry))
             .collect();
-        latest.sort_by_key(|(_, entry)| std::cmp::Reverse((entry.active, entry.last_focused)));
+        sikemux_base::sort::by_key(&mut latest, |(_, entry)| {
+            std::cmp::Reverse((entry.active, entry.last_focused))
+        });
         latest
     }
 
@@ -871,6 +873,38 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
                 .map(|(_, bench)| bench);
             if let Some(bench) = bench {
                 let _ = bench.update(cx, |bench, cx| bench.apply(*update, cx));
+            }
+        }
+        update @ Update::Chat(_, crate::core::ChatNews::ModeSettled { .. }) => {
+            let benches = store.read(cx).windows.all_benches();
+            let mut iter = benches.into_iter().peekable();
+            let mut pending = Some(update);
+            while let Some((_, bench)) = iter.next() {
+                let update = if iter.peek().is_some() {
+                    match &pending {
+                        Some(Update::Chat(
+                            agent,
+                            crate::core::ChatNews::ModeSettled {
+                                generation,
+                                mode,
+                                error,
+                            },
+                        )) => Some(Update::Chat(
+                            agent.clone(),
+                            crate::core::ChatNews::ModeSettled {
+                                generation: *generation,
+                                mode: *mode,
+                                error: error.clone(),
+                            },
+                        )),
+                        _ => break,
+                    }
+                } else {
+                    pending.take()
+                };
+                if let Some(update) = update {
+                    let _ = bench.update(cx, |bench, cx| bench.apply(update, cx));
+                }
             }
         }
         update @ (Update::Chat(..) | Update::Terminal(..)) => {

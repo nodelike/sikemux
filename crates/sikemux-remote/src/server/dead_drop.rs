@@ -116,7 +116,7 @@ pub fn open_dead_drop(
     if actual_sender != expected_sender {
         return Err("dead-drop ciphertext sender key does not match envelope fromHost".into());
     }
-    let payload: DeadDropPlaintext = serde_json::from_slice(&plain)
+    let payload: DeadDropPlaintext = sikemux_base::json::from_slice(&plain)
         .map_err(|error| format!("corrupt dead-drop plaintext payload: {error}"))?;
     if payload.ticket.from != envelope.from_host
         || payload.ticket.to != local_host
@@ -233,5 +233,96 @@ mod tests {
         let err = seal_dead_drop(&sender, &to, &ticket, &huge, 1_700_000_000_000, 3600)
             .expect_err("payload producing >64 KiB base64 ciphertext must be rejected");
         assert!(err.contains("exceeds"), "got: {err}");
+    }
+
+    #[test]
+    fn shared_golden_vector_dead_drop_envelope() {
+        use sikemux_accounts::peer::{check_v2, ExpectedV2};
+        use sikemux_corekit::join::TrustedKeys;
+
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/org-share-keys.json"
+        ));
+        let vec: serde_json::Value =
+            serde_json::from_str(raw).expect("parse shared org-share-keys.json");
+
+        let decode32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+        let sender = iroh::SecretKey::from_bytes(&decode32(
+            vec["hosts"]["sender"]["testFixtureEd25519SeedHex"]
+                .as_str()
+                .unwrap(),
+        ));
+        let recipient = iroh::SecretKey::from_bytes(&decode32(
+            vec["hosts"]["recipient"]["testFixtureEd25519SeedHex"]
+                .as_str()
+                .unwrap(),
+        ));
+        let untrusted = iroh::SecretKey::from_bytes(&decode32(
+            vec["hosts"]["untrusted"]["testFixtureEd25519SeedHex"]
+                .as_str()
+                .unwrap(),
+        ));
+        assert_eq!(
+            sender.public().to_string(),
+            vec["hosts"]["sender"]["ed25519PublicKeyHex"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            recipient.public().to_string(),
+            vec["hosts"]["recipient"]["ed25519PublicKeyHex"]
+                .as_str()
+                .unwrap()
+        );
+
+        let dd = &vec["deadDropEnvelope"];
+        let envelope: DeadDropEnvelope =
+            serde_json::from_value(dd["envelope"].clone()).expect("parse DeadDropEnvelope");
+        assert_eq!(
+            dead_drop_context(
+                &envelope.scope_id,
+                &envelope.from_host,
+                &envelope.to_host,
+                &envelope.message_id
+            ),
+            dd["context"].as_str().unwrap()
+        );
+
+        let valid_now_ms = dd["validNowMs"].as_u64().unwrap();
+        let expired_now_ms = dd["expiredNowMs"].as_u64().unwrap();
+        let opened = open_dead_drop(&recipient, &envelope, valid_now_ms)
+            .expect("recipient opens shared golden dead-drop envelope");
+
+        let mut keys = TrustedKeys::default();
+        keys.insert(
+            vec["ticketSigner"]["keyId"].as_str().unwrap(),
+            decode32(vec["ticketSigner"]["publicKeyHex"].as_str().unwrap()),
+        );
+        assert_eq!(
+            check_v2(
+                &opened.ticket,
+                &keys,
+                &ExpectedV2 {
+                    from: &envelope.from_host,
+                    to: &envelope.to_host,
+                    now: (valid_now_ms / 1000) as i64,
+                    min_revocation_epoch: 2,
+                    offline_grace_secs: 0,
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(opened.message.message_id, envelope.message_id);
+
+        // Negative: expired, wrong recipient, tampered scope, forged sender.
+        assert!(open_dead_drop(&recipient, &envelope, expired_now_ms).is_err());
+        assert!(open_dead_drop(&untrusted, &envelope, valid_now_ms).is_err());
+        let mut wrong_scope = envelope.clone();
+        wrong_scope.scope_id = "org_other".into();
+        assert!(open_dead_drop(&recipient, &wrong_scope, valid_now_ms).is_err());
+        let mut forged_sender = envelope;
+        forged_sender.from_host = untrusted.public().to_string();
+        assert!(open_dead_drop(&recipient, &forged_sender, valid_now_ms).is_err());
     }
 }

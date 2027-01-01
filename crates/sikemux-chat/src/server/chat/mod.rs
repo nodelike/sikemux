@@ -39,9 +39,9 @@ use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
 use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -67,11 +67,11 @@ use super::model_proxy::{Grant as ModelGrant, KeptGrant};
 use super::{Core, CoreError, CoreResult};
 use feed::{Feed, FeedState, Standing};
 use kept::{Keeper, KeptAgent, KeptChat};
-#[cfg(any(test, feature = "testing"))]
-pub use native::complete_turn_for_test;
 pub use native::kill_and_reap;
 pub use native::terminal_cache_env;
 use native::Begin;
+#[cfg(any(test, feature = "testing"))]
+pub use native::{complete_turn_for_test, run_for_test, Begin as SessionBegin};
 pub use sikemux_fold::ChatEventKind;
 use sikemux_process::clock::epoch_ms;
 use turn::{Turn, TurnProgress};
@@ -145,7 +145,7 @@ const NOT_RUNNING: &str = "This chat is not running";
 const STOPPED: &str = "This chat has stopped";
 
 /// How long a stop waits for an agent's process to be gone.
-const STOP_SETTLE: Duration = Duration::from_secs(2);
+const STOP_SETTLE: Duration = Duration::from_secs(5);
 /// How long a stopped turn may keep running before the agent is killed. The
 /// agent only reads a stop between steps, and a wedged tool never gets there.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
@@ -307,6 +307,9 @@ pub enum Delivery {
     Steered,
     /// The turn ended as it was steered; sending it again starts a new one.
     TurnEnded,
+    /// The chat is temporarily busy (compaction, edit, network retry wait, or permission
+    /// clamp) and should be retried rather than marked unsteerable for the turn.
+    Busy,
     /// The agent cannot take it mid-turn.
     Refused,
 }
@@ -348,6 +351,39 @@ pub struct Origin {
     pub launcher: Option<String>,
 }
 
+pub(crate) struct ChangingModeGuard {
+    chat: Arc<Chat>,
+}
+
+impl Drop for ChangingModeGuard {
+    fn drop(&mut self) {
+        if self.chat.changing_mode_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.chat.feed.set_changing_mode(false);
+        }
+    }
+}
+
+/// FIFO queue of commands waiting for the current turn to end, drained by a single waiter so
+/// multiple queued prompts never race on `turn_over.notify_waiters()`.
+#[derive(Default)]
+struct AfterTurn {
+    queue: VecDeque<ChatCommand>,
+    draining: bool,
+}
+
+/// RAII guard holding `Chat::editing` while an edit waits on compaction or rewind so mailbox
+/// delivery backs off instead of busy-spinning on `Delivery::Refused`.
+pub struct EditingGuard(Arc<Chat>);
+
+impl Drop for EditingGuard {
+    fn drop(&mut self) {
+        self.0.editing.store(false, Ordering::Release);
+        if let Some(core) = self.0.core.upgrade() {
+            core.changed(What::Agents);
+        }
+    }
+}
+
 pub struct Chat {
     /// How the chat was first started. Its agent, provider and folder never
     /// change; the rest can, and [`Chat::current_launch`] has it as it is now.
@@ -362,6 +398,9 @@ pub struct Chat {
     permissions: Mutex<HashMap<String, PendingPermission>>,
     readiness: watch::Sender<Readiness>,
     turn: Mutex<TurnProgress>,
+    /// Monotonic counter incremented each time a new turn starts so mid-turn steer
+    /// refusals only apply to the turn that refused them.
+    turn_seq: AtomicU64,
     /// Wakes whatever waits for the running turn to end.
     turn_over: tokio::sync::Notify,
     /// The chat's loop waits for its next command, so it can let go of its
@@ -392,6 +431,8 @@ pub struct Chat {
     keeper: Keeper,
     /// The agent's process now.
     agent: Mutex<Option<KeptAgent>>,
+    /// Resolves once the agent's OS process has been reaped, so stops can wait for locks to clear.
+    agent_exit: Mutex<Option<(u32, watch::Receiver<Option<String>>)>>,
     /// When the agent was lately started again after it stopped by itself.
     restarts: Mutex<std::collections::VecDeque<std::time::Instant>>,
     /// What every app was last told the chat is doing.
@@ -401,6 +442,9 @@ pub struct Chat {
     wanted: tokio::sync::Notify,
     /// A message was sent before the agent was ready, and the agent has not taken it yet.
     message_waiting: AtomicBool,
+    /// An edit is waiting for compaction or rewind before starting its turn.
+    editing: AtomicBool,
+    after_turn: Mutex<AfterTurn>,
     /// The person sent a message or Stop, which a handoff note being written gives way to.
     pub person_came: tokio::sync::Notify,
     /// The person's ask the latest message answers, by number, when the person sent it.
@@ -426,6 +470,7 @@ pub struct Chat {
     pub rotation: rotation::State,
     streamed_at: AtomicU64,
     seen_mem_rev: AtomicU64,
+    changing_mode_count: AtomicUsize,
     open_tools: Mutex<HashSet<String>>,
     #[cfg(test)]
     network_retry_policy: Mutex<Option<native::NetworkRetryPolicy>>,
@@ -457,6 +502,7 @@ impl Chat {
             permissions: Mutex::new(HashMap::new()),
             readiness: watch::channel(Readiness::Starting).0,
             turn: Mutex::new(TurnProgress::saved(saved)),
+            turn_seq: AtomicU64::new(0),
             turn_over: tokio::sync::Notify::new(),
             at_rest: AtomicBool::new(false),
             releasing: AtomicBool::new(false),
@@ -469,10 +515,13 @@ impl Chat {
             cli_version: Mutex::new(None),
             keeper: Keeper::new(None, "test"),
             agent: Mutex::new(None),
+            agent_exit: Mutex::new(None),
             restarts: Mutex::new(Default::default()),
             published: Mutex::new(AgentState::Unknown),
             unstarted: AtomicBool::new(false),
             message_waiting: AtomicBool::new(false),
+            editing: AtomicBool::new(false),
+            after_turn: Mutex::default(),
             brief: Mutex::new(None),
             given_task: Mutex::new(None),
             meter: Default::default(),
@@ -481,6 +530,7 @@ impl Chat {
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
+            changing_mode_count: AtomicUsize::new(0),
             open_tools: Mutex::default(),
             #[cfg(test)]
             network_retry_policy: Mutex::new(None),
@@ -1113,6 +1163,8 @@ impl Chat {
                     ChatEventKind::TurnCompleted,
                     turn_answer(StopReason::Cancelled),
                 );
+            } else {
+                self.feed.clear_awaiting();
             }
             if state.running() {
                 state.turn = Turn::Idle;
@@ -1128,9 +1180,18 @@ impl Chat {
         agent.map(KeptAgent::processes).unwrap_or_default()
     }
 
-    pub fn note_agent(&self, pid: u32) {
+    pub fn note_agent(&self, pid: u32, exit: Option<watch::Receiver<Option<String>>>) {
         let mut agent = self.agent.locked();
         *agent = KeptAgent::of(pid);
+        *self.agent_exit.locked() = exit.map(|rx| (pid, rx));
+    }
+
+    pub(super) async fn wait_agent_exit(&self, deadline: tokio::time::Instant) {
+        let tracked = self.agent_exit.locked().clone();
+        if let Some((pid, mut exit)) = tracked {
+            let _ = tokio::time::timeout_at(deadline, exit.wait_for(Option::is_some)).await;
+            native::wait_owned_tree(pid, deadline).await;
+        }
     }
 
     /// Writes down where the chat stands, with how its loop says its turns go.
@@ -1172,6 +1233,7 @@ impl Chat {
             let starts = matches!(state.turn, Turn::Idle | Turn::Held);
             if starts {
                 state.turn = Turn::Unprompted;
+                self.turn_seq.fetch_add(1, Ordering::AcqRel);
             }
             starts
         };
@@ -1264,8 +1326,10 @@ impl Chat {
     /// Only while the agent works, its turn or the subagents and background
     /// tasks that outlive it, so history read back again is not counted twice.
     pub fn note_edits(&self, update: &Value) {
-        let working =
-            self.working() || self.feed.running_subagents() > 0 || self.feed.running_tasks() > 0;
+        let working = self.working()
+            || self.meter.compacting()
+            || self.feed.running_subagents() > 0
+            || self.feed.running_tasks() > 0;
         if !working {
             return;
         }
@@ -1321,7 +1385,14 @@ impl Chat {
         let mut state = self.turn.locked();
         let was = state.turn == Turn::Prompted;
         state.turn = Turn::Prompted;
+        if !was {
+            self.turn_seq.fetch_add(1, Ordering::AcqRel);
+        }
         was
+    }
+
+    pub fn turn_seq(&self) -> u64 {
+        self.turn_seq.load(Ordering::Acquire)
     }
 
     pub fn unprompted(&self) -> bool {
@@ -1368,13 +1439,30 @@ impl Chat {
         self.feed.permission_mode() == PermissionMode::Auto
     }
 
+    pub(crate) fn begin_changing_mode(self: &Arc<Self>) -> ChangingModeGuard {
+        if self.changing_mode_count.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.feed.set_changing_mode(true);
+        }
+        ChangingModeGuard {
+            chat: Arc::clone(self),
+        }
+    }
+
     pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.sync_permission_mode(mode, true);
+    }
+
+    /// Updates this chat's feed, launch, and workspace agent permission mode. Callers performing
+    /// a batch reconciliation can pass `broadcast_view = false` and emit `What::View` once.
+    pub fn sync_permission_mode(&self, mode: PermissionMode, broadcast_view: bool) {
         self.feed.set_permission_mode(mode);
         self.current.locked().permission_mode = mode;
         if let Some(core) = self.core.upgrade() {
             core.workspaces()
                 .sync_agent_permission_mode(self.agent_id(), mode);
-            core.changed(What::View);
+            if broadcast_view {
+                core.changed(What::ViewNow);
+            }
         }
     }
 
@@ -1702,7 +1790,57 @@ impl Chat {
     }
 
     pub fn message_waiting(&self) -> bool {
-        self.message_waiting.load(Ordering::Acquire)
+        self.message_waiting.load(Ordering::Acquire) || self.editing.load(Ordering::Acquire)
+    }
+
+    /// Holds `message_waiting` true until the returned guard drops, used while an edit waits on
+    /// compaction or rewind before starting its turn.
+    pub fn hold_editing(self: &Arc<Self>) -> EditingGuard {
+        self.editing.store(true, Ordering::Release);
+        EditingGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn has_after_turn(&self) -> bool {
+        !self.after_turn.locked().queue.is_empty()
+    }
+
+    /// Queues `command` to run after the current turn ends, preserving strict FIFO order across
+    /// multiple queued commands via a single waiter task.
+    pub(crate) fn queue_after_turn(self: &Arc<Self>, command: ChatCommand) {
+        let start = {
+            let mut after = self.after_turn.locked();
+            after.queue.push_back(command);
+            let start = !after.draining;
+            after.draining = true;
+            start
+        };
+        if !start {
+            return;
+        }
+        let chat = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = chat.turn_ended() => {
+                    let mut after = chat.after_turn.locked();
+                    after.draining = false;
+                    while let Some(command) = after.queue.pop_front() {
+                        let wakes_handoff = command.wakes_handoff();
+                        if chat.commands.send(command).is_err() {
+                            after.queue.clear();
+                            break;
+                        }
+                        if wakes_handoff {
+                            chat.person_came.notify_one();
+                        }
+                    }
+                }
+                () = chat.commands.closed() => {
+                    let mut after = chat.after_turn.locked();
+                    after.queue.clear();
+                    after.draining = false;
+                }
+            }
+        });
     }
 
     /// The person's Stop: a message still waiting for the agent no longer holds the chat.
@@ -1873,9 +2011,11 @@ impl Chat {
         } else {
             "it was still starting".to_owned()
         };
+        let deadline = tokio::time::Instant::now() + STOP_SETTLE;
         if let Some(task) = Chats::halt(&self) {
-            let _ = tokio::time::timeout(STOP_SETTLE, task).await;
+            let _ = tokio::time::timeout_at(deadline, task).await;
         }
+        self.wait_agent_exit(deadline).await;
         HandOver::Resume(Box::new(ChatRecord {
             notice: Some(why),
             ..record

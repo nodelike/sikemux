@@ -588,9 +588,11 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-    core.remote().set_accounts_api(&base);
+    core.servers().primary().remote.set_accounts_api(&base);
 
     let project_dir = dir.path().join("repo-takeover");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -832,7 +834,12 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
 
     // 4. Once this host acquires the lease, retrying the SAME delivery ID succeeds and creates a card.
     assert!(core.leases().release(&identity, "host-other", now));
-    let this_host = core.remote().core_id().unwrap_or_default();
+    let this_host = core
+        .servers()
+        .primary()
+        .remote
+        .core_id()
+        .unwrap_or_default();
     core.leases()
         .acquire(
             &identity,
@@ -933,9 +940,11 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-    core.remote().set_accounts_api(&base);
+    core.servers().primary().remote.set_accounts_api(&base);
 
     let project_dir = dir.path().join("sealed-repo");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -1258,7 +1267,9 @@ async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
 
     let project_dir = dir.path().join("cloud-sched-proj");
@@ -1492,18 +1503,39 @@ fn phase3_e2ee_mail_cursors_and_bounded_dedupe_handoff_across_hosts() {
         ));
     }
 
-    // Host A captures Tier-1 E2EE Brain snapshot; verify cursors + bounded dedupe are captured
-    // and expired keys were pruned.
-    let scope_id = "org:acme";
+    // Host A captures Tier-1 E2EE Brain snapshot for its personal scope (mail cursors stay
+    // strictly inside `Scope::Personal` and never leak into shared `org:` snapshots); verify
+    // cursors + bounded dedupe are captured and expired keys were pruned.
+    let scope_id = "personal:alice";
     let epoch = 3i64;
     let scope_key = [0x5Au8; 32];
     let redactor = Redactor::default();
-    let snap = capture_brain(host_a.path(), scope_id, Scope::SharedOrg, &redactor)
-        .expect("capture brain on host A");
+    let snap = capture_brain(host_a.path(), scope_id, Scope::Personal, &redactor)
+        .expect("capture personal brain on host A");
     let trigger_state = snap
         .trigger_state
         .clone()
         .expect("trigger_state populated on host A");
+
+    // Shared org capture must carry scoped dedupe entries WITHOUT leaking host-local mail cursors.
+    let org_snap = capture_brain(host_a.path(), "org:acme", Scope::SharedOrg, &redactor)
+        .expect("capture shared org brain on host A");
+    let org_trigger_state = org_snap
+        .trigger_state
+        .as_ref()
+        .expect("shared org trigger_state populated with org dedupe entries");
+    assert!(
+        org_trigger_state.mail.is_none(),
+        "host-local mail cursors must never leak into Scope::SharedOrg snapshots"
+    );
+    assert_eq!(org_trigger_state.dedupe_entries.len(), 2);
+    assert!(
+        org_trigger_state
+            .dedupe_entries
+            .iter()
+            .all(|e| e.scope_or_project == "org:acme" && e.dedupe_key != "msg-expired"),
+        "shared org capture must preserve only live org-scoped dedupe entries"
+    );
 
     let mail_snap = trigger_state.mail.as_ref().expect("mail cursor snapshot");
     assert_eq!(
@@ -1689,8 +1721,11 @@ async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
     //    so a capable host with the repo checked out can claim it.
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
-        .stand_in(SecretKey::generate(), Some("user_repo_test"), Vec::new());
+    core.servers().primary().remote.stand_in(
+        SecretKey::generate(),
+        Some("user_repo_test"),
+        Vec::new(),
+    );
     let project_dir = dir.path().join("non-matching-project");
     std::fs::create_dir_all(&project_dir).unwrap();
     let project = add_project(&core, AddProjectParams::at(project_dir))
@@ -1736,6 +1771,69 @@ async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
 }
 
 #[tokio::test]
+async fn workspace_identity_is_never_encoded_as_repo_path_before_git_discovery() {
+    use repo_path::{
+        encode_for_core, local_repo_capabilities, resolve_for_core, RepoPathResolution,
+    };
+
+    use crate::git::remote::ProjectIdentities;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project_dir = dir.path().join("widget");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // Create a minimal .git marker so `add_project` treats it as a classic 1-repo project
+    // whose identity starts as a placeholder `ws:<uuid>` until `git.follow_projects` runs.
+    std::fs::create_dir_all(project_dir.join(".git")).unwrap();
+
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    assert!(
+        project
+            .identity
+            .as_deref()
+            .is_some_and(sikemux_view::workspace::is_workspace_identity),
+        "new project starts with a placeholder ws: identity"
+    );
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // Before git discovery completes, placeholder `ws:<uuid>` must never be encoded as `repo:ws:...`
+    // or advertised as a repo capability.
+    assert!(
+        local_repo_capabilities(&core).is_empty(),
+        "placeholder ws: identity must not be advertised as a repo capability"
+    );
+    let encoded_before = encode_for_core(&core, &folder);
+    assert_eq!(encoded_before, folder);
+
+    // Once `git.follow_projects` replaces `ws:<uuid>` with the discovered git identity, the
+    // trigger directory saved earlier must still resolve instead of turning into `MissingRepo`.
+    let root_sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    crate::server::git::set_identities(
+        &core,
+        vec![(
+            project.path.clone(),
+            Some(ProjectIdentities::Single(root_sha.clone())),
+        )],
+    );
+    assert_eq!(
+        resolve_for_core(&core, &encoded_before),
+        RepoPathResolution::LocalPath(project.path.clone())
+    );
+
+    // After git discovery, encoding rebases to `repo:<git-identity>` and resolves cleanly.
+    let encoded_after = encode_for_core(&core, &folder);
+    assert_eq!(encoded_after, format!("repo:{root_sha}"));
+    assert_eq!(
+        resolve_for_core(&core, &encoded_after),
+        RepoPathResolution::Resolved(project.path)
+    );
+}
+
+#[tokio::test]
 async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
     use cloud::{
         enforce_org_catalog_revocation_epochs, handle_trigger_delivery, register_scope_trigger_key,
@@ -1760,8 +1858,11 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
-        .stand_in(SecretKey::generate(), Some("user_rev_test"), Vec::new());
+    core.servers().primary().remote.stand_in(
+        SecretKey::generate(),
+        Some("user_rev_test"),
+        Vec::new(),
+    );
 
     let project_dir = dir.path().join("org-rev-project");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -1907,6 +2008,7 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())
@@ -2312,7 +2414,9 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
         recipient_label: Some("alice@vendor.com".to_owned()),
         sender_label: None,
         url: "https://link.sikemux.com/r/req-pii-1".to_owned(),
+        link_key: None,
         page_id: None,
+        server_id: None,
         work_id: None,
         work_project: Some(folder.clone()),
         response_policy: "single_use".to_owned(),
@@ -2454,4 +2558,156 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
     assert!(!w_nested.label.contains("secret-auth"));
     assert!(!w_nested.label.contains("secret-key"));
     assert!(!w_nested.label.contains("session.example"));
+}
+
+#[tokio::test]
+async fn purge_org_project_isolates_colliding_multiserver_org_and_project_ids() {
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_accounts::auth_config::AuthConfig;
+    use sikemux_accounts::RawOrgId;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::org_catalog::OrgProjectLink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("ee-a-trig");
+    let dir_b = dir.path().join("ee-b-trig");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let add_ee = |api: &str, app: &str, name: &str| {
+        let cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": api,
+            "appOrigin": app,
+            "serverName": name,
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "trig-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .unwrap();
+        let entry = ServerEntry::from_origin(api, None, Some(&cfg), false).unwrap();
+        core.servers().add_or_update(entry, false).unwrap()
+    };
+    let ee_a = add_ee(
+        "https://api.trig-a.example.com",
+        "https://app.trig-a.example.com",
+        "TrigA",
+    );
+    let ee_b = add_ee(
+        "https://api.trig-b.example.com",
+        "https://app.trig-b.example.com",
+        "TrigB",
+    );
+    let raw_org = RawOrgId::parse("org_same").unwrap();
+    let org_a = ee_a.canonical_org(&raw_org).into_inner();
+    let org_b = ee_b.canonical_org(&raw_org).into_inner();
+    let proj_id = "op_same";
+    let shared_key = crate::server::shares::org_project_key_str(&org_a, proj_id);
+
+    let p_a = workspace::add_project(&core, AddProjectParams::at(dir_a))
+        .await
+        .unwrap();
+    let p_b = workspace::add_project(&core, AddProjectParams::at(dir_b))
+        .await
+        .unwrap();
+    let folder_a = p_a.path.to_string_lossy().into_owned();
+    let folder_b = p_b.path.to_string_lossy().into_owned();
+    let make_link = |org_id: &str| -> OrgProjectLink {
+        serde_json::from_value(serde_json::json!({
+            "orgId": org_id,
+            "orgProjectId": proj_id,
+            "slug": "same",
+            "role": "lead",
+            "canWrite": true,
+            "orgSyncState": "active"
+        }))
+        .unwrap()
+    };
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for (id, org_id) in [(&p_a.id, org_a.as_str()), (&p_b.id, org_b.as_str())] {
+                if let Some(p) = projects.iter_mut().find(|p| &p.id == id) {
+                    p.org_project = Some(make_link(org_id));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let make_trigger = |id: u64, board: Option<&str>, scope_id: &str| Trigger {
+        id,
+        agent_id: "chief".into(),
+        board: board.map(str::to_owned),
+        work_project: None,
+        work_id: None,
+        title: format!("t-{id}"),
+        prompt: "check".into(),
+        when: TriggerWhen::Webhook {
+            url: format!("https://hooks.example/t-{id}"),
+        },
+        next_at: None,
+        hook_id: None,
+        paused: None,
+        ci: None,
+        park: None,
+        rundeck: None,
+        check: None,
+        watch: None,
+        mail: None,
+        external_request: None,
+        webhook_filter: None,
+        stopped: None,
+        set: None,
+        held: Vec::new(),
+        held_prompts: Vec::new(),
+        dropped: 0,
+        from_github: false,
+        timezone: None,
+        cloud_id: None,
+        scope_id: Some(scope_id.to_owned()),
+        wait_chaser: false,
+        remaining_fires: None,
+    };
+
+    core.triggers().state.locked().triggers = vec![
+        // Server A triggers (must be purged)
+        make_trigger(1, None, &format!("project:{org_a}:{proj_id}")),
+        make_trigger(2, None, &format!("orgproj:{org_a}:{proj_id}")),
+        make_trigger(3, Some(&folder_a), &shared_key),
+        // Server B triggers with colliding org/project IDs & key (must survive!)
+        make_trigger(10, None, &format!("project:{org_b}:{proj_id}")),
+        make_trigger(11, None, &format!("orgproj:{org_b}:{proj_id}")),
+        make_trigger(12, Some(&folder_b), &shared_key),
+        make_trigger(13, Some(&folder_b), proj_id),
+        make_trigger(14, None, proj_id),
+    ];
+
+    let removed = core
+        .triggers()
+        .purge_org_project(&core, &folder_a, &org_a, proj_id, true);
+    assert_eq!(removed, 3, "only Server A's 3 triggers should be purged");
+
+    let remaining_ids: Vec<u64> = core
+        .triggers()
+        .state
+        .locked()
+        .triggers
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        remaining_ids,
+        vec![10, 11, 12, 13, 14],
+        "Server B and unscoped folderless triggers must survive Server A purge"
+    );
 }

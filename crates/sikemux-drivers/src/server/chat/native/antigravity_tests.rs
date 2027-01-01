@@ -186,8 +186,8 @@ fn gateway_call_unwraps_json_string_arguments_and_answer_again_nudges_smaller_ba
     assert_eq!(update["rawInput"], json!({ "action": "list" }));
 
     assert!(
-        ANSWER_AGAIN.contains("smaller batches"),
-        "ANSWER_AGAIN must nudge splitting large parallel calls: {ANSWER_AGAIN}"
+        !ANSWER_AGAIN.contains("smaller batches") && !ANSWER_AGAIN.contains("2-3"),
+        "ANSWER_AGAIN must not throttle parallel tool calls to 2-3: {ANSWER_AGAIN}"
     );
 }
 
@@ -308,6 +308,50 @@ fn validation_required_and_3501_classify_as_payment_and_suppress_canned_warnings
         }
     });
     assert!(!is_suppressed_error_notice(&normal));
+}
+
+#[test]
+fn unknown_model_key_notice_matches_canned_warnings_only() {
+    for (raw, expected) in [
+        (
+            "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n",
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        ),
+        (
+            "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        ),
+        (
+            "\n⚠️ failed to construct executor: plan model not specified\n",
+            "failed to construct executor: plan model not specified",
+        ),
+    ] {
+        let update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": raw }
+        });
+        assert_eq!(
+            unknown_model_key_notice(&update).as_deref(),
+            Some(expected),
+            "must extract canned unknown-model warning from {raw:?}"
+        );
+    }
+
+    for prose in [
+        "We fixed `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found` in the driver.",
+        "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\nHere is why it happened.",
+    ] {
+        let update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": prose }
+        });
+        assert_eq!(
+            unknown_model_key_notice(&update),
+            None,
+            "must never suppress normal prose {prose:?}"
+        );
+    }
 }
 
 #[test]

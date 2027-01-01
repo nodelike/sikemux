@@ -18,7 +18,7 @@ import {
   type TestDevice,
 } from "./accounts.ts";
 import { APP_ORIGIN, log, testApp } from "./support.ts";
-import { verifier } from "./tokens.ts";
+import { sessionToken, verifier } from "./tokens.ts";
 
 const ARJUN = "user_arjun";
 
@@ -141,6 +141,100 @@ it("puts out a viewer who was joining without signing in when anyone was turned 
       ]),
     ).toBe(ShareCloseCode.unauthenticated);
     expect(shares.relay.rooms.get(share)?.viewers.size).toBe(0);
+  } finally {
+    await shares.stop();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+it("checks isSessionStanding with actual role on share viewer handshake, reauth, and recheck", async () => {
+  const revoked = new Set<string>();
+  const checked: Array<{ sessionId: string; role: string }> = [];
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const shares: Shares = attachShares(server, {
+    database,
+    verifier,
+    limiter: new RateLimiter(),
+    log,
+    appOrigin: APP_ORIGIN,
+    extension: {
+      isSessionStanding: async (_db, { sessionId, role }) => {
+        checked.push({ sessionId, role });
+        return !revoked.has(sessionId);
+      },
+    },
+  });
+  try {
+    const share = randomBytes(16).toString("base64url");
+    const proof = randomBytes(32);
+    const owner = connect(server);
+    const { nonce } = await owner.until("challenge");
+    owner.send({
+      type: "hello",
+      role: "host",
+      key: host.key,
+      signature: signText(host, shareMessage(nonce, host.key)),
+    });
+    await owner.until("ready");
+    owner.send({
+      type: "open",
+      share,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      viewers: createHash("sha256").update(proof).digest("hex"),
+      anyone: false,
+    });
+    await owner.until("opened");
+
+    // 1. Revoked phone viewer is refused on handshake with role="client".
+    revoked.add("sess_revoked_phone");
+    const refusedViewer = connect(server);
+    await refusedViewer.until("challenge");
+    refusedViewer.send({
+      type: "hello",
+      role: "viewer",
+      share,
+      proof: proof.toString("base64url"),
+      token: await sessionToken(ARJUN, {
+        claims: { sid: "sess_revoked_phone" },
+      }),
+    });
+    expect(await refusedViewer.closed).toBe(ShareCloseCode.unauthenticated);
+    expect(checked).toContainEqual({
+      sessionId: "sess_revoked_phone",
+      role: "client",
+    });
+
+    // 2. Standing phone viewer joins, reauthenticates with role="client", and closes on recheck.
+    const phoneViewer = connect(server);
+    await phoneViewer.until("challenge");
+    phoneViewer.send({
+      type: "hello",
+      role: "viewer",
+      share,
+      proof: proof.toString("base64url"),
+      token: await sessionToken(ARJUN, {
+        claims: { sid: "sess_live_phone" },
+      }),
+    });
+    await phoneViewer.until("ready");
+
+    phoneViewer.send({
+      type: "auth",
+      token: await sessionToken(ARJUN, {
+        claims: { sid: "sess_live_phone_2" },
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(checked).toContainEqual({
+      sessionId: "sess_live_phone_2",
+      role: "client",
+    });
+
+    revoked.add("sess_live_phone_2");
+    shares.changed(ARJUN);
+    expect(await phoneViewer.closed).toBe(ShareCloseCode.unauthenticated);
   } finally {
     await shares.stop();
     server.closeAllConnections();

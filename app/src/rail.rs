@@ -1,5 +1,7 @@
 mod account;
 mod mark;
+#[cfg(test)]
+mod peek_tests;
 mod projects;
 mod spaces;
 
@@ -832,27 +834,39 @@ impl Workbench {
             cx,
         );
         let away = (width + PEEK_GAP) * (1. - shown);
-        let zone = div()
+        // Only the window's edge brings a rail back while it slides away, never the rail itself.
+        let reach = if peeking {
+            width + 2. * f32::from(SPACE_2H)
+        } else {
+            PEEK_REACH
+        };
+        let area = rail.of(&self.rails.peek_areas).clone();
+        let sensor = div()
             .id(match rail {
                 Rail::Side => "peek-side",
                 Rail::Agents => "peek-agents",
             })
             .absolute()
-            .top(px(tabs::bar_height() + crate::skeleton::room_beside_bar()))
-            .bottom(px(crate::theme::inset()))
-            .w(px(if shown > 0. { width + 20. } else { PEEK_REACH }))
-            .px(SPACE_2H)
+            .top_0()
+            .bottom_0()
+            .w(px(reach))
             .on_hover(cx.listener(move |bench, inside: &bool, window, cx| {
                 bench.peek(rail, *inside, window, cx)
             }))
-            .child({
-                let area = rail.of(&self.rails.peek_areas).clone();
+            .child(
                 canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
                     .absolute()
-                    .size_full()
-            })
+                    .size_full(),
+            );
+        let zone = div()
+            .absolute()
+            .top(px(tabs::bar_height() + crate::skeleton::room_beside_bar()))
+            .bottom(px(crate::theme::inset()))
+            .w(px(width + 2. * f32::from(SPACE_2H)))
+            .px(SPACE_2H)
+            .when(peeking, |zone| zone.occlude())
             .when(shown > 0., |zone| {
-                zone.occlude().child(
+                zone.child(
                     div()
                         .h_full()
                         .relative()
@@ -861,6 +875,7 @@ impl Workbench {
                             Edge::Right => away,
                         }))
                         .opacity(shown)
+                        .occlude()
                         .child(
                             crate::settings::leaves(div().h_full(), cx).child(
                                 self.rail_part(rail)
@@ -871,8 +886,8 @@ impl Workbench {
                 )
             });
         match edge {
-            Edge::Left => zone.left_0(),
-            Edge::Right => zone.right_0(),
+            Edge::Left => zone.left_0().child(sensor.left_0()),
+            Edge::Right => zone.right_0().child(sensor.right_0()),
         }
     }
 }

@@ -10,11 +10,19 @@ struct NamedBefore {
     lead: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ClosedLineageBefore {
+    project: Option<String>,
+    lead: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamesBefore {
     agents: HashMap<String, NamedBefore>,
     closed: HashMap<String, NamedBefore>,
     closed_leads: HashMap<String, String>,
+    #[serde(default)]
+    closed_lineage: HashMap<String, ClosedLineageBefore>,
 }
 
 impl Names {
@@ -52,6 +60,22 @@ impl Names {
                 .filter(|(_, lead)| chiefs.contains(*lead))
                 .map(|(agent, lead)| (agent.clone(), lead.clone()))
                 .collect(),
+            closed_lineage: (book.closed_lineage.iter())
+                .filter(|closed| {
+                    closed
+                        .project
+                        .as_ref()
+                        .is_some_and(|project| sources.contains(project))
+                        || led(&closed.lead)
+                })
+                .map(|closed| {
+                    let before = ClosedLineageBefore {
+                        project: closed.project.clone(),
+                        lead: closed.lead.clone(),
+                    };
+                    (closed.agent_id.clone(), before)
+                })
+                .collect(),
         }
     }
 
@@ -87,6 +111,15 @@ impl Names {
         for closed in &mut book.closed_sessions {
             if sources.contains(&closed.ran.project) {
                 into.clone_into(&mut closed.ran.project);
+            }
+        }
+        for closed in &mut book.closed_lineage {
+            if closed
+                .project
+                .as_ref()
+                .is_some_and(|project| sources.contains(project))
+            {
+                closed.project = Some(into.to_owned());
             }
         }
         if let Some(chief) = chief {
@@ -131,6 +164,20 @@ impl Names {
                 now.clone_from(lead);
             }
         }
+        for closed in &mut book.closed_lineage {
+            let id = &closed.agent_id;
+            if let Some(old) = before.closed_lineage.get(id) {
+                closed.lead.clone_from(&old.lead);
+                if old.project.as_deref() != Some(into) && closed.project.as_deref() == Some(into) {
+                    closed.project.clone_from(&old.project);
+                }
+            } else if let Some(old) = before.agents.get(id).or_else(|| before.closed.get(id)) {
+                closed.lead.clone_from(&old.lead);
+                if old.project != into && closed.project.as_deref() == Some(into) {
+                    closed.project = Some(old.project.clone());
+                }
+            }
+        }
         self.save(&book);
     }
 }
@@ -146,6 +193,13 @@ impl Book {
             }
         }
         for closed in &mut self.closed_sessions {
+            if let Some(lead) = closed.lead.as_mut() {
+                if closed.agent_id != chief && leads.contains(lead) {
+                    chief.clone_into(lead);
+                }
+            }
+        }
+        for closed in &mut self.closed_lineage {
             if let Some(lead) = closed.lead.as_mut() {
                 if closed.agent_id != chief && leads.contains(lead) {
                     chief.clone_into(lead);

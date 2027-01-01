@@ -17,7 +17,7 @@ use crate::server::codehost::repo::{self as codehost, Conclusion, Repo};
 use crate::server::Core;
 use sikemux_view::workspace::CodeHostChoice;
 
-const ASK_BUDGET: Duration = Duration::from_secs(10);
+pub(super) const ASK_BUDGET: Duration = Duration::from_secs(10);
 const LOG_BUDGET: Duration = Duration::from_secs(20);
 /// Commits between the passing run and the failing one that are ranked.
 const MAX_RANGE: usize = 200;
@@ -50,8 +50,13 @@ const COMMON_FOLDERS: [&str; 24] = [
     "bin",
 ];
 pub enum Asked {
-    /// A run by its address on the code host, or its id.
-    Run(String),
+    /// A run by its id (and optional job id), with the expected `owner/repo` slug when parsed
+    /// from an address.
+    Run {
+        id: Value,
+        job: Option<Value>,
+        expected_slug: Option<String>,
+    },
     /// The latest failing run on `branch`, of `workflow` when one is named.
     Latest {
         branch: String,
@@ -81,13 +86,10 @@ pub struct Ci {
     also_failing: Vec<Value>,
 }
 
-/// The CI run `target` names, if it names one: a run's address or id, a
-/// workflow's name, or `ci` and `main` for the latest failing run on the
+/// The CI run a non-URL `target` names, if it names one: a bare numeric run id,
+/// a workflow's name, or `ci` and `main` for the latest failing run on the
 /// current branch and on main.
-pub fn asked(core: &Core, top: &Path, target: &str) -> Result<Option<Asked>, String> {
-    if codehost::run_in(core, target).is_some() {
-        return Ok(Some(Asked::Run(target.to_owned())));
-    }
+pub fn asked(top: &Path, target: &str) -> Result<Option<Asked>, String> {
     let latest =
         |branch: String, workflow: Option<String>| Ok(Some(Asked::Latest { branch, workflow }));
     match target.to_ascii_lowercase().as_str() {
@@ -96,7 +98,11 @@ pub fn asked(core: &Core, top: &Path, target: &str) -> Result<Option<Asked>, Str
         _ => {}
     }
     if target.chars().all(|c| c.is_ascii_digit()) && !is_commit(top, target) {
-        return Ok(Some(Asked::Run(target.to_owned())));
+        return Ok(Some(Asked::Run {
+            id: Value::String(target.to_owned()),
+            job: None,
+            expected_slug: None,
+        }));
     }
     if is_workflow(top, target) {
         return latest(current_branch(top)?, Some(target.to_owned()));
@@ -125,7 +131,7 @@ fn main_branch(top: &Path) -> String {
     .unwrap_or_else(|| "main".to_owned())
 }
 
-fn is_commit(top: &Path, target: &str) -> bool {
+pub(super) fn is_commit(top: &Path, target: &str) -> bool {
     let spec = format!("{target}^{{commit}}");
     git(
         top,
@@ -190,7 +196,7 @@ fn is_workflow(top: &Path, name: &str) -> bool {
     })
 }
 
-async fn timed<T>(
+pub(super) async fn timed<T>(
     budget: Duration,
     asked: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -228,19 +234,20 @@ pub async fn find(
     let mut notes = Vec::new();
     let mut also_failing = Vec::new();
     let (id, job) = match asked {
-        Asked::Run(address) => {
-            if address.contains('/')
-                && !address
-                    .to_ascii_lowercase()
-                    .contains(&format!("/{}/", repo.slug().to_ascii_lowercase()))
-            {
-                return Err(format!(
-                    "that run is not in {}, this project's repository",
-                    repo.slug()
-                ));
+        Asked::Run {
+            id,
+            job,
+            expected_slug,
+        } => {
+            if let Some(expected) = expected_slug {
+                if !repo.slug().eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "that run is in {expected}, which does not match resolved repository {}",
+                        repo.slug()
+                    ));
+                }
             }
-            let id = codehost::run_in(core, &address).unwrap_or_else(|| address.as_str().into());
-            (id, codehost::job_in(core, &address))
+            (id, job)
         }
         Asked::Latest { branch, workflow } => {
             let id = match &workflow {
@@ -633,7 +640,7 @@ pub fn commits(top: &Path, ci: &Ci) -> Result<Found, String> {
             (rank, hash, why)
         })
         .collect();
-    ranked.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+    sikemux_base::sort::by_key(&mut ranked, |(rank, ..)| std::cmp::Reverse(*rank));
     found.total = Some(total);
     if total > MAX_RANGE {
         found.notes.push(format!(

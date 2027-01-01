@@ -17,7 +17,7 @@ const ID: &str = "theme.switch";
 
 fn rows(themes: Vec<ThemeSummary>) -> Vec<Row> {
     let mut themes = themes;
-    themes.sort_by_key(|summary| match summary.source {
+    sikemux_base::sort::by_key(&mut themes, |summary| match summary.source {
         ThemeSource::Custom => 0,
         ThemeSource::Omarchy => 1,
         ThemeSource::Sikemux => 2,

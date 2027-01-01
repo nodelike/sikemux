@@ -107,10 +107,14 @@ impl Kind {
 /// being read and its view, and the gallery's measured width.
 pub(crate) struct Library {
     pub(crate) focus: FocusHandle,
+    reader_focus: FocusHandle,
     scope: Scope,
     kind: Option<Kind>,
     search: Entity<InputState>,
     reading: Option<String>,
+    reading_gen: u64,
+    reading_stamp: Option<super::PageStamp>,
+    pending_reload: bool,
     view: Option<crate::page_view::View>,
     failed: Option<String>,
     foot: Option<Entity<ReaderFoot>>,
@@ -130,10 +134,14 @@ impl Library {
         });
         Self {
             focus: cx.focus_handle(),
+            reader_focus: cx.focus_handle(),
             scope: Scope::All,
             kind: None,
             search,
             reading: None,
+            reading_gen: 0,
+            reading_stamp: None,
+            pending_reload: false,
             view: None,
             failed: None,
             foot: None,
@@ -148,9 +156,16 @@ impl Library {
         self.reading.is_some()
     }
 
+    pub(super) fn reading_id(&self) -> Option<&str> {
+        self.reading.as_deref()
+    }
+
     /// Lets go of the artifact being read, and its view.
     pub(crate) fn put_down(&mut self) {
+        self.reading_gen = self.reading_gen.wrapping_add(1);
         self.reading = None;
+        self.reading_stamp = None;
+        self.pending_reload = false;
         self.view = None;
         self.failed = None;
         self.cards.borrow_mut().drawing();
@@ -197,7 +212,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.library.reading_gen = self.library.reading_gen.wrapping_add(1);
+        let gen = self.library.reading_gen;
         self.library.reading = Some(id.to_owned());
+        self.library.reading_stamp = None;
+        self.library.pending_reload = false;
         self.library.failed = None;
         if self.library.foot.is_none() {
             let (bench, height) = (cx.weak_entity(), self.library.foot_height.clone());
@@ -207,26 +226,101 @@ impl Workbench {
             foot.update(cx, |_, cx| cx.notify());
         }
         let params = PageParams::new(id).without_picture().standalone();
-        let asked = self.target().request_typed::<call::ReadPage>(params);
+        let target = self.target();
+        let place = target.place().clone();
+        let asked = target.request_typed::<call::ReadPage>(params);
         let id = id.to_owned();
         cx.spawn_in(window, async move |bench, cx| {
             let read = asked.await;
             let _ = bench.update_in(cx, |bench, window, cx| {
-                if bench.library.reading.as_deref() != Some(id.as_str()) {
+                if bench.library.reading_gen != gen
+                    || bench.library.reading.as_deref() != Some(id.as_str())
+                    || bench.place() != place
+                {
                     return;
                 }
                 match read {
-                    Ok(page) => match &bench.library.view {
-                        Some(view) => view.show(&page.html),
-                        None => bench.library.view = open_view(&page.html, window, cx),
-                    },
+                    Ok(page) => {
+                        if let Some(listed) = &page.page {
+                            bench.pages.record_stamp(&place, listed);
+                            bench.library.reading_stamp = Some(super::PageStamp::of(listed));
+                        }
+                        match &bench.library.view {
+                            Some(view) => view.show(&page.html),
+                            None => {
+                                bench.library.view =
+                                    open_view(&page.html, cx.weak_entity(), window, cx)
+                            }
+                        }
+                    }
                     Err(error) => bench.library.failed = Some(error.to_string()),
+                }
+                if std::mem::take(&mut bench.library.pending_reload) {
+                    if bench.library.view.is_some() {
+                        bench.reload_library_reader(&place, std::slice::from_ref(&id), cx);
+                    } else {
+                        bench.read_in_library(&id, window, cx);
+                    }
                 }
                 bench.parts.redraw_stage(cx);
             });
         })
         .detach();
         self.parts.redraw_stage(cx);
+    }
+
+    /// Re-fetches standalone HTML for the artifact currently open in the Library reader when it
+    /// is overwritten in place, refreshing the live `PageView`.
+    pub(crate) fn reload_library_reader(
+        &mut self,
+        place: &crate::hosts::Place,
+        updated_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading_id) = self.library.reading.clone() else {
+            return;
+        };
+        if *place != self.place() || !updated_ids.iter().any(|id| id == &reading_id) {
+            return;
+        }
+        if self.library.view.is_none() {
+            self.library.pending_reload = true;
+            return;
+        }
+        self.library.reading_gen = self.library.reading_gen.wrapping_add(1);
+        let gen = self.library.reading_gen;
+        self.library.pending_reload = false;
+        let target = crate::core::Target::new(&self.asks, place.clone());
+        let params = PageParams::new(&reading_id).without_picture().standalone();
+        let asked = target.request_typed::<call::ReadPage>(params);
+        let place = place.clone();
+        cx.spawn(async move |bench, cx| {
+            let Ok(page) = asked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                if bench.library.reading_gen != gen
+                    || bench.library.reading.as_deref() != Some(reading_id.as_str())
+                    || bench.place() != place
+                {
+                    return;
+                }
+                let stamp = page.page.as_ref().map(super::PageStamp::of);
+                if let Some(listed) = &page.page {
+                    bench.pages.record_stamp(&place, listed);
+                }
+                if stamp.is_some() && stamp == bench.library.reading_stamp {
+                    return;
+                }
+                bench.library.reading_stamp = stamp;
+                if let Some(view) = &bench.library.view {
+                    bench.library.failed = None;
+                    view.show(&page.html);
+                    bench.parts.redraw_stage(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn close_reader(&mut self, cx: &mut Context<Self>) {
@@ -274,7 +368,12 @@ impl Workbench {
     }
 }
 
-fn open_view(html: &str, window: &mut Window, cx: &mut App) -> Option<crate::page_view::View> {
+fn open_view(
+    html: &str,
+    bench: WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<crate::page_view::View> {
     let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let view = crate::page_view::open(
         html,
@@ -283,14 +382,28 @@ fn open_view(html: &str, window: &mut Window, cx: &mut App) -> Option<crate::pag
         window,
         cx,
     );
-    cx.spawn(async move |cx| {
-        while let Some(event) = heard.recv().await {
-            if let crate::page_view::PageEvent::Link(url) = event {
-                cx.update(|cx| cx.open_url(&url));
+    window
+        .spawn(cx, async move |cx| {
+            while let Some(event) = heard.recv().await {
+                match event {
+                    crate::page_view::PageEvent::Link(url) => {
+                        let _ = cx.update(|_, cx| cx.open_url(&url));
+                    }
+                    crate::page_view::PageEvent::Escape => {
+                        let _ = cx.update(|window, cx| {
+                            let _ = bench.update(cx, |bench, cx| {
+                                if bench.library.reading.is_some() {
+                                    bench.close_reader(cx);
+                                    bench.library.focus.focus(window, cx);
+                                }
+                            });
+                        });
+                    }
+                    _ => {}
+                }
             }
-        }
-    })
-    .detach();
+        })
+        .detach();
     view
 }
 
@@ -903,6 +1016,7 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
         ),
         (Some(view), None) => {
             gpui_native_view::native_view(SharedString::from("library-reader"), &view.surface)
+                .track_focus(&lib.reader_focus)
                 .size_full()
                 .into_any_element()
         }

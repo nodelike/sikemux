@@ -325,6 +325,10 @@ pub struct CloudStateQuota {
     pub tier2_default_ttl_days: Option<u32>,
 }
 
+fn default_object_version() -> u32 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudStateObjectUploadStart {
@@ -336,6 +340,8 @@ pub struct CloudStateObjectUploadStart {
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +367,8 @@ pub struct CloudStateObjectUploadCommit {
     pub ttl_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_expiry: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +378,8 @@ pub struct CloudStateObjectMeta {
     pub scope_id: String,
     pub tier: CloudStateTier,
     pub epoch: u32,
+    #[serde(default = "default_object_version")]
+    pub version: u32,
     #[serde(default)]
     pub wrapped_dek: Option<String>,
     pub r2_key: String,
@@ -381,6 +391,30 @@ pub struct CloudStateObjectMeta {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStateObjectConflictDetail {
+    pub object_id: String,
+    pub scope_id: String,
+    pub expected_version: u32,
+    pub current_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<CloudStateObjectMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_expires_at: Option<String>,
+    #[serde(default)]
+    pub uncompacted_delta_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStateObjectConflictError {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<CloudStateObjectConflictDetail>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +477,8 @@ pub struct CloudStateCompactRequest {
     pub wrapped_dek: String,
     pub content_hmac: String,
     pub up_to_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -136,7 +136,7 @@ pub async fn run_doctor(runtime: RuntimeFacts) -> DoctorReport {
         check_tailscale(),
         check_clock_sync(),
         probe_clis(false),
-        tokio::task::spawn_blocking(check_sandbox),
+        sikemux_base::runtime::spawn_blocking(check_sandbox),
     );
     let sandbox = sandbox.unwrap_or_else(|error| DoctorCheck {
         id: "sandbox".into(),
@@ -186,7 +186,7 @@ pub async fn run_smoke(runtime: RuntimeFacts) -> DoctorReport {
     let (tailscale, clis, sandbox) = tokio::join!(
         check_tailscale(),
         probe_clis(true),
-        tokio::task::spawn_blocking(check_sandbox),
+        sikemux_base::runtime::spawn_blocking(check_sandbox),
     );
     let sandbox = sandbox.unwrap_or_else(|error| DoctorCheck {
         id: "sandbox".into(),
@@ -1250,7 +1250,7 @@ async fn probe_clis(smoke_only: bool) -> Vec<DetectedCli> {
 
     let mut handles = Vec::with_capacity(specs.len());
     for (name, kind, binaries) in specs {
-        handles.push(tokio::spawn(async move {
+        handles.push(sikemux_base::runtime::spawn_task_value(async move {
             let resolved = binaries.iter().find_map(|bin| find_on_path(bin));
             let Some(path) = resolved else {
                 return DetectedCli {

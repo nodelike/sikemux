@@ -394,9 +394,17 @@ pub(super) fn agent_row(
     let in_rail = surface == RowSurface::Rail;
     let elsewhere = agent.place != bench.place();
     let project = (in_rail && bench.rails.all_projects)
-        .then(|| bench.project_on(&agent.place, &agent.project))
+        .then(|| {
+            bench
+                .project_on(&agent.place, &agent.project)
+                .or_else(|| bench.project_on(&Place::This, &agent.project))
+        })
         .flatten()
-        .map(|project| project.name.clone());
+        .map(|project| {
+            crate::rail::chief_of(bench, &agent.place, project)
+                .0
+                .to_string()
+        });
     let chosen = in_rail && bench.agent().is_some_and(|front| front.id == agent.id);
     let id = agent.id.clone();
     let mark = fold_mark(surface, &agent.id, agent.mark(20., cx), fold.as_ref(), cx);
@@ -738,7 +746,13 @@ fn chief_row(
                     .into_any_element()
             })
         });
-    let place = named.then(|| project_place(project.name.clone(), cx).pl(SPACE_2));
+    let place = named.then(|| {
+        let chief_place = chief.map_or_else(|| bench.place(), |chief| chief.place.clone());
+        let label = crate::rail::chief_of(bench, &chief_place, project)
+            .0
+            .to_string();
+        project_place(label, cx).pl(SPACE_2)
+    });
     let home = project.chief_home.as_ref().map(|home| {
         SharedString::from(match home.away_since {
             Some(since) => t!(

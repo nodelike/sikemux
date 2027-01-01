@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::CallState;
 use sikemux_view::intake::{
     ThoughtScopeLock, ThoughtScopeOption, ThoughtTargetKind, ThoughtTargetOption, ThoughtTrustTier,
 };
@@ -401,7 +400,7 @@ pub(crate) fn build_routing_directory(
             .map(|name| clean_meta(name, 32))
             .filter(|name| !name.is_empty());
     }
-    spaces.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut spaces, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.slug.cmp(&b.slug))
@@ -436,7 +435,7 @@ pub(crate) fn build_routing_directory(
             .map(|name| clean_meta(name, 32))
             .filter(|name| !name.is_empty());
     }
-    projects.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut projects, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -458,7 +457,7 @@ pub(crate) fn build_routing_directory(
     }
     let mut kept_works = Vec::new();
     for (_, mut bucket) in works_by_bucket {
-        bucket.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut bucket, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
@@ -466,7 +465,7 @@ pub(crate) fn build_routing_directory(
         bucket.truncate(MAX_ACTIVE_WORKS_PER_SPACE);
         kept_works.extend(bucket);
     }
-    kept_works.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut kept_works, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -480,7 +479,7 @@ pub(crate) fn build_routing_directory(
             ask.nonce = ask_nonce(&ask.id);
         }
     }
-    asks.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut asks, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -518,7 +517,7 @@ fn render_directory_within_budget(
 
     // Trim oldest works first so spaces, projects, and open asks stay intact.
     let mut ranked_works: Vec<&DirectoryWork> = works.iter().collect();
-    ranked_works.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut ranked_works, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
@@ -532,7 +531,7 @@ fn render_directory_within_budget(
             .take(limit)
             .map(|w| (*w).clone())
             .collect();
-        subset.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut subset, |a, b| {
             a.org_id
                 .cmp(&b.org_id)
                 .then_with(|| a.space_id.cmp(&b.space_id))
@@ -656,19 +655,21 @@ impl RoutingDirectoryCache {
         let ws_projects = core.workspaces().projects();
         let open_asks: Vec<_> = person_calls::shown(core)
             .into_iter()
-            .filter(|call| call.state == CallState::Open && !call.snoozed())
+            .filter(|call| call.waits_on_person())
             .collect();
         let seated = chief::seated(core);
-        let org_names: HashMap<String, String> = core
-            .account()
-            .shown()
-            .map(|acct| {
-                acct.orgs
-                    .into_iter()
-                    .map(|org| (org.id, org.name))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut org_names: HashMap<String, String> = HashMap::new();
+        for server in core.servers().all() {
+            if let Some(acct) = server.account.shown() {
+                for org in acct.orgs {
+                    if let Some(raw) = sikemux_accounts::RawOrgId::parse(&org.id) {
+                        let canonical = server.canonical_org(&raw).into_inner();
+                        org_names.insert(canonical, org.name.clone());
+                    }
+                    org_names.entry(org.id).or_insert(org.name);
+                }
+            }
+        }
 
         // Compute fast metadata fingerprint before rebuilding.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

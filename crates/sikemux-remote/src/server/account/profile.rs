@@ -107,9 +107,11 @@ pub async fn picture(dir: &Path, hash: &str) -> Option<(&'static str, Vec<u8>)> 
 /// that fails to download is left out until the next check.
 pub async fn save(dir: &Path, profile: &Profile) -> std::io::Result<()> {
     let (file, bytes) = (dir.join(PROFILE_FILE), serde_json::to_vec(profile)?);
-    tokio::task::spawn_blocking(move || sikemux_process::files::write_atomic(&file, &bytes, true))
-        .await
-        .map_err(std::io::Error::other)??;
+    sikemux_base::runtime::spawn_blocking(move || {
+        sikemux_process::files::write_atomic(&file, &bytes, true)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     let keep = profile.picture.as_deref().map(|url| picture_path(dir, url));
     if let (Some(url), Some(path)) = (profile.picture.as_deref(), keep.as_deref()) {
         if tokio::fs::metadata(path).await.is_err() {
@@ -160,7 +162,7 @@ async fn fit(dir: &Path, bytes: Vec<u8>) -> Option<Vec<u8>> {
     let shrunk = dir.join(format!("{PICTURE_PREFIX}shrunk.png"));
     tokio::fs::write(&original, &bytes).await.ok()?;
     let (input, output) = (original.clone(), shrunk.clone());
-    let result = tokio::task::spawn_blocking(move || {
+    let result = sikemux_base::runtime::spawn_blocking(move || {
         let mut sips = sikemux_process::user_environment::command("/usr/bin/sips");
         sips.args(["-Z", SHRUNK_SIZE, "-s", "format", "png"])
             .arg(&input)

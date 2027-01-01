@@ -19,6 +19,21 @@
     "film/**",
     "brand/**"
   ],
+  "landQueue": {
+    "maxBatch": 3,
+    "soloPaths": [
+      "crates/sikemux-wire/**",
+      "crates/sikemux-client/**",
+      "crates/sikemux-mobile/**",
+      "crates/sikemux-sandbox/**",
+      "**/migrations/**",
+      "**/sandbox/**",
+      "**/auth/**",
+      "**/rbac/**",
+      "**/policies/**",
+      "**/updater/**"
+    ]
+  },
   "computeProfile": {
     "heavyPatterns": [
       "scripts/release.sh",
@@ -88,6 +103,7 @@
         "evals/tools/lib/answers.mjs",
         "scripts/generate-agent-tools.mjs",
         "scripts/generate-wire-types.mjs",
+        "scripts/wire/**",
         "scripts/lib/generated.mjs"
       ]
     },
@@ -99,6 +115,17 @@
         "tools/tools.json",
         "crates/sikemux-core/src/assets/keybindings.json",
         "crates/sikemux-host/src/cli_client/mod.rs",
+        "crates/sikemux-core/src/server/chief.rs",
+        "crates/sikemux-corekit/src/cli/manifest.rs",
+        "crates/sikemux-drivers/src/server/gestures.rs",
+        "crates/sikemux-drivers/src/server/chat/native/antigravity.rs",
+        "crates/sikemux-chat/src/server/chat/rotation.rs",
+        "crates/sikemux-drivers/src/server/chat/rotation.rs",
+        "crates/sikemux-core/src/server/messages/format.rs",
+        "crates/sikemux-core/src/server/memory/brief.rs",
+        "crates/sikemux-chat/src/server/chat/cap.rs",
+        "crates/sikemux-agents/skills/sikemux-chief/SKILL.md",
+        "crates/sikemux-agents/skills/sikemux-workflows/SKILL.md",
         "docs-site/src/content/docs/reference/**",
         "scripts/generate-docs-reference.mjs",
         "scripts/lib/generated.mjs"
@@ -121,6 +148,7 @@
       "when": [
         "crates/sikemux-core/src/assets/agent-catalog.json",
         "crates/sikemux-agents/src/agent_catalog.rs",
+        "crates/sikemux-view/src/agent_catalog.rs",
         "crates/sikemux-pty/src/agent_detection/agent_kind.rs",
         "crates/sikemux-pty/src/agent_detection/bundled.rs",
         "shared/agents/catalog.generated.json",
@@ -136,8 +164,46 @@
       "when": [
         "helpers/notch/settings.json",
         "crates/sikemux-view/src/notch.rs",
+        "shared/ui/palette.css",
+        "shared/buddies/**",
         "scripts/generate-notch-sources.mjs",
+        "scripts/lib/buddies.mjs",
+        "scripts/lib/icon-ir.mjs",
         "scripts/lib/generated.mjs"
+      ]
+    },
+    {
+      "label": "pnpm file-icons:check",
+      "command": "node scripts/generate-file-icons.mjs --check",
+      "fix": "node scripts/generate-file-icons.mjs",
+      "when": [
+        "shared/languages/index.ts",
+        "shared/languages/*.tmLanguage.json",
+        "shared/languages/*.svg",
+        "scripts/generate-file-icons.mjs"
+      ]
+    },
+    {
+      "label": "pnpm faces:check",
+      "command": "node scripts/generate-faces.mjs --check",
+      "when": [
+        "shared/buddies/**",
+        "crates/sikemux-core/src/assets/faces.json",
+        "app/assets/faces/**",
+        "scripts/generate-faces.mjs",
+        "scripts/lib/buddies.mjs",
+        "scripts/lib/icon-ir.mjs",
+        "scripts/lib/generated.mjs"
+      ]
+    },
+    {
+      "label": "pnpm syntax:check",
+      "command": "node scripts/generate-syntax.mjs --check",
+      "fix": "node scripts/generate-syntax.mjs",
+      "when": [
+        "shared/chat/codeTheme.ts",
+        "shared/languages/*.tmLanguage.json",
+        "scripts/generate-syntax.mjs"
       ]
     },
     {
@@ -194,6 +260,7 @@
     {
       "label": "the notch island builds, and the Swift the wire types generate fits the apps",
       "command": "command -v swift >/dev/null || exit 0; node scripts/generate-wire-types.mjs && node scripts/generate-notch-icons.mjs >/dev/null && node scripts/generate-notch-sources.mjs >/dev/null && swift build --package-path helpers/notch -q && for f in mobile/ios/Sikemux/Core/Wire.generated.swift mobile/ios/Shared/Notify/Card.generated.swift mobile/ios/Shared/Glance/Glance.generated.swift; do swiftc -parse \"$f\" || exit 1; done",
+      "timeoutSecs": 180,
       "when": [
         "crates/**/*.rs",
         "helpers/notch/**",

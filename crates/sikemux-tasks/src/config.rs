@@ -29,6 +29,7 @@ const ROOT_FIELDS: &[&str] = &[
     "check",
     "fastCheck",
     "landChecks",
+    "landQueue",
     "reservoir",
     "roles",
     "planFirst",
@@ -69,8 +70,13 @@ const MAX_COMPUTE_PATTERNS: usize = 50;
 const HEAVY_FIELDS: &[&str] = &["command", "final", "light", "needs"];
 const MAX_HEAVY: usize = 50;
 const CHECK_FIELDS: &[&str] = &["ci"];
-const LAND_CHECK_FIELDS: &[&str] = &["label", "command", "fix", "format", "when"];
+const LAND_CHECK_FIELDS: &[&str] = &["label", "command", "fix", "format", "when", "timeoutSecs"];
+const LAND_QUEUE_FIELDS: &[&str] = &["maxBatch", "soloPaths"];
 const MAX_LAND_CHECKS: usize = 20;
+pub const MIN_LAND_CHECK_TIMEOUT_SECS: u64 = 1;
+pub const MAX_LAND_CHECK_TIMEOUT_SECS: u64 = 600;
+const MAX_LAND_QUEUE_BATCH: usize = 32;
+const MAX_SOLO_PATHS: usize = 50;
 const MAX_WORKFLOWS: usize = 20;
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_ACTIONS: usize = 100;
@@ -323,6 +329,9 @@ pub struct ProjectConfig {
     /// when the land changes a path it lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub land_checks: Vec<LandCheck>,
+    /// Optional land-queue batching cap and solo-lane path globs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_queue: Option<LandQueueConfig>,
     /// A command that lists what is left to do, one JSON item per line, which Auto keeps a
     /// limited number of on the board as cards.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -385,6 +394,19 @@ pub struct ComputeProfile {
     /// Package names that stay light under `cargo test -p <pkg>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_packages: Vec<String>,
+}
+
+/// Optional land-queue batching and solo-lane settings in `sikemux.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LandQueueConfig {
+    /// Maximum number of waiting lands checked together in one batch (defaults to 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batch: Option<usize>,
+    /// Project-relative path patterns whose lands always run solo (batch size 1) instead of
+    /// batching with unrelated commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo_paths: Option<PathGlobs>,
 }
 
 /// Optional workspace-level risk and compute rules loaded from `sikemux.json`
@@ -467,6 +489,7 @@ pub struct ProjectRole {
 /// A quick command a land must pass, run in a checkout at the land with the changed files
 /// that match `when` as its arguments.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
 pub struct LandCheck {
     pub label: String,
     pub command: String,
@@ -479,6 +502,9 @@ pub struct LandCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
     pub when: PathGlobs,
+    /// Optional per-check time limit in seconds (defaults to the land queue limit when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Project-relative path patterns, such as `server/**`, kept as written and
@@ -686,6 +712,7 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
     let check = parse_check(root.get("check"), &mut errors);
     let fast_check = parse_fast_check(root.get("fastCheck"), check.as_ref(), &mut errors);
     let land_checks = parse_land_checks(root.get("landChecks"), &mut errors);
+    let land_queue = parse_land_queue(root.get("landQueue"), &mut errors);
     let reservoir = root
         .get("reservoir")
         .and_then(|value| parse_command(Some(value), "$.reservoir", &mut errors));
@@ -717,6 +744,7 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         check,
         fast_check,
         land_checks,
+        land_queue,
         reservoir,
         roles,
         plan_first,
@@ -1992,15 +2020,84 @@ fn parse_land_checks(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Ve
                     None
                 }
             };
+            let timeout_secs = match record.get("timeoutSecs") {
+                None => None,
+                Some(raw) => match raw.as_u64() {
+                    Some(secs)
+                        if (MIN_LAND_CHECK_TIMEOUT_SECS..=MAX_LAND_CHECK_TIMEOUT_SECS)
+                            .contains(&secs) =>
+                    {
+                        Some(secs)
+                    }
+                    _ => {
+                        errors.push(issue(
+                            format!("{at}.timeoutSecs"),
+                            ConfigErrorCode::InvalidValue,
+                            format!(
+                                "timeoutSecs must be a whole number from {MIN_LAND_CHECK_TIMEOUT_SECS} to {MAX_LAND_CHECK_TIMEOUT_SECS}."
+                            ),
+                        ));
+                        None
+                    }
+                },
+            };
             Some(LandCheck {
                 label: label?,
                 command: command?,
                 fix,
                 format,
                 when: when?,
+                timeout_secs,
             })
         })
         .collect()
+}
+
+fn parse_land_queue(
+    value: Option<&Value>,
+    errors: &mut Vec<ConfigError>,
+) -> Option<LandQueueConfig> {
+    let value = value?;
+    let Some(record) = value.as_object() else {
+        errors.push(issue(
+            "$.landQueue",
+            ConfigErrorCode::InvalidType,
+            "landQueue must be a JSON object.",
+        ));
+        return None;
+    };
+    note_unknown_fields(record, LAND_QUEUE_FIELDS, "$.landQueue", errors);
+    let max_batch = match record.get("maxBatch") {
+        None => None,
+        Some(raw) => match raw.as_u64() {
+            Some(n) if (1..=MAX_LAND_QUEUE_BATCH as u64).contains(&n) => usize::try_from(n).ok(),
+            _ => {
+                errors.push(issue(
+                    "$.landQueue.maxBatch",
+                    ConfigErrorCode::InvalidValue,
+                    format!("maxBatch must be a whole number from 1 to {MAX_LAND_QUEUE_BATCH}."),
+                ));
+                None
+            }
+        },
+    };
+    let solo_paths = record.get("soloPaths").and_then(|v| {
+        parse_globs(
+            v,
+            "$.landQueue.soloPaths",
+            "soloPaths",
+            MAX_SOLO_PATHS,
+            errors,
+        )
+    });
+    if max_batch.is_none() && solo_paths.is_none() {
+        None
+    } else {
+        Some(LandQueueConfig {
+            max_batch,
+            solo_paths,
+        })
+    }
 }
 
 fn parse_icon(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Option<String> {
@@ -2140,5 +2237,118 @@ mod reading_back {
         assert!(repo_globs.set.is_match("crates/sikemux-wire/src/lib.rs"));
         assert!(repo_globs.set.is_match("crates/sikemux-client/src/lib.rs"));
         assert!(repo_globs.set.is_match("crates/sikemux-mobile/src/lib.rs"));
+        let land_queue = config
+            .land_queue
+            .expect("root sikemux.json must declare landQueue");
+        assert_eq!(land_queue.max_batch, Some(3));
+        let solo_globs = land_queue
+            .solo_paths
+            .expect("root sikemux.json must declare landQueue.soloPaths");
+        assert!(solo_globs.set.is_match("crates/sikemux-wire/src/lib.rs"));
+        assert!(solo_globs.set.is_match("server/api/migrations/001.sql"));
+        assert!(solo_globs
+            .set
+            .is_match("crates/sikemux-sandbox/src/macos.rs"));
+    }
+
+    #[test]
+    fn land_queue_parses_max_batch_and_solo_paths_and_rejects_invalid() {
+        let valid: Value = serde_json::json!({
+            "version": 1,
+            "landQueue": {
+                "maxBatch": 3,
+                "soloPaths": ["crates/sikemux-wire/**", "**/migrations/**"]
+            }
+        });
+        let (config, warnings) = validate(&valid).expect("valid landQueue config");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let lq = config.land_queue.expect("landQueue populated");
+        assert_eq!(lq.max_batch, Some(3));
+        let solo = lq.solo_paths.expect("soloPaths populated");
+        assert!(solo.set.is_match("crates/sikemux-wire/src/protocol.rs"));
+        assert!(solo.set.is_match("server/api/migrations/042.sql"));
+        assert!(!solo.set.is_match("crates/sikemux-repo/src/lib.rs"));
+
+        let zero_batch: Value = serde_json::json!({
+            "version": 1,
+            "landQueue": { "maxBatch": 0 }
+        });
+        assert!(validate(&zero_batch).is_err());
+
+        let traversal_solo: Value = serde_json::json!({
+            "version": 1,
+            "landQueue": { "soloPaths": ["../secret/**"] }
+        });
+        assert!(validate(&traversal_solo).is_err());
+    }
+
+    #[test]
+    fn land_check_parses_and_validates_timeout_secs() {
+        let valid: Value = serde_json::json!({
+            "version": 1,
+            "landChecks": [
+                {
+                    "label": "default check",
+                    "command": "true",
+                    "when": ["crates/**/*.rs"]
+                },
+                {
+                    "label": "slow swift check",
+                    "command": "swift build -q",
+                    "when": ["helpers/notch/**"],
+                    "timeoutSecs": 180
+                }
+            ]
+        });
+        let (config, warnings) = validate(&valid).expect("valid landChecks config");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(config.land_checks[0].timeout_secs, None);
+        assert_eq!(config.land_checks[1].timeout_secs, Some(180));
+
+        // Round-trips cleanly via serde JSON in camelCase.
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["landChecks"][1]["timeoutSecs"], 180);
+        let round_trip: ProjectConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(round_trip.land_checks[1].timeout_secs, Some(180));
+
+        for bad_timeout in [
+            serde_json::json!(0),
+            serde_json::json!(MAX_LAND_CHECK_TIMEOUT_SECS + 1),
+            serde_json::json!(-5),
+            serde_json::json!("180"),
+            serde_json::json!(12.5),
+        ] {
+            let bad = serde_json::json!({
+                "version": 1,
+                "landChecks": [{
+                    "label": "bad timeout",
+                    "command": "true",
+                    "when": ["**/*"],
+                    "timeoutSecs": bad_timeout
+                }]
+            });
+            let errs = validate(&bad).expect_err("invalid timeoutSecs must fail validation");
+            assert!(
+                errs.iter().any(|e| e.path == "$.landChecks[0].timeoutSecs"
+                    && e.code == ConfigErrorCode::InvalidValue),
+                "expected InvalidValue at $.landChecks[0].timeoutSecs, got {errs:?}"
+            );
+        }
+
+        // Repo's own sikemux.json configures an explicit timeout for the Swift notch check.
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let ConfigLoad::Valid { config, .. } = load(repo_root) else {
+            panic!("root sikemux.json must stay valid");
+        };
+        let notch = config
+            .land_checks
+            .iter()
+            .find(|c| c.label.contains("notch island"))
+            .expect("root sikemux.json must keep the notch island landCheck");
+        assert_eq!(notch.timeout_secs, Some(180));
     }
 }

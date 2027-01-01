@@ -34,12 +34,17 @@ use super::Core;
 mod anchor;
 mod brief;
 mod check;
-mod db;
+pub(crate) mod db;
 pub mod dream;
 
 #[cfg(test)]
 pub(crate) fn test_connection() -> rusqlite::Connection {
     db::test_connection()
+}
+
+#[cfg(test)]
+pub(crate) fn test_db() -> db::Db {
+    db::Db::in_memory_for_test()
 }
 mod hygiene;
 pub(crate) mod index;
@@ -802,6 +807,38 @@ impl Memory {
 
     pub(crate) fn revision(&self) -> u64 {
         self.rev.load(Ordering::Acquire)
+    }
+
+    /// Reloads hydrated stores from `memory.sqlite3` into live RAM without restarting the core,
+    /// preserving transient runtime mappings (`keys`, `spaces`, `shared`, `wide`) and notifying
+    /// connected clients. Acquires `state` before `db` to match canonical lock order and prevent
+    /// concurrent writes from being overwritten between reload and replacement.
+    pub(crate) fn reload_from_db(core: &Core) -> Result<usize, String> {
+        let memory = core.memory();
+        let count = {
+            let mut state = memory.state.locked();
+            let reloaded = {
+                let mut db = memory.db.locked();
+                db.reload()
+                    .map_err(|error| format!("reload memory.sqlite3: {error}"))?
+            };
+            let count = reloaded.len();
+            for mut held in reloaded {
+                if let Some(existing) = state.held.get(&held.key) {
+                    if matches!(existing.seeding, Some(Seeding::Reading { .. })) {
+                        held.seeding = existing.seeding.clone();
+                    }
+                } else if matches!(held.seeding, Some(Seeding::Reading { .. })) {
+                    held.seeding = None;
+                }
+                state.held.insert(held.key.clone(), held);
+            }
+            count
+        };
+        memory.rev.fetch_add(1, Ordering::AcqRel);
+        memory.wake.now();
+        tell_clients(core, false);
+        Ok(count)
     }
 
     pub(crate) fn db(&self) -> &Mutex<db::Db> {
@@ -1809,37 +1846,53 @@ pub(crate) fn card_memory_signals(
     signals
 }
 
-/// Whether an active personal rule or pinned personal fact explicitly names `agent_id`
+pub(super) fn is_agent_id_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
+}
+
+pub(super) fn contains_id_token(text: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.len() < 6 {
+        return false;
+    }
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text.get(..at).and_then(|head| head.chars().next_back());
+        let after = text
+            .get(at + needle.len()..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(is_agent_id_char) && !after.is_some_and(is_agent_id_char)
+    })
+}
+
+/// Extracts all `agent-...` identifier tokens (matching `contains_id_token` boundaries) from `text`.
+pub(super) fn agent_id_tokens(text: &str) -> Vec<&str> {
+    text.split(|ch: char| !is_agent_id_char(ch))
+        .filter(|tok| {
+            tok.len() >= 6
+                && tok
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        })
+        .collect()
+}
+
+/// Whether an active, non-stale, person-authored personal rule explicitly names `agent_id`
 /// (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
 pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool {
     let needle = agent_id.trim();
     if needle.len() < 6 {
         return false;
     }
-    let matches_token = |text: &str| {
-        text.match_indices(needle).any(|(at, _)| {
-            let before = text.get(..at).and_then(|head| head.chars().next_back());
-            let after = text
-                .get(at + needle.len()..)
-                .and_then(|tail| tail.chars().next());
-            let is_id_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
-            !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
-        })
-    };
     let state = core.memory().state.locked();
     let Some(personal) = state.held.get(PERSONAL) else {
         return false;
     };
-    personal
-        .rules
-        .iter()
-        .any(|rule| rule.superseded_by.is_none() && matches_token(&rule.text))
-        || personal.knowledge.iter().any(|known| {
-            known.superseded_by.is_none()
-                && known.stale.is_none()
-                && known.pinned
-                && matches_token(&known.text)
-        })
+    personal.rules.iter().any(|rule| {
+        rule.superseded_by.is_none()
+            && rule.stale.is_none()
+            && rule.learned.agent.is_none()
+            && contains_id_token(&rule.text, needle)
+    })
 }
 
 #[cfg(test)]

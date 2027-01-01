@@ -1,8 +1,8 @@
 import type {
-  Org,
   OrgInvite,
   OrgInviteCreated,
   OrgRole,
+  OrgTeam,
 } from "@sikemux/protocol";
 import {
   IconClose,
@@ -16,7 +16,8 @@ import { useState } from "react";
 
 import { problemText } from "./api.ts";
 import { useClient } from "./client.ts";
-import { roles } from "./extensions.tsx";
+import { roles, type GroupNotes, type SlotPart } from "./extensions.tsx";
+import { inviteSlots, picked, type InviteAccess } from "./inviteAccess.ts";
 import { maskEmail } from "./maskEmail.ts";
 import { manages, ROLE_WORDS } from "./orgs.ts";
 import { freeSeats } from "./Seats.tsx";
@@ -35,6 +36,7 @@ import {
   Modal,
   Problem,
   Segmented,
+  Select,
   SkeletonTable,
   Td,
   Tile,
@@ -45,9 +47,18 @@ import {
   type Column,
 } from "./kit/index.ts";
 
-const COLS: Column[] = [
+const cols = (opens: boolean): Column[] => [
   { name: "Invite", width: "minmax(0, 1.6fr)" },
   { name: "Role", width: "132px", from: "mid" },
+  ...(opens
+    ? [
+        {
+          name: "Groups & projects",
+          width: "minmax(0, 1.2fr)",
+          from: "mid",
+        } as const,
+      ]
+    : []),
   { name: "Invited by", width: "minmax(0, 1fr)", from: "wide" },
   { name: "Expires", width: "80px" },
   { width: "32px" },
@@ -63,7 +74,8 @@ const asRole = (role: OrgRole) =>
   `${/^[AO]/.test(ROLE_WORDS[role]) ? "an" : "a"} ${ROLE_WORDS[role].toLowerCase()}`;
 
 export function InviteTable({
-  org,
+  part,
+  groups,
   invites,
   fresh,
   links,
@@ -72,7 +84,8 @@ export function InviteTable({
   onChanged,
   onSent,
 }: {
-  org: Org;
+  part: SlotPart;
+  groups?: OrgTeam[];
   /** Unset while loading. */
   invites?: OrgInvite[];
   /** The invite just made, lit for a moment. */
@@ -85,28 +98,40 @@ export function InviteTable({
   onChanged: (text: string) => void;
   onSent: (sent: OrgInviteCreated) => void;
 }) {
+  const { inviteOpens: Opens } = inviteSlots();
   const [problem, setProblem] = useState<string>();
   if (!invites)
     return (
       <SkeletonTable
         label="Invites"
-        cols={COLS}
+        cols={cols(Boolean(Opens))}
         tall
         rows={3}
         lead="squircle"
         under
-        cells={[{ shape: "pill", size: 62 }, { size: 96 }, { size: 62 }, null]}
+        cells={[
+          { shape: "pill", size: 62 },
+          ...(Opens ? [{ size: 120 }] : []),
+          { size: 96 },
+          { size: 62 },
+          null,
+        ]}
       />
     );
   return (
     <>
       <Problem>{problem}</Problem>
-      <DataTable label="Invites" cols={COLS} tall={invites.length > 0}>
+      <DataTable
+        label="Invites"
+        cols={cols(Boolean(Opens))}
+        tall={invites.length > 0}
+      >
         {invites.length ? (
           invites.map((invite) => (
             <InviteRow
               key={invite.id}
-              org={org}
+              part={part}
+              groups={groups}
               invite={invite}
               open={open}
               fresh={invite.id === fresh}
@@ -120,7 +145,7 @@ export function InviteTable({
           <EmptyState
             title="No open invites"
             actions={
-              open && freeSeats(org) > 0 ? (
+              open && freeSeats(part.org) > 0 ? (
                 <Btn small onClick={onInvite}>
                   <IconPlus size={14} />
                   Invite people
@@ -137,7 +162,8 @@ export function InviteTable({
 }
 
 function InviteRow({
-  org,
+  part,
+  groups,
   invite,
   open,
   fresh,
@@ -146,7 +172,8 @@ function InviteRow({
   onSent,
   onProblem,
 }: {
-  org: Org;
+  part: SlotPart;
+  groups?: OrgTeam[];
   invite: OrgInvite;
   open: boolean;
   fresh: boolean;
@@ -155,12 +182,17 @@ function InviteRow({
   onSent: (sent: OrgInviteCreated) => void;
   onProblem: (text?: string) => void;
 }) {
+  const { org } = part;
   const client = useClient();
   const action = useAction();
   const say = useToast();
   const [revoking, setRevoking] = useState(false);
   const label = invite.email ? maskEmail(invite.email) : "Invite link";
   const sent = invite.sentAt ?? invite.createdAt;
+  const { inviteOpens: Opens } = inviteSlots();
+  const opens = Opens ? (
+    <Opens {...part} groups={groups} invite={invite} at="row" />
+  ) : null;
 
   const copy = (text: string) => {
     onProblem(undefined);
@@ -196,12 +228,18 @@ function InviteRow({
           }
           name={<span className="cut">{label}</span>}
           detail={`${invite.sentAt ? "Sent" : "Made"} ${formatDay(sent, "short")}`}
-          phone={`${ROLE_WORDS[invite.role]}, ${invite.sentAt ? "sent" : "made"} ${formatDay(sent, "short")}`}
+          phone={
+            <>
+              {`${ROLE_WORDS[invite.role]}, ${invite.sentAt ? "sent" : "made"} ${formatDay(sent, "short")}`}
+              {opens ? <span className="also">{opens}</span> : null}
+            </>
+          }
         />
       </Td>
       <Td from="mid">
         <Badge>{ROLE_WORDS[invite.role]}</Badge>
       </Td>
+      {opens ? <Td from="mid">{opens}</Td> : null}
       <Td from="wide">
         <span className="cut">{invite.invitedBy ?? "Someone who left"}</span>
       </Td>
@@ -283,20 +321,27 @@ function InviteRow({
 
 /** Makes an invite, then shows its link the one time the server gives it. */
 export function InviteDialog({
-  org,
+  part,
+  groups,
+  notes,
   made,
   onMade,
   onAnother,
   onClose,
 }: {
-  org: Org;
+  part: SlotPart;
+  /** Unset while loading. */
+  groups?: OrgTeam[];
+  notes: GroupNotes;
   made?: OrgInviteCreated;
   onMade: (created: OrgInviteCreated) => void;
   onAnother: () => void;
   onClose: () => void;
 }) {
+  const { org } = part;
   const client = useClient();
   const action = useAction();
+  const { inviteAccess: Access, inviteOpens: Opens } = inviteSlots();
   const free = freeSeats(org);
   const offered = roles.filter(({ role }) => manages(org.role, role));
   const [mode, setMode] = useState<"email" | "link">("email");
@@ -304,6 +349,7 @@ export function InviteDialog({
   const [role, setRole] = useState<OrgRole>(
     offered.find((each) => ROLE_WORDS[each.role] === "Member")?.role ?? "user",
   );
+  const [access, setAccess] = useState<InviteAccess>({});
   const address = email.trim();
 
   if (made) {
@@ -320,6 +366,7 @@ export function InviteDialog({
                 quiet
                 onClick={() => {
                   setEmail("");
+                  setAccess({});
                   onAnother();
                 }}
               >
@@ -336,6 +383,12 @@ export function InviteDialog({
           {to
             ? `We emailed ${maskEmail(to)} a link to join ${org.name} as ${asRole(made.invite.role)}. You can also send it yourself.`
             : `Send this to the person you are inviting. They join ${org.name} as ${asRole(made.invite.role)}.`}
+          {Opens ? (
+            <>
+              {" "}
+              <Opens {...part} groups={groups} invite={made.invite} at="made" />
+            </>
+          ) : null}
         </p>
         <CopyBox lines={[{ text: made.link, copy: "Copy the invite link" }]} />
         <p className="hint">
@@ -361,10 +414,11 @@ export function InviteDialog({
                 await client(
                   mode === "email" ? "send an invite" : "make an invite link",
                 )
-              ).createOrgInvite(
-                org.id,
-                mode === "email" ? { role, email: address } : { role },
-              ),
+              ).createOrgInvite(org.id, {
+                role,
+                ...(mode === "email" ? { email: address } : {}),
+                ...picked(access),
+              }),
             ),
           (error) =>
             `${problemText(error)} ${mode === "email" ? "No invite was sent." : "No link was made."}`,
@@ -413,20 +467,51 @@ export function InviteDialog({
           />
         </Labelled>
       ) : null}
-      <div className="label">
-        Role
-        <Choices
-          label="Role"
-          value={role}
-          disabled={action.busy}
-          onChange={setRole}
-          options={offered.map((each) => ({
-            value: each.role,
-            name: ROLE_WORDS[each.role],
-            detail: each.detail,
-          }))}
-        />
-      </div>
+      {Access ? (
+        <>
+          <Access
+            {...part}
+            groups={groups}
+            notes={notes}
+            role={role}
+            value={access}
+            disabled={action.busy}
+            onChange={(next) => {
+              setAccess(next);
+              action.clear();
+            }}
+          />
+          <div className="label beside">
+            Org role
+            <Select
+              label="Org role"
+              disabled={action.busy}
+              options={offered.map((each) => ({
+                key: each.role,
+                name: ROLE_WORDS[each.role],
+                detail: each.detail,
+                chosen: each.role === role,
+                choose: () => setRole(each.role),
+              }))}
+            />
+          </div>
+        </>
+      ) : (
+        <div className="label">
+          Role
+          <Choices
+            label="Role"
+            value={role}
+            disabled={action.busy}
+            onChange={setRole}
+            options={offered.map((each) => ({
+              value: each.role,
+              name: ROLE_WORDS[each.role],
+              detail: each.detail,
+            }))}
+          />
+        </div>
+      )}
       <p className="hint">
         {mode === "email"
           ? "We email them a link that works once. It holds a seat for 7 days."

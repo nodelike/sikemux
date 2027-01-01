@@ -10,7 +10,7 @@ use sikemux_process::command::Command;
 use sikemux_process::paths::expand_home;
 use sikemux_process::sync::Locked;
 use sikemux_process::user_environment;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use crate::agent_catalog::AgentEntry;

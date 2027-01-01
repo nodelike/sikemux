@@ -276,7 +276,7 @@ fn shown_by_agent(sets: &[Set]) -> HashMap<String, Vec<TurnShown>> {
     }
     let mut before: HashMap<usize, usize> = HashMap::new();
     for taken in by_page.values_mut() {
-        taken.sort_by_key(|at| sets.get(*at).map(|set| set.at));
+        sikemux_base::sort::by_key(taken, |at| sets.get(*at).map(|set| set.at));
         for pair in taken.windows(2) {
             if let [earlier, later] = pair {
                 before.insert(*later, *earlier);
@@ -313,7 +313,7 @@ fn shown_by_agent(sets: &[Set]) -> HashMap<String, Vec<TurnShown>> {
     }
     (turns.into_iter())
         .map(|(agent, mut pages)| {
-            pages.sort_by_key(|(turn, _)| *turn);
+            sikemux_base::sort::by_key(&mut pages, |(turn, _)| *turn);
             let mut shown: Vec<TurnShown> = Vec::new();
             for (turn, page) in pages {
                 match shown.last_mut() {
@@ -399,7 +399,7 @@ pub(crate) async fn serve(core: &Arc<Core>, agent_id: &str) -> Result<String, St
     let dir = checkout(core, agent_id).ok_or("The agent has no checkout to serve")?;
     let looked = {
         let (core, dir) = (core.clone(), dir.clone());
-        tokio::task::spawn_blocking(move || (served_at(&core, &dir), serving_task(&dir)))
+        sikemux_base::runtime::spawn_blocking(move || (served_at(&core, &dir), serving_task(&dir)))
             .await
             .map_err(|error| error.to_string())?
     };
@@ -427,7 +427,7 @@ pub(crate) async fn serve(core: &Arc<Core>, agent_id: &str) -> Result<String, St
         }
         let found = {
             let (core, dir) = (core.clone(), dir.clone());
-            tokio::task::spawn_blocking(move || served_at(&core, &dir))
+            sikemux_base::runtime::spawn_blocking(move || served_at(&core, &dir))
                 .await
                 .map_err(|error| error.to_string())?
         };

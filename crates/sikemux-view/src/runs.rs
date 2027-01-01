@@ -89,6 +89,9 @@ pub struct Run {
     pub launch_spec: Option<CommandLaunch>,
     #[serde(skip)]
     pub launch: Launch,
+    /// One-shot request to run outside the OS sandbox (never inherited by restart).
+    #[serde(skip)]
+    pub uncontained: bool,
 }
 
 impl Run {
@@ -111,6 +114,7 @@ impl Run {
             agent_id: None,
             launch_spec: None,
             launch: Launch::Pending,
+            uncontained: false,
         }
     }
 }

@@ -36,7 +36,8 @@ struct Model {
 fn manifest() -> &'static Manifest {
     static PARSED: OnceLock<Manifest> = OnceLock::new();
     PARSED.get_or_init(|| {
-        serde_json::from_str(MANIFEST).expect("voice-models.json is generated and always parses")
+        sikemux_base::json::from_str(MANIFEST)
+            .expect("voice-models.json is generated and always parses")
     })
 }
 

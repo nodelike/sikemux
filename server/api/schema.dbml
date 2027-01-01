@@ -117,11 +117,12 @@ Table update_channels {
 Table events {
   id bigint [pk, increment]
   user_id text [not null]
-  type text [not null, note: 'type = ANY (ARRAY[\'device.added\', \'device.changed\', \'device.revoked\', \'account.deleted\', \'stash.added\', \'stash.changed\', \'stash.removed\', \'stash.seen\', \'vault.changed\', \'mods.changed\', \'plan.changed\', \'orgs.changed\', \'shares.changed\', \'catalog.changed\', \'federation.changed\', \'dead_drop.ready\'])']
+  type text [not null, note: 'type = ANY (ARRAY[\'device.added\', \'device.changed\', \'device.revoked\', \'account.deleted\', \'stash.added\', \'stash.changed\', \'stash.removed\', \'stash.seen\', \'vault.changed\', \'mods.changed\', \'plan.changed\', \'orgs.changed\', \'shares.changed\', \'catalog.changed\', \'federation.changed\', \'dead_drop.ready\', \'ask_inbox.changed\'])']
   subject text
   subject_role text [note: 'subject_role = ANY (ARRAY[\'host\', \'client\'])']
   reason text [note: 'reason = ANY (ARRAY[\'removed\', \'signed_out\', \'account_deleted\'])']
   at timestamptz [not null, default: `now()`]
+  meta jsonb
 
   indexes {
     at [name: 'events_by_age']
@@ -874,10 +875,15 @@ Table pages {
   title text [note: '(char_length(title) >= 1) AND (char_length(title) <= 200)']
   shared_by text [note: '(char_length(shared_by) >= 1) AND (char_length(shared_by) <= 80)']
   kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
+  access_level text [not null, default: 'public', note: 'access_level = ANY (ARRAY[\'public\', \'org\', \'project\'])']
+  org_id text
+  project_id text
 
   indexes {
     expires_at [name: 'pages_expiry']
     user_id [name: 'pages_live', note: 'where (ended_at IS NULL)']
+    (org_id, created_at) [name: 'pages_live_org_idx', note: 'created_at desc; where ((ended_at IS NULL) AND (org_id IS NOT NULL))']
+    (org_id, project_id, created_at) [name: 'pages_live_project_idx', note: 'created_at desc; where ((ended_at IS NULL) AND (project_id IS NOT NULL))']
   }
 }
 
@@ -943,6 +949,9 @@ Table page_uploads {
   expires_at timestamptz [not null]
   created_at timestamptz [not null, default: `now()`]
   kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
+  access_level text [not null, default: 'public', note: 'access_level = ANY (ARRAY[\'public\', \'org\', \'project\'])']
+  org_id text
+  project_id text
 
   indexes {
     expires_at [name: 'page_uploads_expiry']
@@ -1247,6 +1256,7 @@ Table cloud_state_objects {
   r2_deleted_at timestamptz
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
+  version integer [not null, default: 1, note: 'version >= 1']
 
   indexes {
     (owner_user_id, tier) [name: 'cloud_state_objects_active_by_owner_tier', note: 'where (deleted_at IS NULL)']
@@ -1401,6 +1411,14 @@ Table external_requests {
   revoked_at timestamptz
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
+  e2ee boolean [not null, default: `false`]
+  preview_sealed text
+  agent_status text [not null, default: 'idle', note: 'agent_status = ANY (ARRAY[\'idle\', \'working\'])']
+  agent_status_label text
+  agent_status_sealed text
+  agent_status_updated_at timestamptz
+  page_revision text
+  page_updated_at timestamptz
 
   indexes {
     expires_at [name: 'external_requests_expires']
@@ -1413,15 +1431,21 @@ Table external_request_responses {
   id text [pk]
   request_id text [not null]
   root_request_id text [not null]
-  action text [not null, note: 'action = ANY (ARRAY[\'approve\', \'request_changes\', \'upload\', \'forward\'])']
+  action text [not null, note: 'action = ANY (ARRAY[\'approve\', \'request_changes\', \'upload\', \'forward\', \'reply\', \'revise\'])']
   actor_name text
   comment text
   metadata jsonb [not null, default: '{}']
   created_at timestamptz [not null, default: `now()`]
+  author_role text [not null, default: 'recipient', note: 'author_role = ANY (ARRAY[\'recipient\', \'sender\'])']
+  is_agent boolean [not null, default: `false`]
+  payload_sealed text
+  page_id text
+  page_revision text
 
   indexes {
     (request_id, created_at) [name: 'external_request_responses_request']
     (root_request_id, created_at) [name: 'external_request_responses_root']
+    page_id [name: 'idx_external_request_responses_page_id', note: 'where (page_id IS NOT NULL)']
   }
 }
 
@@ -1436,6 +1460,9 @@ Table external_request_uploads {
   sha256 text [not null]
   stored_as text
   created_at timestamptz [not null, default: `now()`]
+  author_role text [not null, default: 'recipient', note: 'author_role = ANY (ARRAY[\'recipient\', \'sender\'])']
+  encrypted boolean [not null, default: `false`]
+  meta_sealed text
 
   indexes {
     (request_id, created_at) [name: 'external_request_uploads_request']
@@ -1460,6 +1487,83 @@ Table oauth_broker_handoffs {
   indexes {
     (client_ip, expires_at) [name: 'oauth_broker_handoffs_client_ip_expires_at']
     expires_at [name: 'oauth_broker_handoffs_expires_at']
+  }
+}
+
+Table push_reminders {
+  id bigint [pk, increment]
+  user_id text [not null]
+  host_id text [not null]
+  trigger_id text [not null, note: 'trigger_id ~ \'^[A-Za-z0-9_.:-]{1,128}$\'']
+  title text [not null, note: '(char_length(title) >= 1) AND (char_length(title) <= 160)']
+  body text [not null, note: '(char_length(body) >= 1) AND (char_length(body) <= 512)']
+  fire_at timestamptz [not null]
+  cron_expr text [note: '(cron_expr IS NULL) OR ((char_length(cron_expr) >= 1) AND (char_length(cron_expr) <= 128))']
+  timezone text [not null, default: 'UTC', note: '(char_length(timezone) >= 1) AND (char_length(timezone) <= 128)']
+  status text [not null, default: 'pending', note: 'status = ANY (ARRAY[\'pending\', \'fired\', \'cancelled\', \'acked_by_host\'])']
+  dedup_key text [not null, note: '(char_length(dedup_key) >= 1) AND (char_length(dedup_key) <= 256)']
+  lease_until timestamptz
+  attempts integer [not null, default: 0, note: 'attempts >= 0']
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, dedup_key) [unique]
+    (fire_at, id) [name: 'push_reminders_due_idx', note: 'where (status = \'pending\')']
+    host_id [name: 'push_reminders_host_idx']
+    updated_at [name: 'push_reminders_purge_idx', note: 'where (status = ANY (ARRAY[\'fired\', \'cancelled\', \'acked_by_host\']))']
+    (user_id, host_id, trigger_id) [name: 'push_reminders_user_trigger_idx', note: 'where (status = \'pending\')']
+  }
+}
+
+Table ask_inbox {
+  user_id text [not null]
+  ask_id text [not null, note: 'ask_id ~ \'^[A-Za-z0-9_.:-]{1,128}$\'']
+  origin_host_id text [not null, note: 'origin_host_id ~ \'^[0-9a-f]{64}$\'']
+  origin_agent_id text [not null, note: '(char_length(origin_agent_id) >= 1) AND (char_length(origin_agent_id) <= 128)']
+  org_id text [note: '(org_id IS NULL) OR (org_id ~ \'^[A-Za-z0-9_.:-]{1,128}$\')']
+  version integer [not null, default: 1, note: 'version >= 1']
+  status text [not null, default: 'open', note: 'status = ANY (ARRAY[\'open\', \'answered\', \'withdrawn\', \'snoozed\', \'expired\'])']
+  close_reason text [note: '(close_reason IS NULL) OR (close_reason = ANY (ARRAY[\'user_answered\', \'user_withdrawn\', \'host_revoked\', \'host_stale\', \'ttl_expired\']))']
+  snoozed_until timestamptz
+  expires_at timestamptz [not null]
+  ciphertext text [not null, note: '((char_length(ciphertext) >= 22) AND (char_length(ciphertext) <= 262144)) AND (ciphertext ~ \'^[A-Za-z0-9_-]+$\')']
+  nonce text [not null, note: 'nonce ~ \'^[A-Za-z0-9_-]{16}$\'']
+  aad text [not null, note: '(char_length(aad) >= 1) AND (char_length(aad) <= 512)']
+  answer_ciphertext text [note: '(answer_ciphertext IS NULL) OR (((char_length(answer_ciphertext) >= 22) AND (char_length(answer_ciphertext) <= 262144)) AND (answer_ciphertext ~ \'^[A-Za-z0-9_-]+$\'))']
+  answer_nonce text [note: '(answer_nonce IS NULL) OR (answer_nonce ~ \'^[A-Za-z0-9_-]{16}$\')']
+  answer_aad text [note: '(answer_aad IS NULL) OR ((char_length(answer_aad) >= 1) AND (char_length(answer_aad) <= 512))']
+  answered_by_device_id text [note: '(answered_by_device_id IS NULL) OR (answered_by_device_id ~ \'^[0-9a-f]{64}$\')']
+  answered_at timestamptz
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, ask_id) [pk]
+    expires_at [name: 'ask_inbox_active_expires_idx', note: 'where (status = ANY (ARRAY[\'open\', \'snoozed\']))']
+    (origin_host_id, status) [name: 'ask_inbox_origin_host_status_idx']
+    snoozed_until [name: 'ask_inbox_snoozed_until_idx', note: 'where ((status = \'snoozed\') AND (snoozed_until IS NOT NULL))']
+    updated_at [name: 'ask_inbox_terminal_retention_idx', note: 'where (status = ANY (ARRAY[\'answered\', \'withdrawn\', \'expired\']))']
+    (user_id, status, updated_at, ask_id) [name: 'ask_inbox_user_status_updated_idx', note: 'updated_at desc; ask_id desc']
+    (user_id, updated_at, ask_id) [name: 'ask_inbox_user_updated_idx', note: 'updated_at desc; ask_id desc']
+  }
+
+  Note: '((answer_ciphertext IS NULL) AND (answer_nonce IS NULL) AND (answer_aad IS NULL)) OR ((answer_ciphertext IS NOT NULL) AND (answer_nonce IS NOT NULL) AND (answer_aad IS NOT NULL))'
+}
+
+Table ask_inbox_keys {
+  user_id text [not null]
+  ask_id text [not null]
+  recipient_device_id text [not null, note: 'recipient_device_id ~ \'^[0-9a-f]{64}$\'']
+  recipient_role text [not null, note: 'recipient_role = ANY (ARRAY[\'host\', \'client\'])']
+  envelope_version smallint [not null, default: 1, note: 'envelope_version = ANY (ARRAY[1, 2, 3])']
+  wrapped_dek text [not null, note: '((char_length(wrapped_dek) >= 123) AND (char_length(wrapped_dek) <= 1618)) AND (wrapped_dek ~ \'^[A-Za-z0-9_-]+$\')']
+  created_at timestamptz [not null, default: `now()`]
+  updated_at timestamptz [not null, default: `now()`]
+
+  indexes {
+    (user_id, ask_id, recipient_device_id) [pk]
+    recipient_device_id [name: 'ask_inbox_keys_recipient_device_idx']
   }
 }
 
@@ -1560,6 +1664,11 @@ Ref: external_requests.host_key > devices.key [delete: set null]
 Ref: external_requests.page_id > pages.id [delete: set null]
 Ref: external_requests.parent_request_id > external_requests.id [delete: set null]
 Ref: external_requests.user_id > users.id [delete: cascade]
+Ref: external_request_responses.page_id > pages.id [delete: set null]
 Ref: external_request_responses.request_id > external_requests.id [delete: cascade]
 Ref: external_request_uploads.request_id > external_requests.id [delete: cascade]
 Ref: external_request_uploads.response_id > external_request_responses.id [delete: set null]
+Ref: push_reminders.host_id > devices.key [delete: cascade]
+Ref: push_reminders.user_id > users.id [delete: cascade]
+Ref: ask_inbox.user_id > users.id [delete: cascade]
+Ref: ask_inbox_keys.(user_id, ask_id) > ask_inbox.(user_id, ask_id) [delete: cascade]

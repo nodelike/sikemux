@@ -428,7 +428,7 @@ impl SummaryRollup {
             return cached.clone();
         }
         let mut models: Vec<ActivityModel> = self.models.values().cloned().collect();
-        models.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut models, |a, b| {
             b.cost_usd
                 .total_cmp(&a.cost_usd)
                 .then_with(|| {
@@ -438,7 +438,7 @@ impl SummaryRollup {
         });
 
         let mut days: Vec<ActivityDay> = self.days.values().cloned().collect();
-        days.sort_by_key(|day| day.day);
+        sikemux_base::sort::by_key(&mut days, |day| day.day);
         level(
             &mut days,
             |day| day.sessions as f64,
@@ -463,7 +463,7 @@ impl SummaryRollup {
         let streaks = streaks(&days, self.today);
         let ranked = |shares: &HashMap<String, ActivityShare>| {
             let mut shares: Vec<ActivityShare> = shares.values().cloned().collect();
-            shares.sort_by(|a, b| {
+            sikemux_base::sort::by(&mut shares, |a, b| {
                 (b.agent_ms, b.sessions, b.commits)
                     .cmp(&(a.agent_ms, a.sessions, a.commits))
                     .then_with(|| a.name.cmp(&b.name))
@@ -892,7 +892,7 @@ impl ActivityLog {
             return cached.clone();
         }
         let loaded: HashMap<String, PriceOverride> =
-            sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+            sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
                 .unwrap_or_default();
         *self.prices_cache.locked() = Some(loaded.clone());
         loaded

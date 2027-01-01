@@ -433,3 +433,110 @@ fn sharp_raster_preserves_thin_vertical_stems_at_1x_and_2x() {
         }
     }
 }
+
+#[test]
+fn org_logos_retries_transient_miss_instead_of_permanently_caching_none() {
+    use sikemux_view::device::{AccountOrg, OrgRole};
+
+    let org = AccountOrg {
+        id: "srv_aae0550a1b664088/org_swishx".into(),
+        name: "SwishX".into(),
+        role: OrgRole::Member,
+        active: true,
+        preview: false,
+        hidden: false,
+        logo: Some("8ca15963-d1ba-4590-892e-db18bce7fac1".into()),
+    };
+    let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+    let start = Instant::now();
+    let mut logos = OrgLogos::default();
+
+    assert_eq!(
+        logos.follow_at(std::slice::from_ref(&org), start),
+        vec![logo_id]
+    );
+    // Transient RPC error / missing file on core schedules a retry instead of Ready(None).
+    assert_eq!(
+        logos.retry_later_at(logo_id, start),
+        Some(Duration::from_secs(2))
+    );
+    assert!(
+        logos
+            .follow_at(std::slice::from_ref(&org), start + Duration::from_secs(1))
+            .is_empty(),
+        "must not spin before retry backoff elapses"
+    );
+    assert_eq!(
+        logos.follow_at(std::slice::from_ref(&org), start + Duration::from_secs(2)),
+        vec![logo_id],
+        "must retry after backoff elapses"
+    );
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([20, 120, 220, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
+    assert!(logos.finish(logo_id, Some(OrgLogo::new(image))));
+    assert!(logos.logo(&org.id).is_some());
+    assert!(logos
+        .follow_at(&[org], start + Duration::from_secs(120))
+        .is_empty());
+}
+
+#[test]
+fn org_logos_resolves_project_link_logo_for_removed_server_without_duplicate_fetch() {
+    use sikemux_view::device::{AccountOrg, OrgRole};
+
+    let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+    let active_org = AccountOrg {
+        id: "srv_2a722a2712da58dc/b76b693f-80fb-4048-a6cb-335a6d71610f".into(),
+        name: "SwishX".into(),
+        role: OrgRole::Member,
+        active: true,
+        preview: false,
+        hidden: false,
+        logo: Some(logo_id.into()),
+    };
+    let old_org_id = "srv_aae0550a1b664088/b76b693f-80fb-4048-a6cb-335a6d71610f";
+    let only_link_org_id = "srv_deadbeef00001111/org-legacy";
+    let only_link_logo = "11111111-2222-3333-4444-555555555555";
+    let project_logos = vec![
+        (old_org_id.to_owned(), logo_id.to_owned()),
+        (only_link_org_id.to_owned(), only_link_logo.to_owned()),
+    ];
+
+    let start = Instant::now();
+    let mut logos = OrgLogos::default();
+    let mut fetch =
+        logos.follow_at_with_links(std::slice::from_ref(&active_org), &project_logos, start);
+    fetch.sort();
+    assert_eq!(
+        fetch,
+        vec![only_link_logo.to_owned(), logo_id.to_owned()],
+        "shared logo ID must only be fetched once while removed-server-only logo still fetches"
+    );
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([245, 110, 30, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
+    assert!(logos.finish(logo_id, Some(OrgLogo::new(image.clone()))));
+    assert!(logos.finish(only_link_logo, Some(OrgLogo::new(image))));
+
+    assert!(logos.logo(&active_org.id).is_some());
+    assert!(
+        logos.logo(old_org_id).is_some(),
+        "revoked project on removed server must still render the SwishX mark via link.org_logo"
+    );
+    assert!(logos.logo(only_link_org_id).is_some());
+}

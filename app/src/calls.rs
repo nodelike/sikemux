@@ -17,9 +17,11 @@ use gpui_kit::{
 };
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
-use sikemux_view::calls::{AnswerCallParams, CallOption, CallResult, CallState, PersonCall};
+use sikemux_view::calls::{
+    AnswerCallParams, CallOption, CallPage, CallResult, CallState, PersonCall,
+};
 
-use crate::chat::Press;
+use crate::chat::{PillFace, Press};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
@@ -35,6 +37,7 @@ mod page;
 mod popover;
 mod prose;
 pub(crate) mod reply;
+mod updating;
 pub(crate) use actions::AskWanted;
 use card::*;
 pub(crate) use page::{
@@ -61,7 +64,7 @@ fn open_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
                 && listed_in(call, agent)
         })
         .collect();
-    open.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut open, |call| std::cmp::Reverse(call.raised_at));
     open
 }
 
@@ -70,7 +73,7 @@ fn forwarded_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall>
     let mut forwarded: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.is_forwarded() && listed_in(call, agent))
         .collect();
-    forwarded.sort_by_key(|call| {
+    sikemux_base::sort::by_key(&mut forwarded, |call| {
         std::cmp::Reverse(call.forwarded.as_ref().map_or(call.raised_at, |fwd| fwd.at))
     });
     forwarded
@@ -82,7 +85,9 @@ fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut snoozed: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.snoozed() && listed_in(call, agent))
         .collect();
-    snoozed.sort_by_key(|call| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
+    sikemux_base::sort::by_key(&mut snoozed, |call| {
+        (call.snoozed_until, std::cmp::Reverse(call.raised_at))
+    });
     snoozed
 }
 
@@ -125,6 +130,8 @@ pub struct Cards {
     held: HashMap<String, Held>,
     /// The options explicitly chosen by the person on each call (never pre-bound to the agent's pick).
     chosen: HashMap<String, Vec<String>>,
+    /// The update each call was answered through anyway, by when that update began.
+    answering_anyway: HashMap<String, u64>,
     /// Calls answered locally whose authoritative `DeviceView` removal has not yet arrived.
     optimistic: HashMap<String, OptimisticAnswer>,
     session_outcomes: Vec<DeckOutcome>,
@@ -140,8 +147,11 @@ pub struct Cards {
     /// The top of each page a call links, as its tab shows it, asked of the core once (LRU bounded).
     page_pictures: HashMap<String, Option<std::sync::Arc<gpui_kit::Image>>>,
     page_pictures_order: VecDeque<String>,
-    page_pictures_loading: HashSet<String>,
+    /// In-flight `ReadPage` thumbnail loads keyed by `picture_key`, storing each load's
+    /// monotonic generation so invalidation only cancels matching keys.
+    page_pictures_loading: HashMap<String, u64>,
     page_pictures_failed: HashMap<String, Instant>,
+    next_page_picture_gen: u64,
     popover_rendered: Option<Rc<prose::RenderedCall>>,
     popover_select: DocSelect,
     popover_focus: Option<FocusHandle>,
@@ -175,7 +185,24 @@ pub struct GoWith(pub String);
 impl EventEmitter<GoWith> for Cards {}
 
 impl Cards {
+    /// Whether `call`'s choices wait for its agent to finish updating it.
+    pub(crate) fn waits_for_update(&self, call: &PersonCall) -> bool {
+        call.is_updating()
+            && (call.updating.as_ref())
+                .is_some_and(|updating| self.answering_anyway.get(&call.id) != Some(&updating.at))
+    }
+
+    pub(crate) fn answer_anyway(&mut self, call: &PersonCall, cx: &mut Context<Self>) {
+        if let Some(updating) = &call.updating {
+            self.answering_anyway.insert(call.id.clone(), updating.at);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn chosen(&self, call: &PersonCall) -> Vec<String> {
+        if self.waits_for_update(call) {
+            return Vec::new();
+        }
         self.chosen.get(&call.id).cloned().unwrap_or_default()
     }
 
@@ -247,7 +274,7 @@ impl Cards {
     /// row, and the arrows move the chosen row. Says whether it took it.
     fn press(&mut self, call: &PersonCall, press: Press, cx: &mut Context<Self>) -> bool {
         let count = call.options.len();
-        if count == 0 {
+        if count == 0 || self.waits_for_update(call) {
             return false;
         }
         let position = |id: &String| call.options.iter().position(|option| &option.id == id);
@@ -276,6 +303,9 @@ impl Cards {
 
     /// Chooses an option, or clears the one chosen.
     fn choose(&mut self, call: &PersonCall, option: &str, cx: &mut Context<Self>) {
+        if self.waits_for_update(call) {
+            return;
+        }
         self.toggle(call, option);
         cx.notify();
     }
@@ -367,17 +397,54 @@ impl Cards {
         .detach();
     }
 
-    fn page_picture_cached(&self, id: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
-        self.page_pictures.get(id).cloned().flatten()
+    fn page_picture_cached(&self, page: &CallPage) -> Option<std::sync::Arc<gpui_kit::Image>> {
+        self.page_pictures
+            .get(&picture_key(page))
+            .cloned()
+            .flatten()
     }
 
-    fn needs_page_picture(&self, id: &str) -> bool {
+    fn needs_page_picture(&self, page: &CallPage) -> bool {
+        let id = picture_key(page);
+        let id = id.as_str();
         !self.page_pictures.contains_key(id)
-            && !self.page_pictures_loading.contains(id)
+            && !self.page_pictures_loading.contains_key(id)
             && self
                 .page_pictures_failed
                 .get(id)
                 .is_none_or(|at| at.elapsed() >= PICTURE_RETRY_AFTER)
+    }
+
+    fn begin_page_picture_load(&mut self, id: String) -> u64 {
+        self.next_page_picture_gen = self.next_page_picture_gen.wrapping_add(1);
+        let gen = self.next_page_picture_gen;
+        self.page_pictures_loading.insert(id, gen);
+        gen
+    }
+
+    fn finish_page_picture_load(
+        &mut self,
+        id: String,
+        gen: u64,
+        picture: Option<std::sync::Arc<gpui_kit::Image>>,
+    ) -> bool {
+        if self.page_pictures_loading.get(&id).copied() != Some(gen) {
+            return false;
+        }
+        match picture {
+            Some(picture) => {
+                self.keep_page_picture(id, Some(picture));
+                true
+            }
+            None => {
+                // Picture capture may still be running after overwrite; retry on the
+                // follow-up `Topic::Pages` invalidation or after backoff instead of
+                // caching `None` permanently.
+                self.page_pictures_loading.remove(&id);
+                self.page_pictures_failed.insert(id, Instant::now());
+                false
+            }
+        }
     }
 
     fn keep_page_picture(&mut self, id: String, picture: Option<std::sync::Arc<gpui_kit::Image>>) {
@@ -394,19 +461,52 @@ impl Cards {
         self.page_pictures.insert(id, picture);
     }
 
-    fn load_page_picture(&mut self, id: &str, target: &Target, cx: &mut Context<Self>) {
-        if !self.needs_page_picture(id) {
+    /// Evicts cached Ask-card page thumbnails for overwritten artifact ids so cards re-fetch
+    /// fresh previews once `keep_picture` finishes writing them.
+    pub(crate) fn invalidate_page_pictures(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if ids.is_empty() {
             return;
         }
-        let id = id.to_owned();
-        self.page_pictures_loading.insert(id.clone());
-        let answer =
-            target.request_typed::<call::ReadPage>(sikemux_calls::harness::PageParams::new(&id));
+        let matches = |key: &str| {
+            ids.iter().any(|id| {
+                key == id
+                    || key
+                        .strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.starts_with('@'))
+            })
+        };
+        let before = (
+            self.page_pictures.len(),
+            self.page_pictures_loading.len(),
+            self.page_pictures_failed.len(),
+        );
+        self.page_pictures.retain(|key, _| !matches(key));
+        self.page_pictures_order.retain(|key| !matches(key));
+        self.page_pictures_loading.retain(|key, _| !matches(key));
+        self.page_pictures_failed.retain(|key, _| !matches(key));
+        let after = (
+            self.page_pictures.len(),
+            self.page_pictures_loading.len(),
+            self.page_pictures_failed.len(),
+        );
+        if before != after {
+            cx.notify();
+        }
+    }
+
+    fn load_page_picture(&mut self, page: &CallPage, target: &Target, cx: &mut Context<Self>) {
+        if !self.needs_page_picture(page) {
+            return;
+        }
+        let id = picture_key(page);
+        let gen = self.begin_page_picture_load(id.clone());
+        let answer = target.request_typed::<call::ReadPage>(
+            sikemux_calls::harness::PageParams::new(&page.id).without_html(),
+        );
         cx.spawn(async move |cards, cx| {
             let Ok(answer) = answer.await else {
                 let _ = cards.update(cx, |cards, _| {
-                    cards.page_pictures_loading.remove(&id);
-                    cards.page_pictures_failed.insert(id, Instant::now());
+                    cards.finish_page_picture_load(id, gen, None);
                 });
                 return;
             };
@@ -419,9 +519,7 @@ impl Cards {
                 None => None,
             };
             let _ = cards.update(cx, |cards, cx| {
-                let redraw = picture.is_some();
-                cards.keep_page_picture(id, picture);
-                if redraw {
+                if cards.finish_page_picture_load(id, gen, picture) {
                     cx.notify();
                 }
             });
@@ -473,7 +571,8 @@ impl Cards {
         FocusHandle,
         ScrollHandle,
     ) {
-        let (rendered, changed) = prose::RenderedCall::sync(&mut self.popover_rendered, call);
+        let (rendered, changed) =
+            prose::RenderedCall::sync(&mut self.popover_rendered, call, drawn_options(call));
         if changed {
             self.popover_select.clear();
         }
@@ -497,6 +596,8 @@ impl Cards {
         });
         self.held.retain(|id, _| open.contains(id.as_str()));
         self.chosen.retain(|id, _| open.contains(id.as_str()));
+        self.answering_anyway
+            .retain(|id, _| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }
@@ -509,6 +610,11 @@ impl Cards {
             self.popover_select.clear();
         }
     }
+}
+
+/// A page's picture is kept per version, so a new version draws its own.
+fn picture_key(page: &CallPage) -> String {
+    format!("{}@{}", page.id, page.version.unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -544,6 +650,9 @@ pub(crate) fn settled_at(call: &PersonCall) -> u64 {
 pub(crate) fn stands_after(call: &PersonCall, last_row: u64) -> bool {
     settled_at(call) > last_row
 }
+
+#[cfg(test)]
+mod popover_tests;
 
 #[cfg(test)]
 mod tests {
@@ -759,5 +868,168 @@ mod tests {
         cards.optimistic_insert("ask-2".into(), settled);
         assert!(cards.optimistic_rollback("ask-2"));
         assert!(!cards.is_answered_optimistically("ask-2"));
+    }
+
+    #[gpui::test]
+    fn invalidate_page_pictures_evicts_matching_keys_and_allows_immediate_refetch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let page_v1 = CallPage {
+            id: "page-a".into(),
+            title: "Plan".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_v2 = CallPage {
+            id: "page-a".into(),
+            title: "Plan".into(),
+            version: Some(2),
+            updated_at: None,
+        };
+        let other = CallPage {
+            id: "page-b".into(),
+            title: "Other".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let cards = cx.new(|_| {
+            let mut cards = Cards::default();
+            cards.keep_page_picture(picture_key(&page_v1), None);
+            cards
+                .page_pictures_failed
+                .insert(picture_key(&page_v2), Instant::now());
+            cards.begin_page_picture_load(picture_key(&page_v2));
+            cards.keep_page_picture(picture_key(&other), None);
+            cards
+        });
+        cx.update(|cx| {
+            assert!(!cards.read(cx).needs_page_picture(&page_v1));
+            assert!(!cards.read(cx).needs_page_picture(&page_v2));
+            assert!(!cards.read(cx).needs_page_picture(&other));
+
+            cards.update(cx, |cards, cx| {
+                cards.invalidate_page_pictures(&["page-a".to_owned()], cx);
+            });
+
+            let state = cards.read(cx);
+            assert!(state.needs_page_picture(&page_v1));
+            assert!(state.needs_page_picture(&page_v2));
+            assert!(!state.needs_page_picture(&other));
+        });
+    }
+
+    #[gpui::test]
+    fn unrelated_in_flight_page_picture_survives_invalidation_while_stale_load_is_ignored(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let page_a = CallPage {
+            id: "page-a".into(),
+            title: "Plan A".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_b = CallPage {
+            id: "page-b".into(),
+            title: "Plan B".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_c = CallPage {
+            id: "page-c".into(),
+            title: "Plan C".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let key_a = picture_key(&page_a);
+        let key_b = picture_key(&page_b);
+        let key_c = picture_key(&page_c);
+        let img_old = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![1, 2, 3],
+        ));
+        let img_fresh = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![4, 5, 6],
+        ));
+        let img_b = std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Jpeg,
+            vec![7, 8, 9],
+        ));
+
+        let cards = cx.new(|_| Cards::default());
+        cx.update(|cx| {
+            let (gen_a1, gen_b1, gen_c1) = cards.update(cx, |cards, _| {
+                (
+                    cards.begin_page_picture_load(key_a.clone()),
+                    cards.begin_page_picture_load(key_b.clone()),
+                    cards.begin_page_picture_load(key_c.clone()),
+                )
+            });
+
+            // Overwriting page-a must only invalidate page-a, leaving page-b and page-c in flight.
+            cards.update(cx, |cards, cx| {
+                cards.invalidate_page_pictures(&["page-a".to_owned()], cx);
+            });
+            {
+                let state = cards.read(cx);
+                assert!(state.needs_page_picture(&page_a));
+                assert!(!state.needs_page_picture(&page_b));
+                assert!(!state.needs_page_picture(&page_c));
+            }
+
+            // A stale completion for the invalidated page-a load must be ignored.
+            let stale_committed = cards.update(cx, |cards, _| {
+                cards.finish_page_picture_load(key_a.clone(), gen_a1, Some(img_old.clone()))
+            });
+            assert!(!stale_committed);
+            assert!(cards.read(cx).page_picture_cached(&page_a).is_none());
+            assert!(cards.read(cx).needs_page_picture(&page_a));
+
+            // Starting a fresh reload for page-a must not be clobbered by a late stale failure
+            // or stale image from gen_a1, and commits cleanly when gen_a2 completes.
+            let gen_a2 = cards.update(cx, |cards, _| cards.begin_page_picture_load(key_a.clone()));
+            assert_ne!(gen_a1, gen_a2);
+            cards.update(cx, |cards, _| {
+                assert!(!cards.finish_page_picture_load(key_a.clone(), gen_a1, None));
+                assert!(!cards.finish_page_picture_load(
+                    key_a.clone(),
+                    gen_a1,
+                    Some(img_old.clone()),
+                ));
+                assert!(cards.finish_page_picture_load(
+                    key_a.clone(),
+                    gen_a2,
+                    Some(img_fresh.clone()),
+                ));
+            });
+            assert_eq!(
+                cards
+                    .read(cx)
+                    .page_picture_cached(&page_a)
+                    .map(|img| img.bytes.clone()),
+                Some(img_fresh.bytes.clone())
+            );
+
+            // Unrelated in-flight page-b commits cleanly and page-c clears its loading entry on
+            // failure instead of staying permanently wedged.
+            cards.update(cx, |cards, _| {
+                assert!(cards.finish_page_picture_load(
+                    key_b.clone(),
+                    gen_b1,
+                    Some(img_b.clone()),
+                ));
+                assert!(!cards.finish_page_picture_load(key_c.clone(), gen_c1, None));
+            });
+            let state = cards.read(cx);
+            assert_eq!(
+                state
+                    .page_picture_cached(&page_b)
+                    .map(|img| img.bytes.clone()),
+                Some(img_b.bytes.clone())
+            );
+            assert!(!state.page_pictures_loading.contains_key(&key_b));
+            assert!(!state.page_pictures_loading.contains_key(&key_c));
+            assert!(state.page_pictures_failed.contains_key(&key_c));
+        });
     }
 }

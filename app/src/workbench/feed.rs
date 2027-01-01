@@ -101,8 +101,21 @@ impl Workbench {
         front.or(agents.first().copied()).cloned()
     }
 
+    fn clear_optimistic_modes(&mut self, cx: &mut Context<Self>) {
+        if self.chats.optimistic_modes.is_empty() {
+            return;
+        }
+        let agents: Vec<String> = self.chats.optimistic_modes.keys().cloned().collect();
+        self.chats.optimistic_modes.clear();
+        for agent in agents {
+            self.redraw_composer(&agent, cx);
+        }
+        self.parts.redraw_set(PartSet::AGENTS, cx);
+    }
+
     pub(crate) fn apply_connected(&mut self, version: String, first: bool, cx: &mut Context<Self>) {
         self.connection.connected(version);
+        self.chats.optimistic_modes.clear();
         if first && self.scope == crate::store::WindowScope::All {
             self.local_front.chosen_host = None;
         }
@@ -112,6 +125,17 @@ impl Workbench {
         crate::updates::check_stale_window(self, cx);
         self.desk_news.sent = None;
         self.desks_moved(cx);
+        let mut cleared_composers = Vec::new();
+        for (agent, chat) in self.chats.open.iter_mut() {
+            if chat.target.place() == &Place::This && chat.clear_transient_refusal() {
+                cleared_composers.push(agent.clone());
+            }
+        }
+        for (owner, composing) in self.chats.replies.iter_mut() {
+            if composing.clear_transient_refusal() {
+                cleared_composers.push(owner.clone());
+            }
+        }
         for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
             self.ask_chat(ChatAsk::Attach {
                 agent: agent.clone(),
@@ -130,6 +154,9 @@ impl Workbench {
             crate::agents::setup::read(self, cx);
         }
         self.read_voice_config(cx);
+        for owner in cleared_composers {
+            self.redraw_composer(&owner, cx);
+        }
         self.redraw_all(cx);
     }
 
@@ -156,16 +183,25 @@ impl Workbench {
                     feed.reached = true;
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
+                    let mut cleared_composers = Vec::new();
                     for (agent, chat) in self
                         .chats
                         .open
-                        .iter()
-                        .filter(|(_, chat)| !chat.resting && chat.target.place() == &place)
+                        .iter_mut()
+                        .filter(|(_, chat)| chat.target.place() == &place)
                     {
-                        chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
-                            agent: agent.clone(),
-                            since: chat.resume_mark(),
-                        }));
+                        if chat.clear_transient_refusal() {
+                            cleared_composers.push(agent.clone());
+                        }
+                        if !chat.resting {
+                            chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
+                                agent: agent.clone(),
+                                since: chat.resume_mark(),
+                            }));
+                        }
+                    }
+                    for agent in cleared_composers {
+                        self.redraw_composer(&agent, cx);
                     }
                     self.pages_moved(&place, None, cx);
                     self.pages_moved(&Place::This, None, cx);
@@ -204,6 +240,46 @@ impl Workbench {
             Update::Chat(agent, news) => {
                 match news {
                     ChatNews::Found { asked, found } => self.found(&agent, asked, found, cx),
+                    ChatNews::ModeSettled {
+                        generation,
+                        mode,
+                        error,
+                    } => {
+                        let Some(opt_gen) = self
+                            .chats
+                            .optimistic_modes
+                            .get(&agent)
+                            .map(|opt| opt.generation)
+                        else {
+                            return;
+                        };
+                        match generation.cmp(&opt_gen) {
+                            std::cmp::Ordering::Less => return,
+                            std::cmp::Ordering::Greater => {
+                                self.chats.optimistic_modes.remove(&agent);
+                                self.redraw_composer(&agent, cx);
+                                self.parts.redraw_set(PartSet::AGENTS, cx);
+                                return;
+                            }
+                            std::cmp::Ordering::Equal => {}
+                        }
+                        if let Some(error) = error {
+                            self.chats.optimistic_modes.remove(&agent);
+                            self.redraw_composer(&agent, cx);
+                            self.parts.redraw_set(PartSet::AGENTS, cx);
+                            self.notify(toast::error(error), cx);
+                            return;
+                        }
+                        if self.authoritative_permission_mode(&agent) == Some(mode) {
+                            self.chats.optimistic_modes.remove(&agent);
+                        } else if let Some(opt) = self.chats.optimistic_modes.get_mut(&agent) {
+                            opt.in_flight = false;
+                            opt.settled_at = Some(std::time::Instant::now());
+                        }
+                        self.redraw_composer(&agent, cx);
+                        self.parts.redraw_set(PartSet::AGENTS, cx);
+                        return;
+                    }
                     news => match self.chats.open.get_mut(&agent) {
                         Some(chat) => {
                             let was_running = chat.running();
@@ -215,6 +291,7 @@ impl Workbench {
                         None => return self.chat_arrives(agent, news),
                     },
                 }
+                self.reconcile_optimistic_mode(&agent);
                 if self.chats.finds.contains_key(&agent) {
                     self.find_once_attached(agent.clone(), None, cx);
                 }
@@ -249,10 +326,12 @@ impl Workbench {
             }
             Update::Lost(reason) => {
                 self.connection.lose(reason);
+                self.clear_optimistic_modes(cx);
                 cx.notify();
             }
             Update::Stopped => {
                 self.connection.stop();
+                self.clear_optimistic_modes(cx);
                 cx.notify();
             }
             Update::Stuck(pid) => {
@@ -453,8 +532,29 @@ impl Workbench {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
             agents_dirty = true;
         }
-        if prev.load != next.load && here {
+        if here && (prev.load != next.load || crate::freeze::chip_moved(prev, next)) {
             dirty |= PartSet::BAR;
+        }
+        if let Place::Account(host) = place {
+            let is_freeze_origin = self
+                .this_view()
+                .and_then(|view| view.swarm_safety.as_ref())
+                .is_some_and(|safety| {
+                    safety.frozen && safety.freeze_origin_host_id.as_deref() == Some(host.as_str())
+                });
+            if is_freeze_origin && prev.swarm_safety != next.swarm_safety {
+                dirty |= PartSet::BAR;
+            }
+        }
+        if here
+            && prev.swarm_safety.as_ref().map(|s| s.breaker_spend())
+                != next.swarm_safety.as_ref().map(|s| s.breaker_spend())
+            && self
+                .settings
+                .read(cx)
+                .showing(crate::settings::Page::Notifications)
+        {
+            dirty |= PartSet::STAGE;
         }
         if prev.alerts != next.alerts {
             dirty |= PartSet::SIDE;
@@ -563,11 +663,32 @@ impl Workbench {
                     crate::project_repos::attached_moved(&shown.workspace, &view.workspace, folder)
                 },
             );
+        let mode_changed_agents: Vec<String> = self
+            .view_at(&place)
+            .map(|shown| {
+                view.workspace
+                    .agents
+                    .iter()
+                    .filter(|next_agent| {
+                        shown
+                            .workspace
+                            .agents
+                            .iter()
+                            .find(|prev_agent| prev_agent.id == next_agent.id)
+                            .is_some_and(|prev_agent| {
+                                prev_agent.permission_mode != next_agent.permission_mode
+                            })
+                    })
+                    .map(|agent| agent.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         match &place {
             Place::This => {
                 let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(Arc::clone(&view));
+                self.limit_card &= self.stopped_at_limit().is_some();
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if faces_moved {
                     Target::here(&self.asks).watch_plain(Read::TeamThreads);
@@ -583,9 +704,19 @@ impl Workbench {
             }
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(Arc::clone(&view));
+                self.limit_card &= self.stopped_at_limit().is_some();
             }
         }
         dirty |= self.reconcile_optimistic_front(&place, &view, cx);
+        let optimistic_ids: Vec<String> = self.chats.optimistic_modes.keys().cloned().collect();
+        for id in optimistic_ids {
+            if self.reconcile_optimistic_mode(&id) {
+                self.redraw_composer(&id, cx);
+            }
+        }
+        for id in mode_changed_agents {
+            self.redraw_composer(&id, cx);
+        }
         if repos_moved {
             self.follow_attached(cx);
         }
@@ -813,7 +944,7 @@ impl Workbench {
         self.watched.strip = front.clone();
         if let Some((place, Strip::Project(project))) = front {
             let has_elsewhere = self
-                .folded_of(&place, &project)
+                .folded_all_of(&place, &project)
                 .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
             if !has_elsewhere
                 && self.runs_there(&place, &project)
@@ -1013,37 +1144,56 @@ impl Workbench {
 
     /// Asks for the account's picture and org logos when this window does not hold them yet.
     pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
-        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let view = self.this_view();
+        let account = view.and_then(|view| view.account.as_deref());
         let hash = account.and_then(|account| account.picture_hash.clone());
         let orgs = crate::servers::orgs(self);
+        let project_logos: Vec<(String, String)> = view
+            .map(|view| {
+                view.workspace
+                    .projects
+                    .iter()
+                    .filter_map(|project| {
+                        let link = project.org_project.as_ref()?;
+                        let logo = link.org_logo.as_ref()?;
+                        Some((link.org_id.clone(), logo.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let fetch = cx
             .default_global::<crate::picture::OrgLogos>()
-            .follow(&orgs);
+            .follow_with_links(&orgs, &project_logos);
         self.picture.follow(hash, &self.asks);
         for logo in fetch {
             let asked = Target::here(&self.asks)
                 .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
             cx.spawn(async move |this, cx| {
                 let fetched = asked.await.ok().flatten();
-                let read = match fetched {
-                    Some(picture) => {
+                let decoded = match fetched {
+                    Some(picture) => Some(
                         cx.background_executor()
                             .spawn(async move {
                                 crate::picture::decode(&picture.mime, &picture.data)
                                     .map(crate::picture::OrgLogo::new)
                             })
-                            .await
-                    }
+                            .await,
+                    ),
                     None => None,
                 };
                 let _ = this.update(cx, |bench, cx| {
-                    if cx
-                        .default_global::<crate::picture::OrgLogos>()
-                        .finish(&logo, read)
-                    {
-                        bench
-                            .parts
-                            .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                    let logos = cx.default_global::<crate::picture::OrgLogos>();
+                    match decoded {
+                        Some(read) => {
+                            if logos.finish(&logo, read) {
+                                bench
+                                    .parts
+                                    .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                            }
+                        }
+                        None => {
+                            let _ = logos.retry_later(&logo);
+                        }
                     }
                 });
             })

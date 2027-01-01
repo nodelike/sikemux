@@ -355,7 +355,7 @@ impl Machines {
                 });
             }
         }
-        status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+        sikemux_base::sort::by(&mut status.clis, |a, b| a.cli.cmp(&b.cli));
     }
 
     pub(crate) fn mark_auth_expired(&self, host: &str, cli: &str, at: u64) {
@@ -415,7 +415,7 @@ impl Machines {
                         auth_expired: false,
                         auth_verified_at: Some(at),
                     });
-                    peer.status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+                    sikemux_base::sort::by(&mut peer.status.clis, |a, b| a.cli.cmp(&b.cli));
                 }
             }
         }
@@ -770,7 +770,8 @@ pub(crate) fn active_agents_here(core: &Core) -> u32 {
 }
 
 pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
-    core.chats()
+    let running = core
+        .chats()
         .all()
         .into_iter()
         .filter(|chat| {
@@ -789,7 +790,10 @@ pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
                     .is_none();
             !is_top_level_caller
         })
-        .count() as u32
+        .count() as u32;
+    running.saturating_add(crate::server::swarm_safety::pending_local_spawns_count(
+        core,
+    ))
 }
 
 /// Marks `(this, provider)` as auth-expired unless another configured account for `provider`
@@ -916,7 +920,7 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             });
         }
     }
-    clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+    sikemux_base::sort::by(&mut clis, |a, b| a.cli.cmp(&b.cli));
     clis
 }
 
@@ -1019,7 +1023,7 @@ pub(crate) fn broadcast_tailnet_id(core: &Core, tailnet_id: Option<String>) {
         .collect();
     for connection in connections {
         let params = params.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = super::link::ask(
                 &connection,
                 asks::TailnetId::METHOD,
@@ -1078,7 +1082,7 @@ pub(crate) fn broadcast_harness_state(
     } else {
         format!("harness:{kind}")
     };
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         super::post(
             core,
             &link.id,
@@ -1133,7 +1137,7 @@ pub(super) async fn status_answer(core: &Arc<Core>) -> Result<serde_json::Value,
 /// Asks `host` its live status. Refreshes local tool cache on reconnect too.
 pub(super) fn ask_status(core: &Arc<Core>, host: &str) {
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         fetch_status(&core, &host).await;
     });
 }
@@ -1145,7 +1149,7 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
         Ok(answer) => {
             if let Ok(status) = serde_json::from_value::<HostStatus>(answer) {
                 if let Some(kind) = status.kind {
-                    if core.remote().link_kind(host, kind) {
+                    if core.servers().set_link_kind_any(host, kind) {
                         core.changed(What::Read(Topic::Hosts));
                     }
                 }

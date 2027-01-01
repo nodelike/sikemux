@@ -70,6 +70,8 @@ pub struct TreeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_reason: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +83,10 @@ pub struct StoredSnapshot {
 impl StoredSnapshot {
     pub fn state_id(&self) -> String {
         format!("s{}", self.generation)
+    }
+
+    pub fn short_ref_for(&self, id: u32) -> String {
+        format!("e{id}")
     }
 
     pub fn token_for(&self, id: u32) -> String {
@@ -109,11 +115,26 @@ impl StoredSnapshot {
     }
 
     pub fn resolve_token(&self, token: &str) -> Result<&AxNode, String> {
-        let rest = token.strip_prefix('s').ok_or_else(|| {
-            format!("invalid element token '{token}'; expected s<gen>:<id> from desktop state")
+        let trimmed = token.trim();
+        if let Some(id_str) = trimmed.strip_prefix('e') {
+            if let Ok(id) = id_str.parse::<u32>() {
+                return self
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| format!("element '{trimmed}' not found in current snapshot"));
+            }
+        }
+        let rest = trimmed.strip_prefix('s').ok_or_else(|| {
+            format!(
+                "invalid element ref '{token}'; expected e<id> or s<gen>:<id> from desktop snapshot"
+            )
         })?;
         let (gen_str, id_str) = rest.split_once(':').ok_or_else(|| {
-            format!("invalid element token '{token}'; expected s<gen>:<id> from desktop state")
+            format!(
+                "invalid element ref '{token}'; expected e<id> or s<gen>:<id> from desktop snapshot"
+            )
         })?;
         let gen: u64 = gen_str
             .parse()
@@ -123,7 +144,7 @@ impl StoredSnapshot {
             .map_err(|_| format!("invalid element token id in '{token}'"))?;
         if gen != self.generation {
             return Err(format!(
-                "stale element token '{token}' (current snapshot is s{}); call desktop state again",
+                "stale element token '{token}' (current snapshot is s{}); call desktop snapshot again",
                 self.generation
             ));
         }
@@ -189,19 +210,27 @@ fn digest_of(node: &AxNode) -> NodeDigest {
     }
 }
 
-/// Formats a compact, token-efficient outline of the AX tree with opaque tokens.
+/// Formats a compact, token-efficient outline of the AX tree with short `e#` refs.
 pub fn format_tree_text(stored: &StoredSnapshot) -> String {
+    format_tree_text_opts(stored, false)
+}
+
+/// Formats the AX tree outline with optional `@(x,y,wxH)` coordinate annotations.
+pub fn format_tree_text_opts(stored: &StoredSnapshot, include_bounds: bool) -> String {
     let mut lines = Vec::with_capacity(stored.snapshot.nodes.len());
     for node in &stored.snapshot.nodes {
         let indent = "  ".repeat(usize::from(node.depth.min(12)));
-        lines.push(format!("{indent}{}", format_node_line(stored, node)));
+        lines.push(format!(
+            "{indent}{}",
+            format_node_line(stored, node, include_bounds)
+        ));
     }
     lines.join("\n")
 }
 
-fn format_node_line(stored: &StoredSnapshot, node: &AxNode) -> String {
-    let tok = stored.token_for(node.id);
-    let mut line = format!("[{tok}] {}", node.role);
+fn format_node_line(stored: &StoredSnapshot, node: &AxNode, include_bounds: bool) -> String {
+    let short_ref = stored.short_ref_for(node.id);
+    let mut line = format!("[{short_ref}] {}", node.role);
     if let Some(name) = node.name.as_deref().filter(|s| !s.is_empty()) {
         line.push_str(&format!(" \"{}\"", escape_inline(name)));
     }
@@ -216,14 +245,16 @@ fn format_node_line(stored: &StoredSnapshot, node: &AxNode) -> String {
     if node.focused {
         line.push_str(" *focused*");
     }
-    if let Some(b) = node.bounds {
-        line.push_str(&format!(
-            " @({},{},{}x{})",
-            b.x.round() as i32,
-            b.y.round() as i32,
-            b.w.round() as i32,
-            b.h.round() as i32
-        ));
+    if include_bounds {
+        if let Some(b) = node.bounds {
+            line.push_str(&format!(
+                " @({},{},{}x{})",
+                b.x.round() as i32,
+                b.y.round() as i32,
+                b.w.round() as i32,
+                b.h.round() as i32
+            ));
+        }
     }
     line
 }
@@ -266,7 +297,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
         .and_then(|n| {
             curr_key_map
                 .get(&n.id)
-                .map(|k| (k.as_str(), current.token_for(n.id), n))
+                .map(|k| (k.as_str(), current.short_ref_for(n.id), n))
         });
 
     if let Some((fk, ref ftok, fnode)) = curr_focused {
@@ -288,7 +319,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
         match prev_by_key.get(key) {
             None => {
                 added += 1;
-                patch_lines.push(format!("+{}", format_node_line(current, node)));
+                patch_lines.push(format!("+{}", format_node_line(current, node, false)));
             }
             Some(old) => {
                 let d_old = digest_of(old);
@@ -323,7 +354,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
                     }
                     patch_lines.push(format!(
                         "~[{}] {} {}",
-                        current.token_for(node.id),
+                        current.short_ref_for(node.id),
                         node.role,
                         deltas.join(" ")
                     ));
@@ -341,7 +372,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
                     removed += 1;
                     patch_lines.push(format!(
                         "-[{}] {} {}",
-                        previous.token_for(node.id),
+                        previous.short_ref_for(node.id),
                         node.role,
                         node.name.as_deref().unwrap_or_default()
                     ));
@@ -382,7 +413,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
     })
 }
 
-/// Converts AX nodes to compact agent-facing JSON objects with opaque tokens.
+/// Converts AX nodes to compact agent-facing JSON objects with short `e#` refs and opaque tokens.
 pub fn nodes_to_json(stored: &StoredSnapshot) -> Vec<Value> {
     stored
         .snapshot
@@ -390,6 +421,7 @@ pub fn nodes_to_json(stored: &StoredSnapshot) -> Vec<Value> {
         .iter()
         .map(|node| {
             let mut obj = serde_json::Map::new();
+            obj.insert("ref".into(), json!(stored.short_ref_for(node.id)));
             obj.insert("token".into(), json!(stored.token_for(node.id)));
             obj.insert("role".into(), json!(node.role));
             obj.insert("depth".into(), json!(node.depth));
@@ -398,6 +430,9 @@ pub fn nodes_to_json(stored: &StoredSnapshot) -> Vec<Value> {
             }
             if let Some(val) = &node.value {
                 obj.insert("value".into(), json!(val));
+            }
+            if let Some(desc) = &node.description {
+                obj.insert("description".into(), json!(desc));
             }
             if !node.enabled {
                 obj.insert("enabled".into(), json!(false));

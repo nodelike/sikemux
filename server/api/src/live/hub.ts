@@ -90,6 +90,17 @@ export class Hub {
     return this.byDevice.has(deviceKey);
   }
 
+  /** Host device keys currently connected on this process. */
+  onlineHostKeys(): string[] {
+    const keys: string[] = [];
+    for (const hosts of this.hostsByUser.values()) {
+      for (const member of hosts) {
+        if (member.deviceKey) keys.push(member.deviceKey);
+      }
+    }
+    return keys;
+  }
+
   /** Whether the user currently has at least one connected host. */
   hasHost(userId: string): boolean {
     return (this.hostsByUser.get(userId)?.size ?? 0) > 0;
@@ -140,6 +151,12 @@ export class Hub {
     }, this.options.coalesceMs);
   }
 
+  /** Immediately wakes every open connection for `userId` without waiting for coalescing. */
+  notifyAccount(userId: string) {
+    this.pending.delete(userId);
+    for (const member of this.byUser.get(userId) ?? []) member.wake();
+  }
+
   wakeAll() {
     for (const sockets of this.byUser.values())
       for (const member of sockets) member.wake();
@@ -188,7 +205,10 @@ const WINDOWS: PresenceWindows = {
 
 export interface PresenceSource {
   online(deviceKey: string): boolean;
+  onlineHostKeys?(): readonly string[];
   hasHost?(userId: string): boolean;
+  wake?(userId: string): void;
+  notifyAccount?(userId: string): void;
 }
 
 /** Which devices are connected now, as the live server's hub knows once it is attached. */
@@ -210,8 +230,21 @@ export class Presence {
     return this.hub?.online(deviceKey) ?? false;
   }
 
+  onlineHostKeys(): readonly string[] {
+    return this.hub?.onlineHostKeys?.() ?? [];
+  }
+
   hasHost(userId: string): boolean {
     return this.hub?.hasHost?.(userId) ?? false;
+  }
+
+  wake(userId: string) {
+    this.hub?.wake?.(userId);
+  }
+
+  notifyAccount(userId: string) {
+    if (this.hub?.notifyAccount) this.hub.notifyAccount(userId);
+    else this.hub?.wake?.(userId);
   }
 
   /**

@@ -116,7 +116,7 @@ pub(crate) fn parse_serve_config(bytes: &[u8]) -> Result<ServeConfig, serde_json
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(ServeConfig::default());
     }
-    serde_json::from_slice(bytes)
+    sikemux_base::json::from_slice(bytes)
 }
 
 pub(crate) fn host_port_key(dns_name: &str, port: u16) -> String {

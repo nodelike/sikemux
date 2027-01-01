@@ -67,6 +67,15 @@ async fn refuse(writer: &mut SendStream, connection: &Connection, phone: &str, r
 }
 
 pub async fn serve(core: Arc<Core>, connection: Connection) {
+    let server = core.servers().primary();
+    serve_on(core, server, connection).await;
+}
+
+pub async fn serve_on(
+    core: Arc<Core>,
+    server: Arc<crate::server::registry::ServerContext>,
+    connection: Connection,
+) {
     let phone = connection.remote_id().to_string();
     let (mut writer, hello) = {
         let Ok(_reading) = core.joins().reading.try_acquire() else {
@@ -86,14 +95,17 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
         refuse(&mut writer, &connection, &phone, Refusal::Unreadable).await;
         return;
     };
-    let paired = match core.remote().check_join(&hello.ticket, &phone) {
+    let paired = match server.remote.check_join(&hello.ticket, &phone) {
         Err(refusal) => {
+            if matches!(refusal, Refusal::UnknownKey) {
+                crate::server::account::trigger_auth_config_refresh_on_unknown_key(&core, &server);
+            }
             refuse(&mut writer, &connection, &phone, refusal).await;
             return;
         }
         Ok(paired) => paired,
     };
-    if core.remote().tailnet_only() {
+    if server.remote.tailnet_only() {
         if let Err(reason) =
             (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
         {
@@ -106,7 +118,7 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
         }
     }
     if hello.ticket.hands_only == Some(true) {
-        if let Err(error) = core.remote().keep_hands_only(&phone) {
+        if let Err(error) = server.remote.keep_hands_only(&phone) {
             let reply = JoinReply::Refused {
                 reason: error.to_string(),
             };
@@ -126,8 +138,8 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
         from_account: true,
         expires_at: sikemux_process::clock::epoch_ms() + APPROVAL_TIMEOUT.as_millis() as u64,
     };
-    if core.remote().admits(&request.device_id, Joining::Device) {
-        let reply = match core.remote().admit(
+    if server.remote.admits(&request.device_id, Joining::Device) {
+        let reply = match server.remote.admit(
             &request,
             hello.ticket.account.clone(),
             hello.ticket.via.clone(),
@@ -139,7 +151,7 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
                 reason: error.to_string(),
             },
         };
-        remote::announce(&core);
+        remote::announce_on(&core, &server);
         finish(&mut writer, &connection, &reply).await;
         return;
     }
@@ -152,8 +164,14 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
     let asking = Asking::Device {
         via: hello.ticket.via.clone(),
     };
-    let asked = remote::ask_person(&core, request, hello.ticket.account.clone(), asking);
-    let reply = match remote::answer_to(&core, asked).await {
+    let asked = remote::ask_person_on(
+        &core,
+        &server,
+        request,
+        hello.ticket.account.clone(),
+        asking,
+    );
+    let reply = match remote::answer_to_on(&core, &server, asked).await {
         remote::Answer::Allowed(access) => JoinReply::Allowed { access },
         _ => JoinReply::Denied,
     };

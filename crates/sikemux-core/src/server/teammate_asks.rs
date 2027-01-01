@@ -956,7 +956,7 @@ pub(crate) fn check_peer_send_trust(
     project: &str,
     summary: &str,
 ) -> Result<(), String> {
-    let owner = owner_name(core);
+    let owner = owner_name_for_org(core, &asker.org);
     let now = epoch_ms();
     let asks = &core.harness().mailbox.asks;
     let canonical_org = super::shares::canonical_org_id(core, &asker.org);
@@ -997,6 +997,31 @@ pub(crate) fn check_peer_send_trust(
     }
 }
 
+/// Checks trust for an inbound `work_status` reply that already matched an existing local
+/// `OutboundWorkRequest` we initiated: bypasses `PendingTrust` so replies to our own work
+/// requests are never trapped behind a bogus trust prompt, while still honoring `Revoked`/`Paused`.
+pub(crate) fn check_work_status_trust(core: &Core, org: &str, member: &str) -> Result<(), String> {
+    let owner = owner_name_for_org(core, org);
+    let canonical_org = super::shares::canonical_org_id(core, org);
+    let org_scope = if canonical_org.is_empty() {
+        org
+    } else {
+        canonical_org.as_str()
+    };
+    match core
+        .harness()
+        .mailbox
+        .asks
+        .teammates
+        .posture(org_scope, member)
+    {
+        A2ATrustPosture::Revoked | A2ATrustPosture::Paused => {
+            Err(format!("Sending revoked by {owner}."))
+        }
+        A2ATrustPosture::Allowed { .. } | A2ATrustPosture::Pending => Ok(()),
+    }
+}
+
 fn open_trust_calls(core: &Core) -> HashMap<(String, String), String> {
     person_calls::open_keyed_all(core, TEAMMATE_TRUST)
         .into_iter()
@@ -1009,7 +1034,7 @@ fn open_trust_calls(core: &Core) -> HashMap<(String, String), String> {
 }
 
 fn sort_teammates(teammates: &mut [TeammateTrust]) {
-    teammates.sort_by(|a, b| {
+    sikemux_base::sort::by(teammates, |a, b| {
         a.state
             .cmp(&b.state)
             .then_with(|| {
@@ -1028,7 +1053,7 @@ fn sort_teammates(teammates: &mut [TeammateTrust]) {
 
 /// Whether org autonomy policy permits opting a trusted teammate into `AutoTriageChief`.
 pub(crate) fn org_allows_auto_triage(core: &Core, org: &str) -> bool {
-    super::yolo_policy::resolve_for_org(core, org).is_none_or(|policy| {
+    super::exec_policy::resolve_org_policy(core, org).is_none_or(|policy| {
         policy.effective_a2a_enabled()
             && matches!(
                 policy.effective_a2a_max_trust(),
@@ -1051,7 +1076,7 @@ pub(crate) fn effective_work_intake(core: &Core, org: &str, member: &str) -> Wor
     let A2ATrustPosture::Allowed { level } = teammates.a2a_trust(org, member) else {
         return WorkIntakeMode::AskFirst;
     };
-    let effective_level = match super::yolo_policy::resolve_for_org(core, org) {
+    let effective_level = match super::exec_policy::resolve_org_policy(core, org) {
         Some(policy) => level.min(ceiling_to_level(policy.effective_a2a_max_trust())),
         None => level,
     };
@@ -1220,7 +1245,7 @@ pub(crate) fn ensure_a2a_trust_call(
     if !person_calls::open_keyed_all(core, &key).is_empty() {
         return;
     }
-    let org_policy = super::yolo_policy::resolve_for_org(core, scope_id);
+    let org_policy = super::exec_policy::resolve_org_policy(core, scope_id);
     let max_level = org_policy
         .as_ref()
         .map(|policy| ceiling_to_level(policy.effective_a2a_max_trust()));
@@ -1267,6 +1292,12 @@ pub(crate) fn ensure_a2a_trust_call(
     } else {
         Some(A2A_ALLOW_PULL_ONLY_OPTION.to_owned())
     };
+    let clean_agent = from_agent.trim().trim_start_matches('@').trim();
+    let sender_agent = if clean_agent.is_empty() {
+        first
+    } else {
+        clean_agent
+    };
     let raise = Raise {
         project: project.to_owned(),
         asker: CallAsker {
@@ -1277,7 +1308,7 @@ pub(crate) fn ensure_a2a_trust_call(
         },
         question: format!("Allow {member_name}'s agents to message @Chief?"),
         context: Some(format!(
-            "@{from_agent} ({member_name}, {org_label}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
+            "@{sender_agent} ({member_name}, {org_label}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
         )),
         options,
         pick,
@@ -1289,7 +1320,14 @@ pub(crate) fn ensure_a2a_trust_call(
         key: Some(key),
         yes: None,
     };
-    if let Err(problem) = person_calls::raise(core, raise) {
+    let picture = super::peer::member_teammate(core, scope_id, member).and_then(|tm| tm.picture);
+    let from_person = ViewTeammate {
+        member: member.to_owned(),
+        name: member_name.to_owned(),
+        picture,
+        you: false,
+    };
+    if let Err(problem) = person_calls::raise_with_from_person(core, raise, from_person) {
         eprintln!("sikemux core: a teammate trust request was not put to the person: {problem}");
     }
 }
@@ -1330,9 +1368,15 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
             next_state,
             epoch_ms(),
         );
+        if matches!(next_state, A2ATrustPosture::Revoked) {
+            super::peer_send::drop_outbox_for_revoked_member(core, Some(resolved_scope), member);
+        }
         super::peer::changed(core);
         core.changed(What::Read(Topic::Boards));
-        if matches!(next_state, A2ATrustPosture::Allowed { .. }) {
+        if matches!(
+            next_state,
+            A2ATrustPosture::Allowed { .. } | A2ATrustPosture::Revoked
+        ) {
             let core_pull = core.clone();
             tokio::spawn(async move {
                 super::peer_a2a::pull_dead_drops_all(&core_pull).await;
@@ -1370,8 +1414,20 @@ pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str
         next_state,
         epoch_ms(),
     );
+    if matches!(next_state, A2ATrustPosture::Revoked) {
+        super::peer_send::drop_outbox_for_revoked_member(core, Some(resolved_org), member);
+    }
     super::peer::changed(core);
     core.changed(What::Read(Topic::Boards));
+    if matches!(
+        next_state,
+        A2ATrustPosture::Allowed { .. } | A2ATrustPosture::Revoked
+    ) {
+        let core_pull = core.clone();
+        tokio::spawn(async move {
+            super::peer_a2a::pull_dead_drops_all(&core_pull).await;
+        });
+    }
 }
 
 pub(crate) fn ceiling_to_level(ceiling: A2ATrustCeiling) -> A2ATrustLevel {
@@ -1390,7 +1446,7 @@ pub(crate) fn clamp_posture_for_org(
     let A2ATrustPosture::Allowed { level } = posture else {
         return posture;
     };
-    match super::yolo_policy::resolve_for_org(core, org_id) {
+    match super::exec_policy::resolve_org_policy(core, org_id) {
         Some(policy) => A2ATrustPosture::Allowed {
             level: level.min(ceiling_to_level(policy.effective_a2a_max_trust())),
         },
@@ -1399,7 +1455,7 @@ pub(crate) fn clamp_posture_for_org(
 }
 
 fn hydrate_a2a_trust_entry(core: &Core, record: A2ATrustRecord) -> A2ATrustEntry {
-    let org_policy = super::yolo_policy::resolve_for_org(core, &record.org);
+    let org_policy = super::exec_policy::resolve_org_policy(core, &record.org);
     let org_a2a_enabled = org_policy
         .as_ref()
         .is_none_or(sikemux_drivers::policy::OrgAutonomyPolicy::effective_a2a_enabled);
@@ -1458,7 +1514,7 @@ pub(crate) async fn list_a2a_trust(
             })
             .map(|rec| hydrate_a2a_trust_entry(&core, rec))
             .collect();
-        entries.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut entries, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.name.cmp(&b.name))
@@ -1496,6 +1552,9 @@ pub(crate) async fn set_a2a_trust_rpc(
             posture,
             epoch_ms(),
         );
+        if posture == A2ATrustPosture::Revoked {
+            super::peer_send::drop_outbox_for_revoked_member(&set_core, Some(&org_id), &member);
+        }
         if posture != A2ATrustPosture::Pending {
             settle_trust_calls(&set_core, Some(&org_id), &member);
         }
@@ -1505,7 +1564,10 @@ pub(crate) async fn set_a2a_trust_rpc(
     })
     .await
     .map_err(|error| error.to_string())?;
-    if matches!(posture, A2ATrustPosture::Allowed { .. }) {
+    if matches!(
+        posture,
+        A2ATrustPosture::Allowed { .. } | A2ATrustPosture::Revoked
+    ) {
         let core_pull = core.clone();
         tokio::spawn(async move {
             super::peer_a2a::pull_dead_drops_all(&core_pull).await;
@@ -1597,6 +1659,9 @@ pub(crate) async fn set_trust(
                 .set_work_intake_mode(resolved_org, &params.member, mode)
                 .map_err(super::CoreError::from)?;
         }
+        if !allow {
+            super::peer_send::drop_outbox_for_revoked_member(&core, resolved_org, &params.member);
+        }
         settle_trust_calls(&core, resolved_org, &params.member);
         super::peer::changed(&core);
         core.changed(What::Read(Topic::Boards));
@@ -1604,12 +1669,12 @@ pub(crate) async fn set_trust(
     })
     .await
     .map_err(|error| error.to_string())?;
-    if allow {
-        let core_pull = core.clone();
-        tokio::spawn(async move {
-            super::peer_a2a::pull_dead_drops_all(&core_pull).await;
-        });
-    }
+    // Pull dead-drops on both Allow (to deliver pending items) and Revoke (to drain & ack
+    // revoked envelopes so they never wedge subsequent dead-drop pages).
+    let core_pull = core.clone();
+    tokio::spawn(async move {
+        super::peer_a2a::pull_dead_drops_all(&core_pull).await;
+    });
     Ok(super::shares::team_sharing(core).await)
 }
 
@@ -1621,6 +1686,7 @@ pub(crate) async fn set_asking(
 ) -> Result<ProjectTasks, String> {
     let set = core.clone();
     let resume_pull = !params.stop;
+    let has_member = params.member.is_some();
     let mut tasks = blocking(move || {
         let core = set;
         let folder = crate::server::board::project_at(&core, &params.project)?;
@@ -1640,6 +1706,9 @@ pub(crate) async fn set_asking(
                     !params.stop,
                     epoch_ms(),
                 );
+                if params.stop {
+                    super::peer_send::drop_outbox_for_revoked_member(&core, org.as_deref(), member);
+                }
                 settle_trust_calls(&core, org.as_deref(), member);
             }
         }
@@ -1649,7 +1718,7 @@ pub(crate) async fn set_asking(
     })
     .await
     .map_err(|error| error.to_string())?;
-    if resume_pull {
+    if resume_pull || has_member {
         let core_pull = core.clone();
         tokio::spawn(async move {
             super::peer_a2a::pull_dead_drops_all(&core_pull).await;
@@ -1659,8 +1728,10 @@ pub(crate) async fn set_asking(
     Ok(tasks)
 }
 
-fn owner_name(core: &Core) -> String {
-    (core.account().shown())
+fn owner_name_for_org(core: &Core, org: &str) -> String {
+    core.servers()
+        .for_org_str(org)
+        .and_then(|(server, _)| server.account.shown())
         .and_then(|account| account.name)
         .unwrap_or_else(|| "a teammate".to_owned())
 }

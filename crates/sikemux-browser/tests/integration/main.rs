@@ -31,11 +31,15 @@ mod hidden_tab_screenshot;
 #[cfg(target_os = "macos")]
 mod http_basic_auth;
 #[cfg(target_os = "macos")]
+mod hung_webcontent_teardown;
+#[cfg(target_os = "macos")]
 mod page_find;
 #[cfg(target_os = "macos")]
 mod page_pinch;
 #[cfg(target_os = "macos")]
 mod parked_page_size;
+#[cfg(target_os = "macos")]
+mod parked_tab_resigns_first_responder;
 #[cfg(target_os = "macos")]
 mod pdf_export;
 #[cfg(target_os = "macos")]
@@ -89,6 +93,10 @@ const CASES: &[Case] = &[
         run: http_basic_auth::run,
     },
     Case {
+        name: hung_webcontent_teardown::TEST,
+        run: hung_webcontent_teardown::run,
+    },
+    Case {
         name: page_find::TEST,
         run: page_find::run,
     },
@@ -99,6 +107,10 @@ const CASES: &[Case] = &[
     Case {
         name: parked_page_size::TEST,
         run: parked_page_size::run,
+    },
+    Case {
+        name: parked_tab_resigns_first_responder::TEST,
+        run: parked_tab_resigns_first_responder::run,
     },
     Case {
         name: pdf_export::TEST,

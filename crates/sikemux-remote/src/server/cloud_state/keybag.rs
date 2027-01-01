@@ -182,7 +182,7 @@ pub async fn enroll_first_host(
         let user_owned = user_id.to_owned();
         let pass_slot_id_clone = pass_slot_id.clone();
         // Argon2id uses 64 MiB and noticeable CPU time; run off async worker threads.
-        let pass_slot = tokio::task::spawn_blocking(move || {
+        let pass_slot = sikemux_base::runtime::spawn_blocking(move || {
             let p = RootPlace {
                 account: &user_owned,
                 generation,
@@ -339,6 +339,7 @@ async fn upload_identity_bundle(
             epoch: generation,
             size_bytes,
             ttl_seconds: None,
+            expected_version: None,
         })
         .await?;
     api.upload_blob(&ticket.upload_url, envelope).await?;
@@ -350,6 +351,7 @@ async fn upload_identity_bundle(
             content_hmac,
             ttl_seconds: None,
             no_expiry: None,
+            expected_version: None,
         },
     )
     .await?;
@@ -558,7 +560,7 @@ pub async fn unlock_with_passphrase(
 
     let user_owned = user_id.to_owned();
     let pass_owned = passphrase.to_owned();
-    let opened = tokio::task::spawn_blocking(move || {
+    let opened = sikemux_base::runtime::spawn_blocking(move || {
         for (generation, slot) in candidates {
             let place = RootPlace {
                 account: &user_owned,

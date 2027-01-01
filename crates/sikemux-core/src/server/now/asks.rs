@@ -976,7 +976,7 @@ pub(super) fn of_project(core: &Core, folder: &str, at: u64) -> Vec<NowAsk> {
             }
         })
         .collect();
-    shown.sort_by_key(|ask| (rank(&ask.stand), ask.since));
+    sikemux_base::sort::by_key(&mut shown, |ask| (rank(&ask.stand), ask.since));
     shown
 }
 

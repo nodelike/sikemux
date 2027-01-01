@@ -23,7 +23,7 @@ use gpui_transcript::{
     AwayChanged, CodeColours, EmptyChanged, FoundChanged, Pen, RowsChanged, Style, Transcript,
 };
 use looks::*;
-use pane::{column, pressed};
+use pane::pressed;
 use questions::*;
 use reading::{Footer, Reading, RowIndex};
 use row_state::{letter_doc, question_doc, request_doc, text_of};
@@ -32,7 +32,7 @@ use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatFailure, ChatHead, ChatPart, ChatRole,
     FailureKind, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PermissionAsk,
-    SubagentCard, TeamLine, WorkFold, WorkStretch,
+    PermissionKind, SubagentCard, TeamLine, WorkFold, WorkStretch,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
@@ -52,6 +52,7 @@ use crate::{motion, syntax, theme, ui};
 
 mod announce;
 mod app;
+mod asked;
 mod attach;
 mod cards;
 pub mod changes;
@@ -73,6 +74,7 @@ mod installing;
 pub(crate) mod link;
 mod listening;
 pub(crate) mod live;
+mod live_window;
 mod looks;
 mod math;
 mod mention;
@@ -85,10 +87,10 @@ mod pills;
 mod reading;
 mod rotation;
 mod row_state;
-mod sync;
+pub(crate) mod sync;
 pub(crate) use attach::{
-    agent_pill, agent_pill_of, named, named_agents, pill, site_icon, unknown_agent_pill,
-    with_agent_chips, Made, Mention, SNIP_NAME,
+    agent_pill, agent_pill_of, artifact_pill, named, named_agents, pill, site_icon,
+    unknown_agent_pill, with_agent_chips, Made, Mention, PillFace, SNIP_NAME,
 };
 pub(crate) use composing::{append, StashState};
 pub(crate) use mention::find_mention_ranges;
@@ -124,6 +126,7 @@ pub use attach::lasting;
 pub(crate) use attach::{carried_files, drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
 pub(crate) use composing::{drafting, mounted};
+use live_window::LiveWindow;
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use pane::pane;
@@ -167,6 +170,7 @@ pub struct Choose(pub usize);
 pub fn install(cx: &mut App) {
     gpui_transcript::init(cx);
     crate::ui::find_bar::install(cx);
+    asked::install(cx);
     let find = if cfg!(target_os = "macos") {
         "cmd-f"
     } else {
@@ -226,6 +230,20 @@ pub enum Press {
     Pick,
 }
 
+static NEXT_MODE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_mode_generation() -> u64 {
+    NEXT_MODE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptimisticMode {
+    pub(crate) mode: PermissionMode,
+    pub(crate) generation: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) settled_at: Option<std::time::Instant>,
+}
+
 #[derive(Default)]
 pub struct Chats {
     pub open: HashMap<String, Chat>,
@@ -243,6 +261,7 @@ pub struct Chats {
     pub(crate) warm_lru: Vec<String>,
     /// Team threads open on a desk, by thread id.
     pub(crate) team: HashMap<String, team_thread::Open>,
+    pub(crate) optimistic_modes: HashMap<String, OptimisticMode>,
 }
 
 impl Chats {
@@ -267,6 +286,7 @@ impl Chats {
 
     pub(crate) fn forget(&mut self, agent: &str) {
         self.warm_lru.retain(|id| id != agent);
+        self.optimistic_modes.remove(agent);
     }
 
     /// Up to `WARM_CHAT_LIMIT` most recently visited open chats that stay attached off-stage.
@@ -320,6 +340,7 @@ pub struct Chat {
     folded: Option<String>,
     groups_folded: HashSet<String>,
     waiting_seen: RefCell<motion::ListMemory<Waiting>>,
+    card_room: Rc<asked::CardRoom>,
     cursor: Option<(String, usize)>,
     recalled: Option<(usize, String)>,
     replying: Option<String>,
@@ -372,6 +393,7 @@ impl Chat {
             Rc::default(),
         ))));
         let (kept_looks, text) = (looks.clone(), looks.borrow().styles.borrow().text.clone());
+        let arrivals = reader.clone();
         let transcript = cx.new(|cx| {
             cx.observe(&reader, |_, _, cx| cx.notify()).detach();
             Transcript::new(
@@ -388,6 +410,7 @@ impl Chat {
                             &Drawn {
                                 looks: &looks,
                                 reading,
+                                window: None,
                             },
                             window,
                             cx,
@@ -405,7 +428,10 @@ impl Chat {
             .on_reach_bottom(move |_, cx| {
                 bench.update(cx, |bench, _| bench.ask_later(&agent)).ok();
             })
-            .rise_in(crate::motion::ease_out())
+            .rise_in(crate::motion::ease_out(), move |rows, ix, cx| {
+                let held = arrivals.read(cx).held_window.as_ref();
+                held.is_some_and(|held| held.gives_room(rows, ix))
+            })
         });
         let redraw = |stage: &WeakEntity<Workbench>, cx: &mut App| {
             stage
@@ -523,6 +549,7 @@ impl Chat {
             folded: None,
             groups_folded: HashSet::new(),
             waiting_seen: RefCell::default(),
+            card_room: Rc::default(),
             cursor: None,
             recalled: None,
             replying: None,
@@ -587,10 +614,12 @@ impl Chat {
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx) && self.switching.is_none());
-        let doing = match self.starts_after_move(cx) {
+        let starts = self.starts_after_move(cx);
+        let doing = match starts {
             true => Some(status::Doing::said(t!("Starting agent"))),
             false => self.activity(),
         };
+        let steady = !starts && self.just_works();
         // Work the reader opened folds again once it is over or another message takes over.
         let from = live.as_ref().map(|live| live.from.clone());
         let (was_work, was_open) = {
@@ -605,7 +634,18 @@ impl Chat {
             });
         }
         if (&from, &open) != (&was_work, &was_open) {
+            let same = self.same_work(was_work.as_deref(), from.as_deref(), cx);
+            let (looks, transcript) = (&self.looks, &self.transcript);
             self.reader.update(cx, |reading, cx| {
+                if !same {
+                    reading.pass_window(was_open);
+                }
+                if let Some(live) = &live {
+                    reading.open_window(live, || {
+                        let window = LiveWindow::new(looks.clone(), transcript.downgrade());
+                        cx.new(|_| window)
+                    });
+                }
                 (reading.live_work, reading.live_open) = (from.clone(), open);
                 cx.notify();
             });
@@ -621,7 +661,7 @@ impl Chat {
             });
         let headed = live.is_some();
         self.working.update(cx, |working, cx| {
-            working.set(live, doing.clone().filter(|_| !named), waits, cx)
+            working.set(live, doing.clone().filter(|_| !named && !steady), waits, cx)
         });
         let doing =
             doing.map(
@@ -631,11 +671,18 @@ impl Chat {
                 },
             );
         let step = doing.as_ref().map(status::Doing::whole);
-        self.activity_line.update(cx, |activity, cx| {
+        let foot = self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);
             activity.set_headed(headed, cx);
-            activity.set(doing, cx)
+            activity.set(doing, cx);
+            activity.foot()
         });
+        if self.reader.read(cx).foot != foot {
+            self.reader.update(cx, |reading, cx| {
+                reading.foot = foot;
+                cx.notify();
+            });
+        }
         let transcript = self.transcript.clone();
         self.announcer.update(cx, |announcer, cx| {
             if announcer.follow(turn, transcript.read(cx).rows(), step) {
@@ -679,7 +726,6 @@ impl Chat {
         Some(working::Live {
             from: first.message.id.clone(),
             began: work.began,
-            peek: work.peek.clone().map(SharedString::from),
         })
     }
 
@@ -713,11 +759,11 @@ impl Chat {
         self.transcript.read(cx).list().remeasure();
     }
 
-    fn replied(&mut self, request: &str, error: Option<String>) {
+    fn replied(&mut self, request: &str, error: Option<String>, transient: bool) {
         if self.replying.as_deref() == Some(request) {
             self.replying = None;
         }
-        self.failed(error);
+        self.failed(error, transient);
     }
 
     pub fn can_rest(&self) -> bool {
@@ -731,16 +777,27 @@ impl Chat {
                 .is_none_or(|composing| !composing.stage.waits())
     }
 
-    fn task_stopped(&mut self, task: &str, error: Option<String>) {
+    fn task_stopped(&mut self, task: &str, error: Option<String>, transient: bool) {
         self.stopping.remove(task);
-        self.failed(error);
+        self.failed(error, transient);
     }
 
-    fn failed(&mut self, error: Option<String>) {
+    fn failed(&mut self, error: Option<String>, transient: bool) {
         if let (Some(error), Some(composing)) = (error, self.composer.as_mut()) {
-            composing.refusal = Some(error.into());
+            composing.set_refusal(error, transient);
         }
         self.head_moved = true;
+    }
+
+    pub(crate) fn clear_transient_refusal(&mut self) -> bool {
+        let cleared = self
+            .composer
+            .as_mut()
+            .is_some_and(Composing::clear_transient_refusal);
+        if cleared {
+            self.head_moved = true;
+        }
+        cleared
     }
 
     fn forget_choices(&mut self) {

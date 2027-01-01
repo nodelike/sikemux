@@ -388,7 +388,7 @@ async fn fetch_well_known_url(url: &str, extra_ca_certs: Option<&Path>) -> Optio
     if bytes.len() > MAX_WELL_KNOWN_BYTES {
         return None;
     }
-    let parsed: WellKnownServer = serde_json::from_slice(&bytes).ok()?;
+    let parsed: WellKnownServer = sikemux_base::json::from_slice(&bytes).ok()?;
     if parsed.version != 1 {
         return None;
     }

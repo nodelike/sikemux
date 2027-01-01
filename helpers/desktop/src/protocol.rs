@@ -122,6 +122,8 @@ pub struct TreeSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation_reason: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,6 +143,68 @@ pub struct ScreenshotOutput {
     pub som_marks: Vec<SomMark>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrObservation {
+    pub id: u32,
+    pub text: String,
+    pub confidence: f32,
+    pub bounds: Rect,
+    pub norm_bounds: Rect,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrOutput {
+    pub window_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bounds: Rect,
+    pub observations: Vec<OcrObservation>,
+    pub text: String,
+    pub elapsed_ms: u64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrRequest {
+    #[serde(default)]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub crop: Option<Rect>,
+    #[serde(default)]
+    pub min_confidence: Option<f32>,
+    #[serde(default = "default_true")]
+    pub accurate: bool,
+    #[serde(default)]
+    pub excluded_window_ids: Vec<u64>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetExcludedWindowsRequest {
+    #[serde(default)]
+    pub window_ids: Vec<u64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SomMark {
@@ -156,6 +220,7 @@ pub struct SomMark {
 #[serde(rename_all = "lowercase")]
 pub enum Delivery {
     #[default]
+    Auto,
     Background,
     Foreground,
 }
@@ -203,6 +268,9 @@ pub struct ScreenshotRequest {
     #[serde(default)]
     pub som_nodes: Vec<AxNode>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub excluded_window_ids: Vec<u64>,
+    #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -239,6 +307,12 @@ pub struct ActRequest {
     #[serde(default)]
     pub delivery: Delivery,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub node_id: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub helper_gen: Option<u64>,
+    #[serde(default)]
     pub node_path: Option<Vec<usize>>,
     #[serde(default)]
     pub node_bounds: Option<Rect>,
@@ -271,6 +345,9 @@ pub struct ActRequest {
     pub text: Option<String>,
     #[serde(default)]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub path: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub replace: bool,
     #[serde(default)]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -293,6 +370,9 @@ pub struct ActRequest {
     #[serde(default)]
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub frame: Option<Rect>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub isolated_desktop: bool,
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub session_id: Option<String>,
@@ -321,7 +401,7 @@ pub struct WaitRequest {
     pub escape_gen: Option<u64>,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IsolatedRequest {
@@ -329,11 +409,43 @@ pub struct IsolatedRequest {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub backend: Option<String>,
     #[serde(default)]
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub window_id: Option<u64>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub persist: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub escape_gen: Option<u64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardWriteRequest {
+    pub text: String,
+    #[serde(default)]
+    pub transient: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRequest {
+    pub app: String,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug)]
@@ -372,10 +484,13 @@ impl HelperError {
             .hint
             .as_deref()
             .unwrap_or("re-read desktop state and verify window visibility/focus");
-        let details = serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false }));
+        let details = json!({
+            "failedCheck": check,
+            "mode": report.mode,
+        });
         Self::with_details(
             "preflight_failed",
-            format!("[{check}] {reason} Hint: {hint}"),
+            format!("{reason}\nHint: {hint}"),
             details,
         )
     }

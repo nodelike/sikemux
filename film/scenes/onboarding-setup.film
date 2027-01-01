@@ -1,0 +1,40 @@
+# The first run's agent tiles at work: an install, one that stops, and a sign-in that asks for a code.
+stage 1440 900
+window 1440 900
+signed-out
+installer waits
+prefer themeId aura-noir
+prefer onboardingComplete false
+settle 8
+key right
+key right
+key enter
+settle 4
+click 1382,402
+settle 3
+snap onboarding-installing
+prefer themeId aura-day
+settle 1
+snap onboarding-installing-light
+prefer themeId aura-noir
+key escape
+settle 2
+installer fails
+click 1382,402
+settle 4
+click "Details"
+settle 2
+snap onboarding-install-failed
+prefer themeId aura-day
+settle 1
+snap onboarding-install-failed-light
+prefer themeId aura-noir
+settle 1
+click "Sign in"
+settle 4
+snap onboarding-signing-in
+prefer themeId aura-day
+settle 1
+snap onboarding-signing-in-light
+prefer themeId aura-noir
+settle 1

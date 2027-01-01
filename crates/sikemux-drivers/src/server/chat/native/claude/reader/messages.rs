@@ -637,7 +637,7 @@ impl Reader {
     ) {
         let (apps, control, sink) = (self.apps.clone(), self.control.clone(), self.sink.clone());
         self.reading_apps += 1;
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let read = tokio::time::timeout(
                 apps::READ_WAIT,
                 apps.read(&control, &server, &tool, input, result),

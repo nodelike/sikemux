@@ -82,7 +82,7 @@ impl ToolEndpoint {
         let token = new_token();
         let published = descriptor(&core, port, &token);
         let publish = path.clone();
-        tokio::task::spawn_blocking(move || write_endpoint(&publish, &published))
+        sikemux_base::runtime::spawn_blocking(move || write_endpoint(&publish, &published))
             .await
             .map_err(std::io::Error::other)??;
         Ok(Self::serve(core, listener, path, port, token))
@@ -102,10 +102,10 @@ impl ToolEndpoint {
         let port = listener.local_addr()?.port();
         let published = descriptor(&core, port, &token);
         let publish = path.clone();
-        tokio::task::spawn_blocking(move || {
-            let current = std::fs::read(&publish)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<CliEndpointDescriptor>(&bytes).ok());
+        sikemux_base::runtime::spawn_blocking(move || {
+            let current = std::fs::read(&publish).ok().and_then(|bytes| {
+                sikemux_base::json::from_slice::<CliEndpointDescriptor>(&bytes).ok()
+            });
             if current.as_ref() == Some(&published) {
                 return Ok(());
             }
@@ -128,7 +128,7 @@ impl ToolEndpoint {
         let secret: Arc<str> = token.clone().into();
         let open = Arc::new(AtomicUsize::new(0));
         let counted = open.clone();
-        let task = tokio::spawn(async move {
+        let task = sikemux_base::runtime::spawn_task(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -145,7 +145,7 @@ impl ToolEndpoint {
                 let slot = Slot(counted.clone());
                 let core = core.clone();
                 let secret = secret.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     serve(core, stream, &secret, port).await;
                     drop(slot);
                 });
@@ -209,7 +209,7 @@ async fn read_line<T: DeserializeOwned>(
     if frame.len() as u64 > MAX_CLI_FRAME_BYTES {
         return Err("CLI request is too large".into());
     }
-    serde_json::from_slice(&frame).map_err(|_| "invalid CLI request".into())
+    sikemux_base::json::from_slice(&frame).map_err(|_| "invalid CLI request".into())
 }
 
 async fn write(writer: &mut OwnedWriteHalf, response: &CliServerResponse) -> bool {
@@ -302,11 +302,12 @@ async fn serve(core: Arc<Core>, stream: TcpStream, secret: &str, port: u16) {
         CliClientCommand::Harness {
             protocol,
             token,
+            tools_token,
             request,
         } => match authenticate(protocol, &token, secret) {
             Ok(()) => {
                 let answer = tokio::select! {
-                    answer = harness::call(&core, request, peer, port) => answer,
+                    answer = harness::call(&core, request, tools_token.as_deref(), peer, port) => answer,
                     () = core.updating().until_frozen() => Err(CUT_BY_UPDATE.into()),
                     () = closed(&mut reader) => return,
                 };
@@ -465,7 +466,7 @@ async fn hold(
         }
         tokio::select! {
             line = lines.next_line() => match line {
-                Ok(Some(line)) => match serde_json::from_str::<BuildNote>(&line) {
+                Ok(Some(line)) => match sikemux_base::json::from_str::<BuildNote>(&line) {
                     Ok(BuildNote::Released) => turn.released(),
                     Ok(BuildNote::Exited { code }) => turn.exited(code),
                     Err(_) => {}

@@ -21,11 +21,19 @@ final class RecentSignIn {
     }
 
     private(set) var verify: Verify?
+    @ObservationIgnored private let plane: ServerPlane?
     @ObservationIgnored private let elsewhere: String
+    @ObservationIgnored private let reverifyOidc: (@MainActor () async throws -> Void)?
     @ObservationIgnored private var waiting: CheckedContinuation<Void, Error>?
 
-    init(elsewhere: String) {
+    init(
+        plane: ServerPlane? = nil,
+        elsewhere: String,
+        reverifyOidc: (@MainActor () async throws -> Void)? = nil
+    ) {
+        self.plane = plane
         self.elsewhere = elsewhere
+        self.reverifyOidc = reverifyOidc
     }
 
     /// Runs `work`, asking the person to prove it is them when the server wants it. Throws ReverifyCancelled when they
@@ -34,9 +42,41 @@ final class RecentSignIn {
         do {
             return try await work()
         } catch let problem as ApiProblem where problem.reverifyWithinMinutes != nil {
+            if let plane, plane.authMode == .oidc {
+                try await reverifyWithOidc(plane)
+                return try await work()
+            }
+            if let reverifyOidc {
+                try await runOidcReverify(reverifyOidc)
+                return try await work()
+            }
             try await ask()
             _ = try await Account.shared.token(fresh: true)
             return try await work()
+        }
+    }
+
+    private func reverifyWithOidc(_ plane: ServerPlane) async throws {
+        if let reverifyOidc {
+            try await runOidcReverify(reverifyOidc)
+            return
+        }
+        guard plane.oidc != nil else {
+            throw Clerk.Problem(
+                code: nil,
+                message: String(localized: "This account can't confirm it's you in the app. \(elsewhere)")
+            )
+        }
+        try await runOidcReverify {
+            _ = try await plane.signInOidc(prompt: "login")
+        }
+    }
+
+    private func runOidcReverify(_ reverify: @MainActor () async throws -> Void) async throws {
+        do {
+            try await reverify()
+        } catch is ProviderSignIn.Cancelled {
+            throw ReverifyCancelled()
         }
     }
 

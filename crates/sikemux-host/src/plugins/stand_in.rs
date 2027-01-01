@@ -161,6 +161,10 @@ impl Plugins for StandIn {
         Plugins::remote_names(&self.host)
     }
 
+    fn configured_remotes(&self) -> Vec<(String, String)> {
+        Plugins::configured_remotes(&self.host)
+    }
+
     fn is_remote_mcp(&self, plugin: &str) -> bool {
         Plugins::is_remote_mcp(&self.host, plugin)
     }

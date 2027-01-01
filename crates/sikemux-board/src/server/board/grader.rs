@@ -1089,7 +1089,7 @@ pub fn parse_judge_json(raw: &str) -> Result<RawJudgeResponse, String> {
         (Some(start), Some(end)) if end >= start => stripped.get(start..=end).unwrap_or(stripped),
         _ => stripped,
     };
-    let mut parsed: RawJudgeResponse = serde_json::from_str(json_slice)
+    let mut parsed: RawJudgeResponse = sikemux_base::json::from_str(json_slice)
         .map_err(|err| format!("grader response was not valid JSON: {err}"))?;
     if !parsed.confidence.is_finite() {
         parsed.confidence = 0.0;

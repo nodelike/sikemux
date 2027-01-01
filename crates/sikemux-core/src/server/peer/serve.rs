@@ -29,6 +29,79 @@ use super::super::shares;
 use super::read::frames;
 use super::{has_left, now, LINGER, MAX_ACTIVE_AGENTS, MAX_INTENT_PATHS, OPENING};
 
+async fn check_peer_v1_with_refresh(
+    core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
+    ticket: &PeerTicket,
+    from: &str,
+) -> Result<(), sikemux_corekit::join::Refusal> {
+    match server.remote.check_peer(ticket, from) {
+        Ok(()) => Ok(()),
+        Err(sikemux_corekit::join::Refusal::UnknownKey) => {
+            if sikemux_remote::server::account::refresh_auth_config_on_unknown_key(core, server)
+                .await
+            {
+                server.remote.check_peer(ticket, from)
+            } else {
+                Err(sikemux_corekit::join::Refusal::UnknownKey)
+            }
+        }
+        Err(refusal) => Err(refusal),
+    }
+}
+
+pub(crate) async fn check_peer_v2_with_refresh(
+    core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
+    ticket: &PeerTicketV2,
+    from: &str,
+    min_epoch: u64,
+) -> Result<(), sikemux_corekit::join::Refusal> {
+    check_peer_v2_with_refresh_opts(
+        core,
+        server,
+        ticket,
+        from,
+        min_epoch,
+        sikemux_remote::server::account::UNKNOWN_KEY_REFRESH_TIMEOUT,
+        sikemux_remote::server::account::UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        sikemux_remote::server::account::UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_peer_v2_with_refresh_opts(
+    core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
+    ticket: &PeerTicketV2,
+    from: &str,
+    min_epoch: u64,
+    timeout: Duration,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+) -> Result<(), sikemux_corekit::join::Refusal> {
+    match server.remote.check_peer_v2(ticket, from, min_epoch, 0) {
+        Ok(()) => Ok(()),
+        Err(sikemux_corekit::join::Refusal::UnknownKey) => {
+            if sikemux_remote::server::account::refresh_auth_config_on_unknown_key_with(
+                core,
+                server,
+                timeout,
+                positive_cooldown,
+                negative_cooldown,
+            )
+            .await
+            {
+                server.remote.check_peer_v2(ticket, from, min_epoch, 0)
+            } else {
+                Err(sikemux_corekit::join::Refusal::UnknownKey)
+            }
+        }
+        Err(refusal) => Err(refusal),
+    }
+}
+
 pub(crate) async fn serve(
     core: Arc<Core>,
     server_id: sikemux_accounts::ServerId,
@@ -44,33 +117,55 @@ pub(crate) async fn serve(
         return;
     };
     let last = match join::receive::<PeerSay>(&mut reader, OPENING).await {
-        Ok(PeerSay::Ticket { mut ticket }) => match server.remote.check_peer(&ticket, &from) {
-            Ok(()) => {
-                ticket.org = server.canonical_org_id(&ticket.org);
-                let mut said = frames::<PeerSay>(reader);
-                answer(&core, &server, &from, ticket, &mut said, &mut writer).await
+        Ok(PeerSay::Ticket { mut ticket }) => {
+            match check_peer_v1_with_refresh(&core, &server, &ticket, &from).await {
+                Ok(()) => {
+                    ticket.org = server.canonical_org_id(&ticket.org);
+                    let mut said = frames::<PeerSay>(reader);
+                    answer(&core, &server, &from, ticket, &mut said, &mut writer).await
+                }
+                Err(refusal) => {
+                    eprintln!(
+                        "sikemux core: refused peer v1 ticket on {} from {from} (key_id={}): {}",
+                        server.server_id,
+                        ticket.key_id,
+                        refusal.reason()
+                    );
+                    Some(refused(refusal.reason()))
+                }
             }
-            Err(refusal) => Some(refused(refusal.reason())),
-        },
+        }
         Ok(PeerSay::TicketV2 { mut ticket }) => {
             let min_epoch = core
                 .peer()
                 .a2a
                 .min_revocation_epoch_for_server(&server, ticket.scope_id());
-            match server.remote.check_peer_v2(&ticket, &from, min_epoch, 0) {
+            match check_peer_v2_with_refresh(&core, &server, &ticket, &from, min_epoch).await {
                 Ok(()) => {
                     ticket.to_org = server.canonical_org_id(&ticket.to_org);
                     ticket.from_org = server.canonical_org_id(&ticket.from_org);
                     if let Err(reason) =
                         super::super::peer_a2a::verify_same_org_ticket(&core, &ticket)
                     {
+                        eprintln!(
+                            "sikemux core: refused peer v2 ticket on {} from {from}: {reason}",
+                            server.server_id
+                        );
                         Some(refused(reason))
                     } else {
                         let mut said = frames::<PeerSay>(reader);
                         answer_v2(&core, &server, &from, ticket, &mut said, &mut writer).await
                     }
                 }
-                Err(refusal) => Some(refused(refusal.reason())),
+                Err(refusal) => {
+                    eprintln!(
+                        "sikemux core: refused peer v2 ticket on {} from {from} (key_id={}): {}",
+                        server.server_id,
+                        ticket.key_id,
+                        refusal.reason()
+                    );
+                    Some(refused(refusal.reason()))
+                }
             }
         }
         _ => Some(refused("a session opens with a ticket")),
@@ -126,10 +221,12 @@ async fn answer(
                 PeerSay::Ticket { ticket: next } => {
                     let same = server.canonical_org_id(&next.org) == ticket.org
                         && next.member == ticket.member;
-                    match server.remote.check_peer(&next, from) {
+                    match check_peer_v1_with_refresh(core, server, &next, from).await {
                         Ok(()) if same => until = sikemux_accounts::peer::good_until(&next),
                         Ok(()) => return Some(refused("a session keeps one org and one person")),
-                        Err(refusal) => return Some(refused(refusal.reason())),
+                        Err(refusal) => {
+                            return Some(refused(refusal.reason()));
+                        }
                     }
                 }
                 PeerSay::Read { project } => {
@@ -249,13 +346,17 @@ async fn answer_v2(
                         .peer()
                         .a2a
                         .min_revocation_epoch_for_server(server, next.scope_id());
-                    match server.remote.check_peer_v2(&next, from, next_epoch, 0) {
+                    match check_peer_v2_with_refresh(core, server, &next, from, next_epoch).await {
                         Ok(()) => {
                             next.to_org = server.canonical_org_id(&next.to_org);
                             next.from_org = server.canonical_org_id(&next.from_org);
                             if let Err(reason) =
                                 super::super::peer_a2a::verify_same_org_ticket(core, &next)
                             {
+                                eprintln!(
+                                    "sikemux core: refused renewed peer v2 ticket on {} from {from}: {reason}",
+                                    server.server_id
+                                );
                                 return Some(refused(reason));
                             }
                             let same = next.scope_id() == ticket.scope_id()
@@ -269,7 +370,15 @@ async fn answer_v2(
                                 return Some(refused("a v2 session keeps one scope and one person"));
                             }
                         }
-                        Err(refusal) => return Some(refused(refusal.reason())),
+                        Err(refusal) => {
+                            eprintln!(
+                                "sikemux core: refused renewed peer v2 ticket on {} from {from} (key_id={}): {}",
+                                server.server_id,
+                                next.key_id,
+                                refusal.reason()
+                            );
+                            return Some(refused(refusal.reason()));
+                        }
                     }
                 }
                 PeerSay::AgentMessage { id, mut message } => {

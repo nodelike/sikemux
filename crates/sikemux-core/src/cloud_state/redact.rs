@@ -39,7 +39,7 @@ impl Redactor {
             .into_iter()
             .filter(|literal| literal.len() >= MIN_LITERAL)
             .collect();
-        literals.sort_by_key(|literal| std::cmp::Reverse(literal.len()));
+        sikemux_base::sort::by_key(&mut literals, |literal| std::cmp::Reverse(literal.len()));
         Self {
             enabled: chosen.unwrap_or(scope == Scope::SharedOrg),
             literals,

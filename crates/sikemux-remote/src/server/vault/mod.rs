@@ -234,6 +234,13 @@ impl Vault {
     }
 }
 
+pub async fn host_pq_keypair(
+    core: &Core,
+    host: &iroh::SecretKey,
+) -> Option<sikemux_crypto::pq::PqKeyPair> {
+    ensure_host_pq_key(core, host).await
+}
+
 pub(super) async fn ensure_host_pq_key(
     core: &Core,
     host: &iroh::SecretKey,
@@ -272,7 +279,7 @@ pub(super) async fn publish_pq_key(
     pq: &seal::PqKeyPair,
     advertised: Option<(&str, &str)>,
 ) -> bool {
-    let server = core.servers().primary();
+    let server = core.servers().primary_for_cloud_only("account_vault");
     publish_pq_key_on(core, &server, host, pq, advertised).await
 }
 
@@ -389,8 +396,8 @@ impl Keeper for HostKeeper {
 pub fn start(core: &Arc<Core>) {
     let keeper: &'static HostKeeper = Box::leak(Box::new(HostKeeper(Arc::downgrade(core))));
     sikemux_plugin_api::vault::keep(keeper);
-    tokio::spawn(sync::run(Arc::downgrade(core)));
-    tokio::spawn(sync::keep_uses(Arc::downgrade(core)));
+    sikemux_base::runtime::spawn_task(sync::run(Arc::downgrade(core)));
+    sikemux_base::runtime::spawn_task(sync::keep_uses(Arc::downgrade(core)));
     org::start(core);
 }
 
@@ -446,7 +453,9 @@ pub mod keys {
         key: &Key,
     ) -> CoreResult<()> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
@@ -464,7 +473,9 @@ pub mod keys {
         key: &Key,
     ) -> CoreResult<bool> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
@@ -520,7 +531,9 @@ pub mod keys {
 
     pub async fn open_account_vault(core: &Arc<Core>, account: &str) -> CoreResult<Option<Key>> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let me = host.public().to_string();

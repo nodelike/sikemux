@@ -1,12 +1,15 @@
 import type { ShareLink } from "@shared/share/link";
+import { IconCheck, IconDownload } from "@shared/ui/Icons";
 import {
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 import {
   ChunkedAssetLoader,
@@ -14,8 +17,10 @@ import {
   type ShareAssetEntry,
   type SharedDeliverableItem,
 } from "../chunkedAssets.ts";
+import { useAuthConfig } from "../../auth/context.tsx";
 import { ReaderBar } from "../ReaderBar.tsx";
 import { framedHtml, SandboxFrame, type ScrollPos } from "../SandboxFrame.tsx";
+import { saveFile } from "../saveFile.ts";
 import { DeckView, SlideView, useNarrow } from "./Deck.tsx";
 import { iconOf } from "./fileKinds.ts";
 import { SheetCorner, TableView, WorkbookView } from "./Ledger.tsx";
@@ -33,55 +38,6 @@ import "./reader.css";
 
 /** Which file each share had open, so a refreshed share comes back on the same one. */
 const remembered = new Map<string, string>();
-
-function DownloadIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="15"
-      height="15"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <path d="M12 15V3" />
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-      <path d="m7 10 5 5 5-5" />
-    </svg>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.4"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <path d="M20 6 9 17l-5-5" />
-    </svg>
-  );
-}
-
-function save(blob: Blob, name: string) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
-}
 
 /** Lets only a couple of rail tiles decrypt at once, so the open file comes first. */
 function queue(most: number) {
@@ -211,7 +167,7 @@ function DownloadCard({
         aria-busy={busy}
         onClick={onDownload}
       >
-        <DownloadIcon />
+        <IconDownload size={15} />
         Download
       </button>
     </div>
@@ -228,6 +184,7 @@ function Viewer({
   scrollRef,
   scroll,
   busy,
+  corner,
   onDownload,
 }: {
   item: SharedDeliverableItem;
@@ -238,6 +195,8 @@ function Viewer({
   /** Where a refreshed share reopens the page. */
   scroll: ScrollPos;
   busy: boolean;
+  /** Drawn over a file's view; a web page and a download card go without. */
+  corner: ReactNode;
   onDownload: () => void;
 }) {
   const viewing = viewingOf(item).kind;
@@ -292,28 +251,46 @@ function Viewer({
         onDownload={onDownload}
       />
     );
+  if (viewing === "deck" && model)
+    return <DeckView deck={(model as OpenDeck).deck} corner={corner} />;
+  let view: ReactNode;
   if (model === undefined)
-    return (
+    view = (
       <div className="rd-wait">
         <span />
         Opening {item.name}
       </div>
     );
-  if (viewing === "image")
-    return (
+  else if (viewing === "image")
+    view = (
       <div className="rd-image">
         <img src={model as string} alt={item.name} />
       </div>
     );
-  if (viewing === "pdf")
-    return (
+  else if (viewing === "pdf")
+    view = (
       <iframe className="rd-pdf" title={item.name} src={model as string} />
     );
-  if (viewing === "table") return <TableView sheet={model as Sheet} />;
-  if (viewing === "workbook")
-    return <WorkbookView workbook={model as Workbook} />;
-  return <DeckView deck={(model as OpenDeck).deck} />;
+  else if (viewing === "table") view = <TableView sheet={model as Sheet} />;
+  else view = <WorkbookView workbook={model as Workbook} />;
+  return (
+    <>
+      {view}
+      {corner}
+    </>
+  );
 }
+
+/** The page a reader sits inside, when it is not the whole page itself. */
+export type ReaderHost = {
+  /** Places in the host's own bar for the open file's name and its download button. */
+  name: HTMLElement | null;
+  actions: HTMLElement | null;
+  /** Puts the files in a strip above the view, for a host with little width to spare. */
+  stacked: boolean;
+  /** A file the person picked elsewhere on the page. A new object opens it again. */
+  pick: { name: string } | null;
+};
 
 /** A v3 share: one file read in place, or a set of files down a rail of tiles. */
 export default function UniversalReader({
@@ -322,12 +299,14 @@ export default function UniversalReader({
   page,
   scrollRef,
   scroll,
+  within,
 }: {
   link: ShareLink;
   proof: string;
   page: SealedPage;
   scrollRef: RefObject<ScrollPos>;
   scroll: ScrollPos;
+  within?: ReaderHost;
 }) {
   const loader = useMemo(
     () => new ChunkedAssetLoader(link, proof, page),
@@ -340,6 +319,8 @@ export default function UniversalReader({
     [page],
   );
   const narrow = useNarrow();
+  const stacked = within ? within.stacked : narrow;
+  const selfHosted = useAuthConfig().provider === "oidc";
   const [index, setIndex] = useState(() =>
     Math.max(
       0,
@@ -379,6 +360,17 @@ export default function UniversalReader({
     setIndex(at);
   }
 
+  const pick = within?.pick ?? null;
+  const [picked, setPicked] = useState(pick);
+  if (pick !== picked) {
+    setPicked(pick);
+    const at = pick ? items.findIndex(({ name }) => name === pick.name) : -1;
+    if (at >= 0 && at !== index) {
+      setStartScroll({ x: 0, y: 0 });
+      setIndex(at);
+    }
+  }
+
   async function busyWhile(
     key: string,
     text: string,
@@ -406,7 +398,7 @@ export default function UniversalReader({
 
   function downloadOne(one: SharedDeliverableItem) {
     void busyWhile(one.id, downloadName(one), async () =>
-      save(await store.blob(one), downloadName(one)),
+      saveFile(await store.blob(one), downloadName(one)),
     );
   }
 
@@ -423,15 +415,15 @@ export default function UniversalReader({
       const title = (page.title || "Shared files")
         .replace(/[\\/:*?"<>|]+/g, " ")
         .trim();
-      save(storedZip(files), `${title || "Shared files"}.zip`);
+      saveFile(storedZip(files), `${title || "Shared files"}.zip`);
     });
   }
 
   function onRailKey(event: KeyboardEvent<HTMLDivElement>) {
     const back =
-      event.key === "ArrowUp" || (narrow && event.key === "ArrowLeft");
+      event.key === "ArrowUp" || (stacked && event.key === "ArrowLeft");
     const ahead =
-      event.key === "ArrowDown" || (narrow && event.key === "ArrowRight");
+      event.key === "ArrowDown" || (stacked && event.key === "ArrowRight");
     if (!back && !ahead) return;
     event.preventDefault();
     choose(Math.min(items.length - 1, Math.max(0, index + (back ? -1 : 1))));
@@ -439,31 +431,49 @@ export default function UniversalReader({
 
   const itemBusy = busy.has(item.id);
   const canDownload = Boolean(item.assetRef || item.html);
+  const name = (
+    <span className="rd-name" title={item.name}>
+      <img src={iconOf(item)} alt="" />
+      <span>{item.name}</span>
+    </span>
+  );
+  const actions = canDownload ? (
+    <button
+      type="button"
+      className="sh-btn q rd-download"
+      disabled={itemBusy}
+      aria-busy={itemBusy}
+      aria-label={`Download ${downloadName(item)}`}
+      onClick={() => downloadOne(item)}
+    >
+      <IconDownload size={15} />
+      <span>Download</span>
+    </button>
+  ) : null;
+  const className = [
+    within ? "rq-doc" : "shared-page",
+    "rd",
+    single ? "single" : "set",
+    stacked ? "stacked" : "",
+  ].join(" ");
   return (
-    <div className={single ? "shared-page rd single" : "shared-page rd set"}>
-      <ReaderBar
-        center={
-          <span className="rd-name" title={item.name}>
-            <img src={iconOf(item)} alt="" />
-            <span>{item.name}</span>
-          </span>
-        }
-        actions={
-          canDownload ? (
-            <button
-              type="button"
-              className="sh-btn q rd-download"
-              disabled={itemBusy}
-              aria-busy={itemBusy}
-              aria-label={`Download ${downloadName(item)}`}
-              onClick={() => downloadOne(item)}
-            >
-              <DownloadIcon />
-              <span>Download</span>
-            </button>
-          ) : null
-        }
-      />
+    <div className={className.trim()}>
+      {within ? (
+        <>
+          {within.name ? createPortal(name, within.name) : null}
+          {within.actions ? createPortal(actions, within.actions) : null}
+        </>
+      ) : selfHosted ? null : (
+        <ReaderBar
+          center={name}
+          sealed={
+            single
+              ? "Only people with the full link can open this file."
+              : "Only people with the full link can open this set of files."
+          }
+          actions={actions}
+        />
+      )}
       <div className="rd-body">
         {single ? null : (
           <nav className="rd-rail" aria-label="Files">
@@ -479,7 +489,7 @@ export default function UniversalReader({
                 aria-busy={busy.has("all")}
                 onClick={downloadAll}
               >
-                <DownloadIcon />
+                <IconDownload size={15} />
               </button>
             </div>
             <div
@@ -500,7 +510,7 @@ export default function UniversalReader({
                   className={at === index ? "rd-row on" : "rd-row"}
                   onClick={() => choose(at)}
                 >
-                  <Tile item={each} store={store} run={run} narrow={narrow} />
+                  <Tile item={each} store={store} run={run} narrow={stacked} />
                   <span className="rd-row-text">
                     <span className="rd-row-name">{each.name}</span>
                     <span className="rd-row-meta">{each.shortSummary}</span>
@@ -520,13 +530,28 @@ export default function UniversalReader({
             scrollRef={scrollRef}
             scroll={startScroll}
             busy={itemBusy}
+            corner={
+              selfHosted && !within && canDownload ? (
+                <button
+                  type="button"
+                  className="sh-btn q rd-float"
+                  disabled={itemBusy}
+                  aria-busy={itemBusy}
+                  title="Download"
+                  aria-label={`Download ${downloadName(item)}`}
+                  onClick={() => downloadOne(item)}
+                >
+                  <IconDownload size={15} />
+                </button>
+              ) : null
+            }
             onDownload={() => downloadOne(item)}
           />
         </main>
       </div>
       {toast ? (
         <div key={toast.at} className="rd-toast" role="status">
-          {toast.failed ? null : <CheckIcon />}
+          {toast.failed ? null : <IconCheck size={14} />}
           {toast.text}
         </div>
       ) : null}

@@ -16,11 +16,12 @@ impl Delivering {
         HELD.get_or_init(Default::default)
     }
 
-    pub(super) fn start(id: &str) -> Option<Self> {
+    pub(super) fn start(server_id: &str, id: &str) -> Option<Self> {
+        let key = format!("{server_id}:{id}");
         Self::held()
             .locked()
-            .insert(id.to_owned())
-            .then(|| Self(id.to_owned()))
+            .insert(key.clone())
+            .then_some(Self(key))
     }
 }
 
@@ -53,10 +54,13 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         .filter(|event| event.r#type == AccountEventType::StashChanged)
         .filter_map(|event| event.stash_id.clone())
         .collect();
+    let server = core.servers().personal_default();
+    let server_id = server.server_id.as_str().to_owned();
     if !removed_ids.is_empty() || !changed_ids.is_empty() {
         let mut disk_evict = Vec::new();
         {
-            let mut state = StashState::shared().locked();
+            let state_arc = StashState::for_server(&server_id);
+            let mut state = state_arc.locked();
             for id in &removed_ids {
                 state.clear_taken(id);
                 disk_evict.extend(state.forget_item(id));
@@ -67,7 +71,10 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         }
         if !disk_evict.is_empty() {
             if let Some(dir) = core.config().attachment_dir.clone() {
-                tokio::task::spawn_blocking(move || remove_cached_files(&dir, &disk_evict));
+                let sid = server_id.clone();
+                sikemux_base::runtime::spawn_blocking(move || {
+                    remove_cached_files_on(&dir, &sid, &disk_evict)
+                });
             }
         }
     }
@@ -87,10 +94,10 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for id in ids {
-            match item(&core, &id).await {
-                Ok(item) => deliver(&core, item).await,
+            match item_on(&core, &server, &id).await {
+                Ok(item) => deliver_on(&core, &server, item).await,
                 Err(error) => eprintln!("sikemux core: could not read stash item {id}: {error}"),
             }
         }
@@ -101,10 +108,11 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
 /// connection is up again.
 pub(crate) fn catch_up(core: &Arc<Core>) {
     let core = core.clone();
-    tokio::spawn(async move {
+    let server = core.servers().personal_default();
+    sikemux_base::runtime::spawn_task(async move {
         let mut cursor = None;
         loop {
-            let list = match page(&core, StashTaken::False, cursor.as_deref()).await {
+            let list = match page_on(&core, &server, StashTaken::False, cursor.as_deref()).await {
                 Ok(list) => list,
                 Err(error) => {
                     eprintln!("sikemux core: could not read the stash: {error}");
@@ -112,7 +120,7 @@ pub(crate) fn catch_up(core: &Arc<Core>) {
                 }
             };
             for item in list.items {
-                deliver(&core, item).await;
+                deliver_on(&core, &server, item).await;
             }
             match list.cursor {
                 Some(next) => cursor = Some(next),
@@ -125,20 +133,20 @@ pub(crate) fn catch_up(core: &Arc<Core>) {
 /// Puts `item` in the chat it was shared to, when that chat is on this host, and marks it
 /// used. One shared to a chat since closed, or a project no longer open here, stays in the
 /// stash for the person to attach.
-pub(super) async fn deliver(core: &Arc<Core>, item: StashItem) {
+pub(super) async fn deliver_on(core: &Arc<Core>, server: &Arc<ServerContext>, item: StashItem) {
     if item.taken_at.is_some() {
         return;
     }
     let Some(target) = item.target.as_ref() else {
         return;
     };
-    if core.remote().core_id().as_deref() != Some(target.host_key.as_str()) {
+    if server.remote.core_id().as_deref() != Some(target.host_key.as_str()) {
         return;
     }
-    let Some(_delivering) = Delivering::start(&item.id) else {
+    let Some(_delivering) = Delivering::start(server.server_id.as_str(), &item.id) else {
         return;
     };
-    if let Err(error) = deliver_to(core, &item, target).await {
+    if let Err(error) = deliver_to_on(core, server, &item, target).await {
         eprintln!(
             "sikemux core: could not put stash item {} in its chat: {error}",
             item.id
@@ -146,8 +154,9 @@ pub(super) async fn deliver(core: &Arc<Core>, item: StashItem) {
     }
 }
 
-pub(super) async fn deliver_to(
+pub(super) async fn deliver_to_on(
     core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     item: &StashItem,
     target: &StashTarget,
 ) -> CoreResult<()> {
@@ -182,8 +191,8 @@ pub(super) async fn deliver_to(
         }
         _ => return Ok(()),
     };
-    into_draft(core, item, &agent_id).await?;
-    take(core, &item.id).await?;
+    into_draft_on(core, server, item, &agent_id).await?;
+    take_on(core, server, &item.id).await?;
     core.changed(What::Read(Topic::Stash));
     Ok(())
 }
@@ -206,7 +215,6 @@ pub(super) async fn new_chat(core: &Arc<Core>, folder: &str) -> CoreResult<Optio
     let agent_id = crate::server::names::new_agent_id();
     let chosen = super::super::launching::Launch {
         agent_id: agent_id.clone(),
-        project: Some(project.id.clone()),
         launcher,
         cwd: project.path.clone(),
         permission_mode: None,

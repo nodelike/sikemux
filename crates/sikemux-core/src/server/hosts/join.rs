@@ -20,11 +20,12 @@ use sikemux_wire::accounts::protocol::JoinTicket;
 use sikemux_wire::protocol::PendingDevice;
 
 use super::super::join::{clean, NAME_LIMIT, PLATFORM_LIMIT};
+use super::super::registry::ServerContext;
 use super::super::remote::{
-    self, answer_to, ask_person, Answer, Asking, Joining, RemotePairing, StoredLink,
+    self, answer_to_on, ask_person_on, Answer, Asking, Joining, RemotePairing, StoredLink,
 };
 use super::super::{Core, CoreError, CoreResult};
-use super::{addresses_of, adopt, dial, introduction, link};
+use super::{addresses_of, adopt_on, dial_on, introduction, link};
 
 const STEP: Duration = Duration::from_secs(15);
 /// Time for the other host to read the answer before the connection closes.
@@ -50,14 +51,17 @@ pub(crate) struct LinkParams {
 /// host's devices and links.
 pub(crate) async fn link_host(core: &Arc<Core>, params: LinkParams) -> CoreResult<RemotePairing> {
     let name = clean(&params.name, NAME_LIMIT);
-    if core.remote().core_id().as_ref() != Some(&params.ticket.phone) {
-        return Err("that ticket is for another host".into());
-    }
-    core.remote().approve_host(&params.ticket.host)?;
-    if let Linking::Declined = link_with(core, params).await? {
+    let server = core
+        .servers()
+        .all()
+        .into_iter()
+        .find(|s| s.remote.core_id().as_ref() == Some(&params.ticket.phone))
+        .ok_or_else(|| CoreError::from("that ticket is for another host"))?;
+    server.remote.approve_host(&params.ticket.host)?;
+    if let Linking::Declined = link_with_on(core, &server, params).await? {
         return Err(format!("{name} did not allow the link").into());
     }
-    Ok(remote::pairing(core))
+    Ok(remote::pairing_on(core, &server))
 }
 
 /// How asking another host to link ended, short of failing.
@@ -83,9 +87,13 @@ struct Hello {
     tailnet_id: Option<String>,
 }
 
-pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResult<Linking> {
-    let own = core
-        .remote()
+pub(super) async fn link_with_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    params: LinkParams,
+) -> CoreResult<Linking> {
+    let own = server
+        .remote
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded"))?;
     let ticket = params.ticket;
@@ -97,7 +105,7 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
     }
     let name = clean(&params.name, NAME_LIMIT);
     let addresses = addresses_of(&json!(params.addresses));
-    let connection = dial(core, &ticket.host, &addresses)
+    let (connection, server_id) = dial_on(core, server, &ticket.host, &addresses)
         .await
         .map_err(|error| CoreError::from(format!("{name} is out of reach: {error}")))?;
     let mut hello = introduction(core);
@@ -169,11 +177,11 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
         last_seen: Some(epoch_ms()),
         addresses: known,
     };
-    core.remote().add_link(link, remote::AdmittedBy::ThisHost)?;
+    server.remote.add_link(link, remote::AdmittedBy::ThisHost)?;
     core.tailscale()
         .note_host_tailnet_id(core, &ticket.host, tailnet_id, false);
-    adopt(core, &ticket.host, connection);
-    remote::announce(core);
+    adopt_on(core, &ticket.host, connection, Some(&server_id));
+    remote::announce_on(core, server);
     Ok(Linking::Linked)
 }
 
@@ -182,10 +190,14 @@ async fn finish(incoming: link::Incoming, connection: &Connection, answer: Value
     let _ = tokio::time::timeout(LINGER, connection.closed()).await;
 }
 
-/// A host not linked with this one asks to be. A `join` with a good ticket
-/// from this host's own account links them, or waits for the person while
+/// A host not linked with this one asks to be on `server`. A `join` with a good ticket
+/// from `server`'s account links them, or waits for the person while
 /// they asked to approve each new host.
-pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
+pub(super) async fn answer(
+    core: Arc<Core>,
+    server: Arc<crate::server::registry::ServerContext>,
+    connection: Connection,
+) {
     let Ok(_slot) = IN_PROGRESS.try_acquire() else {
         connection.close(0u32.into(), b"busy");
         return;
@@ -209,7 +221,12 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         finish(incoming, &connection, refused).await;
         return;
     };
-    if let Err(refusal) = core.remote().check_join(&hello.ticket, &host) {
+    if let Err(refusal) = server.remote.check_join(&hello.ticket, &host) {
+        if matches!(refusal, sikemux_corekit::join::Refusal::UnknownKey) {
+            sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                &core, &server,
+            );
+        }
         eprintln!(
             "sikemux core: refused a link from {}: {}",
             host.get(..8).unwrap_or(&host),
@@ -219,7 +236,7 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         finish(incoming, &connection, refused).await;
         return;
     }
-    if core.remote().tailnet_only() {
+    if server.remote.tailnet_only() {
         if let Err(reason) =
             (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
         {
@@ -235,7 +252,7 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
     let name = clean(&hello.name, NAME_LIMIT);
     let platform = clean(&hello.platform, PLATFORM_LIMIT);
     let addresses = addresses_of(&hello.addresses);
-    if !core.remote().admits(&host, Joining::Host) {
+    if !server.remote.admits(&host, Joining::Host) {
         let request = PendingDevice {
             id: uuid::Uuid::new_v4().to_string(),
             device_id: host.clone(),
@@ -250,8 +267,14 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
             addresses,
             kind: hello.kind,
         };
-        let asked = ask_person(&core, request, hello.ticket.account.clone(), asking);
-        match answer_to(&core, asked).await {
+        let asked = ask_person_on(
+            &core,
+            &server,
+            request,
+            hello.ticket.account.clone(),
+            asking,
+        );
+        match answer_to_on(&core, &server, asked).await {
             Answer::Allowed(_) => {}
             Answer::Denied => {
                 let declined = json!({ "result": "denied", "declined": true });
@@ -273,12 +296,12 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
             last_seen: Some(epoch_ms()),
             addresses,
         };
-        if let Err(error) = core.remote().add_link(link, remote::AdmittedBy::Ticket) {
+        if let Err(error) = server.remote.add_link(link, remote::AdmittedBy::Ticket) {
             let refused = json!({ "result": "refused", "reason": error.to_string() });
             finish(incoming, &connection, refused).await;
             return;
         }
-        remote::announce(&core);
+        remote::announce_on(&core, &server);
     }
     core.tailscale()
         .note_host_tailnet_id(&core, &host, hello.tailnet_id, false);
@@ -287,7 +310,7 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         fields.insert("result".into(), "allowed".into());
     }
     incoming.reply(Ok(reply)).await;
-    adopt(&core, &host, connection);
+    adopt_on(&core, &host, connection, Some(server.server_id.as_str()));
     // The account's name for the new host replaces the one it gave itself.
     core.hosts().relink.now();
 }

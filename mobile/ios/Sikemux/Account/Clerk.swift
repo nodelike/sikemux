@@ -91,12 +91,15 @@ enum Clerk {
         }
     }
 
-    struct Problem: LocalizedError {
+    struct Problem: LocalizedError, TokenStatusError {
         /// Clerk's status, or nil when it could not be reached.
         var status: Int?
         let code: String?
         let message: String
         var errorDescription: String? { message }
+        var tokenErrorStatus: Int? { status }
+        var tokenErrorMessage: String { message }
+        var isTerminalTokenFailure: Bool { status == 401 || status == 404 }
     }
 
     private struct Answer<Response: Decodable>: Decodable {

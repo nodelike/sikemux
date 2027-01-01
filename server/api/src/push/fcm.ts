@@ -185,17 +185,38 @@ export class FcmProvider implements PushProvider {
   ): Promise<Response | Error> {
     const activity =
       message.kind === "activity" || message.kind === "activity_end";
-    const body = {
-      message: {
-        token: message.token,
-        data: { b: message.blob, c: message.collapseId, t: message.kind },
-        android: {
-          priority: message.kind === "clear" ? "normal" : "high",
-          ...(activity ? { collapse_key: message.collapseId } : {}),
-          ttl: `${Math.min(MAX_TTL_SECONDS, Math.max(0, Math.ceil(message.ttlSeconds)))}s`,
-        },
-      },
-    };
+    const ttl = `${Math.min(MAX_TTL_SECONDS, Math.max(0, Math.ceil(message.ttlSeconds)))}s`;
+    const body = message.alert
+      ? {
+          message: {
+            token: message.token,
+            notification: {
+              title: message.alert.title,
+              body: message.alert.body,
+            },
+            data: { c: message.collapseId, t: message.kind },
+            android: {
+              priority: "high",
+              collapse_key: message.collapseId,
+              ttl,
+              notification: {
+                channel_id: "needs-you",
+                tag: message.collapseId,
+              },
+            },
+          },
+        }
+      : {
+          message: {
+            token: message.token,
+            data: { b: message.blob, c: message.collapseId, t: message.kind },
+            android: {
+              priority: message.kind === "clear" ? "normal" : "high",
+              ...(activity ? { collapse_key: message.collapseId } : {}),
+              ttl,
+            },
+          },
+        };
     try {
       return await fetch(
         `${this.endpoint}/v1/projects/${encodeURIComponent(this.account.projectId)}/messages:send`,

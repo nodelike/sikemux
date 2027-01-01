@@ -100,9 +100,6 @@ pub enum Read {
     VaultApprovals,
     /// Pending agent-drafted bug reports awaiting explicit human approval.
     BugReports,
-    /// Every agent on every host with the limits that hold them, for the Swarm page while it
-    /// is in front.
-    SwarmSafety,
     /// Every thought dumped and where each went, for the Thoughts page while it is in front.
     Thoughts,
     /// This host's open team threads: teammates' agents working with the person's.
@@ -171,7 +168,6 @@ impl Read {
             Read::Theme => (call::Theme::METHOD, &[Topic::Preferences]),
             Read::Plugins => (call::Plugins::METHOD, &[Topic::Plugins]),
             Read::Hosts => (call::Hosts::METHOD, &[Topic::Hosts]),
-            Read::SwarmSafety => (call::SwarmSafety::METHOD, &[Topic::SwarmSafety]),
             Read::Thoughts => (call::ThoughtList::METHOD, &[Topic::Thoughts]),
             Read::Admissions => (call::Admissions::METHOD, &[Topic::Hosts]),
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
@@ -1002,11 +998,6 @@ impl Workbench {
                 ) {
                     self.bug_cards.notify(cx);
                     self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
-                }
-            }
-            Read::SwarmSafety => {
-                if let Some(view) = decoded(value, "swarm") {
-                    self.swarm_read(view, cx);
                 }
             }
             Read::Thoughts => {

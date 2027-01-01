@@ -17,11 +17,12 @@ use sikemux_client::join::APPROVAL_TIMEOUT;
 use sikemux_wire::accounts::protocol::JoinTicket;
 use sikemux_wire::protocol::PendingDevice;
 
-use super::super::account::api::{as_host, host_send_any, retry_after, Upload};
+use super::super::account::api::{as_host_on, host_send_any_on, retry_after, Upload};
 use super::super::join::{clean, NAME_LIMIT};
-use super::super::remote::{answer_to, ask_person, Asking, Joining};
+use super::super::registry::ServerContext;
+use super::super::remote::{answer_to_on, ask_person_on, Asking, Joining};
 use super::super::{Core, CoreError, CoreResult};
-use super::join::{link_with, LinkParams, Linking};
+use super::join::{link_with_on, LinkParams, Linking};
 
 /// How soon a pass that found one already running looks again.
 const AGAIN: Duration = Duration::from_secs(5);
@@ -29,30 +30,39 @@ const AGAIN: Duration = Duration::from_secs(5);
 /// answer at all.
 const BUSY: Duration = Duration::from_secs(60);
 
-/// Forgets the linked hosts that `hosts`, the account's, no longer holds.
-pub(crate) fn forget_hosts_off_account(core: &Core, hosts: &DeviceList) -> CoreResult<()> {
+/// Forgets the linked hosts that `hosts`, the account's, no longer holds on `server`.
+pub(crate) fn forget_hosts_off_account_on(
+    core: &Core,
+    server: &ServerContext,
+    hosts: &DeviceList,
+) -> CoreResult<()> {
     let keys: Vec<String> = hosts.devices.iter().map(|host| host.key.clone()).collect();
-    let names: Vec<(String, String)> = (core.remote().links().into_iter())
+    let names: Vec<(String, String)> = (server.remote.links().into_iter())
         .map(|link| (link.id, link.name))
         .collect();
-    let gone = core.remote().forget_links_off(&keys)?;
+    let gone = server.remote.forget_links_off(&keys)?;
     for host in &gone {
         let name = (names.iter())
             .find(|(id, _)| id == host)
             .map_or(host.as_str(), |(_, name)| name);
-        super::rehome::host_removed(core, host, name);
+        super::rehome::host_removed(core, server, host, name);
         super::unlinked(core, host, "it was removed from your account");
     }
     if !gone.is_empty() {
-        super::super::remote::announce(core);
+        super::super::remote::announce_on(core, server);
     }
     Ok(())
 }
 
-/// Links this host with every other host on its account it is not linked
+/// Links this host with every other host on each signed-in account it is not linked
 /// with yet. One pass at a time; a pass asked for meanwhile runs after.
 pub(crate) fn relink(core: &Arc<Core>) {
-    if core.remote().signed_in_api().is_none() {
+    let any_signed_in = core
+        .servers()
+        .all()
+        .into_iter()
+        .any(|server| server.remote.signed_in_api().is_some());
+    if !any_signed_in {
         return;
     }
     if core.hosts().linking.swap(true, Ordering::AcqRel) {
@@ -62,7 +72,7 @@ pub(crate) fn relink(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Err(error) = link_all(&core).await {
             eprintln!("sikemux core: could not link with the account's other hosts: {error}");
             core.hosts().relink.at(epoch_ms() + BUSY.as_millis() as u64);
@@ -72,33 +82,62 @@ pub(crate) fn relink(core: &Arc<Core>) {
 }
 
 async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
-    let own = core
-        .remote()
+    let mut first_err: Option<CoreError> = None;
+    let servers: Vec<Arc<ServerContext>> = core
+        .servers()
+        .all()
+        .into_iter()
+        .filter(|server| server.remote.signed_in_api().is_some())
+        .collect();
+    for server in servers {
+        if let Err(error) = link_all_on(core, &server).await {
+            if first_err.is_none() {
+                first_err = Some(error);
+            } else {
+                eprintln!(
+                    "sikemux core: could not link hosts on {}: {error}",
+                    server.server_id
+                );
+            }
+        }
+    }
+    if let Some(error) = first_err {
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn link_all_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreResult<()> {
+    let own = server
+        .remote
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded"))?;
-    let hosts: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
-    forget_hosts_off_account(core, &hosts)?;
-    super::super::host::note_account_name(
-        (hosts.devices.iter())
-            .find(|host| host.key == own)
-            .map(|host| host.name.clone()),
-    );
+    let hosts: DeviceList =
+        as_host_on(core, server, Method::GET, "/v1/devices?role=host", None).await?;
+    forget_hosts_off_account_on(core, server, &hosts)?;
+    if server.is_primary() {
+        super::super::host::note_account_name(
+            (hosts.devices.iter())
+                .find(|host| host.key == own)
+                .map(|host| host.name.clone()),
+        );
+    }
     let names: Vec<(String, String)> = hosts
         .devices
         .iter()
         .map(|host| (host.key.clone(), host.name.clone()))
         .collect();
-    if core.remote().name_links(&names)? {
-        super::super::remote::announce(core);
+    if server.remote.name_links(&names)? {
+        super::super::remote::announce_on(core, server);
     }
     let on_account: Vec<String> = hosts.devices.iter().map(|host| host.key.clone()).collect();
-    let linked: Vec<String> = core
-        .remote()
+    let linked: Vec<String> = server
+        .remote
         .links()
         .into_iter()
         .map(|link| link.id)
         .collect();
-    let declined = core.remote().declined_links();
+    let declined = server.remote.declined_links();
     let now = epoch_ms();
     let mut next = None;
     let mut links = Vec::new();
@@ -107,23 +146,23 @@ async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
             || host.key == own
             || linked.contains(&host.key)
             || declined.contains(&host.key)
-            || core.remote().removed_here(&host.key)
+            || server.remote.removed_here(&host.key)
         {
             continue;
         }
-        if !core.remote().admits(&host.key, Joining::Host) {
-            match core.remote().may_ask_about(&host.key, now) {
+        if !server.remote.admits(&host.key, Joining::Host) {
+            match server.remote.may_ask_about(&host.key, now) {
                 Some(at) if at > now => next = sooner(next, at),
-                Some(_) => ask_about(core, &host),
+                Some(_) => ask_about(core, server, &host),
                 None => {}
             }
             continue;
         }
-        if let Some(due) = core.remote().relink_due(&host.key).filter(|due| *due > now) {
+        if let Some(due) = server.remote.relink_due(&host.key).filter(|due| *due > now) {
             next = sooner(next, due);
             continue;
         }
-        let ticket = match ticket(core, &own, &host.key).await {
+        let ticket = match ticket_on(core, server, &own, &host.key).await {
             Ok(Ticket::Issued(ticket)) => ticket,
             Ok(Ticket::Later(at)) => {
                 next = sooner(next, at);
@@ -134,7 +173,7 @@ async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
                     "sikemux core: no ticket to link with {}: {error}",
                     host.key.get(..8).unwrap_or(&host.key)
                 );
-                next = sooner(next, core.remote().relink_failed(&host.key));
+                next = sooner(next, server.remote.relink_failed(&host.key));
                 continue;
             }
         };
@@ -145,6 +184,7 @@ async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
             addresses: Vec::new(),
         };
         let core = core.clone();
+        let server = server.clone();
         let on_account = on_account.clone();
         links.push(async move {
             let named = if host.name.is_empty() {
@@ -152,22 +192,22 @@ async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
             } else {
                 &host.name
             };
-            match link_with(&core, params).await {
+            match link_with_on(&core, &server, params).await {
                 Ok(Linking::Linked) => {
-                    core.remote().relink_succeeded(&host.key);
+                    server.remote.relink_succeeded(&host.key);
                     None
                 }
                 Ok(Linking::Declined) => {
-                    core.remote().relink_succeeded(&host.key);
+                    server.remote.relink_succeeded(&host.key);
                     eprintln!("sikemux core: {named} turned down linking; it is not asked again");
-                    if let Err(error) = core.remote().decline_link(&host.key, &on_account) {
+                    if let Err(error) = server.remote.decline_link(&host.key, &on_account) {
                         eprintln!("sikemux core: could not save that {named} turned down linking: {error}");
                     }
                     None
                 }
                 Err(error) => {
                     eprintln!("sikemux core: could not link with {named}: {error}");
-                    Some(core.remote().relink_failed(&host.key))
+                    Some(server.remote.relink_failed(&host.key))
                 }
             }
         });
@@ -187,8 +227,8 @@ async fn link_all(core: &Arc<Core>) -> CoreResult<()> {
 
 /// Asks the person here about a host the account lists, while they have each approved. Waits
 /// apart from the pass that found it, and their answer starts another.
-fn ask_about(core: &Arc<Core>, host: &Device) {
-    let Some(account) = core.remote().owner() else {
+fn ask_about(core: &Arc<Core>, server: &Arc<ServerContext>, host: &Device) {
+    let Some(account) = server.remote.owner() else {
         return;
     };
     let name = clean(&host.name, NAME_LIMIT);
@@ -200,9 +240,12 @@ fn ask_about(core: &Arc<Core>, host: &Device) {
         from_account: true,
         expires_at: epoch_ms() + APPROVAL_TIMEOUT.as_millis() as u64,
     };
-    let asked = ask_person(core, request, account, Asking::Listed);
+    let asked = ask_person_on(core, server, request, account, Asking::Listed);
     let core = core.clone();
-    tokio::spawn(async move { answer_to(&core, asked).await });
+    let server = server.clone();
+    sikemux_base::runtime::spawn_task(async move {
+        let _ = answer_to_on(&core, &server, asked).await;
+    });
 }
 
 fn platform_of(host: &Device) -> String {
@@ -222,10 +265,15 @@ enum Ticket {
 
 /// A ticket for this host, `own`, to join `host`, or when the account will
 /// give one if it asks to wait.
-async fn ticket(core: &Core, own: &str, host: &str) -> CoreResult<Ticket> {
+async fn ticket_on(
+    _core: &Core,
+    server: &ServerContext,
+    own: &str,
+    host: &str,
+) -> CoreResult<Ticket> {
     let body = serde_json::to_vec(&json!({ "host": host }))?;
-    let response = host_send_any(
-        core,
+    let response = host_send_any_on(
+        server,
         Method::POST,
         &format!("/v1/devices/{own}/join"),
         Some(Upload {
@@ -249,4 +297,94 @@ async fn ticket(core: &Core, own: &str, host: &str) -> CoreResult<Ticket> {
         .await
         .map_err(|error| CoreError::from(error.to_string()))?;
     Ok(Ticket::Issued(ticket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::protocol::{Device, DeviceList, DeviceRole, Platform};
+    use crate::server::registry::ServerEntry;
+    use crate::server::ServerCore;
+    use sikemux_calls::remote::AdmittedBy;
+    use sikemux_remote::server::remote::StoredLink;
+
+    fn sample_link(id: &str, name: &str) -> StoredLink {
+        StoredLink {
+            id: id.into(),
+            name: name.into(),
+            platform: "linux".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: None,
+            addresses: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn forget_hosts_off_account_on_ee_does_not_wipe_cloud_linked_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let cloud = core.servers().primary();
+        let ee_entry =
+            ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+
+        cloud
+            .remote
+            .change(|stored| {
+                stored.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        ee.remote
+            .change(|stored| {
+                stored.enabled = true;
+                Ok(())
+            })
+            .unwrap();
+
+        cloud
+            .remote
+            .add_link(sample_link("cloud-host-1", "Cloud Mac"), AdmittedBy::SignIn)
+            .unwrap();
+        cloud
+            .remote
+            .add_link(
+                sample_link("cloud-host-2", "Cloud Linux"),
+                AdmittedBy::SignIn,
+            )
+            .unwrap();
+        ee.remote
+            .add_link(sample_link("ee-host-keep", "EE Keep"), AdmittedBy::SignIn)
+            .unwrap();
+        ee.remote
+            .add_link(sample_link("ee-host-gone", "EE Gone"), AdmittedBy::SignIn)
+            .unwrap();
+
+        // Reconcile EE host list through RemoteAbove (same path as account::devices::remove_device).
+        let ee_listed = DeviceList {
+            devices: vec![Device {
+                key: "ee-host-keep".into(),
+                name: "EE Keep".into(),
+                role: DeviceRole::Host,
+                platform: Platform::Linux,
+                channel: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                last_seen_at: None,
+            }],
+        };
+        (core.remote_above().forget_hosts_off_account)(&core, &ee, &ee_listed).unwrap();
+
+        // EE reconciled accurately...
+        let ee_links: Vec<String> = ee.remote.links().into_iter().map(|l| l.id).collect();
+        assert_eq!(ee_links, vec!["ee-host-keep".to_owned()]);
+
+        // ...while Cloud linked hosts are completely untouched!
+        let mut cloud_links: Vec<String> = cloud.remote.links().into_iter().map(|l| l.id).collect();
+        cloud_links.sort();
+        assert_eq!(
+            cloud_links,
+            vec!["cloud-host-1".to_owned(), "cloud-host-2".to_owned()]
+        );
+    }
 }

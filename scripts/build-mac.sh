@@ -94,28 +94,64 @@ CODESIGN_ARGS=(--force --options runtime --entitlements "$ROOT/packaging/Entitle
 /usr/bin/codesign "${CODESIGN_ARGS[@]}" "$APP_PATH"
 
 
-# Release builds pack the ULMO DMG once in scripts/sign-mac.sh after signing; local builds pack it here.
+# Pack the ULMO DMG for local builds, or a throwaway preflight DMG for release builds so
+# oversized bundles abort in seconds before uploading artifacts or calling Apple notarytool.
+LAYOUT="$(mktemp -d)"
+VOLUME=""
+cleanup_dmg() {
+  if [[ -n "$VOLUME" ]]; then
+    /usr/bin/hdiutil detach "$VOLUME" -quiet >/dev/null 2>&1 || true
+  fi
+  rm -rf "$LAYOUT" "$LAYOUT.rw.dmg" "$LAYOUT.volume" "$LAYOUT.preflight.dmg"
+}
+trap cleanup_dmg EXIT
+
 if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
   DMG="$BUNDLE/dmg/${APP_NAME}_${APP_VERSION}_aarch64.dmg"
-  LAYOUT="$(mktemp -d)"
-  trap 'rm -rf "$LAYOUT"' EXIT
-  mkdir "$LAYOUT/.background"
-  /usr/bin/ditto "$APP_PATH" "$LAYOUT/$APP_NAME.app"
-  ln -s /Applications "$LAYOUT/Applications"
-  /usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
-  /usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"
-  /usr/bin/ditto "$ROOT/packaging/icons/build/sikemux.icns" "$LAYOUT/.VolumeIcon.icns"
-  /usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$LAYOUT.rw.dmg" ||
-    fail "could not lay out the DMG"
-  VOLUME="$LAYOUT.volume"
-  mkdir "$VOLUME"
-  /usr/bin/hdiutil attach "$LAYOUT.rw.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$VOLUME" -quiet || fail "could not mount the DMG"
-  /usr/bin/SetFile -a C "$VOLUME" || fail "could not give the DMG its icon"
-  /usr/bin/hdiutil detach "$VOLUME" -quiet || fail "could not unmount the DMG"
-  /usr/bin/hdiutil convert "$LAYOUT.rw.dmg" -format ULMO -o "$DMG" -ov -quiet || fail "could not pack $DMG"
-  rm -rf "$LAYOUT.rw.dmg" "$VOLUME"
-  DMG_BYTES="$(stat -f%z "$DMG")"
-  ((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
+else
+  DMG="$LAYOUT.preflight.dmg"
+fi
+mkdir "$LAYOUT/.background"
+/usr/bin/ditto "$APP_PATH" "$LAYOUT/$APP_NAME.app"
+ln -s /Applications "$LAYOUT/Applications"
+/usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
+/usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"
+/usr/bin/ditto "$ROOT/packaging/icons/build/sikemux.icns" "$LAYOUT/.VolumeIcon.icns"
+/usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$LAYOUT.rw.dmg" ||
+  fail "could not lay out the DMG"
+VOLUME="$LAYOUT.volume"
+mkdir "$VOLUME"
+/usr/bin/hdiutil attach "$LAYOUT.rw.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$VOLUME" -quiet || fail "could not mount the DMG"
+/usr/bin/SetFile -a C "$VOLUME" || fail "could not give the DMG its icon"
+/usr/bin/hdiutil detach "$VOLUME" -quiet || fail "could not unmount the DMG"
+VOLUME=""
+/usr/bin/hdiutil convert "$LAYOUT.rw.dmg" -format ULMO -o "$DMG" -ov -quiet || fail "could not pack $DMG"
+rm -rf "$LAYOUT.rw.dmg" "$LAYOUT.volume"
+DMG_BYTES="$(file_size_bytes "$DMG")"
+if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
+  check_dmg_size_budget "ULMO DMG ($(basename "$DMG"))" "$DMG_BYTES" || fail "$DMG exceeds hard cap"
+else
+  rm -f "$DMG"
+  check_dmg_size_budget "Pre-sign ULMO DMG" "$DMG_BYTES" "$PRESIGN_OVERHEAD_BYTES" ||
+    fail "pre-sign ULMO DMG exceeds hard cap (aborting before upload/notarization)"
+fi
+
+echo "→ Checking pre-sign updater archive size budgets"
+PREFLIGHT_TAR_INFO="$(measure_updater_archive_bytes "$APP_PATH")"
+read -r PREFLIGHT_TAR_BYTES PREFLIGHT_TAR_COMPRESSOR <<<"$PREFLIGHT_TAR_INFO"
+if [[ "$PREFLIGHT_TAR_COMPRESSOR" == "libdeflate-gzip" ]]; then
+  TAR_OVERHEAD="$PRESIGN_OVERHEAD_BYTES"
+else
+  TAR_OVERHEAD=$((PRESIGN_OVERHEAD_BYTES - GZIP_FALLBACK_SLACK_BYTES))
+fi
+check_update_size_budget "Pre-sign updater archive ($PREFLIGHT_TAR_COMPRESSOR)" "$PREFLIGHT_TAR_BYTES" "$TAR_OVERHEAD" ||
+  fail "pre-sign updater archive exceeds hard cap (aborting before upload/notarization)"
+if command -v zstd >/dev/null 2>&1; then
+  PREFLIGHT_ZST_BYTES="$(measure_updater_zst_archive_bytes "$APP_PATH")"
+  check_update_zst_size_budget "Pre-sign updater archive (zstd -19 --long=$UPDATER_ZSTD_WINDOW_LOG)" "$PREFLIGHT_ZST_BYTES" "$PRESIGN_OVERHEAD_BYTES" ||
+    fail "pre-sign updater zstd archive exceeds hard cap (aborting before upload/notarization)"
+else
+  echo "  ! zstd not installed locally; skipping pre-sign .tar.zst budget check (brew install zstd)" >&2
 fi
 
 [[ -d "$APP_PATH" ]] || fail "missing app at $APP_PATH"

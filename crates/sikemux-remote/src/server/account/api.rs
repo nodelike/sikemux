@@ -13,7 +13,6 @@ use sikemux_process::sync::Locked;
 
 use crate::accounts::HostRequest;
 use crate::server::registry::ServerContext;
-use crate::server::remote_state::RemoteParts;
 
 use super::super::{Core, CoreError, CoreResult};
 
@@ -38,21 +37,11 @@ async fn as_host_value_on(
             &error,
         )
     })?;
-    serde_json::from_slice(&body).map_err(|error| {
+    sikemux_base::json::from_slice(&body).map_err(|error| {
         CoreError::from(format!(
             "the accounts server's answer to {path} is not what this build reads: {error}"
         ))
     })
-}
-
-pub async fn as_host<T: DeserializeOwned>(
-    core: &Core,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
-) -> CoreResult<T> {
-    let primary = core.servers().primary();
-    as_host_on(core, &primary, method, path, body).await
 }
 
 pub async fn as_host_on<T: DeserializeOwned>(
@@ -87,17 +76,6 @@ fn unused_second(request: String) -> u64 {
         .max(first_free);
     signed.insert(request, second);
     second
-}
-
-/// Calls the accounts API on the primary server as this host, signed with its key.
-pub async fn host_request(
-    core: &Core,
-    method: Method,
-    path: &str,
-    body: Option<Value>,
-) -> CoreResult<reqwest::Response> {
-    let primary = core.servers().primary();
-    host_request_on(core, &primary, method, path, body).await
 }
 
 /// Dual-actor audit headers parsed by `sikemux-ee` on verified `SikemuxHost` requests.
@@ -215,17 +193,6 @@ pub struct Upload {
     pub headers: Vec<(&'static str, String)>,
 }
 
-/// Calls the primary accounts API as this host, signed with its key over `body`.
-pub async fn host_send(
-    core: &Core,
-    method: Method,
-    path: &str,
-    body: Option<Upload>,
-) -> CoreResult<reqwest::Response> {
-    let primary = core.servers().primary();
-    host_send_on(core, &primary, method, path, body).await
-}
-
 /// Calls `server`'s accounts API as this host, signed with `server`'s key over `body`.
 pub async fn host_send_on(
     core: &Core,
@@ -254,6 +221,10 @@ pub async fn host_send_on_with_headers(
             crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
         {
             server.account.set_pending_approval(Some(reason.clone()));
+            server.set_reach(
+                sikemux_view::device::ServerReach::PendingApproval,
+                Some(reason.clone()),
+            );
             super::show_on(core, server).await;
             return Err(CoreError::from(reason));
         }
@@ -267,7 +238,7 @@ pub async fn host_send_on_with_headers(
 }
 
 fn error_message(status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(body) {
+    if let Ok(parsed) = sikemux_base::json::from_str::<crate::accounts::protocol::ApiError>(body) {
         let message = parsed.error.message.trim();
         if !message.is_empty() {
             return message.to_owned();
@@ -284,18 +255,6 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
     } else {
         format!("the accounts server answered {status}: {trimmed}")
     }
-}
-
-/// Signs a request to the primary accounts API as this host, returning
-/// `(api_origin, authorization_header, body_sha256_hex)`.
-pub fn sign_host_request(
-    core: &Core,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> CoreResult<(String, String, String)> {
-    let primary = core.servers().primary();
-    sign_host_request_on(&primary, method, path, body)
 }
 
 /// Signs a request to `server`'s accounts API using `server`'s isolated Ed25519 host key.
@@ -326,17 +285,6 @@ pub fn sign_host_request_on(
         format!("SikemuxHost {key}.{}.{signature}", request.time),
         body_sha256,
     ))
-}
-
-/// Like [`host_send`], answering with whatever the primary server answered.
-pub async fn host_send_any(
-    core: &Core,
-    method: Method,
-    path: &str,
-    body: Option<Upload>,
-) -> CoreResult<reqwest::Response> {
-    let primary = core.servers().primary();
-    host_send_any_on(&primary, method, path, body).await
 }
 
 /// Like [`host_send_on`], answering with whatever `server` answered, using `server`'s isolated

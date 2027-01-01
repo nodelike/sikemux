@@ -441,7 +441,12 @@ pub(crate) fn fronted(core: &Core) -> HashSet<String> {
 /// The layout, with the chosen host dropped once it is no longer linked with this one.
 fn on_linked_host(core: &Core, mut layout: Layout) -> Layout {
     if let Some(chosen) = &layout.chosen_host {
-        if !core.remote().links().iter().any(|link| &link.id == chosen) {
+        if !core
+            .servers()
+            .all_links()
+            .iter()
+            .any(|link| &link.id == chosen)
+        {
             layout.chosen_host = None;
         }
     }
@@ -516,7 +521,7 @@ fn fitted(
                     .any(|tab| holds(&tab.pane, PaneKind::Agent, &agent.id))
             })
             .collect();
-        created.sort_by_key(|agent| agent.created_at);
+        sikemux_base::sort::by_key(&mut created, |agent| agent.created_at);
         for agent in created {
             strip.tabs.push(tab(
                 format!("agent:{}", agent.id),
@@ -973,11 +978,17 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
             Front::of(&shared).lay_over(&mut layout);
         }
         let paired: HashSet<String> = core
-            .remote()
-            .status()
-            .devices
+            .servers()
+            .all()
             .into_iter()
-            .map(|paired| paired.id)
+            .flat_map(|server| {
+                server
+                    .remote
+                    .status()
+                    .devices
+                    .into_iter()
+                    .map(|paired| paired.id)
+            })
             .collect();
         fronts.retain(|device, _| paired.contains(device));
         *kept = layout;
@@ -1548,7 +1559,7 @@ pub(crate) fn choose_host(core: &Core, params: HostParams) -> CoreResult<()> {
         match params.host.split_once(':') {
             None if params.host == "this" => layout.chosen_host = None,
             Some(("host", key)) => {
-                if !core.remote().links().iter().any(|link| link.id == key) {
+                if !core.servers().all_links().iter().any(|link| link.id == key) {
                     return Err("that host is not linked with this one".into());
                 }
                 layout.chosen_host = Some(key.to_owned());

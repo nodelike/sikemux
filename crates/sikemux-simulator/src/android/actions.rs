@@ -10,7 +10,7 @@ use crate::SimResult;
 use super::parse::{
     button_code, display_from_value, is_runtime_restart_error, key_code, orientation_name,
     parse_attach_probe, parse_display_probe, quoted, rotation_of, runtime_restarting_error,
-    save_screenshot, tree, tree_has_elements, turned,
+    save_screenshot, tree, tree_has_elements, turned, DisplayState,
 };
 use super::{
     grpc, is_phone, sdk, terminate_emulator_pid, watch_emulator, Android, Display,
@@ -26,6 +26,12 @@ impl Android {
         }
     }
 
+    fn record_panel(&self, serial: &str, state: &DisplayState) {
+        if let Some(panel) = state.physical_size {
+            self.panels.locked().insert(serial.to_owned(), panel);
+        }
+    }
+
     pub(super) async fn display(&self, serial: &str) -> SimResult<Display> {
         if let Some(known) = self.displays.locked().get(serial) {
             return Ok(*known);
@@ -38,6 +44,7 @@ impl Android {
         let restart_hit = match &probed {
             Ok(output) => {
                 let state = parse_display_probe(output);
+                self.record_panel(serial, &state);
                 if let Some(display) = state.effective_display() {
                     self.record_display(serial, display, None);
                     return Ok(display);
@@ -70,6 +77,7 @@ impl Android {
             Err(error) => return Err(error),
         };
         let state = parse_display_probe(&output);
+        self.record_panel(serial, &state);
         let display = state.effective_display().ok_or_else(|| {
             if is_runtime_restart_error(&output) {
                 runtime_restarting_error(serial, space)
@@ -114,6 +122,7 @@ impl Android {
         }
         self.record_system_server_pid(&serial, parsed.system_server_pid);
         let state = parsed.display;
+        self.record_panel(&serial, &state);
         if let Some(display) = state.effective_display() {
             self.record_display(&serial, display, None);
         }
@@ -589,7 +598,7 @@ impl Android {
                 .spawn()
                 .map_err(|error| format!("could not start the emulator: {error}"))?;
             let (exited, on_exit) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let _ = exited.send(watch_emulator(child).await);
             });
             emulator_exit = Some(on_exit);
@@ -628,22 +637,32 @@ impl Android {
         mut on_frame: impl FnMut(Vec<u8>) -> bool,
     ) -> SimResult<()> {
         let serial = self.serial(udid).await?;
-        let display = self.display(&serial).await?;
+        let mut display = self.display(&serial).await?;
         if is_phone(udid) {
             return self.record(udid, &serial, display, on_frame).await;
         }
-        let side = (display.width.max(display.height) / display.scale * 2.)
-            .min(display.width.max(display.height)) as u32;
+        let mut panel = self.panels.locked().get(&serial).copied();
+        if panel.is_none() {
+            display = self.refresh_display(&serial).await?;
+            panel = self.panels.locked().get(&serial).copied();
+        }
+        let longest = display.width.max(display.height);
+        // Between black bars the display is only a part of the panel, so take all of the panel.
+        let barred = panel.filter(|(width, height)| {
+            (width * display.height - height * display.width).abs() > longest * 2.
+        });
+        let side = match barred {
+            Some((width, height)) => width.max(height),
+            None => (longest / display.scale * 2.).min(longest),
+        } as u32;
         let target = self.target(udid);
         let (port, token) = target.grpc.ok_or(
             "this device's screen cannot stream to the desk yet: only emulators Sikemux starts, or that run with -grpc-use-token, can",
         )?;
         grpc::stream_screenshot(port, &token, side, side, |image| {
-            let mut frame = Vec::with_capacity(8 + image.pixels.len());
-            frame.extend_from_slice(&image.width.to_le_bytes());
-            frame.extend_from_slice(&image.height.to_le_bytes());
-            frame.extend_from_slice(&image.pixels);
-            on_frame(frame)
+            let size =
+                (self.displays.locked().get(&serial)).map(|shown| (shown.width, shown.height));
+            on_frame(image.to_frame(panel.zip(size)))
         })
         .await
     }

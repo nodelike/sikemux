@@ -32,48 +32,130 @@ sealed interface PairingLink {
     companion object {
         private val CORE_KEY_REGEX = Regex("""^[0-9a-fA-F]{64}$""")
         private val HOST_CODE_REGEX = Regex("""^[A-Z0-9]{4}-?[A-Z0-9]{4}$""")
+        private val SHARE_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,128}$""")
         private val ALLOWED_SCHEMES = setOf("sikemux", "sikemux-dev", "https")
-        private val ALLOWED_WEB_HOSTS = setOf("sikemux.com", "www.sikemux.com", "app.sikemux.com")
+        private val CLOUD_WEB_ORIGINS =
+            setOf(
+                "https://sikemux.com",
+                "https://www.sikemux.com",
+                "https://app.sikemux.com",
+                "https://api.sikemux.com",
+            )
 
         fun parse(raw: String): PairingLink? {
-            val uri = raw.trim().takeIf { it.isNotEmpty() }?.let { runCatching { URI(it) }.getOrNull() } ?: return null
-            val scheme = uri.scheme?.lowercase() ?: return null
-            if (scheme !in ALLOWED_SCHEMES || (scheme == "https" && uri.host?.lowercase() !in ALLOWED_WEB_HOSTS)) {
-                return null
-            }
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || hasControlChars(trimmed)) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase()
+            val hasUserInfo = uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true
+            if (scheme !in ALLOWED_SCHEMES || hasUserInfo) return null
+            return parseValidated(trimmed, requireNotNull(scheme), uri)
+        }
 
-            val segments = extractSegments(scheme, uri)
-            val query = parseQuery(uri.rawQuery)
+        private fun parseValidated(
+            trimmed: String,
+            scheme: String,
+            uri: URI,
+        ): PairingLink? {
+            val httpsOrigin = if (scheme == "https") extractHttpsOrigin(uri) ?: return null else null
+            val segments = extractSegments(scheme, uri) ?: return null
+            val params = parseQueryPairs(uri.rawQuery) ?: return null
+            val serverOrigin = resolveServerOrigin(params, httpsOrigin) ?: return null
+            val query = params.toMap()
+            val nonCloudOrigin = httpsOrigin?.takeUnless { it in CLOUD_WEB_ORIGINS }
+
             return when (segments.firstOrNull()?.lowercase()) {
-                "server" -> ServerInviteUri.parse(raw)?.let(PairingLink::Server)
-                "pair", "join" -> parsePair(segments, query)
-                "device" -> parseDevicePairing(segments, query)
-                "host-sign-in" -> parseHostSignIn(query)
-                "share" -> parseShare(segments, query, uri.rawFragment)
+                "server" -> parseServerInvite(trimmed, scheme, segments, query, nonCloudOrigin)
+                "pair", "join" -> parsePair(segments, query, serverOrigin.origin)
+                "device" -> parseDevicePairing(segments, query, serverOrigin.origin)
+                "host-sign-in" -> parseHostSignIn(segments, query, serverOrigin.origin)
+                "share" -> parseShare(segments, uri.rawFragment, serverOrigin.origin)
+                "s" -> if (scheme == "https") parseShare(segments, uri.rawFragment, serverOrigin.origin) else null
                 else -> null
             }
+        }
+
+        private data class ResolvedOrigin(
+            val origin: String?,
+        )
+
+        private fun extractHttpsOrigin(uri: URI): String? {
+            if (uri.port == 0) return null
+            val rawHost = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+            val candidate = if (uri.port > 0) "https://$host:${uri.port}" else "https://$host"
+            return ServerId.canonicalOrigin(candidate)
         }
 
         private fun extractSegments(
             scheme: String,
             uri: URI,
-        ): List<String> {
+        ): List<String>? {
             val rawParts = mutableListOf<String>()
             if (scheme != "https") {
-                uri.host?.takeIf { it.isNotBlank() }?.let(rawParts::add)
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+                rawParts.add(host)
             }
-            uri.rawPath
-                ?.split('/')
-                ?.filter { it.isNotBlank() }
-                ?.map(::decodeComponent)
-                ?.let(rawParts::addAll)
+            val rawPath = uri.rawPath.orEmpty()
+            if (rawPath.isNotEmpty() && rawPath != "/") {
+                val trimmedPath = rawPath.removePrefix("/").removeSuffix("/")
+                for (part in trimmedPath.split('/')) {
+                    if (part.isEmpty() || part == "." || part == "..") return null
+                    val decoded = decodePathSegment(part) ?: return null
+                    if (isUnsafeSegment(decoded)) return null
+                    rawParts.add(decoded)
+                }
+            }
             return rawParts
+        }
+
+        private fun isUnsafeSegment(decoded: String): Boolean {
+            if (decoded.isBlank() || hasControlChars(decoded)) return true
+            if (decoded == "." || decoded == "..") return true
+            return decoded.contains('/') || decoded.contains('\\')
+        }
+
+        private fun resolveServerOrigin(
+            params: List<Pair<String, String>>,
+            implicitOrigin: String?,
+        ): ResolvedOrigin? {
+            var explicit: String? = null
+            for ((key, value) in params) {
+                if (key != "server") continue
+                val canonical = value.trim().takeIf { it.isNotEmpty() }?.let(ServerId::canonicalOrigin) ?: return null
+                if (explicit != null && explicit != canonical) return null
+                explicit = canonical
+            }
+            return ResolvedOrigin(explicit ?: implicitOrigin)
+        }
+
+        private fun parseServerInvite(
+            raw: String,
+            scheme: String,
+            segments: List<String>,
+            query: Map<String, String>,
+            fallbackOrigin: String?,
+        ): Server? {
+            if (segments.size != 1) return null
+            if (scheme != "https") return ServerInviteUri.parse(raw)?.let(PairingLink::Server)
+            val explicitUrl = query["url"]
+            val targetOrigin =
+                if (explicitUrl != null) {
+                    ServerId.canonicalOrigin(explicitUrl) ?: return null
+                } else {
+                    fallbackOrigin ?: return null
+                }
+            val serverId = ServerId.fromOrigin(targetOrigin) ?: return null
+            val name = query["name"]?.trim()?.takeIf { it.isNotEmpty() && !hasControlChars(it) }
+            return Server(ServerInvite(origin = targetOrigin, serverId = serverId, suggestedName = name))
         }
 
         private fun parsePair(
             segments: List<String>,
             query: Map<String, String>,
+            serverOrigin: String?,
         ): HostPair? {
+            if (segments.size > 2) return null
             val core = (segments.getOrNull(1) ?: query["core"] ?: query["host"])?.trim()?.lowercase()
             if (core == null || !CORE_KEY_REGEX.matches(core)) return null
             return HostPair(
@@ -81,63 +163,83 @@ sealed interface PairingLink {
                 name = query["name"]?.trim()?.takeIf { it.isNotEmpty() },
                 ticketJson = query["ticket"]?.trim()?.takeIf { it.isNotEmpty() },
                 address = query["addr"]?.trim()?.takeIf { it.isNotEmpty() },
-                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+                serverOrigin = serverOrigin,
             )
         }
 
         private fun parseDevicePairing(
             segments: List<String>,
             query: Map<String, String>,
+            serverOrigin: String?,
         ): HostPair? {
-            val core = segments.getOrNull(1)?.trim()?.lowercase() ?: return null
-            val action = segments.getOrNull(2)?.lowercase()
+            if (segments.size != 3) return null
+            val core = segments[1].trim().lowercase()
+            val action = segments[2].lowercase()
             if (action != "pairing" || !CORE_KEY_REGEX.matches(core)) return null
             return HostPair(
                 core = core,
                 name = query["name"]?.trim()?.takeIf { it.isNotEmpty() },
                 ticketJson = query["ticket"]?.trim()?.takeIf { it.isNotEmpty() },
                 address = query["addr"]?.trim()?.takeIf { it.isNotEmpty() },
-                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+                serverOrigin = serverOrigin,
             )
         }
 
-        private fun parseHostSignIn(query: Map<String, String>): HostSignIn {
-            val normalized = query["code"]?.trim()?.uppercase()?.takeIf { HOST_CODE_REGEX.matches(it) }
+        private fun parseHostSignIn(
+            segments: List<String>,
+            query: Map<String, String>,
+            serverOrigin: String?,
+        ): HostSignIn? {
+            if (segments.size != 1) return null
+            val rawCode = query["code"]
+            val normalized =
+                if (rawCode != null) {
+                    rawCode.trim().uppercase().takeIf { HOST_CODE_REGEX.matches(it) } ?: return null
+                } else {
+                    null
+                }
             return HostSignIn(
                 code = normalized,
-                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+                serverOrigin = serverOrigin,
             )
         }
 
         private fun parseShare(
             segments: List<String>,
-            query: Map<String, String>,
             rawFragment: String?,
+            serverOrigin: String?,
         ): ShareChat? {
-            val shareId = segments.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            val key = rawFragment?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (segments.size != 2) return null
+            val shareId = segments[1].trim().takeIf { SHARE_ID_REGEX.matches(it) } ?: return null
+            val key = rawFragment?.trim()?.takeIf { it.isNotEmpty() && !hasControlChars(it) } ?: return null
             return ShareChat(
                 shareId = shareId,
                 fragmentKey = key,
-                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+                serverOrigin = serverOrigin,
             )
         }
 
-        private fun parseQuery(rawQuery: String?): Map<String, String> {
-            if (rawQuery.isNullOrBlank()) return emptyMap()
-            val result = LinkedHashMap<String, String>()
+        private fun parseQueryPairs(rawQuery: String?): List<Pair<String, String>>? {
+            if (rawQuery.isNullOrBlank()) return emptyList()
+            val result = ArrayList<Pair<String, String>>()
             for (pair in rawQuery.split('&')) {
+                if (pair.isBlank()) continue
                 val eq = pair.indexOf('=')
-                if (pair.isNotBlank() && eq > 0) {
-                    val key = decodeComponent(pair.substring(0, eq))
-                    val value = decodeComponent(pair.substring(eq + 1))
-                    result[key] = value
-                }
+                val rawKey = if (eq >= 0) pair.substring(0, eq) else pair
+                val rawVal = if (eq >= 0) pair.substring(eq + 1) else ""
+                val key = decodeQueryComponent(rawKey) ?: return null
+                val value = decodeQueryComponent(rawVal) ?: return null
+                if (key.isNotEmpty()) result.add(key to value)
             }
             return result
         }
 
-        private fun decodeComponent(value: String): String =
-            runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+        private fun decodePathSegment(value: String): String? =
+            runCatching { URLDecoder.decode(value.replace("+", "%2B"), "UTF-8") }.getOrNull()
+
+        private fun decodeQueryComponent(value: String): String? =
+            runCatching { URLDecoder.decode(value, "UTF-8") }.getOrNull()
+
+        private fun hasControlChars(value: String): Boolean = value.any { it.code < 0x20 || it.code == 0x7f }
     }
 }

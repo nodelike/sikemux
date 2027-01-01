@@ -203,7 +203,7 @@ fn scan_project_roots_sync(roots: Vec<ProjectRoot>) -> Result<Vec<RootEntry>, St
         )?;
     }
 
-    out.sort_by_key(|profile| profile.name.to_lowercase());
+    sikemux_base::sort::by_key(&mut out, |profile| profile.name.to_lowercase());
     Ok(out)
 }
 

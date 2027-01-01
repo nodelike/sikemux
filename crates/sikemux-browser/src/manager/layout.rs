@@ -888,14 +888,17 @@ pub(crate) fn place(
             }
             viewport::Layout::Parked {
                 page: (width, height),
-            } => macos::place(
-                tab,
-                NSRect::new(
-                    NSPoint::new(PARKED_ORIGIN, PARKED_ORIGIN),
-                    NSSize::new(width, height),
-                ),
-                None,
-            ),
+            } => {
+                macos::place(
+                    tab,
+                    NSRect::new(
+                        NSPoint::new(PARKED_ORIGIN, PARKED_ORIGIN),
+                        NSSize::new(width, height),
+                    ),
+                    None,
+                );
+                macos::resign_keyboard_if_focused(tab);
+            }
         }
     });
 }

@@ -14,7 +14,7 @@ use crate::acp::failure::{sounds_offline, Failure};
 use crate::agent_accounts::antigravity as accounts;
 use crate::agent_catalog::ChatDriver;
 use crate::server::chat::prompt::{command_parts, prompt_blocks};
-use sikemux_wire::protocol::{ChatContext, ChatLaunch};
+use sikemux_wire::protocol::{ChatContext, ChatLaunch, PermissionMode};
 
 use super::super::antigravity;
 use super::super::mcp_calls;
@@ -391,6 +391,14 @@ pub(super) fn account_of(launch: &ChatLaunch) -> Result<Option<accounts::OnAccou
     }
 }
 
+pub(super) fn hermes_env(mode: PermissionMode) -> (String, String) {
+    let value = match mode {
+        PermissionMode::Bypass => "1",
+        PermissionMode::WorkspaceWrite | PermissionMode::Auto => "0",
+    };
+    ("HERMES_YOLO_MODE".to_owned(), value.to_owned())
+}
+
 pub(super) fn spawn(
     launch: &ChatLaunch,
     account: Option<&accounts::OnAccount>,
@@ -401,7 +409,13 @@ pub(super) fn spawn(
             antigravity::launch_args(launch.permission_mode),
             antigravity::launch_env(&launch.env, launch.model.as_deref()),
         ),
-        false => (Vec::new(), Vec::new()),
+        false => {
+            let mut env = Vec::new();
+            if launch.provider == "hermes" {
+                env.push(hermes_env(launch.permission_mode));
+            }
+            (Vec::new(), env)
+        }
     };
     if let Some(account) = account {
         args.extend(account.args());

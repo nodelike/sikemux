@@ -43,7 +43,9 @@ pub(crate) fn project_of(bench: &Workbench, agent: &str) -> Option<String> {
 }
 
 pub(crate) fn waiting_on_desk(bench: &Workbench, agent: &str, cx: &App) -> usize {
-    bench.open_calls(&bench.place(), agent, cx).len()
+    (bench.open_calls(&bench.place(), agent, cx).iter())
+        .filter(|call| !call.is_updating())
+        .count()
         + crate::chat::sign_in_card::pending_count_for(bench, agent, cx)
         + crate::chat::vault_cards::pending_count_for(bench, agent)
         + crate::chat::bug_cards::pending_count_for(bench, agent)
@@ -207,6 +209,13 @@ impl Page {
             .bench
             .upgrade()
             .is_some_and(|bench| bench.read(cx).composer_busy(&open.id, cx));
+        let digit = key.len() == 1 && key.chars().all(|key| key.is_ascii_digit());
+        if self.cards.read(cx).waits_for_update(open)
+            && (digit || (key == "enter" && !composer_busy))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if key.len() == 1 {
             if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10)) {
                 if (1..=9).contains(&digit) {
@@ -367,7 +376,8 @@ impl Render for Page {
             self.rendered = None;
             self.select.clear();
             let has_vault = !vault_cards.is_empty();
-            let header = list_header(calls.len() + vault_cards.len(), &t, cx);
+            let waiting = calls.iter().filter(|call| !call.is_updating()).count();
+            let header = list_header(waiting + vault_cards.len(), &t, cx);
             let show_list =
                 !calls.is_empty() || !snoozed.is_empty() || !forwarded.is_empty() || !has_vault;
             let list = show_list.then(|| {
@@ -434,7 +444,7 @@ impl Render for Page {
         } else {
             0.
         };
-        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open);
+        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open, &open.options);
         if changed {
             self.select.clear();
         }
@@ -446,7 +456,7 @@ impl Render for Page {
             self.focus.focus(window, cx);
         }
         self.keys = held || (changed && notice && self.keys);
-        let styles = ProseStyles::page(&open, through, window, cx);
+        let styles = ProseStyles::page(&open, &rendered, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
             Some(card) => card,
@@ -652,7 +662,10 @@ impl Answering {
                     .flatten()
             })
             .flatten();
-        let actions = work::actions(open, page, through, tight, cx)
+        let waiting = through.cards.read(cx).waits_for_update(open);
+        let actions = (!waiting)
+            .then(|| work::actions(open, page, through, tight, cx))
+            .flatten()
             .or_else(|| deck_actions(open, page, through, cx));
         let composer = match reply {
             Some(view) => view.into_element().isolated().into_any_element(),

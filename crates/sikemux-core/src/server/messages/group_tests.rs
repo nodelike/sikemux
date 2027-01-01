@@ -26,6 +26,7 @@ use crate::server::chat_state::ChatParts;
 use crate::server::names::{Starting, Worker};
 use crate::server::parts::Parts;
 use crate::server::questions;
+use crate::server::serving::ServeCore;
 use crate::server::spawn::{
     check_spawn_depth, is_read_only_worker, report_to_lead, Ending, DEFAULT_MAX_SPAWN_DEPTH,
     READ_ONLY_MAX_SPAWN_DEPTH,
@@ -323,6 +324,8 @@ async fn group_barrier_coalesces_four_clean_completions_into_one_digest() {
         created_at: 1,
         deadline_ms: 60_000,
         disarmed: true,
+        pending_spawns: 0,
+        generation: 0,
         members: (0..60)
             .map(|i| GroupMember {
                 agent_id: format!("w-{i}"),
@@ -625,6 +628,7 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
 
     let mailbox = Mailbox::new(Some(dir.path()), |_| true);
     let key = GroupBarrier::key("chief", "persist-g");
+    let empty_key = GroupBarrier::key("chief", "pre-register-only");
     mailbox.change(|state| {
         state.group_barriers.insert(
             key.clone(),
@@ -650,6 +654,22 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
                     },
                 ],
                 disarmed: false,
+                pending_spawns: 3,
+                generation: 5,
+            },
+        );
+        state.group_barriers.insert(
+            empty_key.clone(),
+            GroupBarrier {
+                group_id: "pre-register-only".into(),
+                lead_id: "chief".into(),
+                policy: GroupPolicy::FirstFail,
+                created_at: 100,
+                deadline_ms: 600_100,
+                members: Vec::new(),
+                disarmed: false,
+                pending_spawns: 2,
+                generation: 4,
             },
         );
     });
@@ -661,6 +681,7 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
                 from: "w1".into(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: Some("persist-g".into()),
             }),
@@ -684,8 +705,35 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
         assert_eq!(barrier.group_id, "persist-g");
         assert_eq!(barrier.policy, GroupPolicy::FirstFail);
         assert_eq!(barrier.members.len(), 2);
+        assert_eq!(
+            barrier.pending_spawns, 0,
+            "runtime pending_spawns must reset to 0 across restart"
+        );
+        assert_eq!(barrier.generation, 5);
         assert!(!barrier.disarmed);
+        assert!(
+            !state.group_barriers.contains_key(&empty_key),
+            "empty pre-registration barrier must not survive restart as an orphan"
+        );
+        assert!(
+            state.next_group_generation >= 5,
+            "generation counter must resume above reloaded barriers"
+        );
     }
+    // Legacy persisted payload with an explicit pendingSpawns field must still load with 0.
+    let legacy: GroupBarrier = serde_json::from_value(json!({
+        "groupId": "legacy-g",
+        "leadId": "chief",
+        "policy": "first_fail",
+        "createdAt": 100,
+        "deadlineMs": 600_100,
+        "members": [],
+        "pendingSpawns": 4,
+        "disarmed": false
+    }))
+    .expect("deserialize legacy barrier");
+    assert_eq!(legacy.pending_spawns, 0);
+    assert_eq!(legacy.generation, 0);
     let taken = reloaded.take("chief");
     assert_eq!(taken.len(), 1);
     assert_eq!(
@@ -1017,4 +1065,573 @@ async fn antigravity_real_auth_401_and_sign_in_required_turns_classify_as_auth_f
         flushed.contains(&format!("| @{n4} | still_running |")),
         "{flushed}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("remote-sweep", GroupPolicy::BestEffort, 60_000);
+
+    // Seat two remote workers (tracked in hosts().team, not local workspaces/chats).
+    for (id, name) in [("remote-w1", "Nova"), ("remote-w2", "Vega")] {
+        h.core
+            .hosts()
+            .team
+            .add(crate::server::hosts::team::Foreign {
+                agent_id: id.to_owned(),
+                host: "peer-1".to_owned(),
+                role: crate::server::hosts::team::Role::Worker,
+                project: h.folder.clone(),
+                name: name.to_owned(),
+                cli: "claude".to_owned(),
+                parent: Some("chief".to_owned()),
+                status: sikemux_wire::protocol::AgentStatus::Working,
+                said: None,
+                active_at: None,
+                last_heard: None,
+                repo: None,
+                landed: None,
+                landed_head: None,
+                branch: None,
+                remote_only: false,
+                pending: None,
+                permission_mode: None,
+            });
+        group::register_member(&h.core, "chief", id, name, &group_spec);
+    }
+
+    // Sweeping barriers must NOT prematurely mark live remote workers as Closed.
+    let (flushed_early, _) = group::sweep_barriers(&h.core, |core, id| {
+        core.workspaces().closed(id)
+            && core.chats().get(id).is_none()
+            && core.agent_session(id).is_none()
+            && core.hosts().team.get(id).is_none()
+            && !crate::server::swarm_safety::is_queued_agent(core, id)
+    });
+    assert!(
+        flushed_early.is_empty(),
+        "live remote workers must stay active during sweep"
+    );
+
+    // Remote worker 1 finishes via from_host: held in barrier (no early wake).
+    let res1 = crate::server::messages::from_host(
+        &h.core,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w1".to_owned(),
+            from_name: "Nova".to_owned(),
+            to: "chief".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nChecked core module: 0 issues.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    )
+    .await
+    .expect("from_host report 1");
+    assert_eq!(res1["delivery"], "grouped");
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "chief must not wake before sibling finishes"
+    );
+
+    // Remote worker 2 finishes via from_host: barrier settles and wakes chief once.
+    // Drive `from_host` and `recv_letter` concurrently because `deliver` awaits the
+    // `ChatCommand::Letter` reply channel answered by `recv_letter`.
+    let core_for_report = h.core.clone();
+    let report_fut = crate::server::messages::from_host(
+        &core_for_report,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w2".to_owned(),
+            from_name: "Vega".to_owned(),
+            to: "chief".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nChecked host module: all clean.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    );
+    let (res2, digest) = tokio::join!(
+        report_fut,
+        recv_letter(&mut h.chief, Duration::from_secs(3))
+    );
+    let res2 = res2.expect("from_host report 2");
+    assert_eq!(res2["delivery"], "grouped");
+
+    let digest =
+        digest.expect("chief must receive consolidated digest once both remote workers finish");
+    assert!(
+        digest.contains("Group \"remote-sweep\" settled (2/2 done):"),
+        "{digest}"
+    );
+    assert!(
+        digest.contains("Checked core module: 0 issues."),
+        "{digest}"
+    );
+    assert!(
+        digest.contains("Checked host module: all clean."),
+        "{digest}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_pending_spawns_prevents_early_disarm_and_cleans_up_all_failed_batch() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("race-batch", GroupPolicy::BestEffort, 60_000);
+
+    // Reserve 2 reporting batch slots before either child registers.
+    let mut slots = group::reserve_batch(&h.core, "chief", &group_spec, 2);
+    let slot_fast = slots.pop();
+    let slot_slow = slots.pop();
+
+    // W1 registers (consuming its slot -> pending_spawns == 1) and settles immediately while W2
+    // has not yet registered. The barrier MUST NOT disarm early or wake chief.
+    group::register_member_with_slot(&h.core, "chief", "w-fast", "Fast", &group_spec, slot_fast);
+    assert!(group::complete_member(&h.core, "w-fast", "fast done".into(), None).await);
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "barrier must not flush early while pending_spawns > 0"
+    );
+    assert!(group::is_in_active_group_for_lead(
+        &h.core, "chief", "w-fast"
+    ));
+
+    // W2 registers later (consuming its slot -> pending_spawns == 0); barrier stays armed until W2 completes.
+    group::register_member_with_slot(&h.core, "chief", "w-slow", "Slow", &group_spec, slot_slow);
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "barrier must stay armed while W2 is still active"
+    );
+
+    // W2 finishes: single consolidated digest arrives containing BOTH W1 and W2.
+    let core_for_complete = h.core.clone();
+    let complete_fut =
+        group::complete_member(&core_for_complete, "w-slow", "slow done".into(), None);
+    let (completed, digest) = tokio::join!(
+        complete_fut,
+        recv_letter(&mut h.chief, Duration::from_secs(3))
+    );
+    assert!(completed);
+    let digest = digest.expect("chief receives single consolidated digest");
+    assert!(
+        digest.contains("Group \"race-batch\" settled (2/2 done):"),
+        "{digest}"
+    );
+    assert!(digest.contains("fast done"), "{digest}");
+    assert!(digest.contains("slow done"), "{digest}");
+
+    // All-failed batch: reserving 2 slots and dropping both without registering cleans up
+    // the barrier without leaving a zombie entry.
+    let doomed_spec = spec("doomed-batch", GroupPolicy::BestEffort, 60_000);
+    let doomed_slots = group::reserve_batch(&h.core, "chief", &doomed_spec, 2);
+    drop(doomed_slots);
+    let key = group::GroupBarrier::key("chief", "doomed-batch");
+    assert!(
+        !h.core
+            .harness()
+            .mailbox
+            .state
+            .locked()
+            .group_barriers
+            .contains_key(&key),
+        "empty all-failed batch barrier must be cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn starting_permit_protects_booting_worker_from_agent_closed_until_drop() {
+    use crate::server::swarm_safety::{
+        self, admit_or_queue, bind_queued_agent, set_config, AdmitOrQueue, SpawnTicketRequest,
+    };
+    use sikemux_calls::swarm_safety::SwarmSafetyConfigParams;
+
+    let h = setup_core_and_chief().await;
+    set_config(
+        &h.core,
+        SwarmSafetyConfigParams {
+            max_workers: Some(1),
+            spend_warn_usd: None,
+            spend_limit_usd: None,
+        },
+    )
+    .expect("cap 1");
+
+    let req = |title: &str| SpawnTicketRequest {
+        agent_id: None,
+        lead_id: Some("chief".into()),
+        lead_name: Some("@Chief".into()),
+        project: h.folder.clone(),
+        title: title.into(),
+        cli: Some("claude".into()),
+        read_only: false,
+    };
+
+    let first = match admit_or_queue(&h.core, req("holder")).expect("first admit") {
+        AdmitOrQueue::Admitted(permit) => permit,
+        AdmitOrQueue::Queued(_) => panic!("first must admit"),
+    };
+    let queued = match admit_or_queue(&h.core, req("booting")).expect("second queues") {
+        AdmitOrQueue::Queued(ticket) => ticket,
+        AdmitOrQueue::Admitted(_) => panic!("second must queue"),
+    };
+    bind_queued_agent(&h.core, &queued.id, "booting-w1");
+
+    let group_spec = spec("boot-race", GroupPolicy::BestEffort, 60_000);
+    group::register_member(&h.core, "chief", "booting-w1", "Booting", &group_spec);
+
+    // Pop from queue via drop(first); worker now holds its SpawnPermitGuard BEFORE begin_worker.
+    drop(first);
+    let permit = queued.wait().await.expect("queued worker admitted");
+    assert!(!swarm_safety::is_queued_agent(&h.core, "booting-w1"));
+    assert!(swarm_safety::is_starting_agent(&h.core, "booting-w1"));
+
+    // Sweep using the exact delivery::agent_closed predicate: must NOT mark booting-w1 Closed.
+    let agent_closed = |core: &crate::server::Core, id: &str| {
+        core.workspaces().closed(id)
+            && core.chats().get(id).is_none()
+            && core.agent_session(id).is_none()
+            && core.hosts().team.get(id).is_none()
+            && !swarm_safety::is_queued_agent(core, id)
+            && !swarm_safety::is_starting_agent(core, id)
+    };
+    assert!(
+        !agent_closed(&h.core, "booting-w1"),
+        "booting worker holding SpawnPermitGuard must not be considered closed"
+    );
+    let (flushed_booting, _) = group::sweep_barriers(&h.core, agent_closed);
+    assert!(flushed_booting.is_empty());
+
+    // Dropping the permit without starting a chat marks the worker closed on the next sweep.
+    drop(permit);
+    assert!(!swarm_safety::is_starting_agent(&h.core, "booting-w1"));
+    assert!(agent_closed(&h.core, "booting-w1"));
+    let (flushed_dropped, _) = group::sweep_barriers(&h.core, agent_closed);
+    assert_eq!(flushed_dropped.len(), 1);
+    assert_eq!(flushed_dropped[0].0.counts().closed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_report_to_wrong_lead_does_not_settle_another_leads_group_barrier() {
+    let mut h = setup_core_and_chief().await;
+    let (mut other_lead, _) = h.seat_worker("other-lead", "chief", None);
+    let group_spec = spec("lead-owned", GroupPolicy::BestEffort, 60_000);
+    group::register_member(&h.core, "chief", "remote-w1", "Nova", &group_spec);
+
+    // A report from `remote-w1` addressed to `other-lead` (NOT `chief`) must NOT settle
+    // `chief`'s group barrier.
+    let core_for_report = h.core.clone();
+    let report_fut = crate::server::messages::from_host(
+        &core_for_report,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w1".to_owned(),
+            from_name: "Nova".to_owned(),
+            to: "other-lead".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nSpoofed or misrouted report.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    );
+    let (res, _) = tokio::join!(
+        report_fut,
+        recv_letter(&mut other_lead, Duration::from_secs(2))
+    );
+    let res = res.expect("delivered normally to other-lead");
+    assert_ne!(
+        res["delivery"], "grouped",
+        "report to a non-owner lead must not be intercepted by chief's barrier"
+    );
+    assert!(
+        group::is_in_active_group_for_lead(&h.core, "chief", "remote-w1"),
+        "chief's barrier must remain armed"
+    );
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "chief must not receive a barrier digest from another lead's report"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_fail_with_pending_spawns_flushes_first_fail_and_ignores_late_siblings() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("ff-pending-race", GroupPolicy::FirstFail, 60_000);
+    let key = group::GroupBarrier::key("chief", "ff-pending-race");
+
+    // Reserve 2 batch slots; child 0 registers (consuming its slot -> pending_spawns == 1),
+    // then fails its turn while child 1 is still inside spawn_inner (counts.running == 0).
+    let mut slots = group::reserve_batch(&h.core, "chief", &group_spec, 2);
+    let slot0 = slots.pop();
+    let slot1 = slots.pop();
+    group::register_member_with_slot(&h.core, "chief", "w0", "Alpha", &group_spec, slot0);
+
+    let core_for_fail = h.core.clone();
+    let (failed, digest) = tokio::join!(
+        group::fail_member(&core_for_fail, "w0", "boom".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(failed);
+    let digest = digest.expect("first_fail must flush immediately when child 0 fails");
+    assert!(
+        digest.contains("flushed early (policy: first_fail")
+            && digest.contains("@Alpha failed: boom")
+            && digest.contains("0 done, 1 failed, 1 still running"),
+        "expected exact FirstFail digest with 1 still running (no double-counting), got: {digest}"
+    );
+    assert!(
+        !digest.contains("settled"),
+        "must not mislabel FirstFail flush as Settled: {digest}"
+    );
+
+    // Late sibling child 1 now registers with its batch slot: must NOT re-arm a fresh barrier,
+    // must clean up the drained tombstone, and must not emit a duplicate digest on completion/fail.
+    group::register_member_with_slot(&h.core, "chief", "w1", "Beta", &group_spec, slot1);
+    assert!(
+        !group::is_in_active_group_for_lead(&h.core, "chief", "w1"),
+        "late sibling must not re-arm a disarmed FirstFail barrier"
+    );
+    assert!(group::status_headers_for_lead(&h.core, "chief").is_empty());
+    assert!(
+        !h.core
+            .harness()
+            .mailbox
+            .state
+            .locked()
+            .group_barriers
+            .contains_key(&key),
+        "disarmed barrier tombstone must be removed once pending_spawns drains to 0"
+    );
+
+    assert!(
+        !group::complete_member(&h.core, "w1", "late completion".into(), None).await,
+        "late sibling completion must not match any barrier"
+    );
+    assert!(
+        !group::fail_member(&h.core, "w1", "late failure".into(), None).await,
+        "late sibling failure must not match any barrier"
+    );
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "late sibling must not trigger a duplicate digest"
+    );
+
+    // Sub-case: child 1 aborts before registering (slot drops) after child 0 tripped FirstFail.
+    let abort_spec = spec("ff-pending-abort", GroupPolicy::FirstFail, 60_000);
+    let abort_key = group::GroupBarrier::key("chief", "ff-pending-abort");
+    let mut abort_slots = group::reserve_batch(&h.core, "chief", &abort_spec, 2);
+    let abort_slot0 = abort_slots.pop();
+    let abort_slot1 = abort_slots.pop();
+    group::register_member_with_slot(&h.core, "chief", "a0", "Gamma", &abort_spec, abort_slot0);
+
+    let core_for_abort_fail = h.core.clone();
+    let (abort_failed, abort_digest) = tokio::join!(
+        group::fail_member(&core_for_abort_fail, "a0", "early crash".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(abort_failed);
+    let abort_digest = abort_digest.expect("first_fail flush with 1 pending spawn");
+    assert!(
+        abort_digest.contains("flushed early (policy: first_fail")
+            && abort_digest.contains("0 done, 1 failed, 1 still running"),
+        "expected exact 1 still running, got: {abort_digest}"
+    );
+    drop(abort_slot1);
+    assert!(
+        !h.core
+            .harness()
+            .mailbox
+            .state
+            .locked()
+            .group_barriers
+            .contains_key(&abort_key),
+        "tombstone must be cleaned up when unconsumed sibling slot drops"
+    );
+
+    // Sub-case: sole remaining worker failing (1-child batch) has pending_spawns == 0 as soon as
+    // it registers, so failing settles as Settled (not FirstFail with 1 still running).
+    let sole_spec = spec("ff-sole", GroupPolicy::FirstFail, 60_000);
+    let mut sole_slots = group::reserve_batch(&h.core, "chief", &sole_spec, 1);
+    group::register_member_with_slot(
+        &h.core,
+        "chief",
+        "sole-w0",
+        "Solo",
+        &sole_spec,
+        sole_slots.pop(),
+    );
+    let core_for_sole = h.core.clone();
+    let (sole_failed, sole_digest) = tokio::join!(
+        group::fail_member(&core_for_sole, "sole-w0", "sole error".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(sole_failed);
+    let sole_digest = sole_digest.expect("sole worker failure must flush as Settled");
+    assert!(
+        sole_digest.contains("Group \"ff-sole\" settled (0/1 done, 1 failed):"),
+        "sole worker failure must not be misclassified as FirstFail: {sole_digest}"
+    );
+    assert!(!sole_digest.contains("flushed early"), "{sole_digest}");
+
+    // Reusing the same group_id for a genuinely new batch after drain works cleanly.
+    let mut reuse_slots = group::reserve_batch(&h.core, "chief", &group_spec, 2);
+    group::register_member_with_slot(
+        &h.core,
+        "chief",
+        "w2",
+        "Epsilon",
+        &group_spec,
+        reuse_slots.pop(),
+    );
+    group::register_member_with_slot(
+        &h.core,
+        "chief",
+        "w3",
+        "Zeta",
+        &group_spec,
+        reuse_slots.pop(),
+    );
+
+    assert!(group::complete_member(&h.core, "w2", "new batch part 1".into(), None).await);
+    assert!(recv_letter(&mut h.chief, Duration::from_millis(80))
+        .await
+        .is_none());
+
+    let core_for_reuse = h.core.clone();
+    let (completed, reuse_digest) = tokio::join!(
+        group::complete_member(&core_for_reuse, "w3", "new batch part 2".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(completed);
+    let reuse_digest = reuse_digest.expect("reused group_id batch must settle cleanly");
+    assert!(
+        reuse_digest.contains("Group \"ff-pending-race\" settled (2/2 done):"),
+        "unexpected reused-batch digest: {reuse_digest}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_fail_immediate_retry_with_same_group_id_isolates_generations() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("retry-g", GroupPolicy::FirstFail, 60_000);
+    let key = group::GroupBarrier::key("chief", "retry-g");
+
+    // Generation 1: 3-child batch; child 0 registers and fails while 2 siblings are still in flight.
+    let mut gen1_slots = group::reserve_batch(&h.core, "chief", &group_spec, 3);
+    let gen1_id = gen1_slots[0].generation();
+    let old_slot0 = gen1_slots.pop();
+    let old_slot1 = gen1_slots.pop();
+    let old_slot2 = gen1_slots.pop();
+    group::register_member_with_slot(&h.core, "chief", "old-w0", "Old0", &group_spec, old_slot0);
+
+    let core_for_fail = h.core.clone();
+    let (failed, first_digest) = tokio::join!(
+        group::fail_member(&core_for_fail, "old-w0", "gen1 boom".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(failed);
+    let first_digest = first_digest.expect("gen1 FirstFail digest");
+    assert!(
+        first_digest.contains("flushed early (policy: first_fail")
+            && first_digest.contains("0 done, 1 failed, 2 still running"),
+        "{first_digest}"
+    );
+
+    // Lead IMMEDIATELY retries with the same explicit group ID while old_slot1 & old_slot2 are
+    // still alive in flight. Generation 2 must arm cleanly on a strictly higher generation.
+    let mut gen2_slots = group::reserve_batch(&h.core, "chief", &group_spec, 2);
+    let gen2_id = gen2_slots[0].generation();
+    assert!(gen2_id > gen1_id);
+    {
+        let state = h.core.harness().mailbox.state.locked();
+        let barrier = state
+            .group_barriers
+            .get(&key)
+            .expect("gen2 barrier must be armed");
+        assert!(!barrier.disarmed);
+        assert_eq!(barrier.generation, gen2_id);
+        assert_eq!(barrier.pending_spawns, 2);
+        assert!(barrier.members.is_empty());
+    }
+
+    // Stale gen1 sibling registering AND another stale gen1 slot dropping must neither join gen2
+    // nor decrement gen2's pending_spawns.
+    group::register_member_with_slot(&h.core, "chief", "old-w1", "Old1", &group_spec, old_slot1);
+    drop(old_slot2);
+    assert!(!group::is_in_active_group_for_lead(
+        &h.core, "chief", "old-w1"
+    ));
+    {
+        let state = h.core.harness().mailbox.state.locked();
+        let barrier = state
+            .group_barriers
+            .get(&key)
+            .expect("gen2 barrier must remain untouched");
+        assert!(!barrier.disarmed);
+        assert_eq!(barrier.generation, gen2_id);
+        assert_eq!(barrier.pending_spawns, 2);
+        assert!(barrier.members.is_empty());
+    }
+
+    // Gen2 children register and complete -> clean single digest containing ONLY gen2 members.
+    group::register_member_with_slot(
+        &h.core,
+        "chief",
+        "new-w0",
+        "New0",
+        &group_spec,
+        gen2_slots.pop(),
+    );
+    group::register_member_with_slot(
+        &h.core,
+        "chief",
+        "new-w1",
+        "New1",
+        &group_spec,
+        gen2_slots.pop(),
+    );
+    assert!(group::complete_member(&h.core, "new-w0", "retry part 1".into(), None).await);
+    assert!(recv_letter(&mut h.chief, Duration::from_millis(80))
+        .await
+        .is_none());
+
+    let core_for_gen2 = h.core.clone();
+    let (done, gen2_digest) = tokio::join!(
+        group::complete_member(&core_for_gen2, "new-w1", "retry part 2".into(), None),
+        recv_letter(&mut h.chief, Duration::from_secs(3)),
+    );
+    assert!(done);
+    let gen2_digest = gen2_digest.expect("gen2 retry batch must settle cleanly");
+    assert!(
+        gen2_digest.contains("Group \"retry-g\" settled (2/2 done):"),
+        "{gen2_digest}"
+    );
+    assert!(gen2_digest.contains("@New0"), "{gen2_digest}");
+    assert!(gen2_digest.contains("@New1"), "{gen2_digest}");
+    assert!(!gen2_digest.contains("@Old1"), "{gen2_digest}");
 }

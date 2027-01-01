@@ -200,6 +200,7 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             });
             if let Some(focus) = focus {
                 window.focus(focus, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
             }
         }
         PaneKind::Agent => {
@@ -207,17 +208,24 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
                 (bench.chats.open.get(target)).and_then(|chat| chat.composer.as_ref())
             {
                 composing.draft.read(cx).focus_handle(cx).focus(window, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
             }
         }
         PaneKind::Desk => match crate::desk::page_focus(bench, target, cx) {
             Some(page) => page.focus(window, cx),
-            None => bench.keys.focus.focus(window, cx),
+            None => {
+                bench.keys.focus.focus(window, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
+            }
         },
         PaneKind::Files
         | PaneKind::Git
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash
-        | PaneKind::Unknown => bench.keys.focus.focus(window, cx),
+        | PaneKind::Unknown => {
+            bench.keys.focus.focus(window, cx);
+            crate::keyboard::reclaim_native_keyboard(window);
+        }
     }
 }

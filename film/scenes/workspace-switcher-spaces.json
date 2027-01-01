@@ -1,0 +1,27 @@
+{
+  "spaces": [
+    {
+      "id": "norden",
+      "name": "Norden",
+      "icon": "briefcase",
+      "orgId": "$team/org_norden"
+    },
+    {
+      "id": "lumen",
+      "name": "LUMENLABS",
+      "icon": "briefcase",
+      "orgId": "$team/org_lumen"
+    },
+    {
+      "id": "personal",
+      "name": "Personal",
+      "icon": "user"
+    },
+    {
+      "id": "norden-cloud",
+      "name": "Norden",
+      "icon": "briefcase",
+      "orgId": "$team/org_norden_cloud"
+    }
+  ]
+}

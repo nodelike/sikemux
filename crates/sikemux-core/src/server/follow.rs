@@ -1073,7 +1073,8 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             }
         }
     }
-    super::hosts::peers::find(core, &agent).await;
+    let caller_project = super::caller::project_of(core, request);
+    super::hosts::peers::find(core, &caller, &caller_project, &agent, false).await;
     let target = {
         let (core, request, caller, has_question) = (
             core.clone(),
@@ -1143,7 +1144,8 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if question.is_some() {
             return Err("An agent on another host can't be asked a question yet. Call `agent` (action: \"read\") without one to read its turns.".into());
         }
-        return super::hosts::route::read(core, &caller, &target.agent_id, cursor).await;
+        return super::hosts::route::read(core, &caller, &caller_project, &target.agent_id, cursor)
+            .await;
     }
     take_up_kept(core, &target).await;
     let core = core.clone();
@@ -1337,11 +1339,23 @@ pub(crate) fn waited(
                 agent_id: target.agent_id,
             },
             Err(error) => {
+                let trimmed = agent.trim().trim_start_matches('@');
+                if agents.iter().any(|open| open.agent_id == trimmed) {
+                    return Err(error);
+                }
                 let named = core
                     .names()
-                    .get(agent.trim())
+                    .get(trimmed)
                     .filter(|named| named.agent_id != caller)
                     .ok_or(error)?;
+                roster::check_space_access(
+                    core,
+                    caller,
+                    &project,
+                    &named.project,
+                    &named.agent_id,
+                    roster::AccessMode::Read,
+                )?;
                 Waited {
                     agent_id: named.agent_id,
                     name: named.name,

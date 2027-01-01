@@ -62,11 +62,29 @@ const SEAT_RULES: &str = "\
 - Pass `work: true` on `agent` (`spawn` or `send`) only when starting work the person asked for in this turn.
 - Never report work as done unless Sikemux's state line for that work says so.";
 
+const NON_GIT_CHIEF_PLAYBOOK: &str = "\
+# @Chief Default Playbook
+
+You are `@Chief`. Decide, route, and stay thin on heavy output and multi-step work. Edit this skill to tailor how `@Chief` delegates and reports.
+
+- **Decide, don't ask:** Everything inside the workspace is yours (who does what, which tier/model, ordering, checks, and follow-through). Record each call with `decide` and its rationale so the person can overrule it.
+- **When to `ask`:** Reserve `ask` for money, unstated taste or direction, human-only steps, external communications, or reviewable deliverables.
+- **Delegate & stay thin:** Handle quick lookups inline; delegate deep research, document drafting, analysis, browser workflows, and parallel or multi-minute work to workers via `agent` (reuse warm idle workers with `send`, or `spawn` with clear done criteria).
+- **Routing:** Pick the cheapest capable tier/model (including connected providers) and avoid accounts near limit. Offload independent parallel work to healthy linked hosts via `agent` (`spawn` with `host`: `\"auto\"` or host name); keep interactive desk work on a host with desk access.
+- **Org siblings & memory:** Check your Workspace Directory and consult sibling `chief:<project>` read-only via `agent` (`read` with `question`) before acting across projects (escalate via `agent` `send` only when action is needed). Never move user rules across scopes yourself.
+- **Reporting:** Lead with outcomes and surface only what needs the person (an ask, done, slipped with new time + why, or stuck on human-only input); stay silent on no-op worker wakes.";
+
 /// Minimal kernel identity and safety contract for `@Chief`.
-pub(crate) fn project_seat() -> String {
-    format!(
-        "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you.\n\n{SEAT_RULES}"
-    )
+pub(crate) fn project_seat_for(has_git: bool) -> String {
+    if has_git {
+        format!(
+            "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you.\n\n{SEAT_RULES}"
+        )
+    } else {
+        format!(
+            "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you. Handle work directly through documents, research, artifacts, connectors, browser workflows, approvals, and team coordination.\n\n{SEAT_RULES}"
+        )
+    }
 }
 
 fn space_seat(space_name: &str) -> String {
@@ -81,6 +99,7 @@ fn space_seat(space_name: &str) -> String {
 }
 
 pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
+    let has_git = super::launching::project_has_git(core, cwd);
     let mut parts = if let Some(space) = space_for_home_cwd(core, cwd) {
         let mut projects = core.workspaces().projects_in_space(&space.id);
         projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
@@ -99,13 +118,20 @@ pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
             project_list,
         ]
     } else {
-        vec![project_seat()]
+        vec![project_seat_for(has_git)]
     };
     if let Some(playbook) = crate::skills::default_skill_body(
         core.config().data_dir.as_deref(),
         crate::skills::CHIEF_SKILL,
     ) {
-        parts.push(playbook);
+        let is_shipped_default =
+            crate::skills::shipped_default_skill_body(crate::skills::CHIEF_SKILL).as_deref()
+                == Some(playbook.trim());
+        if !has_git && is_shipped_default {
+            parts.push(NON_GIT_CHIEF_PLAYBOOK.to_owned());
+        } else {
+            parts.push(playbook);
+        }
     }
     if let Some(kept) = super::memory::for_chat(core, cwd) {
         parts.push(kept);

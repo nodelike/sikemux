@@ -238,7 +238,7 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
         return Ok(answer);
     }
     if let Some(reason) =
-        super::yolo_policy::check_cli_provider(core, project, &wanted).denied_reason()
+        super::exec_policy::check_cli_provider(core, project, &wanted).denied_reason()
     {
         return Err(reason.to_owned());
     }
@@ -304,7 +304,7 @@ fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Cat
         if !is_signed_in(&launcher) {
             continue;
         }
-        if !super::yolo_policy::allows_cli_provider(core, project, &launcher.agent.provider) {
+        if !super::exec_policy::allows_cli_provider(core, project, &launcher.agent.provider) {
             continue;
         }
         let kind = launcher.agent.provider.clone();
@@ -552,7 +552,9 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
         .iter()
         .filter(|window| window.scope.is_none())
         .collect();
-    plan.sort_by_key(|window| window.window_minutes.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut plan, |window| {
+        window.window_minutes.unwrap_or(u64::MAX)
+    });
 
     let mut scoped_groups: Vec<(&str, Vec<&UsageWindow>)> = Vec::new();
     for window in windows.iter().filter(|window| window.scope.is_some()) {
@@ -563,7 +565,7 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
         }
     }
     for (_, group) in &mut scoped_groups {
-        group.sort_by_key(|window| window.window_minutes.unwrap_or(u64::MAX));
+        sikemux_base::sort::by_key(group, |window| window.window_minutes.unwrap_or(u64::MAX));
     }
     plan.into_iter()
         .chain(scoped_groups.into_iter().flat_map(|(_, group)| group))

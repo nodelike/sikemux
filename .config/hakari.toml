@@ -13,8 +13,8 @@ unify-target-host = "none"
 
 # The phone library builds only for phone targets, in its own target folders,
 # and what it links stays out of workspace-hack so desktop dependencies never
-# change the phone's native code. The GPUI app and its crates stay out too, so
-# GPUI's dependencies never reach the core's builds.
+# change the phone's native code. The GPUI app and its GUI/helper-only crates
+# stay out too, so GPUI/WebKit/AppKit dependencies never reach the headless core's builds.
 [traversal-excludes]
 workspace-members = [
     "backdrop-shaders",
@@ -26,17 +26,21 @@ workspace-members = [
     "sikemux-client",
     "sikemux-crypto",
     "sikemux-app",
+    "sikemux-browser",
     "sikemux-browserd",
+    "sikemux-desktop",
     "sikemux-desktop-helper",
     "sikemux-gpui",
     "sikemux-linked",
     "sikemux-mobile",
+    "sikemux-simulator",
     "sikemux-tui",
+    "sikemux-voice",
     "sikemux-wire",
     "textmate-highlight",
 ]
 
-# Tests turn on test-only features of these; unifying them would ship those
-# features in the app.
+# Tests turn on test-only features of tokio, and unifying rusqlite would pull
+# SQLite into the GUI app via workspace-hack even though only the core uses it.
 [final-excludes]
-third-party = [{ name = "tokio" }]
+third-party = [{ name = "tokio" }, { name = "rusqlite" }]

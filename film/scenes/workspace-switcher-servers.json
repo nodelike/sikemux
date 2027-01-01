@@ -1,0 +1,65 @@
+[
+  {
+    "serverId": "cloud",
+    "serverName": "Sikemux Cloud",
+    "serverUrl": "https://api.sikemux.com",
+    "appOrigin": "https://app.sikemux.com",
+    "isCloud": true,
+    "primary": true,
+    "authMode": "clerk",
+    "status": "connected",
+    "signedIn": true,
+    "userName": "Edon Ramos",
+    "orgs": [
+      {
+        "id": "$team/org_norden_cloud",
+        "orgId": "org_norden_cloud",
+        "name": "Norden",
+        "role": "user",
+        "active": true,
+        "logo": "org-logo-orange.png",
+        "serverId": "cloud",
+        "serverName": "Sikemux Cloud",
+        "serverReach": "connected"
+      },
+      {
+        "id": "$team/org_lumen",
+        "orgId": "org_lumen",
+        "name": "LUMENLABS",
+        "role": "user",
+        "active": true,
+        "logo": "org-logo-white.png",
+        "serverId": "cloud",
+        "serverName": "Sikemux Cloud",
+        "serverReach": "connected"
+      }
+    ]
+  },
+  {
+    "serverId": "srv_norden",
+    "serverName": "Norden Sikemux",
+    "serverUrl": "https://norden.invalid",
+    "appOrigin": "https://norden.invalid",
+    "isCloud": false,
+    "primary": false,
+    "authMode": "oidc",
+    "providerKind": "microsoft",
+    "providerLabel": "Microsoft",
+    "status": "unreachable",
+    "signedIn": true,
+    "userName": "Edon Ramos",
+    "orgs": [
+      {
+        "id": "$team/org_norden",
+        "orgId": "org_norden",
+        "name": "Norden",
+        "role": "user",
+        "active": true,
+        "logo": "org-logo-orange.png",
+        "serverId": "srv_norden",
+        "serverName": "Norden Sikemux",
+        "serverReach": "unreachable"
+      }
+    ]
+  }
+]

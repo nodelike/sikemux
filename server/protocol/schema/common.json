@@ -27,9 +27,42 @@
           "description": "Only with reverify_required: how recently the person must have proved their first factor.",
           "type": "integer",
           "minimum": 1
+        },
+        "org": {
+          "description": "Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.",
+          "$ref": "#/$defs/ErrorOrg"
+        },
+        "retryAfterSeconds": {
+          "description": "Only with rate_limited: seconds until the caller may try again.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "lockedUntil": {
+          "description": "Only with rate_limited: ISO-8601 instant when the lockout expires.",
+          "type": "string",
+          "format": "date-time"
+        },
+        "lockoutReason": {
+          "description": "Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling.",
+          "$ref": "#/$defs/LockoutReason"
         }
       },
       "required": ["code", "message", "requestId"],
+      "additionalProperties": false
+    },
+    "LockoutReason": {
+      "description": "Why a rate_limited lockout was applied.",
+      "type": "string",
+      "enum": ["passcode_attempts", "rate_limit"]
+    },
+    "ErrorOrg": {
+      "description": "Safe org branding returned on org-gated page auth errors after proof succeeds.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "required": ["id", "name"],
       "additionalProperties": false
     },
     "ErrorCode": {
@@ -47,7 +80,14 @@
         "reverify_required",
         "address_proven",
         "same_account",
-        "device_pending_approval"
+        "device_pending_approval",
+        "org_sign_in_required",
+        "org_access_denied",
+        "public_links_disabled",
+        "attached_page_not_public",
+        "request_expired",
+        "request_withdrawn",
+        "request_forwarded"
       ]
     }
   }

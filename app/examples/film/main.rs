@@ -28,6 +28,10 @@
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
+//!   worked-in "NAME" CHATS MINUTES
+//!                               a repository Claude ran CHATS chats in before Sikemux came, the
+//!                               last one MINUTES ago
+//!   installer waits|fails       has the next agent's installer stay at its download, or stop
 //!   account "NAME" USED DAYS [EMAIL "ADVERTISED"]
 //!                               signs in one more Claude account called NAME with USED percent
 //!                               of its week gone, ending in DAYS, as EMAIL and going by ADVERTISED
@@ -69,7 +73,8 @@
 //!   open FILE|terminal|git      opens FILE of the last project, a new terminal or Git in a tab
 //!   core METHOD "JSON"          calls the core's METHOD with JSON, $project standing for the
 //!                               last project's folder, $chat for the last chat and $checkout
-//!                               for the checkout an earlier call answered
+//!                               for the checkout an earlier call answered, and $team for the
+//!                               recorded team's server, as in $team/org_acme
 //!   patch FILE                  applies FILE, a diff beside the scene, to the last project unstaged
 //!   prefer KEY [VALUE]          sets a preference, VALUE as JSON or else as text, or puts
 //!                               back the world's; $projects stands for the projects' folder
@@ -101,7 +106,8 @@
 //!                               NAME reports the request TITLE the person sent them as research,
 //!                               build, declined or done, as their task TASK or `-` for none
 //!   wait S / mark KIND / still NAME / end [HOLD]
-//!   snap NAME                   saves the window alone as drawn, without the stage or cursor
+//!   snap NAME [1x]              saves the window alone as drawn, without the stage or cursor;
+//!                               1x also saves NAME-1x, as a display that is not Retina shows it
 //!   opens NAME KEY S            presses KEY to open a chat and watches its composer for S real
 //!                               seconds: says when it is first drawn and saves each look it has
 //!                               as NAME and the milliseconds it took, failing if its placeholder,
@@ -119,7 +125,8 @@
 //!                               project of its project's name, raised its raisedAt ms ago
 //!   shared PROJECT ORG          shows a project as shared with an org of the scene's servers
 //!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
-//!                               the core's own; an org's logo is a PNG beside the scene
+//!                               the core's own; an org's logo is a PNG beside the scene, and
+//!                               $team/ before an org's id makes it the recorded team's
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
 //!                               found, trust or waiting; no browser opens
 //!   limits FILE                 shows the accounts FILE lists, with their plan limits and resets,
@@ -291,16 +298,7 @@ fn main() -> anyhow::Result<()> {
             Account::start(&args.work, account)
         })
         .transpose()?;
-    let signs_in_at_step = steps.iter().any(|step| step.verb == "signed-in");
-    let mut world = World::start(
-        &args,
-        replies,
-        team,
-        asks,
-        &clock,
-        account,
-        signs_in_at_step,
-    )?;
+    let mut world = World::start(&args, replies, team, asks, &clock, account, &steps)?;
     if let Some(origin) = header("origin") {
         world.origin = Some(origin.text(0)?.to_owned());
     }
@@ -451,6 +449,7 @@ fn main() -> anyhow::Result<()> {
         stand_in,
         calls: Vec::new(),
         servers: Vec::new(),
+        team_server: world.team_server()?,
         logos: Vec::new(),
         shares: Vec::new(),
         published: Vec::new(),

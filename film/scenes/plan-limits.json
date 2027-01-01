@@ -13,8 +13,11 @@
         { "label": "Fable reset", "window": "Fable · 7d", "left": 1, "useByMinutes": 115200 }
       ]
     },
-    { "provider": "claude", "name": "Claude Studio", "advertised": "Acme Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
-    { "provider": "claude", "name": "Claude Side" },
+    { "provider": "claude", "name": "Claude Studio", "advertised": "Acme Studio", "organization": "Acme Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
+    { "provider": "claude", "name": "Claude Side",
+      "advertised": "Edon",
+      "email": "edon.berisha@gmail.com",
+      "signedOut": true },
     {
       "provider": "antigravity", "name": "Antigravity", "email": "edon.berisha@gmail.com", "picked": true, "tier": "AI Ultra 20x",
       "windows": [
@@ -33,6 +36,16 @@
         { "scope": "Claude and GPT", "lasts": "7d", "used": 100, "refillsInMinutes": 6060 }
       ]
     },
-    { "provider": "codex", "name": "Codex", "advertised": "Edon Berisha", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." }
+    { "provider": "codex", "name": "Codex", "advertised": "Edon Berisha", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." },
+    {
+      "provider": "codex", "name": "Codex Studio", "advertised": "Acme Studio", "organization": "Acme Studio", "email": "studio@acme.dev", "tier": "Pro",
+      "windows": [
+        { "lasts": "5h", "used": 74, "refillsInMinutes": 96 },
+        { "lasts": "7d", "used": 41, "refillsInMinutes": 5400 },
+        { "scope": "GPT-5.3-Codex-Spark", "lasts": "5h", "used": 97, "refillsInMinutes": 140 },
+        { "scope": "GPT-5.3-Codex-Spark", "lasts": "7d", "used": 22, "refillsInMinutes": 6300 }
+      ],
+      "resets": [{ "label": "Reset", "left": 3, "useByMinutes": 36000 }]
+    }
   ]
 }

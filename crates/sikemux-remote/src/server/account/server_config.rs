@@ -26,9 +26,9 @@ pub struct StoredServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_public_key: Option<String>,
+    pub join_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_key_id: Option<String>,
+    pub join_key_id: Option<String>,
 }
 
 fn path_in(dir: &Path) -> PathBuf {
@@ -55,8 +55,9 @@ pub async fn read(dir: &Path) -> StoredServerConfig {
 
 pub async fn save(dir: &Path, stored: &StoredServerConfig) -> CoreResult<()> {
     let path = path_in(dir);
-    let bytes = serde_json::to_value(stored).and_then(|value| serde_json::to_vec_pretty(&value))?;
-    tokio::task::spawn_blocking(move || {
+    let bytes =
+        serde_json::to_value(stored).and_then(|value| sikemux_base::json::to_vec_pretty(&value))?;
+    sikemux_base::runtime::spawn_blocking(move || {
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         sikemux_process::files::write_atomic(&path, &bytes, true)
     })
@@ -100,9 +101,14 @@ pub async fn record_discovery(core: &Core, config: &AuthConfig) {
     stored.provider = Some(config.provider_name().to_owned());
     stored.provider_kind = config.oidc_provider_kind().map(str::to_owned);
     stored.provider_label = config.provider_label().map(str::to_owned);
-    if let Some(key) = config.policy_public_key() {
-        stored.policy_public_key = Some(key.to_owned());
-        stored.policy_key_id = config.policy_key_id().map(str::to_owned);
+    let is_cloud =
+        sikemux_accounts::ServerId::from_origin(config.api_origin()).is_ok_and(|id| id.is_cloud());
+    if is_cloud {
+        stored.join_public_key = None;
+        stored.join_key_id = None;
+    } else if config.join_public_key().is_some() || config.join_key_id().is_some() {
+        stored.join_public_key = config.join_public_key().map(str::to_owned);
+        stored.join_key_id = config.join_key_id().map(str::to_owned);
     }
     if let Err(error) = save(&dir, &stored).await {
         eprintln!("sikemux core: could not save discovered auth config: {error}");

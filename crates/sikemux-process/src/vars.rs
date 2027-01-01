@@ -11,6 +11,7 @@ pub const API_URL: &str = "SIKEMUX_API_URL";
 pub const AGENT_ID: &str = "SIKEMUX_AGENT_ID";
 pub const AGENT_TYPE: &str = "SIKEMUX_AGENT_TYPE";
 pub const TOOLS_AGENT_ID: &str = "SIKEMUX_TOOLS_AGENT_ID";
+pub const TOOLS_TOKEN: &str = "SIKEMUX_TOOLS_TOKEN";
 pub const CLI_ENDPOINT: &str = "SIKEMUX_CLI_ENDPOINT";
 pub const CONFIG_DIR: &str = "SIKEMUX_CONFIG_DIR";
 /// The file listing the person's own ACP agents, in place of `custom-agents.json` in the config folder.
@@ -37,6 +38,8 @@ pub const PERSON_GITHUB_TOKENS: [&str; 4] = [
 /// Set on the git the core starts to forward a push, naming the credential that push may have.
 pub const PUSH_GRANT: &str = "SIKEMUX_PUSH_GRANT";
 pub const PROJECT: &str = "SIKEMUX_PROJECT";
+/// Whether the agent's project has a Git repository attached (`"1"` or `"0"`).
+pub const PROJECT_GIT: &str = "SIKEMUX_PROJECT_GIT";
 pub const SHELL: &str = "SIKEMUX_SHELL";
 pub const TOOLS_MCP_COMMAND: &str = "SIKEMUX_TOOLS_MCP_COMMAND";
 pub const PI_EXTENSION: &str = "SIKEMUX_PI_EXTENSION";
@@ -57,6 +60,9 @@ pub const SHELL_INTEGRATION: &str = "SIKEMUX_SHELL_INTEGRATION";
 /// `path` in a sandbox's own environment: agent CLIs are looked up only on the PATH it was
 /// started with, never in the person's login shell or the folders installers use.
 pub const AGENT_SEARCH: &str = "SIKEMUX_AGENT_SEARCH";
+/// Set to a truthy value (`1`, `true`, `yes`, `on`) to disable local inference runner
+/// discovery (`local-models.d` manifests and loopback port probing).
+pub const DISABLE_LOCAL_MODEL_DISCOVERY: &str = "SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY";
 
 /// The Claude home of the agent session that started this process. No agent, terminal or task
 /// Sikemux starts inherits it; an account's profile sets its own again.
@@ -77,7 +83,7 @@ pub const CLAUDE_ENTRYPOINT: (&str, &str) = ("CLAUDE_CODE_ENTRYPOINT", "sikemux"
 /// agent's transcript saving off and hand it the session's messaging socket, its Claude home, and
 /// Sikemux's names for that session's agent, which Sikemux sets afresh for each program. Claude
 /// Code's own settings, such as `CLAUDE_CODE_USE_BEDROCK`, are the person's and go through.
-pub const LAUNCHING_SESSION: [&str; 22] = [
+pub const LAUNCHING_SESSION: [&str; 24] = [
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -94,12 +100,14 @@ pub const LAUNCHING_SESSION: [&str; 22] = [
     AGENT_TYPE,
     AGENT_HOOKS,
     TOOLS_AGENT_ID,
+    TOOLS_TOKEN,
     CLI_ENDPOINT,
     SKILLS_DIR,
     REAL_GIT,
     BUILD_TURN,
     GITHUB_TOKENS_WITHHELD,
     PUSH_GRANT,
+    PROJECT_GIT,
 ];
 
 /// What the Linux AppImage sets so its own copies of GTK, GLib and GStreamer find their parts.
@@ -122,4 +130,32 @@ pub const APPIMAGE_RUNTIME: [&str; 16] = [
     "GTK_IM_MODULE_FILE",
     "GTK_PATH",
     "GTK_THEME",
+];
+
+/// Removed from every terminal before its own are set, so none inherits the
+/// identity of the terminal the app was started from.
+pub const OPTIONAL_PTY_ENV: &[&str] = &[
+    "GPUI_X11_SCALE_FACTOR",
+    SHELL,
+    SESSION_ID,
+    SESSION_NAME,
+    SESSION_KIND,
+    PROJECT,
+    WINDOW_ID,
+    PANE_ID,
+    AGENT_ID,
+    AGENT_TYPE,
+    BIN_PATH,
+    CORE_SOCKET,
+    CLI_ENDPOINT,
+    CLI_ENDPOINT_PUBLISH,
+    SHELL_INTEGRATION,
+    TASK_EXECUTION_ID,
+    TASK_TERMINAL_KEY,
+    TASK_ID,
+    TASK_SOURCE,
+    TOOLS_MCP_COMMAND,
+    TOOLS_MCP_ARGS,
+    TOOLS_AGENT_ID,
+    TOOLS_TOKEN,
 ];

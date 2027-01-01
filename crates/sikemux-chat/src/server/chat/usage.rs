@@ -28,7 +28,7 @@ impl Chat {
         let agent_id = self.agent_id().to_owned();
         let generation = self.generation;
         let (session_id, setup) = (session_id.to_owned(), setup.clone());
-        tokio::task::spawn_blocking(move || {
+        sikemux_base::runtime::spawn_blocking(move || {
             let cwd = launch.cwd.to_string_lossy();
             let Some(saved) = read_session_context(kind, &cwd, &resumed, account.as_deref()) else {
                 return;

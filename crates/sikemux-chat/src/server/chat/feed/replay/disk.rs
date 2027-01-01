@@ -114,7 +114,8 @@ impl Replay {
             .map_or(self.next_index, |entry| entry.index);
         let on_disk = self.history.as_ref().and_then(History::first);
         if held_turns >= TAIL_TURNS
-            || self.bytes as u64 >= PAGE_BYTES
+            || (held_turns > 0 && self.bytes as u64 >= PAGE_BYTES)
+            || self.bytes >= MAX_REPLAY_BYTES
             || on_disk.is_none_or(|first| first >= before)
         {
             return;

@@ -65,7 +65,7 @@ fn slept(since: (Instant, SystemTime), now: (Instant, SystemTime)) -> bool {
 pub fn watch() -> mpsc::UnboundedReceiver<NetworkEvent> {
     let (events, received) = mpsc::unbounded_channel();
     let wakes = events.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut last = (Instant::now(), SystemTime::now());
         loop {
             tokio::time::sleep(WAKE_CHECK).await;

@@ -17,6 +17,16 @@ extension DeviceView {
             && lhs.busy == rhs.busy
             && lhs.voiceCall == rhs.voiceCall
     }
+
+    /// Something the person should see at once: an ask, a call, a voice call starting, moving on or
+    /// ending, or an agent opening, closing or changing state.
+    func isUrgent(after last: DeviceView) -> Bool {
+        attentions != last.attentions || calls != last.calls
+            || voiceCall?.sessionId != last.voiceCall?.sessionId || voiceCall?.phase != last.voiceCall?.phase
+            || voiceCall?.muted != last.voiceCall?.muted
+            || !inbox.agents.elementsEqual(last.inbox.agents) { $0.agentId == $1.agentId && $0.turn?.state == $1.turn?.state }
+            || !inbox.items.elementsEqual(last.inbox.items) { $0.id == $1.id && $0.kind == $1.kind && $0.tier == $1.tier }
+    }
 }
 
 enum Mark: Hashable {
@@ -155,6 +165,15 @@ struct Entry: Identifiable, Equatable {
         case .review, .finished: item?.kind == .failed ? .failed : .done
         case .unknown, nil: .idle
         }
+    }
+
+    /// It stands as a card with the permission it asks for, rather than as a row.
+    var showsAsk: Bool { mark == .needs && ask != nil }
+
+    /// Whether it stands as `other` does, so only words, counts or times differ.
+    func standsLike(_ other: Entry) -> Bool {
+        id == other.id && depth == other.depth && lines == other.lines && open == other.open
+            && mark == other.mark && showsAsk == other.showsAsk
     }
 
     /// What the item says, and for a question why it reached the person rather than its lead.

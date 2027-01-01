@@ -284,7 +284,7 @@ impl Tailscale {
         if let Some(own_id) = broadcast_own {
             crate::server::hosts::machine::broadcast_tailnet_id(core, own_id);
         }
-        if sync_listener && core.remote().tailnet_only() {
+        if sync_listener && core.servers().personal_default().remote.tailnet_only() {
             if let Some(core_arc) = core.arc() {
                 core.spawn(async move {
                     crate::server::remote::sync_tailnet_listener(&core_arc).await;
@@ -301,8 +301,8 @@ impl Tailscale {
         let snapshot = self.snapshot.locked().clone();
         let host_tailnet_ids = self.host_tailnet_ids.locked().clone();
         let linked_ids: HashSet<String> = core
-            .remote()
-            .links()
+            .servers()
+            .all_links()
             .into_iter()
             .map(|link| link.id)
             .collect();

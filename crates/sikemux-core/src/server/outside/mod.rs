@@ -94,7 +94,7 @@ impl Outside {
             .as_deref()
             .and_then(|path| {
                 sikemux_process::files::read_or_set_aside(path, |bytes| {
-                    serde_json::from_slice(bytes)
+                    sikemux_base::json::from_slice(bytes)
                 })
             })
             .unwrap_or_default();
@@ -112,7 +112,7 @@ impl Outside {
         let Some(path) = &self.path else {
             return;
         };
-        match serde_json::to_vec_pretty(stored) {
+        match sikemux_base::json::to_vec_pretty(stored) {
             Ok(bytes) => {
                 if let Err(error) = sikemux_process::files::write_atomic(path, &bytes, true) {
                     eprintln!("sikemux core: could not save outside clients: {error}");
@@ -346,7 +346,9 @@ impl Outside {
 
 impl super::part::Part for Outside {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(http::serve(Arc::downgrade(core)))]
+        vec![sikemux_base::runtime::spawn_task(http::serve(
+            Arc::downgrade(core),
+        ))]
     }
 }
 

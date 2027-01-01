@@ -102,6 +102,24 @@ export const schema = {
           type: "string",
           pattern: "^[0-9a-f-]{36}$",
         },
+        askId: {
+          description:
+            "The person-scoped ask that changed, on ask_inbox.changed.",
+          type: "string",
+          pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+        },
+        askVersion: {
+          description:
+            "Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.",
+          type: "integer",
+          minimum: 1,
+        },
+        askStatus: {
+          description:
+            "Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.",
+          type: "string",
+          pattern: "^(open|answered|withdrawn|snoozed|expired)$",
+        },
       },
       required: ["id", "type", "at"],
       additionalProperties: false,
@@ -125,6 +143,7 @@ export const schema = {
         "catalog.changed",
         "federation.changed",
         "dead_drop.ready",
+        "ask_inbox.changed",
       ],
     },
     AccountKeybag: {
@@ -325,6 +344,406 @@ export const schema = {
       pattern:
         "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
     },
+    AskInboxCloseReason: {
+      description:
+        "Non-PII reason a person-scoped ask transitioned to a terminal state.",
+      type: "string",
+      enum: [
+        "user_answered",
+        "user_withdrawn",
+        "host_revoked",
+        "host_stale",
+        "ttl_expired",
+      ],
+    },
+    AskInboxConflictDetail: {
+      description:
+        "Authoritative server state returned on HTTP 409 CAS mismatch so losing devices converge immediately.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "askId",
+        "expectedVersion",
+        "currentVersion",
+        "currentStatus",
+        "closeReason",
+        "answeredByDeviceId",
+        "answeredAt",
+        "updatedAt",
+      ],
+      properties: {
+        askId: { $ref: "#/$defs/AskInboxId" },
+        expectedVersion: { type: "integer", minimum: 0 },
+        currentVersion: { type: "integer", minimum: 1 },
+        currentStatus: { $ref: "#/$defs/AskInboxStatus" },
+        closeReason: {
+          anyOf: [{ $ref: "#/$defs/AskInboxCloseReason" }, { type: "null" }],
+        },
+        answeredByDeviceId: {
+          anyOf: [{ $ref: "#/$defs/DeviceKey" }, { type: "null" }],
+        },
+        answeredAt: { type: ["string", "null"], format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+    },
+    AskInboxConflictError: {
+      description:
+        "HTTP 409 Conflict body for atomic CAS races on person-scoped asks.",
+      type: "object",
+      additionalProperties: false,
+      required: ["error", "conflict"],
+      properties: {
+        error: { $ref: "#/$defs/ErrorDetail" },
+        conflict: { $ref: "#/$defs/AskInboxConflictDetail" },
+      },
+    },
+    AskInboxCreateRequest: {
+      description:
+        "Create or CAS-upsert an E2EE person-scoped ask envelope from an owning host.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "askId",
+        "originHostId",
+        "originAgentId",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "keySlots",
+      ],
+      properties: {
+        askId: { $ref: "#/$defs/AskInboxId" },
+        originHostId: { $ref: "#/$defs/DeviceKey" },
+        originAgentId: { type: "string", minLength: 1, maxLength: 128 },
+        orgId: { $ref: "#/$defs/AskInboxOrgId" },
+        expectedVersion: {
+          description:
+            "When updating an existing ask via upsert, the expected current version for CAS.",
+          type: "integer",
+          minimum: 1,
+        },
+        status: { $ref: "#/$defs/AskInboxStatus" },
+        snoozedUntil: { type: "string", format: "date-time" },
+        expiresAt: { type: "string", format: "date-time" },
+        ciphertext: {
+          type: "string",
+          minLength: 22,
+          maxLength: 262144,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        nonce: { type: "string", pattern: "^[A-Za-z0-9_-]{16}$" },
+        aad: { type: "string", minLength: 1, maxLength: 512 },
+        keySlots: {
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxKeySlotInput" },
+          minItems: 1,
+          maxItems: 64,
+        },
+      },
+    },
+    AskInboxCursor: {
+      description:
+        "Opaque base64url keyset cursor for paginating GET /v1/ask-inbox.",
+      type: "string",
+      minLength: 1,
+      maxLength: 512,
+    },
+    AskInboxId: {
+      description: "Stable identifier for a person-scoped ask.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+    },
+    AskInboxItem: {
+      description:
+        "E2EE person-scoped ask envelope stored by the server with zero plaintext ask body, choices, or answer.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "askId",
+        "userId",
+        "originHostId",
+        "originAgentId",
+        "orgId",
+        "version",
+        "status",
+        "closeReason",
+        "snoozedUntil",
+        "expiresAt",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "answerCiphertext",
+        "answerNonce",
+        "answerAad",
+        "keySlots",
+        "answeredByDeviceId",
+        "answeredAt",
+        "createdAt",
+        "updatedAt",
+      ],
+      properties: {
+        askId: { $ref: "#/$defs/AskInboxId" },
+        userId: { type: "string", minLength: 1, maxLength: 128 },
+        originHostId: { $ref: "#/$defs/DeviceKey" },
+        originAgentId: { type: "string", minLength: 1, maxLength: 128 },
+        orgId: {
+          description:
+            "Optional organization identifier when the ask originates in an org workspace.",
+          type: ["string", "null"],
+          pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+        },
+        version: {
+          description:
+            "Monotonic positive integer used for optimistic CAS state transitions.",
+          type: "integer",
+          minimum: 1,
+        },
+        status: { $ref: "#/$defs/AskInboxStatus" },
+        closeReason: {
+          anyOf: [{ $ref: "#/$defs/AskInboxCloseReason" }, { type: "null" }],
+        },
+        snoozedUntil: { type: ["string", "null"], format: "date-time" },
+        expiresAt: { type: "string", format: "date-time" },
+        ciphertext: {
+          description:
+            "Single AES-256-GCM ciphertext (unpadded base64url) holding the encrypted ask body and choices.",
+          type: "string",
+          minLength: 22,
+          maxLength: 262144,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        nonce: {
+          description:
+            "12-byte AES-256-GCM nonce encoded as unpadded base64url.",
+          type: "string",
+          pattern: "^[A-Za-z0-9_-]{16}$",
+        },
+        aad: {
+          description:
+            "Canonical metadata binding string authenticated with ciphertext.",
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+        },
+        answerCiphertext: {
+          description:
+            "Encrypted answer or settlement payload sealed under the ask DEK.",
+          type: ["string", "null"],
+          minLength: 22,
+          maxLength: 262144,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        answerNonce: {
+          description: "12-byte AES-256-GCM nonce for answerCiphertext.",
+          type: ["string", "null"],
+          pattern: "^[A-Za-z0-9_-]{16}$",
+        },
+        answerAad: {
+          description:
+            "Canonical metadata binding string authenticated with answerCiphertext.",
+          type: ["string", "null"],
+          minLength: 1,
+          maxLength: 512,
+        },
+        keySlots: {
+          description:
+            "Wrapped DEK slots visible to the caller: caller's own slot on non-origin devices, or all slots for originHostId.",
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxKeySlot" },
+          maxItems: 128,
+        },
+        answeredByDeviceId: {
+          anyOf: [{ $ref: "#/$defs/DeviceKey" }, { type: "null" }],
+        },
+        answeredAt: { type: ["string", "null"], format: "date-time" },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+    },
+    AskInboxKeySlot: {
+      description:
+        "Stored wrapped DEK slot for a single device or host on the account.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "recipientDeviceId",
+        "recipientRole",
+        "envelopeVersion",
+        "wrappedDek",
+        "createdAt",
+        "updatedAt",
+      ],
+      properties: {
+        recipientDeviceId: { $ref: "#/$defs/DeviceKey" },
+        recipientRole: { $ref: "#/$defs/DeviceRole" },
+        envelopeVersion: { type: "integer", minimum: 1, maximum: 3 },
+        wrappedDek: {
+          type: "string",
+          minLength: 123,
+          maxLength: 1618,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+    },
+    AskInboxKeySlotInput: {
+      description:
+        "Per-device wrapped 32-byte AES-256-GCM DEK slot sealed with sikemux-crypto envelope format.",
+      type: "object",
+      additionalProperties: false,
+      required: ["recipientDeviceId", "envelopeVersion", "wrappedDek"],
+      properties: {
+        recipientDeviceId: { $ref: "#/$defs/DeviceKey" },
+        envelopeVersion: {
+          description:
+            "sikemux-crypto wrap envelope version: 1 or 2 for X25519, 3 for hybrid X25519 + ML-KEM-768.",
+          type: "integer",
+          minimum: 1,
+          maximum: 3,
+        },
+        wrappedDek: {
+          description:
+            "Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId (exact decoded size: 92 B v1, 124 B v2, or 1213 B v3).",
+          type: "string",
+          minLength: 123,
+          maxLength: 1618,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+      },
+    },
+    AskInboxKeysUpsertRequest: {
+      description:
+        "Add or rotate wrapped DEK slots for newly paired or online devices on an existing ask.",
+      type: "object",
+      additionalProperties: false,
+      required: ["keySlots"],
+      properties: {
+        keySlots: {
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxKeySlotInput" },
+          minItems: 1,
+          maxItems: 64,
+        },
+      },
+    },
+    AskInboxKeysUpsertResponse: {
+      description: "Result of adding or rotating wrapped DEK slots on an ask.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "askId",
+        "version",
+        "addedDeviceIds",
+        "updatedDeviceIds",
+        "keySlots",
+      ],
+      properties: {
+        askId: { $ref: "#/$defs/AskInboxId" },
+        version: { type: "integer", minimum: 1 },
+        addedDeviceIds: {
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
+          maxItems: 64,
+        },
+        updatedDeviceIds: {
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
+          maxItems: 64,
+        },
+        keySlots: {
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxKeySlot" },
+          maxItems: 128,
+        },
+      },
+    },
+    AskInboxLimit: {
+      description: "Page size (1 to 100) for GET /v1/ask-inbox.",
+      type: "string",
+      pattern: "^([1-9][0-9]?|100)$",
+    },
+    AskInboxListResponse: {
+      description:
+        "Paginated list of E2EE person-scoped asks for the authenticated account.",
+      type: "object",
+      additionalProperties: false,
+      required: ["items", "nextCursor", "serverTime"],
+      properties: {
+        items: {
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxItem" },
+          maxItems: 100,
+        },
+        nextCursor: { type: ["string", "null"], minLength: 1, maxLength: 512 },
+        serverTime: { type: "string", format: "date-time" },
+      },
+    },
+    AskInboxOrgId: {
+      description:
+        "Optional organization identifier filter for GET /v1/ask-inbox.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_.:-]{1,128}$",
+    },
+    AskInboxStatus: {
+      description: "Lifecycle state of a person-scoped E2EE ask.",
+      type: "string",
+      enum: ["open", "answered", "withdrawn", "snoozed", "expired"],
+    },
+    AskInboxStatusFilter: {
+      description:
+        "Comma-separated status filter or 'active' for GET /v1/ask-inbox.",
+      type: "string",
+      minLength: 1,
+      maxLength: 64,
+    },
+    AskInboxTimestamp: {
+      description:
+        "ISO-8601 timestamp query parameter for incremental GET /v1/ask-inbox sync.",
+      type: "string",
+      format: "date-time",
+    },
+    AskInboxTransitionRequest: {
+      description:
+        "Atomic CAS state transition (answer, snooze, unsnooze, withdraw, expire, or edit) for a person-scoped ask.",
+      type: "object",
+      additionalProperties: false,
+      required: ["expectedVersion"],
+      properties: {
+        expectedVersion: {
+          description: "Required current ask version for Postgres CAS guard.",
+          type: "integer",
+          minimum: 1,
+        },
+        status: { $ref: "#/$defs/AskInboxStatus" },
+        closeReason: { $ref: "#/$defs/AskInboxCloseReason" },
+        snoozedUntil: { type: "string", format: "date-time" },
+        expiresAt: { type: "string", format: "date-time" },
+        ciphertext: {
+          type: "string",
+          minLength: 22,
+          maxLength: 262144,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        nonce: { type: "string", pattern: "^[A-Za-z0-9_-]{16}$" },
+        aad: { type: "string", minLength: 1, maxLength: 512 },
+        answerCiphertext: {
+          type: "string",
+          minLength: 22,
+          maxLength: 262144,
+          pattern: "^[A-Za-z0-9_-]+$",
+        },
+        answerNonce: { type: "string", pattern: "^[A-Za-z0-9_-]{16}$" },
+        answerAad: { type: "string", minLength: 1, maxLength: 512 },
+        answeredByDeviceId: { $ref: "#/$defs/DeviceKey" },
+        keySlots: {
+          type: "array",
+          items: { $ref: "#/$defs/AskInboxKeySlotInput" },
+          minItems: 1,
+          maxItems: 64,
+        },
+      },
+    },
     AuthConfig: {
       description:
         "Public authentication discovery payload returned by GET /v1/auth/config before sign-in.",
@@ -369,6 +788,19 @@ export const schema = {
         },
         clerk: { $ref: "#/$defs/ClerkAuthConfig" },
         oidc: { $ref: "#/$defs/OidcAuthConfig" },
+        joinPublicKey: {
+          description:
+            "Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server.",
+          type: "string",
+          pattern: "^[0-9a-f]{64}$",
+        },
+        joinKeyId: {
+          description:
+            "Identifier of the Ed25519 join/peer ticket signing key.",
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
         network: { $ref: "#/$defs/Network" },
         push: { $ref: "#/$defs/PushConfig" },
         features: {
@@ -775,6 +1207,13 @@ export const schema = {
         wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
         contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
         upToSeq: { type: "integer", minimum: 0, maximum: 2147483647 },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard requiring the current server object version to match atomically in Postgres. May also be sent via the If-Match header.",
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateCompactResult: {
@@ -852,6 +1291,56 @@ export const schema = {
         prfCredentialId: { type: "string", minLength: 1, maxLength: 512 },
       },
     },
+    CloudStateObjectConflictDetail: {
+      description:
+        "Authoritative server state returned on HTTP 409 CAS mismatch so losing hosts can immediately download, merge, re-encrypt, and retry without an extra round-trip.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "objectId",
+        "scopeId",
+        "expectedVersion",
+        "currentVersion",
+        "object",
+        "downloadUrl",
+        "downloadExpiresAt",
+        "uncompactedDeltaCount",
+      ],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        expectedVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        currentVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        object: {
+          anyOf: [{ $ref: "#/$defs/CloudStateObjectMeta" }, { type: "null" }],
+        },
+        downloadUrl: { type: ["string", "null"], format: "uri" },
+        downloadExpiresAt: { type: ["string", "null"], format: "date-time" },
+        uncompactedDeltaCount: {
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
+      },
+    },
+    CloudStateObjectConflictError: {
+      description:
+        "HTTP 409 Conflict body for Cloud State objects. Present `conflict` carries authoritative CAS state for merge-and-retry; absent `conflict` indicates a terminal conflict such as a crypto-shredded object.",
+      type: "object",
+      additionalProperties: false,
+      required: ["error"],
+      properties: {
+        error: { $ref: "#/$defs/ErrorDetail" },
+        conflict: { $ref: "#/$defs/CloudStateObjectConflictDetail" },
+      },
+    },
     CloudStateObjectDeleteResult: {
       description:
         "Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep.",
@@ -916,6 +1405,7 @@ export const schema = {
         "scopeId",
         "tier",
         "epoch",
+        "version",
         "wrappedDek",
         "r2Key",
         "sizeBytes",
@@ -936,6 +1426,13 @@ export const schema = {
         },
         tier: { $ref: "#/$defs/CloudStateTier" },
         epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        version: {
+          description:
+            "Monotonic positive integer incremented on every object commit or compaction for optimistic CAS.",
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
         wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
         r2Key: { type: "string", minLength: 1, maxLength: 512 },
         sizeBytes: { type: "integer", minimum: 0 },
@@ -965,6 +1462,13 @@ export const schema = {
             "Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null).",
           type: "boolean",
         },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current server version to match atomically in Postgres. May also be sent via the If-Match header.",
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateObjectUploadStart: {
@@ -987,6 +1491,13 @@ export const schema = {
         epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
         sizeBytes: { type: "integer", minimum: 16 },
         ttlSeconds: { type: "integer", minimum: 60, maximum: 315360000 },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current object version to match before issuing an upload ticket.",
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateObjectUploadTicket: {
@@ -1166,6 +1677,13 @@ export const schema = {
         "address_proven",
         "same_account",
         "device_pending_approval",
+        "org_sign_in_required",
+        "org_access_denied",
+        "public_links_disabled",
+        "attached_page_not_public",
+        "request_expired",
+        "request_withdrawn",
+        "request_forwarded",
       ],
     },
     ErrorDetail: {
@@ -1188,8 +1706,38 @@ export const schema = {
           type: "integer",
           minimum: 1,
         },
+        org: {
+          description:
+            "Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.",
+          $ref: "#/$defs/ErrorOrg",
+        },
+        retryAfterSeconds: {
+          description:
+            "Only with rate_limited: seconds until the caller may try again.",
+          type: "integer",
+          minimum: 1,
+        },
+        lockedUntil: {
+          description:
+            "Only with rate_limited: ISO-8601 instant when the lockout expires.",
+          type: "string",
+          format: "date-time",
+        },
+        lockoutReason: {
+          description:
+            "Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling.",
+          $ref: "#/$defs/LockoutReason",
+        },
       },
       required: ["code", "message", "requestId"],
+      additionalProperties: false,
+    },
+    ErrorOrg: {
+      description:
+        "Safe org branding returned on org-gated page auth errors after proof succeeds.",
+      type: "object",
+      properties: { id: { type: "string" }, name: { type: "string" } },
+      required: ["id", "name"],
       additionalProperties: false,
     },
     EventId: {
@@ -1202,25 +1750,96 @@ export const schema = {
       description:
         "Actions an external recipient may perform on a magic approval link.",
       type: "string",
-      enum: ["approve", "request_changes", "upload", "forward"],
+      enum: ["approve", "request_changes", "upload", "forward", "reply"],
+    },
+    ExternalRequestAgentState: {
+      description:
+        "Whether the sender's agent is currently working on requested changes.",
+      type: "string",
+      enum: ["idle", "working"],
+    },
+    ExternalRequestAgentStatus: {
+      description:
+        "Current agent status surfaced in the approval thread payload.",
+      type: "object",
+      properties: {
+        state: { $ref: "#/$defs/ExternalRequestAgentState" },
+        label: { type: "string", maxLength: 200 },
+        payloadSealed: { type: "string", maxLength: 16384 },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["state", "updatedAt"],
+      additionalProperties: false,
+    },
+    ExternalRequestAgentStatusResult: {
+      description:
+        "Updated agent status returned by PATCH /v1/requests/:id/status.",
+      type: "object",
+      properties: {
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["requestId", "rootRequestId", "agentStatus"],
+      additionalProperties: false,
+    },
+    ExternalRequestAgentStatusUpdate: {
+      description:
+        "Updates the current agent status (and optional page revision) on an active approval thread.",
+      type: "object",
+      properties: {
+        state: { $ref: "#/$defs/ExternalRequestAgentState" },
+        label: { type: "string", maxLength: 200 },
+        payloadSealed: { type: "string", maxLength: 16384 },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
+      },
+      required: ["state"],
+      additionalProperties: false,
+    },
+    ExternalRequestAuthorRole: {
+      description:
+        "Whether a thread entry or upload was authored by a recipient or the owning sender/agent.",
+      type: "string",
+      enum: ["recipient", "sender"],
     },
     ExternalRequestCreate: {
       description:
         "Creates a scoped external magic approval link without requiring recipient login.",
       type: "object",
       properties: {
-        title: { type: "string", minLength: 1, maxLength: 200 },
+        id: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
+        title: { type: "string", maxLength: 200 },
         summary: { type: "string", maxLength: 16384 },
         question: { type: "string", maxLength: 4096 },
+        previewSealed: { type: "string", maxLength: 16384 },
         payloadSealed: { type: "string", maxLength: 131072 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
         senderLabel: { type: "string", maxLength: 120 },
         recipientLabel: { type: "string", maxLength: 120 },
+        uploads: {
+          type: "array",
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
         allowedActions: {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestAction" },
           minItems: 1,
-          maxItems: 4,
+          maxItems: 5,
         },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
         ttlSeconds: {
@@ -1248,7 +1867,6 @@ export const schema = {
         },
         scopeId: { type: "string", minLength: 1, maxLength: 128 },
       },
-      required: ["title"],
       additionalProperties: false,
     },
     ExternalRequestCreated: {
@@ -1259,6 +1877,7 @@ export const schema = {
         id: { $ref: "#/$defs/ExternalRequestId" },
         token: { type: "string", minLength: 32, maxLength: 128 },
         url: { type: "string" },
+        e2ee: { type: "boolean" },
         status: { $ref: "#/$defs/ExternalRequestStatus" },
         title: { type: "string" },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
@@ -1271,7 +1890,12 @@ export const schema = {
         maxUploads: { type: "integer", minimum: 0 },
         maxForwardDepth: { type: "integer", minimum: 0 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
         hookId: { type: "string", pattern: "^[0-9a-f]{32}$" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
         expiresAt: { type: "string", format: "date-time" },
         createdAt: { type: "string", format: "date-time" },
       },
@@ -1297,26 +1921,42 @@ export const schema = {
       type: "object",
       properties: {
         requestId: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         fromLabel: { type: "string", maxLength: 120 },
-        toLabel: { type: "string", minLength: 1, maxLength: 120 },
+        toLabel: { type: "string", maxLength: 120 },
         note: { type: "string", maxLength: 2000 },
+        payloadSealed: { type: "string", maxLength: 32768 },
         forwardedAt: { type: "string", format: "date-time" },
       },
       required: ["requestId", "toLabel", "forwardedAt"],
       additionalProperties: false,
+    },
+    ExternalRequestEntryAction: {
+      description:
+        "Action recorded on a thread entry (recipient actions, forwards, or sender follow-ups/revisions).",
+      type: "string",
+      enum: [
+        "approve",
+        "request_changes",
+        "upload",
+        "forward",
+        "reply",
+        "revise",
+      ],
     },
     ExternalRequestForward: {
       description:
         "Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token.",
       type: "object",
       properties: {
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         recipientLabel: { type: "string", minLength: 1, maxLength: 120 },
         actorName: { type: "string", maxLength: 120 },
         note: { type: "string", maxLength: 2000 },
+        payloadSealed: { type: "string", maxLength: 32768 },
         passcode: { type: "string", minLength: 1, maxLength: 64 },
         newPasscode: { type: "string", minLength: 4, maxLength: 64 },
       },
-      required: ["recipientLabel"],
       additionalProperties: false,
     },
     ExternalRequestForwardResult: {
@@ -1326,6 +1966,7 @@ export const schema = {
       properties: {
         parentRequestId: { $ref: "#/$defs/ExternalRequestId" },
         childRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         token: { type: "string", minLength: 32, maxLength: 128 },
         url: { type: "string" },
         expiresAt: { type: "string", format: "date-time" },
@@ -1362,14 +2003,22 @@ export const schema = {
     },
     ExternalRequestRespond: {
       description:
-        "Submits an approve, request_changes, or upload action on an external magic approval link.",
+        "Submits an approve, request_changes, reply, or upload action (optionally with multiple files atomically) on an external magic approval link.",
       type: "object",
       properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
         action: { $ref: "#/$defs/ExternalRequestResponseAction" },
         actorName: { type: "string", maxLength: 120 },
         comment: { type: "string", maxLength: 8192 },
+        payloadSealed: { type: "string", maxLength: 65536 },
         passcode: { type: "string", minLength: 1, maxLength: 64 },
         upload: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        uploads: {
+          type: "array",
+          minItems: 1,
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
       },
       required: ["action"],
       additionalProperties: false,
@@ -1385,6 +2034,10 @@ export const schema = {
         action: { $ref: "#/$defs/ExternalRequestResponseAction" },
         respondedAt: { type: "string", format: "date-time" },
         upload: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
       },
       required: ["requestId", "responseId", "status", "action", "respondedAt"],
       additionalProperties: false,
@@ -1393,19 +2046,29 @@ export const schema = {
       description:
         "Response actions accepted by POST /v1/requests/:token/respond.",
       type: "string",
-      enum: ["approve", "request_changes", "upload"],
+      enum: ["approve", "request_changes", "upload", "reply"],
     },
     ExternalRequestResponseEntry: {
       description:
-        "One recorded response or delegation event on an external magic approval request.",
+        "One recorded response, sender post, file update, or delegation event in an external request thread.",
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
-        action: { $ref: "#/$defs/ExternalRequestAction" },
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        action: { $ref: "#/$defs/ExternalRequestEntryAction" },
+        authorRole: { $ref: "#/$defs/ExternalRequestAuthorRole" },
+        isAgent: { type: "boolean" },
         actorName: { type: "string" },
         comment: { type: "string" },
+        payloadSealed: { type: "string" },
         upload: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
         forwardedToLabel: { type: "string" },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
         respondedAt: { type: "string", format: "date-time" },
       },
       required: ["id", "action", "respondedAt"],
@@ -1437,6 +2100,54 @@ export const schema = {
       required: ["id", "status", "revokedCount", "revokedAt"],
       additionalProperties: false,
     },
+    ExternalRequestSenderMessage: {
+      description:
+        "Follow-up message or file update posted into an external request thread by the owning sender or agent.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
+        kind: { $ref: "#/$defs/ExternalRequestSenderMessageKind" },
+        actorName: { type: "string", maxLength: 120 },
+        isAgent: { type: "boolean" },
+        comment: { type: "string", maxLength: 8192 },
+        payloadSealed: { type: "string", maxLength: 65536 },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
+        uploads: {
+          type: "array",
+          minItems: 1,
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatusUpdate" },
+      },
+      additionalProperties: false,
+    },
+    ExternalRequestSenderMessageKind: {
+      description: "Kind of thread entry posted by the sender or agent.",
+      type: "string",
+      enum: ["reply", "revise"],
+    },
+    ExternalRequestSenderMessageResult: {
+      description:
+        "Recorded sender message or file revision returned by POST /v1/requests/:id/messages.",
+      type: "object",
+      properties: {
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        entry: { $ref: "#/$defs/ExternalRequestResponseEntry" },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
+      },
+      required: ["requestId", "rootRequestId", "entry"],
+      additionalProperties: false,
+    },
     ExternalRequestState: {
       description:
         "Host/owner view of an external magic approval link, including responses, uploads, and delegation chain.",
@@ -1446,8 +2157,11 @@ export const schema = {
         rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
         parentRequestId: { $ref: "#/$defs/ExternalRequestId" },
         forwardedToRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
         status: { $ref: "#/$defs/ExternalRequestStatus" },
         title: { type: "string" },
+        previewSealed: { type: "string" },
+        payloadSealed: { type: "string" },
         senderLabel: { type: "string" },
         recipientLabel: { type: "string" },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
@@ -1463,6 +2177,9 @@ export const schema = {
         forwardDepth: { type: "integer", minimum: 0 },
         maxForwardDepth: { type: "integer", minimum: 0 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
         hookId: { type: "string", pattern: "^[0-9a-f]{32}$" },
         delegationChain: {
           type: "array",
@@ -1522,10 +2239,14 @@ export const schema = {
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
+        authorRole: { $ref: "#/$defs/ExternalRequestAuthorRole" },
         filename: { type: "string" },
         contentType: { type: "string" },
         size: { type: "integer", minimum: 0 },
         sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        encrypted: { type: "boolean" },
+        metaSealed: { type: "string" },
         uploadedAt: { type: "string", format: "date-time" },
       },
       required: [
@@ -1540,16 +2261,18 @@ export const schema = {
     },
     ExternalRequestUploadInput: {
       description:
-        "Scoped file attachment submitted by an external recipient via action=upload.",
+        "Scoped file attachment submitted on an external request thread (plaintext or client-encrypted with #key).",
       type: "object",
       properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
         filename: { type: "string", minLength: 1, maxLength: 200 },
         contentType: { type: "string", minLength: 1, maxLength: 120 },
         contentBase64: { type: "string", minLength: 1 },
         size: { type: "integer", minimum: 1, maximum: 26214400 },
         sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        encrypted: { type: "boolean" },
+        metaSealed: { type: "string", maxLength: 8192 },
       },
-      required: ["filename", "contentType"],
       additionalProperties: false,
     },
     ExternalRequestView: {
@@ -1558,6 +2281,8 @@ export const schema = {
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
         locked: {
           description:
             "True when a passcode is required and has not been supplied yet; payload fields are omitted while locked.",
@@ -1568,11 +2293,18 @@ export const schema = {
         senderLabel: { type: "string" },
         recipientLabel: { type: "string" },
         passcodeRequired: { type: "boolean" },
+        lockedUntil: { type: "string", format: "date-time" },
+        retryAfterSeconds: { type: "integer", minimum: 1 },
         expiresAt: { type: "string", format: "date-time" },
+        createdAt: { type: "string", format: "date-time" },
+        previewSealed: { type: "string" },
         summary: { type: "string" },
         question: { type: "string" },
         payloadSealed: { type: "string" },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
         allowedActions: {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestAction" },
@@ -1597,6 +2329,7 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
         },
+        viewer: { $ref: "#/$defs/ExternalRequestViewer" },
       },
       required: [
         "id",
@@ -1606,6 +2339,18 @@ export const schema = {
         "passcodeRequired",
         "expiresAt",
       ],
+      additionalProperties: false,
+    },
+    ExternalRequestViewer: {
+      description:
+        "Minimal signed-in viewer profile metadata returned only when the caller presents a valid session JWT.",
+      type: "object",
+      properties: {
+        signedIn: { type: "boolean" },
+        name: { type: "string" },
+        imageUrl: { type: "string" },
+      },
+      required: ["signedIn"],
       additionalProperties: false,
     },
     FcmTokenRegistration: {
@@ -2576,6 +3321,12 @@ export const schema = {
             "A newer connection for the same device took over. Reconnecting at once would push that one off.",
         },
         {
+          const: 4423,
+          title: "pendingApproval",
+          description:
+            "The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.",
+        },
+        {
           const: 4429,
           title: "overLimit",
           description:
@@ -2815,6 +3566,11 @@ export const schema = {
         { $ref: "#/$defs/LivePresence" },
       ],
       discriminator: { propertyName: "type" },
+    },
+    LockoutReason: {
+      description: "Why a rate_limited lockout was applied.",
+      type: "string",
+      enum: ["passcode_attempts", "rate_limit"],
     },
     MacSignIn: {
       description:
@@ -3763,6 +4519,20 @@ export const schema = {
         },
         createdAt: { type: "string", format: "date-time" },
         expiresAt: { type: "string", format: "date-time" },
+        teamIds: {
+          description:
+            "The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgTeamId" },
+        },
+        projectGrants: {
+          description:
+            "The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgInviteProjectGrant" },
+        },
       },
       required: ["id", "role", "invitedBy", "createdAt", "expiresAt"],
       additionalProperties: false,
@@ -3777,6 +4547,20 @@ export const schema = {
           type: "string",
           minLength: 3,
           maxLength: 320,
+        },
+        teamIds: {
+          description:
+            "Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgTeamId" },
+        },
+        projectGrants: {
+          description:
+            "Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgInviteProjectGrant" },
         },
       },
       required: ["role"],
@@ -3816,6 +4600,17 @@ export const schema = {
         orgName: { type: ["string", "null"], minLength: 1, maxLength: 64 },
       },
       required: ["orgName"],
+      additionalProperties: false,
+    },
+    OrgInviteProjectGrant: {
+      description:
+        "A project an invite opens on its own, and what whoever accepts it may do there.",
+      type: "object",
+      properties: {
+        projectId: { $ref: "#/$defs/OrgProjectId" },
+        role: { $ref: "#/$defs/OrgProjectRole" },
+      },
+      required: ["projectId", "role"],
       additionalProperties: false,
     },
     OrgInviteToken: {
@@ -4025,6 +4820,17 @@ export const schema = {
       },
       required: ["ruleAdding", "asking", "dailyQuestions"],
       additionalProperties: false,
+    },
+    OrgProjectId: {
+      description: "An org project's id, a UUID in lowercase.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgProjectRole: {
+      description:
+        "What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only.",
+      type: "string",
+      enum: ["lead", "contributor", "viewer"],
     },
     OrgRename: {
       type: "object",
@@ -4751,6 +5557,23 @@ export const schema = {
       additionalProperties: false,
     },
     PaddleEnvironment: { type: "string", enum: ["sandbox", "production"] },
+    PageAccessLevel: {
+      description: "Who may view a shared page holding its /p/<id>#<key> link.",
+      type: "string",
+      enum: ["public", "org", "project"],
+    },
+    PageAccessUpdate: {
+      description:
+        "Changes who may open an existing shared page without changing its URL.",
+      type: "object",
+      properties: {
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string", minLength: 1 },
+        projectId: { type: "string", minLength: 1 },
+      },
+      required: ["accessLevel"],
+      additionalProperties: false,
+    },
     PageAssetId: {
       description: "An opaque asset identifier inside a chunked shared page.",
       type: "string",
@@ -4793,6 +5616,9 @@ export const schema = {
           type: "integer",
           minimum: 0,
         },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
       },
       required: ["id", "expiresAt", "views"],
       additionalProperties: false,
@@ -4815,6 +5641,9 @@ export const schema = {
             "The host stopped sharing it. An expired page is not ended; its expiresAt is past.",
           type: "boolean",
         },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
       },
       required: ["id", "expiresAt", "views", "ended"],
       additionalProperties: false,
@@ -4887,6 +5716,9 @@ export const schema = {
         title: { type: "string" },
         sharedBy: { type: "string" },
         kind: { type: "string" },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
         manifestSize: {
           description:
             "Byte length of the sealed manifest text to upload directly to R2.",
@@ -5233,6 +6065,102 @@ export const schema = {
       type: "integer",
       minimum: 0,
       maximum: 2147483647,
+    },
+    PushReminder: {
+      description:
+        "A server-mirrored push reminder fired to the user's mobile devices when their host is asleep or unreachable.",
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1, maxLength: 64 },
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", minLength: 1, maxLength: 512 },
+        fireAt: { type: "string", format: "date-time" },
+        cronExpr: { type: ["string", "null"], minLength: 1, maxLength: 128 },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        status: { $ref: "#/$defs/PushReminderStatus" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "id",
+        "hostId",
+        "triggerId",
+        "title",
+        "body",
+        "fireAt",
+        "cronExpr",
+        "timezone",
+        "status",
+        "dedupKey",
+        "createdAt",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    PushReminderAck: {
+      description:
+        "Host acknowledgement that a mirrored trigger fired locally, suppressing server push fallback and optionally arming the next recurring slot.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+        nextFireAt: { type: "string", format: "date-time" },
+        nextDedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      additionalProperties: false,
+    },
+    PushReminderAckResult: {
+      description: "Outcome of a host push reminder acknowledgement.",
+      type: "object",
+      properties: {
+        acked: { type: "boolean" },
+        reminder: { $ref: "#/$defs/PushReminder" },
+        nextReminder: { $ref: "#/$defs/PushReminder" },
+      },
+      required: ["acked"],
+      additionalProperties: false,
+    },
+    PushReminderCancel: {
+      description:
+        "Cancel one or all pending server-side push reminders for a trigger.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      additionalProperties: false,
+    },
+    PushReminderCancelResult: {
+      description: "Number of pending push reminders cancelled.",
+      type: "object",
+      properties: { cancelled: { type: "integer", minimum: 0 } },
+      required: ["cancelled"],
+      additionalProperties: false,
+    },
+    PushReminderStatus: {
+      description: "Lifecycle status of a server-mirrored push reminder.",
+      type: "string",
+      enum: ["pending", "fired", "cancelled", "acked_by_host"],
+    },
+    PushReminderUpsert: {
+      description:
+        "Mirror or update a user-facing timed trigger as a server-side push reminder.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", minLength: 1, maxLength: 512 },
+        fireAt: { type: "string", format: "date-time" },
+        cronExpr: { type: "string", minLength: 1, maxLength: 128 },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      required: ["triggerId", "title", "body", "fireAt"],
+      additionalProperties: false,
     },
     PushResult: {
       description:
@@ -5998,6 +6926,12 @@ export const schema = {
           description:
             "Whether this member currently has a live host connected.",
           type: "boolean",
+        },
+        hosts: {
+          description:
+            "Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository.",
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
         },
       },
       required: ["id", "name", "imageUrl", "you"],

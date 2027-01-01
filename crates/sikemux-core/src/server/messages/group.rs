@@ -102,6 +102,10 @@ pub(crate) struct GroupBarrier {
     pub(crate) created_at: u64,
     pub(crate) deadline_ms: u64,
     pub(crate) members: Vec<GroupMember>,
+    #[serde(skip)]
+    pub(crate) pending_spawns: usize,
+    #[serde(default)]
+    pub(crate) generation: u64,
     #[serde(default)]
     pub(crate) disarmed: bool,
 }
@@ -139,7 +143,9 @@ impl GroupBarrier {
     }
 
     pub(crate) fn all_settled(&self) -> bool {
-        !self.members.is_empty() && self.members.iter().all(|m| !m.status.is_active())
+        self.pending_spawns == 0
+            && !self.members.is_empty()
+            && self.members.iter().all(|m| !m.status.is_active())
     }
 
     pub(crate) fn status_header(&self) -> String {
@@ -200,21 +206,67 @@ pub(crate) fn parse_group_spec(params: &Value) -> Result<Option<GroupSpec>, Stri
     }))
 }
 
-pub(crate) fn register_member(
-    core: &Core,
+fn alloc_generation(next: &mut u64) -> u64 {
+    *next = next.saturating_add(1);
+    *next
+}
+
+/// RAII guard for one unregistered child slot in a `spawn_batch` barrier.
+/// Consuming the slot inside `register_member_with_slot` transfers the child from
+/// `pending_spawns` into `members` atomically; `Drop` releases the slot only if launch aborts
+/// before registration.
+pub(crate) struct PendingBatchSlot {
+    core: Arc<Core>,
+    lead_id: String,
+    group_id: String,
+    generation: u64,
+    consumed: bool,
+}
+
+impl PendingBatchSlot {
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for PendingBatchSlot {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        self.consumed = true;
+        release_pending_spawn_and_notify(
+            &self.core,
+            &self.lead_id,
+            &self.group_id,
+            self.generation,
+        );
+    }
+}
+
+/// Reserves `count` in-flight batch spawns on the barrier for `(lead_id, spec.id)` before
+/// sibling launches run concurrently so an early-settling worker cannot flush or disarm the
+/// barrier before its siblings finish registering.
+pub(crate) fn reserve_batch(
+    core: &Arc<Core>,
     lead_id: &str,
-    agent_id: &str,
-    name: &str,
     spec: &GroupSpec,
-) {
+    count: usize,
+) -> Vec<PendingBatchSlot> {
+    if count == 0 {
+        return Vec::new();
+    }
     let now = epoch_ms();
     let deadline_ms = now.saturating_add(spec.timeout_ms);
     let key = GroupBarrier::key(lead_id, &spec.id);
-    let effective_deadline = core.harness().mailbox.change(|state| {
+    let (effective_deadline, generation) = core.harness().mailbox.change(|state| {
+        let next_gen = &mut state.next_group_generation;
         let barrier = match state.group_barriers.entry(key) {
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let existing = occupied.into_mut();
                 if existing.disarmed {
+                    let generation = alloc_generation(next_gen);
                     *existing = GroupBarrier {
                         group_id: spec.id.clone(),
                         lead_id: lead_id.to_owned(),
@@ -222,6 +274,156 @@ pub(crate) fn register_member(
                         created_at: now,
                         deadline_ms,
                         members: Vec::new(),
+                        pending_spawns: count,
+                        generation,
+                        disarmed: false,
+                    };
+                } else {
+                    existing.deadline_ms = existing.deadline_ms.max(deadline_ms);
+                    existing.pending_spawns = existing.pending_spawns.saturating_add(count);
+                }
+                existing
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let generation = alloc_generation(next_gen);
+                vacant.insert(GroupBarrier {
+                    group_id: spec.id.clone(),
+                    lead_id: lead_id.to_owned(),
+                    policy: spec.policy,
+                    created_at: now,
+                    deadline_ms,
+                    members: Vec::new(),
+                    pending_spawns: count,
+                    generation,
+                    disarmed: false,
+                })
+            }
+        };
+        (barrier.deadline_ms, barrier.generation)
+    });
+    core.harness().mailbox.wake.at(effective_deadline);
+    (0..count)
+        .map(|_| PendingBatchSlot {
+            core: core.clone(),
+            lead_id: lead_id.to_owned(),
+            group_id: spec.id.clone(),
+            generation,
+            consumed: false,
+        })
+        .collect()
+}
+
+/// Decrements `pending_spawns` when an unconsumed batch child aborts before registering.
+/// Ignores stale slots from older generations, removes empty or drained tombstones, and flushes
+/// the consolidated digest if all registered members have already settled.
+fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group_id: &str, generation: u64) {
+    let key = GroupBarrier::key(lead_id, group_id);
+    let mut ready = None;
+    core.harness().mailbox.change(|state| {
+        let mut remove = false;
+        if let Some(barrier) = state.group_barriers.get_mut(&key) {
+            if barrier.generation != generation {
+                return;
+            }
+            barrier.pending_spawns = barrier.pending_spawns.saturating_sub(1);
+            if barrier.disarmed {
+                if barrier.pending_spawns == 0 {
+                    remove = true;
+                }
+            } else if barrier.pending_spawns == 0 && barrier.members.is_empty() {
+                barrier.disarmed = true;
+                remove = true;
+            } else if barrier.all_settled() {
+                barrier.disarmed = true;
+                ready = Some(barrier.clone());
+            }
+        }
+        if remove {
+            state.group_barriers.remove(&key);
+        }
+    });
+    let Some(barrier) = ready else {
+        return;
+    };
+    if let (Some(arc), Ok(handle)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        handle.spawn(async move {
+            deliver_group_digest(&arc, &barrier, DigestKind::Settled, None).await;
+        });
+    } else {
+        core.harness().mailbox.change(|state| {
+            let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
+            if let Some(existing) = state.group_barriers.get_mut(&key) {
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_member(
+    core: &Core,
+    lead_id: &str,
+    agent_id: &str,
+    name: &str,
+    spec: &GroupSpec,
+) {
+    register_member_with_slot(core, lead_id, agent_id, name, spec, None);
+}
+
+pub(crate) fn register_member_with_slot(
+    core: &Core,
+    lead_id: &str,
+    agent_id: &str,
+    name: &str,
+    spec: &GroupSpec,
+    slot: Option<PendingBatchSlot>,
+) {
+    let now = epoch_ms();
+    let deadline_ms = now.saturating_add(spec.timeout_ms);
+    let key = GroupBarrier::key(lead_id, &spec.id);
+    let matching_slot = slot.filter(|s| s.lead_id == lead_id && s.group_id == spec.id);
+    let effective_deadline = core.harness().mailbox.change(|state| {
+        if let Some(mut slot) = matching_slot {
+            slot.consumed = true;
+            let mut remove = false;
+            let deadline = match state.group_barriers.get_mut(&key) {
+                Some(existing) if existing.generation == slot.generation => {
+                    existing.pending_spawns = existing.pending_spawns.saturating_sub(1);
+                    if existing.disarmed {
+                        if existing.pending_spawns == 0 {
+                            remove = true;
+                        }
+                        None
+                    } else {
+                        existing.deadline_ms = existing.deadline_ms.max(deadline_ms);
+                        upsert_member(existing, agent_id, name);
+                        Some(existing.deadline_ms)
+                    }
+                }
+                _ => None,
+            };
+            if remove {
+                state.group_barriers.remove(&key);
+            }
+            return deadline;
+        }
+        let next_gen = &mut state.next_group_generation;
+        let barrier = match state.group_barriers.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                let existing = occupied.into_mut();
+                if existing.disarmed {
+                    let generation = alloc_generation(next_gen);
+                    *existing = GroupBarrier {
+                        group_id: spec.id.clone(),
+                        lead_id: lead_id.to_owned(),
+                        policy: spec.policy,
+                        created_at: now,
+                        deadline_ms,
+                        members: Vec::new(),
+                        pending_spawns: 0,
+                        generation,
                         disarmed: false,
                     };
                 } else {
@@ -229,29 +431,40 @@ pub(crate) fn register_member(
                 }
                 existing
             }
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(GroupBarrier {
-                group_id: spec.id.clone(),
-                lead_id: lead_id.to_owned(),
-                policy: spec.policy,
-                created_at: now,
-                deadline_ms,
-                members: Vec::new(),
-                disarmed: false,
-            }),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let generation = alloc_generation(next_gen);
+                vacant.insert(GroupBarrier {
+                    group_id: spec.id.clone(),
+                    lead_id: lead_id.to_owned(),
+                    policy: spec.policy,
+                    created_at: now,
+                    deadline_ms,
+                    members: Vec::new(),
+                    pending_spawns: 0,
+                    generation,
+                    disarmed: false,
+                })
+            }
         };
-        if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == agent_id) {
-            member.name = name.to_owned();
-            member.status = GroupMemberStatus::Active;
-        } else {
-            barrier.members.push(GroupMember {
-                agent_id: agent_id.to_owned(),
-                name: name.to_owned(),
-                status: GroupMemberStatus::Active,
-            });
-        }
-        barrier.deadline_ms
+        upsert_member(barrier, agent_id, name);
+        Some(barrier.deadline_ms)
     });
-    core.harness().mailbox.wake.at(effective_deadline);
+    if let Some(deadline) = effective_deadline {
+        core.harness().mailbox.wake.at(deadline);
+    }
+}
+
+fn upsert_member(barrier: &mut GroupBarrier, agent_id: &str, name: &str) {
+    if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == agent_id) {
+        member.name = name.to_owned();
+        member.status = GroupMemberStatus::Active;
+    } else {
+        barrier.members.push(GroupMember {
+            agent_id: agent_id.to_owned(),
+            name: name.to_owned(),
+            status: GroupMemberStatus::Active,
+        });
+    }
 }
 
 pub(crate) fn active_group_of(core: &Core, worker_id: &str) -> Option<(String, String)> {
@@ -264,6 +477,15 @@ pub(crate) fn active_group_of(core: &Core, worker_id: &str) -> Option<(String, S
 
 pub(crate) fn is_in_active_group(core: &Core, worker_id: &str) -> bool {
     active_group_of(core, worker_id).is_some()
+}
+
+pub(crate) fn is_in_active_group_for_lead(core: &Core, lead_id: &str, worker_id: &str) -> bool {
+    let state = core.harness().mailbox.state.locked();
+    state.group_barriers.values().any(|barrier| {
+        !barrier.disarmed
+            && barrier.lead_id == lead_id
+            && barrier.members.iter().any(|m| m.agent_id == worker_id)
+    })
 }
 
 pub(crate) fn status_headers_for_lead(core: &Core, lead_id: &str) -> Vec<String> {
@@ -287,16 +509,37 @@ pub(crate) async fn complete_member(
     summary: String,
     ref_text: Option<String>,
 ) -> bool {
+    complete_member_inner(core, None, worker_id, summary, ref_text).await
+}
+
+pub(crate) async fn complete_member_for_lead(
+    core: &Arc<Core>,
+    lead_id: &str,
+    worker_id: &str,
+    summary: String,
+    ref_text: Option<String>,
+) -> bool {
+    complete_member_inner(core, Some(lead_id), worker_id, summary, ref_text).await
+}
+
+async fn complete_member_inner(
+    core: &Arc<Core>,
+    expected_lead: Option<&str>,
+    worker_id: &str,
+    summary: String,
+    ref_text: Option<String>,
+) -> bool {
     let clean_summary =
         crate::text::clipped(&crate::text::one_line(&summary), MAX_SUMMARY_CELL_CHARS);
     let clean_ref = ref_text
         .map(|r| crate::text::clipped(&crate::text::one_line(&r), MAX_REF_CELL_CHARS))
         .filter(|r| !r.is_empty());
     let outcome = core.harness().mailbox.change(|state| {
-        let barrier = state
-            .group_barriers
-            .values_mut()
-            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))?;
+        let barrier = state.group_barriers.values_mut().find(|b| {
+            !b.disarmed
+                && expected_lead.is_none_or(|lead| b.lead_id == lead)
+                && b.members.iter().any(|m| m.agent_id == worker_id)
+        })?;
         if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == worker_id) {
             member.status = GroupMemberStatus::Done {
                 summary: clean_summary,
@@ -329,6 +572,26 @@ pub(crate) async fn fail_member(
     reason: String,
     detail: Option<String>,
 ) -> bool {
+    fail_member_inner(core, None, worker_id, reason, detail).await
+}
+
+pub(crate) async fn fail_member_for_lead(
+    core: &Arc<Core>,
+    lead_id: &str,
+    worker_id: &str,
+    reason: String,
+    detail: Option<String>,
+) -> bool {
+    fail_member_inner(core, Some(lead_id), worker_id, reason, detail).await
+}
+
+async fn fail_member_inner(
+    core: &Arc<Core>,
+    expected_lead: Option<&str>,
+    worker_id: &str,
+    reason: String,
+    detail: Option<String>,
+) -> bool {
     let clean_reason =
         crate::text::clipped(&crate::text::one_line(&reason), MAX_FAILURE_REASON_CHARS);
     let clean_reason = if clean_reason.is_empty() {
@@ -350,10 +613,11 @@ pub(crate) async fn fail_member(
     }
 
     let action = core.harness().mailbox.change(|state| {
-        let barrier = state
-            .group_barriers
-            .values_mut()
-            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))?;
+        let barrier = state.group_barriers.values_mut().find(|b| {
+            !b.disarmed
+                && expected_lead.is_none_or(|lead| b.lead_id == lead)
+                && b.members.iter().any(|m| m.agent_id == worker_id)
+        })?;
         let mut worker_name = worker_id.to_owned();
         if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == worker_id) {
             worker_name = member.name.clone();
@@ -362,7 +626,8 @@ pub(crate) async fn fail_member(
             };
         }
         let counts = barrier.counts();
-        if barrier.policy == GroupPolicy::FirstFail || counts.running == 0 {
+        let in_flight = counts.running.saturating_add(barrier.pending_spawns);
+        if barrier.policy == GroupPolicy::FirstFail || in_flight == 0 {
             barrier.disarmed = true;
             Some(FailAction::Flush(barrier.clone(), worker_name))
         } else {
@@ -370,8 +635,8 @@ pub(crate) async fn fail_member(
                 lead_id: barrier.lead_id.clone(),
                 group_id: barrier.group_id.clone(),
                 worker_name,
-                still_running: counts.running,
-                total: counts.total,
+                still_running: in_flight,
+                total: counts.total.saturating_add(barrier.pending_spawns),
                 deadline_ms: barrier.deadline_ms,
             })
         }
@@ -380,7 +645,7 @@ pub(crate) async fn fail_member(
     match action {
         None => false,
         Some(FailAction::Flush(barrier, worker_name)) => {
-            let kind = if barrier.counts().running > 0 {
+            let kind = if barrier.counts().running > 0 || barrier.pending_spawns > 0 {
                 DigestKind::FirstFail {
                     trigger_name: worker_name,
                     reason: clean_reason,
@@ -484,7 +749,9 @@ pub(crate) fn note_person_ask_and_notify(core: &Core, worker_id: &str, summary: 
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
     }
@@ -529,9 +796,90 @@ pub(crate) fn close_member_and_notify(core: &Core, worker_id: &str) {
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
+    }
+}
+
+/// Removes a member that never actually started (e.g. synchronous spawn handoff error) so it
+/// does not leave a phantom active slot in the barrier. Disarms empty barriers and flushes if
+/// every remaining sibling has already settled.
+pub(crate) fn unregister_member_and_notify(core: &Core, worker_id: &str) {
+    let mut ready = None;
+    core.harness().mailbox.change(|state| {
+        let mut remove_key = None;
+        if let Some((key, barrier)) = state
+            .group_barriers
+            .iter_mut()
+            .find(|(_, b)| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))
+        {
+            barrier.members.retain(|m| m.agent_id != worker_id);
+            if barrier.members.is_empty() && barrier.pending_spawns == 0 {
+                barrier.disarmed = true;
+                remove_key = Some(key.clone());
+            } else if barrier.all_settled() {
+                barrier.disarmed = true;
+                ready = Some(barrier.clone());
+            }
+        }
+        if let Some(key) = remove_key {
+            state.group_barriers.remove(&key);
+        }
+    });
+    let Some(barrier) = ready else {
+        return;
+    };
+    if let (Some(arc), Ok(handle)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        let worker = worker_id.to_owned();
+        handle.spawn(async move {
+            deliver_group_digest(&arc, &barrier, DigestKind::Settled, Some(&worker)).await;
+        });
+    } else {
+        core.harness().mailbox.change(|state| {
+            let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
+            if let Some(existing) = state.group_barriers.get_mut(&key) {
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
+            }
+        });
+    }
+}
+
+/// Classifies failure reports forwarded from a remote peer worker via `from_host`.
+pub(crate) fn remote_report_failure_reason(text: &str) -> Option<String> {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if let Some(rest) = first_line.strip_prefix("Its turn failed:") {
+        let trimmed = rest.trim();
+        return Some(if trimmed.is_empty() {
+            "turn failed".to_owned()
+        } else {
+            trimmed.to_owned()
+        });
+    }
+    if first_line.starts_with("Its turn failed")
+        || first_line.starts_with("Its turn was cut off")
+        || first_line.starts_with("Stopped running")
+    {
+        return Some(first_line.to_owned());
+    }
+    None
+}
+
+/// Strips the boilerplate report header added by a remote worker so group digests show the answer.
+pub(crate) fn clean_remote_report_summary(text: &str) -> String {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix("Finished its turn and wrote:\n\n")
+        .or_else(|| trimmed.strip_prefix("Finished its turn and wrote:\n"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        "finished with no output".to_owned()
+    } else {
+        stripped.to_owned()
     }
 }
 
@@ -588,9 +936,9 @@ pub(super) fn sweep_barriers(
     let mut next_deadline: Option<u64> = None;
 
     core.harness().mailbox.change(|state| {
-        state
-            .group_barriers
-            .retain(|_, b| !b.disarmed || !closed_leads.contains(&b.lead_id));
+        state.group_barriers.retain(|_, b| {
+            !b.disarmed || b.pending_spawns > 0 || !closed_leads.contains(&b.lead_id)
+        });
         for barrier in state.group_barriers.values_mut() {
             if barrier.disarmed {
                 continue;
@@ -662,12 +1010,15 @@ pub(super) fn format_digest(barrier: &GroupBarrier, kind: &DigestKind) -> String
             escape_cell(reason),
             counts.done,
             counts.failed,
-            counts.running,
+            counts.running.saturating_add(barrier.pending_spawns),
         ),
         DigestKind::TimedOut => {
             let mut summary = format!(
                 "done: {}, still_running: {}, failed: {}, awaiting_person_ask: {}",
-                counts.done, counts.running, counts.failed, counts.awaiting_person_ask
+                counts.done,
+                counts.running.saturating_add(barrier.pending_spawns),
+                counts.failed,
+                counts.awaiting_person_ask
             );
             if counts.closed > 0 {
                 summary.push_str(&format!(", closed: {}", counts.closed));
@@ -795,6 +1146,8 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
         return;
     }
     let counts = barrier.counts();
+    let in_flight = counts.running.saturating_add(barrier.pending_spawns);
+    let total = counts.total.saturating_add(barrier.pending_spawns);
     let settled = counts.total.saturating_sub(counts.running);
     let (outcome, summary) = match kind {
         DigestKind::Settled => (
@@ -810,7 +1163,7 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
         } => ("first_fail", format!("@{trigger_name}: {reason}")),
         DigestKind::TimedOut => (
             "timed_out",
-            format!("{} done, {} running", counts.done, counts.running),
+            format!("{} done, {} running", counts.done, in_flight),
         ),
     };
     for work_id in work_ids {
@@ -821,7 +1174,7 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
             &barrier.group_id,
             outcome,
             settled,
-            counts.total,
+            total,
             Some(&summary),
         );
     }

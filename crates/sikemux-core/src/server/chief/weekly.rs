@@ -43,7 +43,7 @@ pub(super) async fn count_weeks(core: Arc<Core>) {
     loop {
         ticker.tick().await;
         let pruning = core.clone();
-        let _ = tokio::task::spawn_blocking(move || prune(&pruning)).await;
+        let _ = sikemux_base::runtime::spawn_blocking_detached(move || prune(&pruning)).await;
         let Some((before, began)) =
             week_began(epoch_ms()).and_then(|began| Some((week_before(began)?, began)))
         else {
@@ -166,7 +166,7 @@ fn prune(core: &Core) {
                     .iter()
                     .map(|(agent, (_, at))| (agent.clone(), *at))
                     .collect();
-                by_age.sort_by_key(|(_, at)| *at);
+                sikemux_base::sort::by_key(&mut by_age, |(_, at)| *at);
                 let drop_n = saved.last_pages.len() - MAX_LAST_ENTRIES;
                 for (agent, _) in by_age.into_iter().take(drop_n) {
                     saved.last_pages.remove(&agent);
@@ -188,7 +188,7 @@ fn prune(core: &Core) {
                         (agent.clone(), newest)
                     })
                     .collect();
-                by_age.sort_by_key(|(_, at)| *at);
+                sikemux_base::sort::by_key(&mut by_age, |(_, at)| *at);
                 let drop_n = saved.last_opened.len() - MAX_LAST_ENTRIES;
                 for (agent, _) in by_age.into_iter().take(drop_n) {
                     saved.last_opened.remove(&agent);

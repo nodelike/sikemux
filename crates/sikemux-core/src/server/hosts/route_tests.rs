@@ -240,7 +240,14 @@ async fn closing_foreign_worker_removes_it_immediately_and_stays_gone_after_sync
     );
     remote.status = AgentStatus::Working;
     core.hosts().team.add(remote);
-    peers::heard_from(&core, "temple", "agent-ashitaka", "Ashitaka", "claude");
+    peers::heard_from(
+        &core,
+        "temple",
+        "agent-ashitaka",
+        "Ashitaka",
+        "claude",
+        None,
+    );
     assert!(roster::listed(&core)
         .iter()
         .any(|agent| agent.agent_id == "agent-ashitaka"));
@@ -383,7 +390,7 @@ async fn empty_resync_prunes_stale_foreign_workers_without_dropping_pending_spaw
         Role::Worker,
         Some("agent-chief"),
     ));
-    peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude");
+    peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude", None);
     let mut pending = foreign_entry(
         "agent-pending",
         "temple",
@@ -519,6 +526,7 @@ async fn closing_remote_worker_deletes_its_worktree_including_target() {
             base_manifest: None,
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         });
     remote.names().adopt(
         Adopted {
@@ -566,5 +574,313 @@ async fn closing_remote_worker_deletes_its_worktree_including_target() {
     assert!(
         !crate::server::worktree::branch_exists(&mirror, &branch),
         "closed worker branch must be deleted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linked_host_deliver_here_peers_here_read_here_and_note_enforce_space_isolation() {
+    use super::{deliver_here, read_here, ReadParams};
+    use crate::server::access::Peer;
+    use crate::server::chat::Origin as ChatOrigin;
+    use crate::server::hosts::peers::{LinkedAgentParams, PeerBoundary, PeerTaint};
+    use crate::server::memory::{person_add, MemoryAddParams, NewMemory};
+    use crate::server::messages::{Carried, MessageKind};
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_view::memory::Store;
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-org".into(),
+                    name: "NODELIKE".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-nodelike".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let home_dir = tempfile::tempdir().unwrap();
+    let org_dir = tempfile::tempdir().unwrap();
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let org_proj = add_project(&core, AddProjectParams::at(org_dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("space-org".into())),
+    )
+    .unwrap();
+
+    let seat = |agent_id: &str, name: &str, proj: &sikemux_view::workspace::ProjectInfo| {
+        let proj_path = proj.path.to_string_lossy().into_owned();
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            cwd: proj_path.clone().into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id,
+                name,
+                project: proj_path,
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent_id.to_owned()].into(),
+        );
+    };
+
+    let org_chief = "agent-org-chief-remote";
+    let org_worker = "agent-org-worker-remote";
+    let home_caller = "agent-local-home-caller";
+    seat(org_chief, "Chief", &org_proj);
+    seat(org_worker, "OrgWorker", &org_proj);
+    seat(home_caller, "LocalHome", &home_proj);
+
+    let home_boundary = PeerBoundary {
+        org_id: None,
+        space_id: Some("space-home".into()),
+        ..Default::default()
+    };
+    let org_boundary = PeerBoundary {
+        org_id: Some("org-nodelike".into()),
+        space_id: Some("space-org".into()),
+        ..Default::default()
+    };
+
+    // 1. deliver_here rejecting a cross-Space or missing-boundary sender MUST NOT cache it in peers.
+    let rejected_no_boundary = deliver_here(
+        &core,
+        "mac",
+        serde_json::to_value(Carried {
+            to: org_chief.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-rejected-noboundary".into(),
+            from_name: "Ghost".into(),
+            cli: "claude".into(),
+            text: "Spoof".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected_no_boundary.contains("Home/Work boundary guard"));
+    assert!(
+        core.hosts()
+            .peers
+            .get("agent-rejected-noboundary")
+            .is_none(),
+        "rejected missing-boundary sender must never be cached in peers"
+    );
+
+    let rejected_cross_space = deliver_here(
+        &core,
+        "mac",
+        serde_json::to_value(Carried {
+            to: org_chief.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-rejected-home".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Cross-space ping".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(home_boundary.clone()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected_cross_space.contains("Home/Work boundary guard"));
+    assert!(
+        core.hosts().peers.get("agent-rejected-home").is_none(),
+        "rejected cross-Space sender must never be cached in peers"
+    );
+
+    // 2. peers::here filters out Org Space agents for missing-boundary and cross-Space callers.
+    let none_found = peers::here(
+        &core,
+        LinkedAgentParams {
+            agent: "Chief".into(),
+            caller: Some("agent-remote-home".into()),
+            caller_boundary: None,
+            for_send: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(none_found, serde_json::json!([]));
+
+    let cross_found = peers::here(
+        &core,
+        LinkedAgentParams {
+            agent: org_chief.into(),
+            caller: Some("agent-remote-home".into()),
+            caller_boundary: Some(home_boundary.clone()),
+            for_send: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(cross_found, serde_json::json!([]));
+
+    // With person-authored Rule #83, peers::here allows ONLY untainted explicit-ID for_send
+    // discovery of the named target — never unmentioned org workers or tainted callers.
+    person_add(
+        &core,
+        Peer::Local,
+        MemoryAddParams {
+            project: org_proj.path.to_string_lossy().into_owned(),
+            entry: NewMemory::Rule {
+                text: format!("Report bugs to {org_chief}."),
+                goal: None,
+                sensitive: false,
+                store: Store::Personal,
+                pinned: true,
+                supersedes: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    let rule83_found = peers::here(
+        &core,
+        LinkedAgentParams {
+            agent: org_chief.into(),
+            caller: Some("agent-remote-home".into()),
+            caller_boundary: Some(home_boundary.clone()),
+            for_send: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(rule83_found.as_array().map(Vec::len), Some(1));
+
+    let unmentioned_found = peers::here(
+        &core,
+        LinkedAgentParams {
+            agent: org_worker.into(),
+            caller: Some("agent-remote-home".into()),
+            caller_boundary: Some(home_boundary.clone()),
+            for_send: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(unmentioned_found, serde_json::json!([]));
+
+    let tainted_found = peers::here(
+        &core,
+        LinkedAgentParams {
+            agent: org_chief.into(),
+            caller: Some("agent-remote-home".into()),
+            caller_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                taint: PeerTaint {
+                    read_personal_vault: true,
+                    ..Default::default()
+                },
+            }),
+            for_send: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(tainted_found, serde_json::json!([]));
+
+    // 3. route::read_here fails closed on missing boundary and cross-Space caller even with Rule #83.
+    let read_missing_err = read_here(
+        &core,
+        ReadParams {
+            caller: "agent-remote-home".into(),
+            agent_id: org_chief.into(),
+            cursor: None,
+            caller_boundary: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(read_missing_err.contains("Home/Work boundary guard"));
+
+    let read_cross_err = read_here(
+        &core,
+        ReadParams {
+            caller: "agent-remote-home".into(),
+            agent_id: org_chief.into(),
+            cursor: None,
+            caller_boundary: Some(home_boundary),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(read_cross_err.contains("Home/Work boundary guard"));
+
+    // 4. peers::note refuses to leak remote Org Space peer metadata to a Home Space caller,
+    //    while still showing it to a same-Space Org caller.
+    peers::heard_from(
+        &core,
+        "mac",
+        "agent-remote-org-peer",
+        "RemoteOrgPeer",
+        "claude",
+        Some(org_boundary),
+    );
+    assert!(
+        peers::note(&core, home_caller, "agent-remote-org-peer").is_none(),
+        "peers::note must not leak remote Org Space metadata to Home Space caller"
+    );
+    assert!(
+        peers::note(&core, org_chief, "agent-remote-org-peer").is_some(),
+        "peers::note should remain available within the same Org Space"
     );
 }

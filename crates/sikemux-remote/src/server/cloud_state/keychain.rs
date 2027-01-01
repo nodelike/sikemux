@@ -152,7 +152,7 @@ pub fn load_local_ark(
     let Some(raw) = store.read(ARK_SERVICE, &keychain_account(server_id, user_id))? else {
         return Ok(None);
     };
-    let record: StoredArkRecord = serde_json::from_str(&raw)?;
+    let record: StoredArkRecord = sikemux_base::json::from_str(&raw)?;
     let bytes = URL_SAFE_NO_PAD
         .decode(&record.ark_b64)
         .map_err(|_| CoreError::from("stored cloud state ARK is corrupt"))?;
@@ -208,6 +208,8 @@ pub struct LocalCloudStateMeta {
     #[serde(default)]
     pub last_pulled_brain_hmac: BTreeMap<String, String>,
     #[serde(default)]
+    pub object_versions: BTreeMap<String, u32>,
+    #[serde(default)]
     pub uploaded_source_blobs: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub chat_compacted_seq: BTreeMap<String, u64>,
@@ -218,6 +220,10 @@ pub struct LocalCloudStateMeta {
 }
 
 impl LocalCloudStateMeta {
+    pub fn scoped_key(server_id: &str, key: &str) -> String {
+        format!("{server_id}|{key}")
+    }
+
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join(STATE_FILE)
     }
@@ -226,7 +232,7 @@ impl LocalCloudStateMeta {
         let path = Self::path(data_dir);
         std::fs::read(&path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 
@@ -234,7 +240,7 @@ impl LocalCloudStateMeta {
         std::fs::create_dir_all(data_dir)?;
         let path = Self::path(data_dir);
         let tmp = data_dir.join(format!("{STATE_FILE}.tmp.{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let bytes = sikemux_base::json::to_vec_pretty(self)?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, &path)?;
         Ok(())

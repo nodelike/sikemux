@@ -141,7 +141,7 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
             ));
         }
     }
-    rule_candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut rule_candidates, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
@@ -189,7 +189,7 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
             needs_testing,
         ));
     }
-    fact_candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut fact_candidates, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
@@ -277,7 +277,7 @@ fn collect_space_for_id(
                 && (include_vault || !is_personal_vault_card(&rule.text))
         })
         .collect();
-    rule_candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut rule_candidates, |a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then_with(|| {
@@ -324,7 +324,7 @@ fn collect_space_for_id(
                 && (known.pinned || (known.learned.agent.is_none() && known.about.is_empty()))
         })
         .collect();
-    fact_candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut fact_candidates, |a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then_with(|| {
@@ -421,7 +421,7 @@ fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<Stri
             out.push((name, other_id.clone(), lines));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    sikemux_base::sort::by(&mut out, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out.into_iter()
         .map(|(name, _, lines)| (name, lines))
         .collect()
@@ -431,9 +431,9 @@ fn collect_overlap_lines(held: &super::Held) -> Vec<String> {
     let mut lines = Vec::new();
     let mut used_chars = 0usize;
     let mut pinned: Vec<_> = held.knowledge.iter().filter(|k| k.pinned).collect();
-    pinned.sort_by_key(|k| k.id);
+    sikemux_base::sort::by_key(&mut pinned, |k| k.id);
     let mut unpinned: Vec<_> = held.knowledge.iter().filter(|k| !k.pinned).collect();
-    unpinned.sort_by_key(|k| k.id);
+    sikemux_base::sort::by_key(&mut unpinned, |k| k.id);
     for known in pinned.into_iter().chain(unpinned) {
         if known.superseded_by.is_some()
             || known.stale.is_some()
@@ -476,7 +476,9 @@ pub(crate) fn space_brief_preview(
             })
             .collect()
     };
-    overlap_targets.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    sikemux_base::sort::by(&mut overlap_targets, |a, b| {
+        a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0))
+    });
     let state = core.memory().state.locked();
     let mut sections = Vec::new();
     if let Some(block) = collect_space_for_id(&state, &space.id, &space.name, None, true) {
@@ -781,7 +783,7 @@ fn collect_pinned_knowledge(
             ));
         }
     }
-    candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut candidates, |a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| b.2.cmp(&a.2))
@@ -863,7 +865,7 @@ fn git_provider_label(provider: GitProvider) -> &'static str {
     }
 }
 
-fn org_role_label(link: &OrgProjectLink) -> String {
+fn org_role_label(link: &OrgProjectLink, has_repos: bool) -> String {
     let base = match link.role {
         ProjectRole::Lead => "lead",
         ProjectRole::Contributor => "contributor",
@@ -871,7 +873,7 @@ fn org_role_label(link: &OrgProjectLink) -> String {
     };
     if link.role == ProjectRole::Viewer || !link.can_write {
         format!("{base} (read-only)")
-    } else if link.git_permission == GitPermission::Read {
+    } else if has_repos && link.git_permission == GitPermission::Read {
         format!("{base} (git: read-only)")
     } else {
         base.to_owned()
@@ -973,12 +975,12 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         }
     }
 
-    local_repos.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut local_repos, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
             .then_with(|| a.2.cmp(&b.2))
     });
-    missing_repos.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut missing_repos, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
     });
@@ -1012,7 +1014,8 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         crate::text::one_line(&info.id)
     };
     let slug = crate::text::one_line(link.slug.trim());
-    let role = org_role_label(link);
+    let has_any_repo = !local_repos.is_empty() || has_missing;
+    let role = org_role_label(link, has_any_repo);
 
     let mut lines = Vec::with_capacity(4);
     if !slug.is_empty() {
@@ -1052,11 +1055,12 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         ));
     }
 
-    let guidance = match (has_missing, is_viewer) {
-        (true, true) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and connectors, check whether another online host/shed has the repo, or route repo/write requests to an authorized project teammate instead of trying to bypass permissions.",
-        (true, false) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and escalate to an authorized project teammate instead of trying to bypass permissions.",
-        (false, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and connectors, and route write or code-change requests to an authorized project teammate instead of trying to bypass permissions.",
-        (false, false) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
+    let guidance = match (has_missing, is_viewer, has_any_repo) {
+        (true, true, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and read-only connectors, check whether another online host/shed has the repo, and route repo/write requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
+        (true, false, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and hand off to an authorized project teammate via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of trying to bypass permissions.",
+        (false, true, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and read-only connectors. Route write, commit, PR, or code-change requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
+        (false, true, false) => "- Guidance: Your project role is read-only. Work from shared project memory, Library, and read-only connectors. Route write requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
+        (false, false, _) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
     };
     lines.push(guidance.to_owned());
 
@@ -1072,7 +1076,7 @@ fn collect_pinned_decisions(
     live_goals: Option<&HashSet<u64>>,
 ) -> (Vec<String>, HashSet<u64>, usize) {
     let mut pinned: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
-    pinned.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut pinned, |a, b| {
         b.learned
             .at
             .cmp(&a.learned.at)
@@ -1146,7 +1150,7 @@ fn collect_binding_rules(state: &State, project: &str, skip_wide: bool) -> Bindi
             }
         }
     }
-    candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut candidates, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| b.2.cmp(&a.2))
@@ -1261,7 +1265,7 @@ fn collect_knowledge(
             }
         }
     }
-    candidates.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut candidates, |a, b| {
         b.pinned.cmp(&a.pinned).then_with(|| {
             if a.pinned {
                 a.store_rank

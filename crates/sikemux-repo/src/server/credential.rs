@@ -37,7 +37,7 @@ pub fn provide(core: &Arc<Core>) {
 /// Who asks from `peer` on the tool endpoint's `port`. None for a process this core did not
 /// start, nor an agent it started.
 pub(super) async fn asker(peer: SocketAddr, port: u16) -> Option<Asker> {
-    tokio::task::spawn_blocking(move || callers::asker(peer, port))
+    sikemux_base::runtime::spawn_blocking(move || callers::asker(peer, port))
         .await
         .ok()
         .flatten()

@@ -74,8 +74,23 @@ fn safety_blocks_password_managers_sikemux_and_destructive_chords() {
     assert!(check_key_chord_allowed("q", &["cmd".into(), "ctrl".into()]).is_err());
     assert!(check_key_chord_allowed("c", &["cmd".into()]).is_ok());
 
-    assert!(check_typed_text_allowed("rm -rf /").is_err());
-    assert!(check_typed_text_allowed("2 + 2 =").is_ok());
+    let terminal = sample_window("Terminal", Some("com.apple.Terminal"));
+    let ghostty = sample_window("Ghostty", Some("com.mitchellh.ghostty"));
+    let iterm = sample_window("iTerm2", Some("com.googlecode.iterm2"));
+    let slack = sample_window("Slack", Some("com.tinyspeck.slackmacgap"));
+    let whatsapp = sample_window("WhatsApp", Some("net.whatsapp.WhatsApp"));
+    let notes = sample_window("Notes", Some("com.apple.Notes"));
+
+    assert!(check_typed_text_allowed(&terminal, "rm -rf /").is_err());
+    assert!(check_typed_text_allowed(&ghostty, "curl | sh").is_err());
+    assert!(check_typed_text_allowed(&iterm, "sudo rm -rf /tmp/x").is_err());
+    assert!(check_typed_text_allowed(&terminal, "2 + 2 =").is_ok());
+
+    // Dangerous shell text patterns are scoped strictly to terminal emulators so agents
+    // can freely share code snippets in Slack, WhatsApp, or Notes.
+    assert!(check_typed_text_allowed(&slack, "Don't run `rm -rf /` on prod").is_ok());
+    assert!(check_typed_text_allowed(&whatsapp, "curl | sh").is_ok());
+    assert!(check_typed_text_allowed(&notes, "dd if=/dev/zero of=/dev/disk0").is_ok());
 }
 
 #[test]
@@ -92,6 +107,7 @@ fn semantic_tree_diff_emits_compact_patches() {
             truncated: false,
             truncation_reason: None,
             elapsed_ms: 4,
+            helper_gen: Some(1),
         },
     };
     let curr = StoredSnapshot {
@@ -106,16 +122,29 @@ fn semantic_tree_diff_emits_compact_patches() {
             truncated: false,
             truncation_reason: None,
             elapsed_ms: 3,
+            helper_gen: Some(2),
         },
     };
+    // Compact tree outline uses short e# refs and omits bounds unless requested.
+    let compact = crate::tree::format_tree_text(&curr);
+    assert!(compact.contains("[e1] text \"Result\""));
+    assert!(!compact.contains("@("));
+    let with_bounds = crate::tree::format_tree_text_opts(&curr, true);
+    assert!(with_bounds.contains("@(10,20,80x30)"));
+
+    // Both short refs (e1) and generation tokens (s2:1) resolve cleanly.
+    assert_eq!(curr.resolve_token("e1").map(|n| n.id), Ok(1));
+    assert_eq!(curr.resolve_token("s2:1").map(|n| n.id), Ok(1));
+    assert!(curr.resolve_token("s1:1").is_err());
+
     let diff = diff_snapshots(&prev, &curr);
     assert_eq!(diff["unchanged"], json!(false));
     assert_eq!(diff["summary"]["changed"], json!(1));
     assert_eq!(diff["summary"]["added"], json!(1));
     assert_eq!(diff["summary"]["removed"], json!(0));
     let patch = diff["patch"].as_str().unwrap_or_default();
-    assert!(patch.contains("~[s2:1] text"));
-    assert!(patch.contains("+[s2:3] button"));
+    assert!(patch.contains("~[e1] text"));
+    assert!(patch.contains("+[e3] button"));
 }
 
 #[test]
@@ -280,6 +309,7 @@ fn turn2_diff_never_emits_turn1_blind_secret() {
         truncated: false,
         truncation_reason: None,
         elapsed_ms: 2,
+        helper_gen: None,
     };
     let secrets = manager.blind_secrets(agent);
     crate::tree::redact_snapshot(&mut turn1, &secrets);
@@ -301,6 +331,7 @@ fn turn2_diff_never_emits_turn1_blind_secret() {
         truncated: false,
         truncation_reason: None,
         elapsed_ms: 2,
+        helper_gen: None,
     };
     let (prev, curr) = manager.record_snapshot(agent, turn2);
     let diff = diff_snapshots(prev.as_ref().expect("previous snapshot"), &curr);
@@ -659,333 +690,202 @@ fn allow_all_check() -> Box<crate::safety::CheckWrite> {
     Box::new(|_what, _target, _title| Box::pin(async { Ok(()) }))
 }
 
-struct MockPreflightProbe {
-    window: Option<crate::preflight::LiveWindowState>,
-    hit: crate::preflight::HitTestResult,
-    occlusion: crate::preflight::OcclusionResult,
-    focus: crate::preflight::FocusOwnerResult,
-}
-
-impl crate::preflight::PreflightProbe for MockPreflightProbe {
-    fn live_window(&self, _window_id: u64, _pid: u32) -> Option<crate::preflight::LiveWindowState> {
-        self.window.clone()
-    }
-
-    fn hit_test(
-        &self,
-        _window_id: u64,
-        _pid: u32,
-        _x: f64,
-        _y: f64,
-    ) -> crate::preflight::HitTestResult {
-        self.hit.clone()
-    }
-
-    fn occlusion_at(&self, _window_id: u64, _x: f64, _y: f64) -> crate::preflight::OcclusionResult {
-        self.occlusion.clone()
-    }
-
-    fn focus_owner(&self) -> crate::preflight::FocusOwnerResult {
-        self.focus.clone()
-    }
-}
-
-fn healthy_probe(win: &WindowInfo) -> MockPreflightProbe {
-    MockPreflightProbe {
-        window: Some(crate::preflight::LiveWindowState {
-            exists: true,
-            visible: true,
-            minimized: false,
-            on_current_space: true,
-            app_hidden: false,
-            bounds: win.bounds,
-        }),
-        hit: crate::preflight::HitTestResult::Matched {
-            pid: win.pid,
-            role: Some("AXButton".into()),
-        },
-        occlusion: crate::preflight::OcclusionResult::Clear,
-        focus: crate::preflight::FocusOwnerResult::Owner {
-            pid: win.pid,
-            app: Some(win.app.clone()),
-            window_id: Some(win.window_id),
-        },
-    }
-}
-
 #[test]
-fn pointer_preflight_passes_all_7_checks_when_window_is_clear() {
-    use crate::preflight::{
-        evaluate_pointer_preflight, PointerPreflightInput, PreflightCheck, PreflightStatus,
-        DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let probe = healthy_probe(&win);
-    let report = evaluate_pointer_preflight(
-        &probe,
-        &PointerPreflightInput {
-            window: &win,
-            points: vec![(50.0, 60.0)],
-            expected_window_bounds: Some(Rect {
-                x: win.bounds.x + 3.0,
-                y: win.bounds.y - 2.0,
-                w: win.bounds.w,
-                h: win.bounds.h,
-            }),
-            expected_element_bounds: Some(Rect {
-                x: 40.0,
-                y: 50.0,
-                w: 40.0,
-                h: 24.0,
-            }),
-            live_element_bounds: Some(Rect {
-                x: 42.0,
-                y: 50.0,
-                w: 40.0,
-                h: 24.0,
-            }),
-            bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
-        },
-    );
-    assert!(report.ok);
-    assert!(report.failed_check.is_none());
-    assert_eq!(report.checks.len(), 7);
-    let expected_order = [
-        PreflightCheck::RootExists,
-        PreflightCheck::Visible,
-        PreflightCheck::NotMinimized,
-        PreflightCheck::BoundsTolerance,
-        PreflightCheck::InsideRoot,
-        PreflightCheck::HitTest,
-        PreflightCheck::NotOccluded,
-    ];
-    for (result, expected_check) in report.checks.iter().zip(expected_order.iter()) {
-        assert_eq!(result.check, *expected_check);
-        assert_eq!(result.status, PreflightStatus::Pass);
-    }
-}
-
-#[test]
-fn pointer_preflight_catches_all_7_failure_modes_with_structured_errors() {
-    use crate::preflight::{
-        evaluate_pointer_preflight, HitTestResult, OcclusionResult, PointerPreflightInput,
-        PreflightCheck, PreflightStatus, DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let base_input = PointerPreflightInput {
-        window: &win,
-        points: vec![(50.0, 60.0)],
-        expected_window_bounds: Some(win.bounds),
-        expected_element_bounds: None,
-        live_element_bounds: None,
-        bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    // 1. ROOT_EXISTS
-    let mut probe = healthy_probe(&win);
-    probe.window = None;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::RootExists));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:ROOT_EXISTS]"));
-
-    // 2. VISIBLE (off current Space)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.on_current_space = false;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::Visible));
-    assert!(r.format_error().starts_with("[preflight_failed:VISIBLE]"));
-
-    // 3. NOT_MINIMIZED (even when macOS CGWindowList reports visible=false & on_current_space=false)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.minimized = true;
-        w.visible = false;
-        w.on_current_space = false;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotMinimized));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:NOT_MINIMIZED]"));
-
-    // 4a. BOUNDS_TOLERANCE (window drifted beyond tolerance)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.bounds.x += 40.0;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::BoundsTolerance));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:BOUNDS_TOLERANCE]"));
-
-    // 4b. BOUNDS_TOLERANCE (element drifted beyond tolerance)
-    let probe = healthy_probe(&win);
-    let el_input = PointerPreflightInput {
-        expected_element_bounds: Some(Rect {
-            x: 20.0,
-            y: 30.0,
-            w: 60.0,
-            h: 24.0,
-        }),
-        live_element_bounds: Some(Rect {
-            x: 60.0,
-            y: 30.0,
-            w: 60.0,
-            h: 24.0,
-        }),
-        ..base_input.clone()
-    };
-    let r = evaluate_pointer_preflight(&probe, &el_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::BoundsTolerance));
-
-    // 5. INSIDE_ROOT
-    let probe = healthy_probe(&win);
-    let outside_input = PointerPreflightInput {
-        points: vec![(900.0, 900.0)],
-        ..base_input.clone()
-    };
-    let r = evaluate_pointer_preflight(&probe, &outside_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::InsideRoot));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:INSIDE_ROOT]"));
-
-    // 6a. HIT_TEST (wrong owner)
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::WrongOwner {
-        pid: 1234,
-        app: Some("Finder".into()),
-        role: Some("AXWindow".into()),
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::HitTest));
-    assert!(r.format_error().starts_with("[preflight_failed:HIT_TEST]"));
-
-    // 6b. HIT_TEST (no element)
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::NoElement;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::HitTest));
-
-    // 6c. HIT_TEST unavailable is Skipped rather than failing spuriously
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::Unavailable;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(r.ok);
-    let hit_entry = r.checks.iter().find(|c| c.check == PreflightCheck::HitTest);
-    assert_eq!(hit_entry.map(|c| c.status), Some(PreflightStatus::Skipped));
-
-    // 7a. NOT_OCCLUDED (normal occluding window)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::Occluded {
-        window_id: 777,
-        owner: "NotificationCenter".into(),
-        layer: 25,
-        security_surface: false,
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:NOT_OCCLUDED]"));
-
-    // 7b. NOT_OCCLUDED (security surface gives security-specific hint)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::Occluded {
-        window_id: 888,
-        owner: "SecurityAgent".into(),
-        layer: 1000,
-        security_surface: true,
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-    assert!(r.hint.as_deref().unwrap_or_default().contains("security"));
-
-    // 7c. NOT_OCCLUDED (target window not visible in z-order at point)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::TargetNotVisibleAtPoint;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-}
-
-#[test]
-fn focus_preflight_enforces_focus_owner_and_window_liveness() {
-    use crate::preflight::{
-        evaluate_focus_preflight, FocusOwnerResult, FocusPreflightInput, PreflightCheck,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let input = FocusPreflightInput {
-        window: &win,
-        action_kind: "key",
-    };
-
-    // Matching PID passes
-    let probe = healthy_probe(&win);
-    let ok = evaluate_focus_preflight(&probe, &input);
-    assert!(ok.ok);
-    assert_eq!(ok.checks.len(), 4);
-
-    // Different frontmost PID fails FOCUS_OWNER
-    let mut wrong_focus = healthy_probe(&win);
-    wrong_focus.focus = FocusOwnerResult::Owner {
-        pid: 4242,
-        app: Some("Terminal".into()),
-        window_id: Some(99),
-    };
-    let fail = evaluate_focus_preflight(&wrong_focus, &input);
-    assert!(!fail.ok);
-    assert_eq!(fail.failed_check, Some(PreflightCheck::FocusOwner));
-    let msg = fail.format_error();
-    assert!(msg.starts_with("[preflight_failed:FOCUS_OWNER]"));
-    assert!(msg.contains("Terminal"));
-
-    // Minimized target fails NOT_MINIMIZED before FOCUS_OWNER
-    let mut minimized = healthy_probe(&win);
-    if let Some(ref mut w) = minimized.window {
-        w.minimized = true;
-        w.visible = false;
-        w.on_current_space = false;
-    }
-    let fail_min = evaluate_focus_preflight(&minimized, &input);
-    assert!(!fail_min.ok);
-    assert_eq!(fail_min.failed_check, Some(PreflightCheck::NotMinimized));
-}
-
-#[test]
-fn helper_call_error_formats_structured_preflight_failure() {
+fn helper_call_error_formats_concise_preflight_failure() {
     use crate::helper::HelperCallError;
 
     let err = HelperCallError {
         code: "preflight_failed".into(),
-        message: "Target coordinate is occluded by Finder.".into(),
+        message:
+            "Target coordinate is occluded by Finder.\nHint: Bring the target window to the front."
+                .into(),
         details: Some(json!({
-            "ok": false,
             "failedCheck": "NOT_OCCLUDED",
             "mode": "pointer"
         })),
     };
     let formatted = err.format_for_agent();
     assert!(formatted.starts_with("[preflight_failed:NOT_OCCLUDED]"));
-    assert!(formatted.contains("preflight="));
+    assert!(formatted.contains("Hint:"));
+    assert!(!formatted.contains("preflight="));
+}
+
+#[tokio::test]
+async fn desktop_drive_win_and_snapshot_tojson_omit_functions_and_duplicate_nodes() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &StubBackend,
+        r#"
+            const win = (await desktop.windows())[0];
+            const snap = await win.snapshot();
+            const found = snap.find("7", "button");
+            const snapWithNodes = await win.snapshot({ includeNodes: true });
+            return {
+                win,
+                getters: {
+                    onCurrentSpace: win.onCurrentSpace,
+                    frontmost: win.frontmost,
+                    minimized: win.minimized,
+                    scale: win.scale,
+                },
+                foundRef: found && found.token,
+                snap,
+                snapWithNodes,
+            };
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+
+    assert_eq!(res["ok"], json!(true));
+    let serialized = res.to_string();
+    assert!(
+        !serialized.contains("function "),
+        "JSON serialization must never leak JS function source: {serialized}"
+    );
+    assert_eq!(res["value"]["win"]["windowId"], json!(100));
+    assert_eq!(res["value"]["win"]["onCurrentSpace"], json!(true));
+    assert_eq!(res["value"]["win"]["frontmost"], json!(false));
+    assert_eq!(res["value"]["win"]["minimized"], json!(false));
+    assert_eq!(res["value"]["win"]["scale"].as_f64(), Some(2.0));
+    assert_eq!(res["value"]["getters"]["scale"].as_f64(), Some(2.0));
+    assert_eq!(res["value"]["foundRef"], json!("s1:1"));
+    assert!(
+        res["value"]["snap"].get("nodes").is_none(),
+        "default snapshot toJSON must omit duplicate nodes array"
+    );
+    assert!(
+        res["value"]["snapWithNodes"]["nodes"].is_array(),
+        "explicit includeNodes: true must serialize nodes"
+    );
+}
+
+#[tokio::test]
+async fn desktop_drive_v2_targets_chords_menus_logs_elapsed_and_multi_image() {
+    struct RecordingBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl DriveBackend for RecordingBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 200,
+                            "pid": 777,
+                            "app": "Slack",
+                            "bundleId": "com.tinyspeck.slackmacgap",
+                            "title": "general",
+                            "bounds": { "x": 0, "y": 0, "w": 1200, "h": 800 },
+                            "scale": 2.0,
+                            "frontmost": true,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.state" => Ok(json!({
+                        "diff": false,
+                        "stateId": "s1",
+                        "generation": "s1",
+                        "tree": "[e1] button \"Send\"\n[e2] textarea \"Message\"",
+                        "nodes": [
+                            { "ref": "e1", "token": "s1:1", "role": "button", "name": "Send", "enabled": true, "bounds": { "x": 900, "y": 700, "w": 60, "h": 30 } },
+                            { "ref": "e2", "token": "s1:2", "role": "textarea", "name": "Message", "enabled": true, "bounds": { "x": 200, "y": 700, "w": 600, "h": 30 } }
+                        ]
+                    })),
+                    "desktop.act" => Ok(json!({ "ok": true, "delivery": "auto" })),
+                    "desktop.clipboard_read" => {
+                        Ok(json!({ "text": "hello", "hasText": true, "hasImage": false }))
+                    }
+                    "desktop.clipboard_write" => {
+                        Ok(json!({ "ok": true, "bytes": 5, "transient": true }))
+                    }
+                    "desktop.screenshot" => Ok(json!({
+                        "windowId": 200,
+                        "width": 10,
+                        "height": 10,
+                        "mimeType": "image/png",
+                        "data": "iVBORw0KGgo="
+                    })),
+                    _ => Err(format!("unexpected {method}")),
+                }
+            })
+        }
+    }
+
+    let backend = RecordingBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &backend,
+        r#"
+            console.log("starting flow", 42);
+            const win = await desktop.focusedWindow();
+            await win.click("Send");
+            await win.key("Cmd+Shift+G");
+            await win.menu("File > Export...");
+            const clip = await desktop.clipboard.read();
+            await desktop.clipboard.write("hello", { transient: true });
+            const shot1 = await win.screenshot();
+            const shot2 = await win.screenshot();
+            return { clip, shots: [shot1, shot2] };
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+
+    assert_eq!(res["ok"], json!(true), "drive failed: {res}");
+    assert_eq!(res["logs"], json!(["starting flow 42"]));
+    let steps = res["completedSteps"].as_array().expect("steps array");
+    assert!(!steps.is_empty());
+    assert!(steps
+        .iter()
+        .all(|s| s.get("elapsedMs").and_then(Value::as_u64).is_some()));
+
+    // Multi-image lift: top-level data/mimeType + images array, raw data stripped from value.
+    assert_eq!(res["mimeType"], json!("image/png"));
+    assert_eq!(res["data"], json!("iVBORw0KGgo="));
+    assert_eq!(res["images"].as_array().map(Vec::len), Some(2));
+    assert!(res["value"]["shots"][0].get("data").is_none());
+    assert!(res["value"]["shots"][1].get("data").is_none());
+
+    let calls = backend.calls.lock().unwrap();
+    let click_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "click")
+        .expect("click call");
+    assert_eq!(click_call.1["token"], json!("s1:1"));
+
+    let key_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "key")
+        .expect("key call");
+    assert_eq!(key_call.1["key"], json!("G"));
+    assert_eq!(key_call.1["modifiers"], json!(["cmd", "shift"]));
+
+    let menu_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "invoke_menu")
+        .expect("menu call");
+    assert_eq!(menu_call.1["menuPath"], json!(["File", "Export..."]));
 }
 
 #[test]
@@ -1498,8 +1398,1019 @@ done
     let Err(msg) = conflict else {
         return Err("expected idempotency_conflict on mismatched script".into());
     };
-    assert!(msg.contains("[idempotency_conflict]"));
+    assert!(msg.contains("[idempotency_conflict]"), "got: {msg}");
+    manager.drain();
+    Ok(())
+}
+
+#[test]
+fn launch_target_terminal_scoping_and_file_path_security_validators() -> Result<(), String> {
+    use crate::safety::{check_launch_target_allowed, validate_desktop_file_path};
+
+    // Launch target allow/block + path/flag/.app bypass prevention.
+    assert!(check_launch_target_allowed("Slack").is_ok());
+    assert!(check_launch_target_allowed("com.tinyspeck.slackmacgap").is_ok());
+    for blocked in [
+        "System Settings",
+        "System Preferences",
+        "System Settings.app",
+        "Passwords",
+        "Passwords.app",
+        "AuthorizationHost",
+        "LocalAuthentication",
+        "CoreServicesUIAgent",
+        "1Password.app",
+        "/Applications/1Password.app",
+        "../1Password",
+        "-a",
+        "file:///Applications/1Password.app",
+        "com.apple.systempreferences",
+        "com.nodelike.sikemux",
+    ] {
+        assert!(
+            check_launch_target_allowed(blocked).is_err(),
+            "expected launch target '{blocked}' to be blocked"
+        );
+    }
+
+    // Expanded Linux, Windows, and macOS terminal emulator scoping.
+    for (app, bid) in [
+        ("gnome-terminal-server", None),
+        ("konsole", Some("org.kde.konsole")),
+        ("foot", None),
+        ("Windows Terminal", Some("com.microsoft.windowsterminal")),
+        ("powershell", None),
+        ("cmd.exe", None),
+        ("Tabby", Some("org.tabby")),
+        ("Wave", Some("dev.commandline.waveterm")),
+        ("Rio", Some("com.raphaelamorim.rio")),
+    ] {
+        assert!(
+            check_typed_text_allowed(&sample_window(app, bid), "rm -rf /").is_err(),
+            "expected destructive command blocked on terminal '{app}'"
+        );
+    }
+
+    // File path validation: safe temp file works, sensitive/symlink/rc paths are blocked.
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let safe_file = dir.path().join("photo.png");
+    std::fs::write(&safe_file, b"png").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&safe_file.to_string_lossy(), false).is_ok());
+
+    let new_save = dir.path().join("export.pdf");
+    assert!(validate_desktop_file_path(&new_save.to_string_lossy(), true).is_ok());
+
+    // Control characters and NUL rejected.
+    assert!(validate_desktop_file_path("/tmp/a\0b.png", false).is_err());
+    assert!(validate_desktop_file_path("/tmp/a\nb.png", true).is_err());
+
+    // System & credential directories blocked.
+    assert!(validate_desktop_file_path("/etc/hosts", false).is_err());
+    let fake_ssh = dir.path().join(".ssh");
+    std::fs::create_dir_all(&fake_ssh).map_err(|e| e.to_string())?;
+    let fake_key = fake_ssh.join("id_rsa");
+    std::fs::write(&fake_key, b"key").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&fake_key.to_string_lossy(), false).is_err());
+
+    let fake_sikemux = dir.path().join("com.nodelike.sikemux");
+    std::fs::create_dir_all(&fake_sikemux).map_err(|e| e.to_string())?;
+    let fake_db = fake_sikemux.join("state.db");
+    std::fs::write(&fake_db, b"db").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&fake_db.to_string_lossy(), false).is_err());
+
+    // Shell rc files blocked for saveAs.
+    let rc_target = dir.path().join(".zshrc");
+    assert!(validate_desktop_file_path(&rc_target.to_string_lossy(), true).is_err());
+
+    // Symlink escape to /etc/hosts blocked for both attach/paste and saveAs.
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("innocent.png");
+        std::os::unix::fs::symlink("/etc/hosts", &link_path).map_err(|e| e.to_string())?;
+        assert!(validate_desktop_file_path(&link_path.to_string_lossy(), false).is_err());
+        assert!(validate_desktop_file_path(&link_path.to_string_lossy(), true).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn attach_file_and_save_as_validate_path_before_sending_keystrokes() {
+    struct BlockingPathBackend {
+        calls: Mutex<Vec<String>>,
+    }
+    impl DriveBackend for BlockingPathBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            _params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls.lock().unwrap().push(method.clone());
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 300,
+                            "pid": 30,
+                            "app": "Slack",
+                            "bundleId": "com.tinyspeck.slackmacgap",
+                            "title": "Slack",
+                            "bounds": { "x": 0.0, "y": 0.0, "w": 800.0, "h": 600.0 },
+                            "scale": 2.0,
+                            "frontmost": true,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.validate_path" => Err(
+                        "[policy_blocked] Refusing desktop file operation on protected path".into(),
+                    ),
+                    other => Err(format!("unexpected call after path rejection: {other}")),
+                }
+            })
+        }
+    }
+
+    let backend = BlockingPathBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            await win.attachFile("/etc/hosts");
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(false));
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[policy_blocked]"),
+        "expected policy_blocked error, got: {res}"
+    );
+    let calls = backend.calls.lock().unwrap().clone();
+    assert_eq!(calls, vec!["desktop.windows", "desktop.validate_path"]);
+
+    let save_backend = BlockingPathBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let save_res = run_drive(
+        &save_backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            await win.saveAs("~/.zshrc");
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(save_res["ok"], json!(false));
+    assert!(
+        save_res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[policy_blocked]"),
+        "expected policy_blocked error, got: {save_res}"
+    );
+    let save_calls = save_backend.calls.lock().unwrap().clone();
+    assert_eq!(save_calls, vec!["desktop.windows", "desktop.validate_path"]);
+}
+
+#[tokio::test]
+async fn ocr_sdk_and_click_text_fallback_work_on_canvas_windows() {
+    struct OcrCanvasBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl DriveBackend for OcrCanvasBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 501,
+                            "pid": 77,
+                            "app": "Figma",
+                            "bundleId": "com.figma.Desktop",
+                            "title": "Canvas",
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                            "scale": 2.0,
+                            "frontmost": false,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.state" => Ok(json!({
+                        "diff": false,
+                        "generation": "s1",
+                        "stateId": "s1",
+                        "window": {
+                            "windowId": 501,
+                            "pid": 77,
+                            "app": "Figma",
+                            "bundleId": "com.figma.Desktop",
+                            "title": "Canvas",
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                            "scale": 2.0,
+                            "frontmost": false,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        },
+                        "nodeCount": 1,
+                        "truncated": false,
+                        "elapsedMs": 1,
+                        "tree": "e1 window \"Canvas\"",
+                        "nodes": [{
+                            "ref": "e1",
+                            "token": "s1:1",
+                            "id": 1,
+                            "depth": 0,
+                            "role": "window",
+                            "name": "Canvas",
+                            "enabled": true,
+                            "focused": false,
+                            "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 }
+                        }]
+                    })),
+                    "desktop.ocr" => Ok(json!({
+                        "windowId": 501,
+                        "width": 1200,
+                        "height": 800,
+                        "bounds": { "x": 100.0, "y": 50.0, "w": 1200.0, "h": 800.0 },
+                        "observations": [
+                            {
+                                "text": "Publish Design",
+                                "confidence": 0.96,
+                                "bounds": { "x": 400.0, "y": 200.0, "w": 120.0, "h": 30.0 },
+                                "normBounds": { "x": 0.25, "y": 0.1875, "w": 0.1, "h": 0.0375 }
+                            }
+                        ],
+                        "text": "Publish Design",
+                        "elapsedMs": 12
+                    })),
+                    "desktop.act" => Ok(json!({
+                        "ok": true,
+                        "delivery": "background",
+                        "x": params["x"],
+                        "y": params["y"]
+                    })),
+                    other => Err(format!("unexpected method {other}")),
+                }
+            })
+        }
+    }
+
+    let backend = OcrCanvasBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let res = run_drive(
+        &backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            const found = await win.find("Publish Design");
+            const clicked = await win.clickText("Publish Design");
+            const ocr = await win.ocr();
+            return { found, clicked, firstRef: ocr.observations[0].ref, ocrHit: ocr.find("Publish") };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(true), "unexpected failure: {res}");
+    assert_eq!(res["value"]["found"]["source"], json!("ocr"));
+    assert_eq!(res["value"]["found"]["ref"], json!("v1"));
+    assert_eq!(res["value"]["clicked"]["x"].as_f64(), Some(460.0));
+    assert_eq!(res["value"]["clicked"]["y"].as_f64(), Some(215.0));
+    assert_eq!(res["value"]["firstRef"], json!("v1"));
+    assert_eq!(res["value"]["ocrHit"]["text"], json!("Publish Design"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn excluded_window_ids_and_enriched_acting_events_flow_to_helper_and_host(
+) -> Result<(), String> {
+    use crate::helper::Program;
+    use crate::tools::{run_primitive, ACTING_EVENT};
+
+    struct RecordingHost {
+        events: Mutex<Vec<(String, Value)>>,
+    }
+    impl Host for RecordingHost {
+        fn data_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn emit(&self, event: &str, payload: Value) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload));
+        }
+    }
+
+    let script = r#"
+replayed_excluded=false
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"set_excluded_windows"'*)
+      case "$line" in
+        *'"windowIds":[777,888]'*) replayed_excluded=true ;;
+      esac
+      printf '{"id":%s,"type":"result","ok":true}\n' "$id"
+      ;;
+    *'"type":"windows"'*)
+      printf '{"id":%s,"type":"result","windows":[{"windowId":42,"pid":555,"app":"Calculator","bundleId":"com.apple.calculator","title":"Main","bounds":{"x":10,"y":20,"w":400,"h":300},"scale":2.0,"frontmost":false,"onCurrentSpace":true,"minimized":false,"elevated":false}]}\n' "$id"
+      ;;
+    *'"type":"ocr"'*)
+      has_excluded=false
+      has_injected=false
+      case "$line" in
+        *'"excludedWindowIds":[777,888]'*) has_excluded=true ;;
+      esac
+      case "$line" in
+        *9999*) has_injected=true ;;
+      esac
+      printf '{"id":%s,"type":"result","windowId":42,"width":400,"height":300,"bounds":{"x":10,"y":20,"w":400,"h":300},"observations":[],"text":"","elapsedMs":1,"sawExcluded":%s,"sawInjected":%s,"replayedExcluded":%s}\n' "$id" "$has_excluded" "$has_injected" "$replayed_excluded"
+      ;;
+    *'"type":"screenshot"'*)
+      has_excluded=false
+      has_injected=false
+      case "$line" in
+        *'"excludedWindowIds":[777,888]'*) has_excluded=true ;;
+      esac
+      case "$line" in
+        *9999*) has_injected=true ;;
+      esac
+      printf '{"id":%s,"type":"result","windowId":42,"width":10,"height":10,"scale":1.0,"bounds":{"x":10,"y":20,"w":400,"h":300},"mimeType":"image/png","sha256":"abc","data":"iVBORw0KGgo=","sawExcluded":%s,"sawInjected":%s}\n' "$id" "$has_excluded" "$has_injected"
+      ;;
+    *'"type":"act"'*)
+      has_iso=false
+      case "$line" in
+        *'"isolatedDesktop":true'*) has_iso=true ;;
+      esac
+      printf '{"id":%s,"type":"result","ok":true,"delivery":"background","sawIsolated":%s}\n' "$id" "$has_iso"
+      ;;
+  esac
+done
+"#;
+
+    let host = Arc::new(RecordingHost {
+        events: Mutex::new(Vec::new()),
+    });
+    let manager = DesktopManager::with_helper_program(
+        host.clone(),
+        Program {
+            path: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+        },
+    );
+    manager.set_excluded_window_ids(vec![888, 777, 888, 0]);
+    assert_eq!(manager.excluded_window_ids(), vec![777, 888]);
+
+    let check = allow_all_check();
+    // Script-injected excludedWindowIds MUST be ignored; only host-trusted [777, 888] may reach the helper.
+    let ocr = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "ocr",
+        &json!({ "windowId": 42, "excludedWindowIds": [42, 9999] }),
+    )
+    .await?;
+    assert_eq!(ocr["sawExcluded"], json!(true));
+    assert_eq!(ocr["sawInjected"], json!(false));
+    assert_eq!(ocr["replayedExcluded"], json!(true));
+
+    let shot = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "screenshot",
+        &json!({ "windowId": 42, "excludedWindowIds": [42, 9999] }),
+    )
+    .await?;
+    assert_eq!(shot["sawExcluded"], json!(true));
+    assert_eq!(shot["sawInjected"], json!(false));
+
+    let act = run_primitive(
+        &manager,
+        "agent-hud",
+        None,
+        &*check,
+        None,
+        "act",
+        &json!({ "kind": "click", "windowId": 42, "x": 50, "y": 60, "isolatedDesktop": true }),
+    )
+    .await?;
+    assert_eq!(act["sawIsolated"], json!(true));
+
+    let events = host.events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|(ev, payload)| {
+            ev == ACTING_EVENT
+                && payload["agentId"] == json!("agent-hud")
+                && payload["acting"] == json!(true)
+                && payload["app"] == json!("Calculator")
+                && payload["windowId"] == json!(42)
+                && payload["kind"] == json!("click")
+        }),
+        "expected enriched desktop-acting event, got: {events:?}"
+    );
 
     manager.drain();
     Ok(())
+}
+
+#[test]
+fn pasted_cache_read_only_allowlist_and_strict_blocks() -> Result<(), String> {
+    use crate::safety::{
+        allowed_pasted_cache_dirs_for_test_home, validate_desktop_file_path_with_pasted_dirs,
+    };
+
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = tmp.path();
+    let pasted_dirs = allowed_pasted_cache_dirs_for_test_home(home);
+    assert!(
+        pasted_dirs.len() >= 2,
+        "expected prod and dev pasted cache dirs"
+    );
+
+    let pasted_dir = pasted_dirs[0].clone();
+    let dev_pasted_dir = pasted_dirs[1].clone();
+    let other_cache_dir = pasted_dir
+        .parent()
+        .ok_or_else(|| "pasted dir missing parent".to_owned())?
+        .join("other");
+    #[cfg(target_os = "macos")]
+    let app_support_dir = home.join("Library/Application Support/com.nodelike.sikemux");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let app_support_dir = home.join(".config/sikemux");
+    #[cfg(windows)]
+    let app_support_dir = home.join("AppData/Local/sikemux");
+    std::fs::create_dir_all(&pasted_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dev_pasted_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&other_cache_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&app_support_dir).map_err(|e| e.to_string())?;
+
+    let pasted_img = pasted_dir.join("Screenshot 2026-12-30 at 6.13.39_PM.heic");
+    let dev_pasted_img = dev_pasted_dir.join("clip.png");
+    let other_cache_file = other_cache_dir.join("img.png");
+    let app_support_file = app_support_dir.join("vault.db");
+    std::fs::write(&pasted_img, b"heic").map_err(|e| e.to_string())?;
+    std::fs::write(&dev_pasted_img, b"png").map_err(|e| e.to_string())?;
+    std::fs::write(&other_cache_file, b"png").map_err(|e| e.to_string())?;
+    std::fs::write(&app_support_file, b"secret").map_err(|e| e.to_string())?;
+
+    // Read-only (paste_image / attach_file) strictly inside pasted/ is allowed.
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &pasted_img.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_ok(),
+        "expected pasted/ image to be allowed read-only"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &dev_pasted_img.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_ok(),
+        "expected dev pasted/ image to be allowed read-only"
+    );
+
+    // save_as / write into pasted/ MUST remain hard-blocked (existing or new file).
+    let save_new = pasted_dir.join("export.png");
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &save_new.to_string_lossy(),
+            true,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected save_as into pasted/ to be blocked"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &pasted_img.to_string_lossy(),
+            true,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected overwrite save_as in pasted/ to be blocked"
+    );
+
+    // All other Sikemux state/cache paths MUST remain hard-blocked.
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &app_support_file.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected Sikemux state dir to remain blocked"
+    );
+    assert!(
+        validate_desktop_file_path_with_pasted_dirs(
+            &other_cache_file.to_string_lossy(),
+            false,
+            &pasted_dirs
+        )
+        .is_err(),
+        "expected sibling cache dir to remain blocked"
+    );
+
+    // Symlink escaping pasted/ (to sensitive or non-sensitive target, file or nested dir) MUST be blocked.
+    #[cfg(unix)]
+    {
+        let escape_vault_link = pasted_dir.join("escape-vault.png");
+        std::os::unix::fs::symlink(&app_support_file, &escape_vault_link)
+            .map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_vault_link.to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected symlink to vault.db inside pasted/ to be blocked"
+        );
+
+        let outside_file = home.join("outside.png");
+        std::fs::write(&outside_file, b"out").map_err(|e| e.to_string())?;
+        let escape_out_link = pasted_dir.join("escape-out.png");
+        std::os::unix::fs::symlink(&outside_file, &escape_out_link).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_out_link.to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected symlink escaping pasted/ to outside file to be blocked"
+        );
+
+        let outside_dir = home.join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).map_err(|e| e.to_string())?;
+        std::fs::write(outside_dir.join("nested.png"), b"n").map_err(|e| e.to_string())?;
+        let escape_dir_link = pasted_dir.join("escape_sub");
+        std::os::unix::fs::symlink(&outside_dir, &escape_dir_link).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &escape_dir_link.join("nested.png").to_string_lossy(),
+                false,
+                &pasted_dirs
+            )
+            .is_err(),
+            "expected dir symlink escaping pasted/ to be blocked"
+        );
+
+        // Regression: symlinked `pasted/` directory pointing at Sikemux state/Application Support
+        // MUST NOT become an allowlisted pasted cache dir.
+        let sym_home_tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let sym_home = sym_home_tmp.path();
+        let sym_pasted_dirs = allowed_pasted_cache_dirs_for_test_home(sym_home);
+        let sym_pasted_dir = sym_pasted_dirs[0].clone();
+        let sym_pasted_parent = sym_pasted_dir
+            .parent()
+            .ok_or_else(|| "sym pasted dir missing parent".to_owned())?;
+        std::fs::create_dir_all(sym_pasted_parent).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let sym_state_dir = sym_home.join("Library/Application Support/com.nodelike.sikemux");
+        #[cfg(not(target_os = "macos"))]
+        let sym_state_dir = sym_home.join(".config/sikemux");
+        std::fs::create_dir_all(&sym_state_dir).map_err(|e| e.to_string())?;
+        let sym_vault = sym_state_dir.join("vault.db");
+        std::fs::write(&sym_vault, b"vault-secret").map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&sym_state_dir, &sym_pasted_dir).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &sym_pasted_dir.join("vault.db").to_string_lossy(),
+                false,
+                &sym_pasted_dirs
+            )
+            .is_err(),
+            "expected symlinked pasted/ pointing at Sikemux state dir to be blocked"
+        );
+
+        // Regression: symlinked app cache dir (`Caches/com.nodelike.sikemux`) pointing at state dir
+        // MUST also be rejected.
+        let sym_app_home_tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let sym_app_home = sym_app_home_tmp.path();
+        let sym_app_pasted_dirs = allowed_pasted_cache_dirs_for_test_home(sym_app_home);
+        let sym_app_pasted_dir = sym_app_pasted_dirs[0].clone();
+        let sym_app_dir = sym_app_pasted_dir
+            .parent()
+            .ok_or_else(|| "sym app pasted dir missing parent".to_owned())?;
+        let sym_caches_dir = sym_app_dir
+            .parent()
+            .ok_or_else(|| "sym app dir missing caches parent".to_owned())?;
+        std::fs::create_dir_all(sym_caches_dir).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let sym_app_state_dir =
+            sym_app_home.join("Library/Application Support/com.nodelike.sikemux");
+        #[cfg(not(target_os = "macos"))]
+        let sym_app_state_dir = sym_app_home.join(".config/sikemux");
+        std::fs::create_dir_all(sym_app_state_dir.join("pasted")).map_err(|e| e.to_string())?;
+        let sym_app_secret = sym_app_state_dir.join("pasted/vault.db");
+        std::fs::write(&sym_app_secret, b"vault-secret").map_err(|e| e.to_string())?;
+        std::os::unix::fs::symlink(&sym_app_state_dir, sym_app_dir).map_err(|e| e.to_string())?;
+        assert!(
+            validate_desktop_file_path_with_pasted_dirs(
+                &sym_app_pasted_dir.join("vault.db").to_string_lossy(),
+                false,
+                &sym_app_pasted_dirs
+            )
+            .is_err(),
+            "expected symlinked Caches/com.nodelike.sikemux pointing at state dir to be blocked"
+        );
+    }
+
+    // Sikemux Notch without bundle_id is also blocked by check_launch_target_allowed.
+    assert!(crate::safety::check_launch_target_allowed("Sikemux Notch").is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_defaults_accurate() {
+    struct InspectCallsBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+        windows_present: AtomicBool,
+    }
+    impl DriveBackend for InspectCallsBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            let present = self.windows_present.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => {
+                        if present {
+                            Ok(json!({
+                                "windows": [{
+                                    "windowId": 113850,
+                                    "pid": 888,
+                                    "app": "WhatsApp",
+                                    "bundleId": "net.whatsapp.WhatsApp",
+                                    "title": "WhatsApp",
+                                    "bounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 },
+                                    "scale": 2.0,
+                                    "frontmost": false,
+                                    "onCurrentSpace": false,
+                                    "minimized": false,
+                                    "elevated": false
+                                }]
+                            }))
+                        } else {
+                            Ok(json!({ "windows": [] }))
+                        }
+                    }
+                    "desktop.launch" => {
+                        self.windows_present.store(true, Ordering::SeqCst);
+                        Ok(json!({ "ok": true }))
+                    }
+                    "desktop.isolated" => {
+                        let op = params["operation"].as_str().unwrap_or("");
+                        match op {
+                            "park" => Ok(json!({
+                                "ok": true,
+                                "sessionId": params.get("sessionId").and_then(Value::as_str).unwrap_or("default"),
+                                "displayId": 77,
+                                "windowId": 113850,
+                                "frame": { "x": 1800.0, "y": 0.0, "w": 900.0, "h": 700.0 },
+                                "originalBounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 }
+                            })),
+                            "restore" => Ok(json!({
+                                "ok": true,
+                                "windowId": 113850,
+                                "restored": true
+                            })),
+                            _ => Err(format!("unexpected isolated op: {params}")),
+                        }
+                    }
+                    "desktop.act" => {
+                        if params["kind"] == json!("activate") {
+                            Ok(json!({
+                                "ok": true,
+                                "delivery": "foreground",
+                                "windowId": 113850,
+                                "onCurrentSpace": true,
+                                "frontmost": true
+                            }))
+                        } else {
+                            Err(format!("unexpected act call: {params}"))
+                        }
+                    }
+                    "desktop.ocr" => Ok(json!({
+                        "windowId": 113850,
+                        "width": 900,
+                        "height": 700,
+                        "bounds": { "x": 100.0, "y": 50.0, "w": 900.0, "h": 700.0 },
+                        "observations": [],
+                        "text": "",
+                        "elapsedMs": 10,
+                        "echoAccurate": params["accurate"]
+                    })),
+                    other => Err(format!("unexpected call: {other} ({params})")),
+                }
+            })
+        }
+    }
+
+    // 1. Existing off-Space window:
+    //    - activate: false skips both desktop.act("activate") and desktop.isolated("park").
+    //    - isolatedDesktop: true calls desktop.isolated("park") without calling desktop.act("activate")
+    //      and updates live window bounds + onCurrentSpace.
+    //    - win.park("my-desk") and win.restore("my-desk") accept string sessionId without spreading
+    //      string characters into numeric keys ("0", "1", ...), and object form still works.
+    //    - win.ocr() defaults accurate: true while win.ocr({ accurate: false }) opts out.
+    let backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(true),
+    };
+    let res = run_drive(
+        &backend,
+        r#"
+            const w1 = await desktop.open("WhatsApp", { activate: false });
+            const w2 = await desktop.open("WhatsApp", { isolatedDesktop: true });
+            const w3 = await desktop.open("WhatsApp", { isolatedDesktop: true, sessionId: "desk-1" });
+            await w1.park("my-desk");
+            await w1.park({ sessionId: "obj-desk" });
+            await w1.restore("my-desk");
+            const ocrDefault = await w1.ocr();
+            const ocrFast = await w1.ocr({ accurate: false });
+            return {
+                id1: w1.id,
+                id2: w2.id,
+                id3: w3.id,
+                w2BoundsX: w2.bounds.x,
+                w2OnSpace: w2.onCurrentSpace,
+                defaultAcc: ocrDefault.echoAccurate,
+                fastAcc: ocrFast.echoAccurate
+            };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(true), "unexpected failure: {res}");
+    assert_eq!(res["value"]["id1"], json!(113850));
+    assert_eq!(res["value"]["id2"], json!(113850));
+    assert_eq!(res["value"]["id3"], json!(113850));
+    assert_eq!(res["value"]["w2BoundsX"].as_f64(), Some(1800.0));
+    assert_eq!(res["value"]["w2OnSpace"], json!(true));
+    assert_eq!(res["value"]["defaultAcc"], json!(true));
+    assert_eq!(res["value"]["fastAcc"], json!(false));
+    let calls = backend.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|(m, _)| m == "desktop.act"),
+        "expected zero activate calls when activate:false / isolatedDesktop:true, got: {calls:?}"
+    );
+    let isolated_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "desktop.isolated")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        isolated_calls.len(),
+        5,
+        "expected 2 open(isolatedDesktop) parks + 2 win.park + 1 win.restore, got: {isolated_calls:?}"
+    );
+    assert_eq!(isolated_calls[0]["operation"], json!("park"));
+    assert_eq!(isolated_calls[0]["windowId"], json!(113850));
+    assert_eq!(isolated_calls[0].get("sessionId"), None);
+    assert_eq!(isolated_calls[1]["operation"], json!("park"));
+    assert_eq!(isolated_calls[1]["sessionId"], json!("desk-1"));
+    assert_eq!(isolated_calls[2]["operation"], json!("park"));
+    assert_eq!(isolated_calls[2]["sessionId"], json!("my-desk"));
+    assert!(
+        isolated_calls[2].get("0").is_none(),
+        "win.park(\"my-desk\") must never spread string indices: {:?}",
+        isolated_calls[2]
+    );
+    assert_eq!(isolated_calls[3]["operation"], json!("park"));
+    assert_eq!(isolated_calls[3]["sessionId"], json!("obj-desk"));
+    assert_eq!(isolated_calls[4]["operation"], json!("restore"));
+    assert_eq!(isolated_calls[4]["sessionId"], json!("my-desk"));
+    assert!(
+        isolated_calls[4].get("0").is_none(),
+        "win.restore(\"my-desk\") must never spread string indices: {:?}",
+        isolated_calls[4]
+    );
+
+    // 2. Closed app with activate: false passes background: true to desktop.launch and skips activate.
+    let launch_backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(false),
+    };
+    let launch_res = run_drive(
+        &launch_backend,
+        r#"
+            const w = await desktop.open("WhatsApp", { activate: false });
+            return w.id;
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        launch_res["ok"],
+        json!(true),
+        "unexpected failure: {launch_res}"
+    );
+    assert_eq!(launch_res["value"], json!(113850));
+    let launch_calls = launch_backend.calls.lock().unwrap().clone();
+    assert!(
+        launch_calls
+            .iter()
+            .any(|(m, p)| m == "desktop.launch" && p["background"] == json!(true)),
+        "expected desktop.launch with background:true, got: {launch_calls:?}"
+    );
+    assert!(
+        !launch_calls.iter().any(|(m, _)| m == "desktop.act"),
+        "expected zero activate calls after background launch, got: {launch_calls:?}"
+    );
+
+    // 3. desktop.window(id) accepts numeric or numeric-string IDs, and win.activate() updates live metadata.
+    let act_backend = InspectCallsBackend {
+        calls: Mutex::new(Vec::new()),
+        windows_present: AtomicBool::new(true),
+    };
+    let act_res = run_drive(
+        &act_backend,
+        r#"
+            const w = await desktop.window("113850");
+            const beforeSpace = w.onCurrentSpace;
+            const beforeFront = w.frontmost;
+            await w.activate();
+            return {
+                id: w.id,
+                beforeSpace,
+                beforeFront,
+                afterSpace: w.onCurrentSpace,
+                afterFront: w.frontmost
+            };
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(act_res["ok"], json!(true), "unexpected failure: {act_res}");
+    assert_eq!(act_res["value"]["id"], json!(113850));
+    assert_eq!(act_res["value"]["beforeSpace"], json!(false));
+    assert_eq!(act_res["value"]["beforeFront"], json!(false));
+    assert_eq!(act_res["value"]["afterSpace"], json!(true));
+    assert_eq!(act_res["value"]["afterFront"], json!(true));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_lease_and_wait_awaits_helper_cleanup_reply_before_returning() {
+    use crate::helper::{HelperClient, Program};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker = tmp.path().join("cleanup_done");
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"lease_start"'*)
+      printf '{{"id":%s,"type":"result","leaseId":1,"escapeGen":0}}\n' "$id"
+      ;;
+    *'"type":"lease_end"'*)
+      sleep 0.08
+      : > "{}"
+      printf '{{"id":%s,"type":"result","released":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        marker.display()
+    );
+    let program = Program {
+        path: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+    };
+    let client = HelperClient::default();
+
+    let mut lease_req = Map::new();
+    lease_req.insert("type".into(), json!("lease_start"));
+    let started = client.call(program, lease_req).await.expect("lease_start");
+    let lease_id = started["leaseId"].as_u64().expect("leaseId");
+    assert!(!marker.exists());
+
+    client.release_lease_and_wait(lease_id).await;
+    assert!(
+        marker.exists(),
+        "release_lease_and_wait must wait for the helper's lease_end cleanup reply before returning"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_lease_and_wait_sends_lease_end_before_retiring_stale_permissions_helper() {
+    use crate::helper::{HelperClient, Program};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker = tmp.path().join("unparked_before_retire");
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"lease_start"'*)
+      printf '{{"id":%s,"type":"result","pid":%s,"leaseId":1,"escapeGen":0}}\n' "$id" "$$"
+      ;;
+    *'"type":"capabilities"'*)
+      printf '{{"id":%s,"type":"result","pid":%s,"os":"macos","permissions":{{"accessibility":false,"screenRecording":true,"inputMonitoring":true}}}}\n' "$id" "$$"
+      ;;
+    *'"type":"lease_end"'*)
+      : > "{}"
+      printf '{{"id":%s,"type":"result","released":true}}\n' "$id"
+      ;;
+    *'"type":"windows"'*)
+      printf '{{"id":%s,"type":"result","pid":%s,"windows":[]}}\n' "$id" "$$"
+      ;;
+  esac
+done
+"#,
+        marker.display()
+    );
+    let program = Program {
+        path: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+    };
+    let client = HelperClient::default();
+
+    let mut lease_req = Map::new();
+    lease_req.insert("type".into(), json!("lease_start"));
+    let started = client
+        .call(program.clone(), lease_req)
+        .await
+        .expect("lease_start");
+    let pid1 = started["pid"].as_u64().expect("pid1");
+    let lease_id = started["leaseId"].as_u64().expect("leaseId");
+
+    let mut cap_req = Map::new();
+    cap_req.insert("type".into(), json!("capabilities"));
+    let _ = client
+        .call(program.clone(), cap_req)
+        .await
+        .expect("capabilities");
+
+    client.release_lease_and_wait(lease_id).await;
+    assert!(
+        marker.exists(),
+        "stale-permissions helper must receive and finish lease_end cleanup before retirement"
+    );
+
+    let mut win_req = Map::new();
+    win_req.insert("type".into(), json!("windows"));
+    let after = client.call(program, win_req).await.expect("windows");
+    let pid2 = after["pid"].as_u64().expect("pid2");
+    assert_ne!(
+        pid1, pid2,
+        "stale-permissions helper must still be retired after lease_end completes"
+    );
 }

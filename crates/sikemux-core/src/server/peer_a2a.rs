@@ -29,11 +29,12 @@ use sikemux_view::peer_a2a::{
 };
 use sikemux_wire::protocol::ChatLaunch;
 
-use crate::accounts::{OrgRef, ServerId};
+use crate::accounts::ServerId;
 use crate::launch::PermissionMode;
 use crate::server::account::a2a;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chat_state::ChatParts;
+use crate::server::exec_policy;
 use crate::server::kept::Kept;
 use crate::server::messages::log::MessageEntry;
 use crate::server::messages::{self, wrap_external_agent_message, ExternalMessageFrame};
@@ -47,7 +48,6 @@ use crate::server::spawn::Ending;
 use crate::server::swarm_safety;
 use crate::server::teammate_asks;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::yolo_policy;
 use crate::server::{board, chat, memory, Core};
 use crate::sessions::asked::may_hold_secret;
 
@@ -60,7 +60,7 @@ const MAX_SEEN_WORK_MESSAGE_IDS: usize = 512;
 const MAX_RECENT_HASHES_PER_THREAD: usize = 16;
 const MAX_PULL_QUEUE_ITEMS: usize = 128;
 const LOOP_RAPID_MESSAGES: usize = 4;
-const MAX_DEAD_DROP_PAGES: usize = 10;
+const MAX_DEAD_DROP_PAGES: usize = 20;
 const DEAD_DROP_PAGE_LIMIT: usize = 50;
 const DEFAULT_FEED_TURNS: usize = 30;
 const MAX_FEED_TURNS: usize = 100;
@@ -524,22 +524,9 @@ impl PeerA2A {
     }
 }
 
-/// Returns true when two canonical or bare Cloud org identifiers denote the same org.
-pub(crate) fn orgs_match(_core: &Core, a: &str, b: &str) -> bool {
-    let a = a.trim();
-    let b = b.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    match (OrgRef::parse(a), OrgRef::parse(b)) {
-        (Some(left), Some(right)) => {
-            left.server_id == right.server_id && left.org_id == right.org_id
-        }
-        _ => false,
-    }
+/// Returns true when two canonical or bare org identifiers denote the same org on the same server.
+pub(crate) fn orgs_match(core: &Core, a: &str, b: &str) -> bool {
+    shares::orgs_equal(core, a, b)
 }
 
 fn normalize_folder_key(path: &str) -> &str {
@@ -582,6 +569,9 @@ pub(crate) fn authorize_bound_folder(
         || shares::shared_with(core, folder)
             .as_deref()
             .is_some_and(|shared| orgs_match(core, shared, ticket_org))
+        || shares::space_home_org(core, folder)
+            .as_deref()
+            .is_some_and(|space_org| orgs_match(core, space_org, ticket_org))
     {
         return Ok(folder.to_owned());
     }
@@ -609,7 +599,7 @@ pub(crate) fn is_verified_same_org_a2a_consult(core: &Core, taint: &ExternalChat
     if super::swarm_safety::is_a2a_blocked(core) {
         return false;
     }
-    let org_policy = yolo_policy::resolve_for_org(core, &taint.org_id);
+    let org_policy = exec_policy::resolve_org_policy(core, &taint.org_id);
     if org_policy
         .as_ref()
         .is_some_and(|policy| !policy.effective_a2a_enabled())
@@ -1017,7 +1007,7 @@ pub(crate) fn build_isolated_session_seed(
         .into_iter()
         .filter(|card| normalize_folder_key(&card.project) == norm_bound)
         .collect();
-    milestones.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut milestones, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| b.id.cmp(&a.id))
@@ -1365,7 +1355,7 @@ pub(crate) async fn drain_next_pull_message(
             return Ok(false);
         };
         // Re-check org policy, trust status, project RBAC, and spend caps before delivery.
-        if yolo_policy::resolve_for_org(core, &item.org_id)
+        if exec_policy::resolve_org_policy(core, &item.org_id)
             .is_some_and(|policy| !policy.effective_a2a_enabled())
         {
             continue;
@@ -1427,7 +1417,13 @@ pub(crate) async fn drain_next_pull_message(
                 let audit_peer = if item.from_member_name.is_empty() {
                     item.peer_member.clone()
                 } else {
-                    format!("@{} ({})", item.from_agent, item.from_member_name)
+                    let clean_agent = item.from_agent.trim().trim_start_matches('@').trim();
+                    let shown_agent = if clean_agent.is_empty() {
+                        "agent"
+                    } else {
+                        clean_agent
+                    };
+                    format!("@{shown_agent} ({})", item.from_member_name)
                 };
                 record_audit_log(
                     core,
@@ -1769,6 +1765,10 @@ pub(crate) fn resolve_bound_folder(
     binding: &ProjectBinding,
 ) -> Result<String, String> {
     let scope_id = ticket.scope_id();
+    let has_project_scope = ticket
+        .project_scope
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     match binding {
         ProjectBinding::RepoHash(hash) => {
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, hash) {
@@ -1785,10 +1785,20 @@ pub(crate) fn resolve_bound_folder(
                     continue;
                 }
                 let folder = known.path.to_string_lossy().into_owned();
-                if known.org_project.is_some()
+                if known
+                    .org_project
+                    .as_ref()
+                    .is_some_and(|link| orgs_match(core, &link.org_id, &ticket.to_org))
                     || shares::shared_with(core, &folder)
                         .as_deref()
                         .is_some_and(|shared| orgs_match(core, shared, &ticket.to_org))
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                }
+            }
+            if has_project_scope && !shares::hidden(core, &ticket.to_org) {
+                if let Some(folder) =
+                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
                 {
                     return authorize_bound_folder(core, &ticket.to_org, &folder, false);
                 }
@@ -1799,21 +1809,42 @@ pub(crate) fn resolve_bound_folder(
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, uid) {
                 return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
-            if uid == &shares::org_space_key(&ticket.to_org) {
-                if let Some(folder) =
-                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
-                {
-                    return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+            if uid == &shares::org_space_key_str(&ticket.to_org) {
+                if !shares::hidden(core, &ticket.to_org) {
+                    if let Some(folder) =
+                        crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                    {
+                        return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                    }
                 }
+                return Err("no local project is bound to this project UID".into());
             }
+            let normalized_uid = if let Some(rest) = uid.strip_prefix("orgproj:") {
+                let Some((org, id)) = rest.split_once(':') else {
+                    return Err("invalid org project UID".into());
+                };
+                if org.trim().is_empty() || id.trim().is_empty() {
+                    return Err("invalid org project UID".into());
+                }
+                if !orgs_match(core, org, &ticket.to_org) {
+                    return Err("project belongs to a different organization".into());
+                }
+                id
+            } else {
+                let stripped = uid.strip_prefix("proj:").unwrap_or(uid.as_str());
+                if stripped.trim().is_empty() {
+                    return Err("invalid project UID".into());
+                }
+                stripped
+            };
             for known in core.workspaces().projects() {
-                if core.hosts().copies.home_of(core, &known).is_some() {
+                if core.hosts().copies.home_of(core, &known).is_some() || known.space_home {
                     continue;
                 }
                 let matches_org_project = known
                     .org_project
                     .as_ref()
-                    .is_some_and(|link| link.org_project_id == *uid);
+                    .is_some_and(|link| link.org_project_id == normalized_uid);
                 let matches_local =
                     known.id == *uid || known.identity.as_deref() == Some(uid.as_str());
                 if !matches_org_project && !matches_local {
@@ -1821,6 +1852,13 @@ pub(crate) fn resolve_bound_folder(
                 }
                 let folder = known.path.to_string_lossy().into_owned();
                 return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+            }
+            if has_project_scope && !shares::hidden(core, &ticket.to_org) {
+                if let Some(folder) =
+                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                }
             }
             Err("no local project is bound to this project UID".into())
         }
@@ -1853,7 +1891,7 @@ pub(crate) async fn handle_agent_message(
         };
         return ack(id, message_id, status, Some(reason), None);
     }
-    let org_policy = yolo_policy::resolve_for_org(core, &ticket.to_org);
+    let org_policy = exec_policy::resolve_org_policy(core, &ticket.to_org);
     if org_policy
         .as_ref()
         .is_some_and(|policy| !policy.effective_a2a_enabled())
@@ -2205,12 +2243,18 @@ pub(crate) async fn handle_agent_message(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| msg.project.scope_key());
+    let clean_from_agent = msg.from_agent.trim().trim_start_matches('@').trim();
+    let shown_from_agent = if clean_from_agent.is_empty() {
+        "agent"
+    } else {
+        clean_from_agent
+    };
     let wrapped_xml = match wrap_external_agent_message(&ExternalMessageFrame {
         scope: "same-org",
         org: &ticket.from_org,
         org_slug: msg.from_org_slug.as_deref(),
         person: &ticket.member_name,
-        agent: &msg.from_agent,
+        agent: shown_from_agent,
         project: project_label,
         thread_id: &msg.thread_id,
         turn: next_turn,
@@ -2231,7 +2275,7 @@ pub(crate) async fn handle_agent_message(
         }
     };
 
-    let peer_display = format!("@{} ({})", msg.from_agent, ticket.member_name);
+    let peer_display = format!("@{shown_from_agent} ({})", ticket.member_name);
 
     if pull_only {
         let mut stored = core.peer().a2a.stored.locked();
@@ -2249,7 +2293,7 @@ pub(crate) async fn handle_agent_message(
             project_scope: msg.project.scope_key().to_owned(),
             peer_member: ticket.member.clone(),
             from_member_name: ticket.member_name.clone(),
-            from_agent: msg.from_agent.clone(),
+            from_agent: clean_from_agent.to_owned(),
             bound_folder: bound_folder.clone(),
             wrapped_xml,
             received_at: now,
@@ -2473,7 +2517,7 @@ fn steer_trust(
             return Err("This teammate is waiting for access. Allow them to steer.".into());
         }
     };
-    if yolo_policy::resolve_for_org(core, &record.org_id)
+    if exec_policy::resolve_org_policy(core, &record.org_id)
         .is_some_and(|policy| !policy.effective_a2a_enabled())
     {
         return Err("Your org has turned off teammates' agents.".into());
@@ -2599,7 +2643,7 @@ pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThre
         .iter()
         .map(|(thread, queued)| summarize_thread(core, thread, *queued))
         .collect();
-    out.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut out, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| a.thread_id.cmp(&b.thread_id))
@@ -2875,7 +2919,25 @@ pub(crate) async fn ingest_dead_drop_envelope(
             min_epoch,
             MAX_DEAD_DROP_TTL_SECS,
         )
-        .map_err(|refusal| format!("dead-drop ticket refused: {}", refusal.reason()))?;
+        .map_err(|refusal| {
+            eprintln!(
+                "sikemux core: refused dead-drop peer v2 ticket on {} for message {} from {} (key_id={}): {}",
+                server.server_id,
+                envelope.message_id,
+                envelope.from_host,
+                payload.ticket.key_id,
+                refusal.reason()
+            );
+            if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                if let Some(arc_server) = core.servers().get(&server.server_id) {
+                    sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                        core,
+                        &arc_server,
+                    );
+                }
+            }
+            format!("dead-drop ticket refused: {}", refusal.reason())
+        })?;
     payload.ticket.to_org = server.canonical_org_id(&payload.ticket.to_org);
     payload.ticket.from_org = server.canonical_org_id(&payload.ticket.from_org);
     payload.message.from_org = payload.ticket.from_org.clone();
@@ -2903,7 +2965,7 @@ pub(crate) fn dead_drop_ready(core: &Arc<Core>, server_id: ServerId) {
         entry.rerun = false;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         loop {
             pull_dead_drops_once(&core, &server_id).await;
             let mut pulling = core.peer().a2a.pulling.locked();
@@ -2928,7 +2990,52 @@ pub(crate) async fn pull_dead_drops_all(core: &Arc<Core>) {
     }
 }
 
-async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
+fn should_ack_dead_drop_result(result: &Result<PeerHear, String>) -> bool {
+    match result {
+        Ok(PeerHear::AgentMessageAck {
+            status,
+            retry_after_secs,
+            ..
+        }) => match status {
+            AgentDeliveryStatus::Delivered
+            | AgentDeliveryStatus::QueuedPullOnly
+            | AgentDeliveryStatus::Revoked
+            | AgentDeliveryStatus::Rejected => true,
+            AgentDeliveryStatus::CapReached => retry_after_secs.is_none(),
+            AgentDeliveryStatus::PendingTrust
+            | AgentDeliveryStatus::HostBusy
+            | AgentDeliveryStatus::RateLimited => false,
+        },
+        Ok(_) => false,
+        Err(reason) => {
+            // Only ack permanently terminal/corrupt envelopes; never delete on transient,
+            // missing-key, unknown_key, bad_signature, clock-skew, or upgrade errors.
+            reason == "dead-drop envelope expired"
+                || reason == "dead-drop envelope is addressed to a different host"
+                || reason == "dead-drop envelope has invalid sender host key"
+                || reason == "failed to decrypt or authenticate dead-drop ciphertext"
+                || reason == "dead-drop ciphertext sender key does not match envelope fromHost"
+                || reason.starts_with("corrupt dead-drop plaintext payload:")
+                || reason == "dead-drop plaintext headers do not match envelope routing metadata"
+                || reason == "dead-drop envelope scopeId does not match signed ticket"
+                || reason == "dead-drop envelope metadata does not match decrypted payload"
+                || (reason.contains("exceeds the ") && reason.contains("byte limit"))
+                || matches!(
+                    reason.as_str(),
+                    "dead-drop ticket refused: expired"
+                        | "dead-drop ticket refused: revoked"
+                        | "dead-drop ticket refused: too_long"
+                        | "dead-drop ticket refused: unreadable"
+                        | "dead-drop ticket refused: wrong_host"
+                        | "dead-drop ticket refused: wrong_account"
+                        | "dead-drop ticket refused: wrong_phone"
+                        | "dead-drop ticket refused: look_only"
+                )
+        }
+    }
+}
+
+pub(crate) async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
     let Some(server) = core.servers().get(server_id) else {
         return;
     };
@@ -2936,43 +3043,90 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
         return;
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
     for _ in 0..MAX_DEAD_DROP_PAGES {
-        let Ok(page) = a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None).await else {
-            return;
+        let page = match a2a::list_dead_drops_on(
+            Some(core),
+            &server,
+            DEAD_DROP_PAGE_LIMIT,
+            None,
+            cursor.as_deref(),
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: dead-drop list failed on {}: {error}",
+                    server.server_id
+                );
+                return;
+            }
         };
-        if page.envelopes.is_empty() {
+        let next_cursor = page
+            .next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        if page.envelopes.is_empty() && !(page.has_more && next_cursor.is_some()) {
             return;
         }
         let mut new_on_page = 0usize;
+        let mut acked_on_page = 0usize;
         for envelope in page.envelopes {
             if !seen.insert(envelope.message_id.clone()) {
                 continue;
             }
             new_on_page += 1;
             let result = ingest_dead_drop_envelope(core, &server, &envelope, epoch_ms()).await;
-            let should_ack = match result {
+            let should_ack = should_ack_dead_drop_result(&result);
+            match &result {
                 Ok(PeerHear::AgentMessageAck {
-                    status,
-                    retry_after_secs,
+                    status:
+                        status @ (AgentDeliveryStatus::Rejected
+                        | AgentDeliveryStatus::Revoked
+                        | AgentDeliveryStatus::CapReached),
+                    reason,
                     ..
-                }) => match status {
-                    AgentDeliveryStatus::Delivered
-                    | AgentDeliveryStatus::QueuedPullOnly
-                    | AgentDeliveryStatus::Revoked
-                    | AgentDeliveryStatus::Rejected => true,
-                    AgentDeliveryStatus::CapReached => retry_after_secs.is_none(),
-                    AgentDeliveryStatus::PendingTrust
-                    | AgentDeliveryStatus::HostBusy
-                    | AgentDeliveryStatus::RateLimited => false,
-                },
-                Ok(_) => false,
-                Err(reason) => !reason.contains("host key unavailable"),
-            };
+                }) => {
+                    eprintln!(
+                        "sikemux core: dead-drop message {} on {} was {status:?} (ack={should_ack}): {}",
+                        envelope.message_id,
+                        server.server_id,
+                        reason.as_deref().unwrap_or("no reason")
+                    );
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "sikemux core: dead-drop ingest failed for message {} on {} (ack={should_ack}): {reason}",
+                        envelope.message_id, server.server_id
+                    );
+                }
+                _ => {}
+            }
             if should_ack {
-                let _ = a2a::ack_dead_drop_on(&server, &envelope.message_id).await;
+                match a2a::ack_dead_drop_on(Some(core), &server, &envelope.message_id).await {
+                    Ok(_) => acked_on_page += 1,
+                    Err(error) => {
+                        eprintln!(
+                            "sikemux core: dead-drop ack failed for message {} on {}: {error}",
+                            envelope.message_id, server.server_id
+                        );
+                    }
+                }
             }
         }
-        if !page.has_more || new_on_page == 0 {
+        if !page.has_more {
+            return;
+        }
+        if let Some(next) = next_cursor {
+            if cursor.as_deref() == Some(next.as_str()) {
+                return;
+            }
+            cursor = Some(next);
+        } else if new_on_page == 0 || acked_on_page == 0 {
+            // Older servers without nextCursor only advance the head page when items are acked.
             return;
         }
     }
@@ -3083,7 +3237,7 @@ mod tests {
 
         let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
         let org_id = "org-nodelike".to_owned();
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Kishore".into()),
             email: None,
             picture_hash: None,
@@ -3921,6 +4075,7 @@ mod tests {
             last_synced_at: None,
             paused: false,
             discoverable: false,
+            pending_server_move: None,
         };
         assert!(viewer_link.is_viewer());
         core.workspaces()
@@ -3945,6 +4100,7 @@ mod tests {
                         image_url: None,
                         you: true,
                         online: Some(true),
+                        hosts: None,
                     },
                     ShareMember {
                         id: "member-kishore".into(),
@@ -3952,6 +4108,7 @@ mod tests {
                         image_url: None,
                         you: false,
                         online: Some(true),
+                        hosts: None,
                     },
                 ],
                 shares: vec![],
@@ -4940,7 +5097,10 @@ mod tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(policies);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(policies);
         let policy_err = thread_reply(
             &core,
             A2AThreadReplyParams {
@@ -4954,7 +5114,10 @@ mod tests {
             policy_err.contains("Your org has turned off"),
             "unexpected org policy error: {policy_err}"
         );
-        core.account().set_autonomy_policies(HashMap::new());
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::new());
 
         swarm_safety::set_a2a_spend_caps_for_test(&core, Some(0.10), Some(5.00));
         swarm_safety::bind_a2a_thread(&core, "a2a-cap-reply", thread_id);
@@ -5132,6 +5295,7 @@ mod tests {
             last_synced_at: None,
             paused: false,
             discoverable: true,
+            pending_server_move: None,
         };
         core.workspaces()
             .mutate_projects(|projects, _, _| {
@@ -5168,7 +5332,6 @@ mod tests {
                 true,
                 "Project A sensitive incident note DO_NOT_LEAK",
             ),
-            (&folder_a, "personal", false, "Personal note DO_NOT_LEAK"),
             (
                 &folder_b,
                 "project",
@@ -5194,6 +5357,24 @@ mod tests {
             .await
             .expect("seed memory");
         }
+        crate::server::memory::person_add(
+            &core,
+            crate::server::access::Peer::Local,
+            crate::server::memory::MemoryAddParams {
+                project: folder_a.clone(),
+                entry: crate::server::memory::NewMemory::Knowledge {
+                    text: "Personal note DO_NOT_LEAK".into(),
+                    about: Vec::new(),
+                    sensitive: false,
+                    check: None,
+                    store: sikemux_view::memory::Store::Personal,
+                    pinned: false,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .expect("seed personal memory");
 
         // Seed research sources in bound project A, project B, and personal store.
         let src_a = crate::server::memory::research::tool_ingest(
@@ -5623,5 +5804,803 @@ mod tests {
             !is_verified_same_org_a2a_consult(&core, &inactive_org_taint),
             "inactive/unpaid org must fail shares::active in verified same-org A2A check"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pull_dead_drops_once_preserves_unknown_key_and_bad_signature_envelopes() {
+        use sikemux_remote::server::registry::ServerEntry;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Direct unit coverage of ack classification.
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: unknown_key".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: bad_signature".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "host key unavailable for dead-drop decryption".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: not_yet_valid".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope expired".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope is addressed to a different host".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope has invalid sender host key".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "failed to decrypt or authenticate dead-drop ciphertext".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop ciphertext sender key does not match envelope fromHost".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "corrupt dead-drop plaintext payload: trailing characters".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m1".into(),
+                status: AgentDeliveryStatus::Delivered,
+                reason: None,
+                retry_after_secs: None,
+            }
+        )));
+        assert!(should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m2".into(),
+                status: AgentDeliveryStatus::Rejected,
+                reason: Some("rejected".into()),
+                retry_after_secs: None,
+            }
+        )));
+        assert!(!should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m3".into(),
+                status: AgentDeliveryStatus::PendingTrust,
+                reason: None,
+                retry_after_secs: None,
+            }
+        )));
+
+        // End-to-end pull_dead_drops_once against a local mock accounts server:
+        // - msg_unknown_key: signed by an unknown key_id -> MUST NOT be acked/deleted
+        // - msg_bad_sig: trusted key_id but corrupt signature -> MUST NOT be acked/deleted
+        // - msg_expired: expired envelope -> MUST be acked/deleted
+        let sender_secret = SecretKey::from_bytes(&[51u8; 32]);
+        let recipient_secret = SecretKey::from_bytes(&[52u8; 32]);
+        let trusted_signer = SecretKey::from_bytes(&[53u8; 32]);
+        let untrusted_signer = SecretKey::from_bytes(&[54u8; 32]);
+        let from_host = sender_secret.public().to_string();
+        let to_host = recipient_secret.public().to_string();
+        let now_ms = epoch_ms();
+
+        let make_msg = |id: &str| PeerAgentMessage {
+            message_id: id.into(),
+            thread_id: format!("thr-{id}"),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: "org-swishx".into(),
+            from_org_slug: None,
+            from_member: "usr_sender".into(),
+            from_member_name: "Sender".into(),
+            from_agent: "Chief".into(),
+            from_agent_cli: None,
+            to_agent: Some("Chief".into()),
+            project: ProjectBinding::ProjectUid("proj-1".into()),
+            project_name: Some("SwishX".into()),
+            body: "Dead-drop test body".into(),
+            work: None,
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: now_ms,
+        };
+
+        let mut unknown_ticket = signed_v2_ticket(
+            &untrusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        unknown_ticket.key_id = "untrusted-key-id".into();
+        let sig = untrusted_signer.sign(ticket_v2_message(&unknown_ticket).as_bytes());
+        unknown_ticket.signature = to_hex(&sig.to_bytes());
+        let env_unknown = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &unknown_ticket,
+            &make_msg("msg-unknown-key"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let mut bad_sig_ticket = signed_v2_ticket(
+            &trusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        bad_sig_ticket.key_id = "swishx-k1".into();
+        bad_sig_ticket.signature = "00".repeat(64);
+        let env_bad_sig = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &bad_sig_ticket,
+            &make_msg("msg-bad-sig"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let mut expired_ticket = signed_v2_ticket(
+            &trusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        expired_ticket.key_id = "swishx-k1".into();
+        let sig = trusted_signer.sign(ticket_v2_message(&expired_ticket).as_bytes());
+        expired_ticket.signature = to_hex(&sig.to_bytes());
+        let mut env_expired = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &expired_ticket,
+            &make_msg("msg-expired"),
+            now_ms.saturating_sub(120_000),
+            60,
+        )
+        .unwrap();
+        env_expired.expires_at_ms = now_ms.saturating_sub(1_000);
+
+        let mut env_corrupt_ciphertext = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &expired_ticket,
+            &make_msg("msg-corrupt-ciphertext"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+        env_corrupt_ciphertext.ciphertext = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+
+        let envelopes_json = serde_json::json!({
+            "envelopes": [env_unknown, env_bad_sig, env_expired, env_corrupt_ciphertext],
+            "hasMore": false,
+        })
+        .to_string();
+        let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let acked_clone = acked_ids.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let list_body = envelopes_json.clone();
+                let acked = acked_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, body) = if method == "GET"
+                        && path.starts_with("/v1/account/dead-drops")
+                    {
+                        ("200 OK", list_body)
+                    } else if method == "DELETE" && path.starts_with("/v1/account/dead-drops/") {
+                        let id = path
+                            .trim_start_matches("/v1/account/dead-drops/")
+                            .to_owned();
+                        acked.lock().unwrap().push(id.clone());
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "acknowledged": true,
+                                "deleted": true,
+                                "messageId": id,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        ee_entry.join_key_id = Some("swishx-k1".into());
+        ee_entry.join_public_key = Some(to_hex(trusted_signer.public().as_bytes()));
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote
+            .stand_in(recipient_secret, Some("usr_recipient"), Vec::new());
+
+        pull_dead_drops_once(&core, &ee.server_id).await;
+
+        let acked = acked_ids.lock().unwrap().clone();
+        assert_eq!(
+            acked,
+            vec![
+                "msg-expired".to_owned(),
+                "msg-corrupt-ciphertext".to_owned(),
+            ],
+            "expired and permanently corrupt envelopes should be acked; unknown_key and bad_signature must NOT be deleted"
+        );
+        mock_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_auth_config_on_rotates_existing_non_cloud_key_and_preserves_on_error() {
+        use sikemux_remote::server::registry::ServerEntry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_v1 = [0x31u8; 32];
+        let key_v2 = [0x32u8; 32];
+        let key_v1_hex = to_hex(&key_v1);
+        let key_v2_hex = to_hex(&key_v2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_resp = origin.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let mock_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_clone.fetch_add(1, Ordering::SeqCst);
+                let (kid, pub_hex) = if n == 0 {
+                    ("swishx-v1", key_v1_hex.as_str())
+                } else {
+                    ("swishx-v2", key_v2_hex.as_str())
+                };
+                let body = serde_json::json!({
+                    "provider": "oidc",
+                    "apiOrigin": origin_resp,
+                    "appOrigin": origin_resp,
+                    "joinPublicKey": pub_hex,
+                    "joinKeyId": kid,
+                    "oidc": {
+                        "providerKind": "microsoft",
+                        "label": "Entra ID",
+                        "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        entry.join_key_id = Some("swishx-v1".into());
+        entry.join_public_key = Some(to_hex(&key_v1));
+        let ee = core.servers().add_or_update(entry, false).unwrap();
+
+        // Unchanged key returns false.
+        assert!(!sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v1".to_owned(), key_v1))
+        );
+
+        // Rotated key is fetched even though swishx-v1 was already persisted (no stale-key lock-in).
+        assert!(sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        mock_server.await.unwrap();
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v2".to_owned(), key_v2))
+        );
+        assert_eq!(ee.remote.join_keys().get("swishx-v2"), Some(&key_v2));
+
+        // Fetch failure leaves swishx-v2 intact.
+        assert!(!sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v2".to_owned(), key_v2))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn self_hosted_join_key_rotation_dead_drop_and_plain_tls_policy_sync_end_to_end() {
+        use sikemux_accounts::peer::{check_v2, ExpectedV2};
+        use sikemux_corekit::join::Refusal;
+        use sikemux_drivers::policy::{A2ATrustCeiling, EgressMode, InsightSharingLevel};
+        use sikemux_remote::server::account::{refresh_auth_config_on, refresh_orgs_on};
+        use sikemux_remote::server::registry::ServerEntry;
+        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Freshly generated non-Cloud Ed25519 keys (zero `feature = "testing"` bypass, zero Cloud fallback).
+        let sender_secret = SecretKey::from_bytes(&[0x61u8; 32]);
+        let recipient_secret = SecretKey::from_bytes(&[0x62u8; 32]);
+        let join_signer_k1 = SecretKey::from_bytes(&[0x63u8; 32]);
+        let join_signer_k2 = SecretKey::from_bytes(&[0x64u8; 32]);
+
+        let from_host = sender_secret.public().to_string();
+        let to_host = recipient_secret.public().to_string();
+        let join_k1_pub_hex = to_hex(join_signer_k1.public().as_bytes());
+        let join_k2_pub_hex = to_hex(join_signer_k2.public().as_bytes());
+
+        let raw_org_id = "org-selfhost-e2e";
+        let project_uid = "proj:01SELFHOSTE2E";
+        let now_ms = epoch_ms();
+        let now_secs = (now_ms / 1000) as i64;
+
+        // Legacy self-hosted payload including retired YOLO/signing/expiry fields to verify
+        // rolling-upgrade tolerance alongside kept guardrails.
+        let legacy_policy_json = serde_json::json!({
+            "a2aEnabled": true,
+            "a2aMaxHops": 2,
+            "a2aMaxTrust": "pull_only",
+            "a2aMaxTurns": 6,
+            "a2aMaxWakesPerHour": 12,
+            "allowedCliProviders": ["claude"],
+            "allowedEgressDomains": ["api.selfhost.internal"],
+            "autoModePolicy": "allow_with_caps",
+            "egressMode": "allowlist",
+            "enforceFailClosed": true,
+            "expiresAt": now_secs - 300,
+            "insightSharingLevel": "structural_ocel",
+            "issuedAt": now_secs - 3600,
+            "keyId": "selfhost-pol-k1",
+            "maxAutonomousShellRisk": "workspace_write",
+            "offlineGraceSecs": 86_400,
+            "orgId": raw_org_id,
+            "policyKeyId": "selfhost-pol-k1",
+            "policySignature": "legacy-ignored-sig",
+            "policyVersion": 1,
+            "ruleAdding": "every_member",
+            "asking": true,
+            "dailyQuestions": 30,
+            "updatedAt": "2026-12-30T12:00:00Z",
+            "yoloMode": "approval_required"
+        });
+
+        // Two dead-drops queued on the self-hosted server:
+        // 1. `msg-k2-rotated`: valid ticket signed by rotated `selfhost-k2` (unknown before rotation)
+        // 2. `msg-bad-sig`: corrupted signature under `selfhost-k1` (must NEVER be deleted)
+        let make_msg = |id: &str, body: &str| PeerAgentMessage {
+            message_id: id.into(),
+            thread_id: format!("thr-{id}"),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: raw_org_id.into(),
+            from_org_slug: None,
+            from_member: "usr_alice".into(),
+            from_member_name: "Alice".into(),
+            from_agent: "Chief".into(),
+            from_agent_cli: None,
+            to_agent: Some("Chief".into()),
+            project: ProjectBinding::ProjectUid(project_uid.into()),
+            project_name: Some("Selfhost Core".into()),
+            body: body.into(),
+            work: None,
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: now_ms,
+        };
+
+        let mut ticket_k1 = signed_v2_ticket(
+            &join_signer_k1,
+            raw_org_id,
+            raw_org_id,
+            Some(project_uid),
+            "usr_alice",
+            &from_host,
+            &to_host,
+            1,
+        );
+        ticket_k1.key_id = "selfhost-k1".into();
+        let sig_k1 = join_signer_k1.sign(ticket_v2_message(&ticket_k1).as_bytes());
+        ticket_k1.signature = to_hex(&sig_k1.to_bytes());
+
+        let mut ticket_k2 = signed_v2_ticket(
+            &join_signer_k2,
+            raw_org_id,
+            raw_org_id,
+            Some(project_uid),
+            "usr_alice",
+            &from_host,
+            &to_host,
+            1,
+        );
+        ticket_k2.key_id = "selfhost-k2".into();
+        let sig_k2 = join_signer_k2.sign(ticket_v2_message(&ticket_k2).as_bytes());
+        ticket_k2.signature = to_hex(&sig_k2.to_bytes());
+
+        let mut ticket_bad_sig = ticket_k1.clone();
+        ticket_bad_sig.signature = "00".repeat(64);
+
+        let env_k2 = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &ticket_k2,
+            &make_msg("msg-k2-rotated", "Rotated-key offline handoff payload"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+        let env_bad_sig = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &ticket_bad_sig,
+            &make_msg("msg-bad-sig", "Corrupted signature payload"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let auth_config_fetches = Arc::new(AtomicUsize::new(0));
+        let orgs_fetches = Arc::new(AtomicUsize::new(0));
+        let mailbox: Arc<StdMutex<Vec<DeadDropEnvelope>>> =
+            Arc::new(StdMutex::new(vec![env_k2, env_bad_sig]));
+        let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        let srv_origin = origin.clone();
+        let srv_rotated = rotated.clone();
+        let (release_rotation_tx, release_rotation_rx) = tokio::sync::watch::channel(false);
+        let srv_auth_fetches = auth_config_fetches.clone();
+        let srv_orgs_fetches = orgs_fetches.clone();
+        let srv_mailbox = mailbox.clone();
+        let srv_acked = acked_ids.clone();
+        let srv_k1_hex = join_k1_pub_hex.clone();
+        let srv_k2_hex = join_k2_pub_hex.clone();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = srv_origin.clone();
+                let rotated = srv_rotated.clone();
+                let release_rotation_rx = release_rotation_rx.clone();
+                let auth_fetches = srv_auth_fetches.clone();
+                let orgs_fetches = srv_orgs_fetches.clone();
+                let mailbox = srv_mailbox.clone();
+                let acked = srv_acked.clone();
+                let k1_hex = srv_k1_hex.clone();
+                let k2_hex = srv_k2_hex.clone();
+                let policy = legacy_policy_json.clone();
+
+                tokio::spawn(async move {
+                    let mut req_bytes = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&chunk[..n]);
+                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                            || req_bytes.len() >= 16_384
+                        {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_bytes);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let (status, body) = if method == "GET" && path == "/v1/auth/config" {
+                        let fetch_num = auth_fetches.fetch_add(1, Ordering::SeqCst);
+                        if fetch_num >= 1 {
+                            let mut rx = release_rotation_rx.clone();
+                            let _ = rx.wait_for(|ready| *ready).await;
+                        }
+                        let (kid, pub_hex) = if rotated.load(Ordering::SeqCst) {
+                            ("selfhost-k2", k2_hex.as_str())
+                        } else {
+                            ("selfhost-k1", k1_hex.as_str())
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "provider": "oidc",
+                                "apiOrigin": origin,
+                                "appOrigin": origin,
+                                "joinKeyId": kid,
+                                "joinPublicKey": pub_hex,
+                                "policyKeyId": "selfhost-pol-k1",
+                                "policyPublicKey": "00".repeat(32),
+                                "oidc": {
+                                    "providerKind": "microsoft",
+                                    "label": "Selfhost SSO",
+                                    "authorizeUrl": format!("{origin}/v1/auth/oidc/start")
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.starts_with("/v1/account/dead-drops") {
+                        let items = mailbox.lock().unwrap().clone();
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "envelopes": items,
+                                "hasMore": false,
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "DELETE" && path.starts_with("/v1/account/dead-drops/") {
+                        let id = path
+                            .trim_start_matches("/v1/account/dead-drops/")
+                            .to_owned();
+                        mailbox.lock().unwrap().retain(|e| e.message_id != id);
+                        acked.lock().unwrap().push(id.clone());
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "acknowledged": true,
+                                "deleted": true,
+                                "messageId": id,
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path == "/v1/account/orgs" {
+                        orgs_fetches.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "orgs": [{
+                                    "id": raw_org_id,
+                                    "name": "Selfhost Org",
+                                    "role": "member",
+                                    "plan": "active",
+                                    "policy": policy
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("selfhost-workspace");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let folder = project_dir.to_string_lossy().into_owned();
+
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+
+        let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let qualified_org_id = ee.canonical_org_id(raw_org_id);
+        ee.remote
+            .stand_in(recipient_secret, Some("usr_recipient"), Vec::new());
+        ee.account.stand_in(AccountInfo {
+            name: Some("Recipient".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: raw_org_id.into(),
+                name: "Selfhost Org".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        core.peer()
+            .a2a
+            .bind_project_uid(&qualified_org_id, project_uid, &folder);
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &qualified_org_id,
+            "usr_alice",
+            Some(&qualified_org_id),
+            Some("Alice"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            now_ms,
+        );
+
+        // (a) Self-hosted joinPublicKey + joinKeyId bootstrap without Cloud fallback, cleanly
+        // ignoring retired `policyPublicKey` / `policyKeyId` fields from older EE servers.
+        assert_eq!(ee.join_signing_key(), None);
+        assert!(
+            ee.remote.join_keys().get("prod-1").is_none(),
+            "non-Cloud server must never fall back to Cloud prod-1 join key"
+        );
+        assert!(refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some((
+                "selfhost-k1".to_owned(),
+                *join_signer_k1.public().as_bytes()
+            ))
+        );
+        assert!(
+            ee.remote.join_keys().get("prod-1").is_none(),
+            "Cloud prod-1 key must remain untrusted after self-hosted discovery"
+        );
+        let expected_v2 = ExpectedV2 {
+            from: &from_host,
+            to: &to_host,
+            now: now_secs,
+            min_revocation_epoch: 1,
+            offline_grace_secs: 0,
+        };
+        assert_eq!(
+            check_v2(&ticket_k1, &ee.remote.join_keys(), &expected_v2),
+            Ok(())
+        );
+        assert_eq!(
+            check_v2(&ticket_k2, &ee.remote.join_keys(), &expected_v2),
+            Err(Refusal::UnknownKey)
+        );
+
+        // (b) Plain TLS org policy sync ignores retired signing/YOLO/expiry fields and enforces
+        // kept guardrails without any stale/tamper lockout.
+        assert!(refresh_orgs_on(&core, &ee).await);
+        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 1);
+
+        let resolved =
+            exec_policy::resolve_org_policy(&core, &qualified_org_id).expect("resolved org policy");
+        assert_eq!(resolved.policy_version, Some(1));
+        assert_eq!(resolved.allowed_cli_providers, Some(vec!["claude".into()]));
+        assert_eq!(resolved.egress_mode, EgressMode::AllowlistOnly);
+        assert_eq!(
+            resolved.allowed_egress_domains,
+            vec!["api.selfhost.internal".to_owned()]
+        );
+        assert_eq!(
+            resolved.insight_sharing_level,
+            Some(InsightSharingLevel::StructuralOcel)
+        );
+        assert!(resolved.effective_a2a_enabled());
+        assert_eq!(
+            resolved.effective_a2a_max_trust(),
+            A2ATrustCeiling::PullOnly
+        );
+        assert_eq!(resolved.a2a_max_hops, Some(2));
+        assert_eq!(resolved.a2a_max_turns, Some(6));
+        assert_eq!(resolved.a2a_max_wakes_per_hour, Some(12));
+
+        // (c) Offline dead-drop pull before key rotation preserves both `unknown_key` and `bad_signature`.
+        assert_eq!(auth_config_fetches.load(Ordering::SeqCst), 1);
+        pull_dead_drops_once(&core, &ee.server_id).await;
+        assert!(
+            acked_ids.lock().unwrap().is_empty(),
+            "unknown_key and bad_signature dead-drops must not be destructively acked"
+        );
+        assert!(core.peer().a2a.pull_queue_for(&folder).is_empty());
+
+        // `Refusal::UnknownKey` schedules a background `/v1/auth/config` refresh, which pauses at
+        // the mock server until `release_rotation_tx` fires so pre-rotation assertions are race-free.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while auth_config_fetches.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unknown_key should trigger background /v1/auth/config refresh");
+
+        // Release the paused background refresh with rotated join key `selfhost-k2`.
+        // `trigger_auth_config_refresh_on_unknown_key` updates `ee` and triggers `dead_drop_ready`
+        // automatically so the queued `msg-k2-rotated` envelope delivers and ACKs with zero manual retry.
+        rotated.store(true, Ordering::SeqCst);
+        let _ = release_rotation_tx.send(true);
+
+        let expected_k2_key = Some((
+            "selfhost-k2".to_owned(),
+            *join_signer_k2.public().as_bytes(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if ee.join_signing_key() == expected_k2_key
+                    && !acked_ids.lock().unwrap().is_empty()
+                    && !core.peer().a2a.pull_queue_for(&folder).is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rotated key refresh should auto-deliver and ack msg-k2-rotated");
+
+        assert_eq!(auth_config_fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(ee.join_signing_key(), expected_k2_key);
+        assert_eq!(
+            check_v2(&ticket_k1, &ee.remote.join_keys(), &expected_v2),
+            Err(Refusal::UnknownKey)
+        );
+        assert_eq!(
+            check_v2(&ticket_k2, &ee.remote.join_keys(), &expected_v2),
+            Ok(())
+        );
+        assert_eq!(
+            acked_ids.lock().unwrap().clone(),
+            vec!["msg-k2-rotated".to_owned()],
+            "valid rotated-key dead-drop must be acked while bad_signature stays preserved"
+        );
+        let queued = core.peer().a2a.pull_queue_for(&folder);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].message_id, "msg-k2-rotated");
+        assert!(queued[0]
+            .wrapped_xml
+            .contains("Rotated-key offline handoff payload"));
+
+        mock_server.abort();
     }
 }

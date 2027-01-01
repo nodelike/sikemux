@@ -524,7 +524,17 @@ pub(crate) async fn create_baton(
     };
 
     let source_agent_name = agent.name.clone().or_else(|| core.names().name(&agent.id));
-    let source_host = core.remote().core_id();
+    let live_chat = core.chats().get(&agent.id).map(|chat| chat.current_now());
+    let source_effort = live_chat
+        .as_ref()
+        .and_then(|current| current.effort.clone())
+        .or_else(|| agent.effort.clone());
+    let source_permission_mode = live_chat
+        .as_ref()
+        .map(|current| current.permission_mode)
+        .or(Some(agent.permission_mode));
+    let source_read_only = super::swarm_safety::is_read_only(core, &agent.id);
+    let source_host = own_host_id(core);
     let reason = params.reason.unwrap_or(BatonReason::Manual);
 
     let baton = BatonPacket {
@@ -538,6 +548,9 @@ pub(crate) async fn create_baton(
         source_agent_name,
         source_provider: agent.provider.clone(),
         source_model: extracted.model_label.or(agent.model.clone()),
+        source_effort,
+        source_permission_mode,
+        source_read_only,
         source_host,
         reason,
         git: git_ref,
@@ -696,6 +709,9 @@ pub(crate) fn store_received_chat_baton(
         source_agent_name: shared.source_agent_name,
         source_provider: shared.source_provider,
         source_model: shared.source_model,
+        source_effort: None,
+        source_permission_mode: None,
+        source_read_only: false,
         source_host: None,
         reason: BatonReason::Handoff,
         git: None,
@@ -773,7 +789,7 @@ pub(crate) fn list_batons(core: &Core, params: ListBatonsParams) -> CoreResult<V
             ));
         }
     }
-    out.sort_by_key(|baton| std::cmp::Reverse(baton.created_at));
+    sikemux_base::sort::by_key(&mut out, |baton| std::cmp::Reverse(baton.created_at));
     Ok(out)
 }
 
@@ -804,6 +820,9 @@ fn from_shared_baton(
         source_agent_name: shared.source_agent_name,
         source_provider: shared.source_provider,
         source_model: shared.source_model,
+        source_effort: None,
+        source_permission_mode: None,
+        source_read_only: false,
         source_host: None,
         reason: BatonReason::Handoff,
         git,
@@ -1147,6 +1166,46 @@ fn prepare_local_worktree(
     Ok(Some((aw, cwd, note)))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatonLaunchOptions {
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: PermissionMode,
+    read_only: bool,
+}
+
+fn resolve_baton_launch_options(
+    baton: &BatonPacket,
+    params: &ResumeBatonParams,
+    chosen_provider: &str,
+) -> BatonLaunchOptions {
+    let same_provider = chosen_provider.eq_ignore_ascii_case(&baton.source_provider);
+    let model = params
+        .model
+        .clone()
+        .or_else(|| same_provider.then(|| baton.source_model.clone()).flatten());
+    let effort = params
+        .effort
+        .as_deref()
+        .or_else(|| {
+            same_provider
+                .then_some(baton.source_effort.as_deref())
+                .flatten()
+        })
+        .and_then(|effort| crate::agent_accounts::defaults::clean_effort(chosen_provider, effort));
+    let permission_mode = params
+        .permission_mode
+        .or(baton.source_permission_mode)
+        .unwrap_or(PermissionMode::Auto);
+    let read_only = params.read_only.unwrap_or(baton.source_read_only);
+    BatonLaunchOptions {
+        model,
+        effort,
+        permission_mode,
+        read_only,
+    }
+}
+
 async fn start_local_baton(
     core: &Arc<Core>,
     baton: &BatonPacket,
@@ -1182,13 +1241,15 @@ async fn start_local_baton(
         params.profile_id.as_deref(),
         params.model.as_deref(),
     )?;
+    let chosen_provider = crate::server::workspace::LauncherId::parse(&launcher).kind;
+    let options = resolve_baton_launch_options(baton, params, chosen_provider);
 
     let choice = ChatChoice {
         launcher,
         project: project.id.clone(),
-        permission_mode: Some(PermissionMode::Auto),
-        model: params.model.clone(),
-        effort: None,
+        permission_mode: Some(options.permission_mode),
+        model: options.model,
+        effort: options.effort,
         resume_id: None,
         cwd: Some(cwd.clone()),
         title: Some(baton.title.clone()),
@@ -1196,6 +1257,9 @@ async fn start_local_baton(
     };
 
     let (agent_id, _) = launching::start_new(core, None, choice).await?;
+    if options.read_only {
+        super::swarm_safety::mark_read_only(core, &agent_id);
+    }
 
     let (worktree_path, branch) = if let Some(aw) = agent_worktree {
         let wt_path = aw.path.to_string_lossy().into_owned();
@@ -1249,7 +1313,7 @@ async fn start_local_baton(
             });
         let core_clone = core.clone();
         let agent_clone = agent_id.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = super::chat::calls::prompt_chat(
                 &core_clone,
                 PromptChatParams::new(agent_clone.clone(), kickoff),
@@ -1265,7 +1329,7 @@ async fn start_local_baton(
         baton_id: baton.id.clone(),
         agent_id,
         project: project.id,
-        host: core.remote().core_id(),
+        host: own_host_id(core),
         host_name: None,
         worktree_path,
         branch,
@@ -1283,6 +1347,12 @@ pub(crate) struct TakeBatonParams {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default = "default_true")]
@@ -1340,6 +1410,9 @@ async fn resume_on_host(
         work: remote_work.clone(),
         provider: params.provider.clone(),
         model: params.model.clone(),
+        effort: params.effort.clone(),
+        permission_mode: params.permission_mode,
+        read_only: params.read_only,
         prompt: params.prompt.clone(),
         auto_start: params.auto_start,
     };
@@ -1390,6 +1463,9 @@ pub(crate) async fn take_baton_here(
         provider: params.provider,
         profile_id: None,
         model: params.model,
+        effort: params.effort,
+        permission_mode: params.permission_mode,
+        read_only: params.read_only,
         model_provider: None,
         host: None,
         fresh_worktree: false,
@@ -1414,8 +1490,7 @@ pub(crate) async fn resume_baton(
         .ok_or_else(|| CoreError::from("that baton no longer exists"))?;
 
     if let Some(host_id) = params.host.as_deref().filter(|h| !h.is_empty()) {
-        let me = core.remote().core_id();
-        if me.as_deref() != Some(host_id) {
+        if !is_own_host_id(core, host_id) {
             return resume_on_host(core, &baton, &params, host_id).await;
         }
     }
@@ -1438,4 +1513,94 @@ pub(crate) async fn resume_baton(
         .mark_resumed(&baton.id, &resumed.agent_id, epoch_ms());
     core.changed(What::ReadIn(Topic::Batons, Some(&baton.project), None));
     Ok(resumed)
+}
+
+fn own_host_id(core: &Core) -> Option<String> {
+    core.servers().any_core_id()
+}
+
+fn is_own_host_id(core: &Core, host_id: &str) -> bool {
+    core.servers().is_own_host_id(host_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_baton() -> BatonPacket {
+        BatonPacket {
+            id: "baton-1".into(),
+            title: "Test baton".into(),
+            project: "/tmp/proj".into(),
+            project_name: "proj".into(),
+            workspace_identity: None,
+            created_at: 1,
+            source_agent_id: Some("agent-src".into()),
+            source_agent_name: None,
+            source_provider: "claude".into(),
+            source_model: Some("claude-opus-4-6".into()),
+            source_effort: Some("high".into()),
+            source_permission_mode: Some(PermissionMode::Bypass),
+            source_read_only: true,
+            source_host: None,
+            reason: BatonReason::default(),
+            git: None,
+            goal: None,
+            summary: "summary".into(),
+            touched_files: Vec::new(),
+            next_steps: Vec::new(),
+            decisions: Vec::new(),
+            verifications: Vec::new(),
+            transcript_tail: None,
+            shared: false,
+            from_teammate: None,
+            resumed_agent_id: None,
+            resumed_at: None,
+        }
+    }
+
+    #[test]
+    fn resolve_baton_launch_options_preserves_yolo_read_only_model_and_effort() {
+        let baton = sample_baton();
+        let defaults = ResumeBatonParams {
+            baton_id: baton.id.clone(),
+            project: None,
+            provider: None,
+            profile_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            read_only: None,
+            model_provider: None,
+            host: None,
+            fresh_worktree: false,
+            prompt: None,
+            auto_start: false,
+        };
+
+        let same = resolve_baton_launch_options(&baton, &defaults, "claude");
+        assert_eq!(same.permission_mode, PermissionMode::Bypass);
+        assert!(same.read_only);
+        assert_eq!(same.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(same.effort.as_deref(), Some("high"));
+
+        let switched = resolve_baton_launch_options(&baton, &defaults, "codex");
+        assert_eq!(switched.permission_mode, PermissionMode::Bypass);
+        assert!(switched.read_only);
+        assert_eq!(switched.model, None);
+        assert_eq!(switched.effort, None);
+
+        let overridden = ResumeBatonParams {
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("medium".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+            read_only: Some(false),
+            ..defaults
+        };
+        let explicit = resolve_baton_launch_options(&baton, &overridden, "claude");
+        assert_eq!(explicit.permission_mode, PermissionMode::WorkspaceWrite);
+        assert!(!explicit.read_only);
+        assert_eq!(explicit.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(explicit.effort.as_deref(), Some("medium"));
+    }
 }

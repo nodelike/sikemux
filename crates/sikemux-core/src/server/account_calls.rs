@@ -55,7 +55,7 @@ fn soon(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(GATHER).await;
         WAITING.store(false, Ordering::Release);
         sync(&core);
@@ -352,7 +352,9 @@ fn call_for(
             picture: None,
         })
         .collect();
-    moves.sort_by_key(|option| option.id.strip_prefix(MOVE) != pick.as_deref());
+    sikemux_base::sort::by_key(&mut moves, |option| {
+        option.id.strip_prefix(MOVE) != pick.as_deref()
+    });
     let option = |id: &str, (label, detail): (&str, &str)| CallOption {
         id: id.to_owned(),
         label: label.to_owned(),

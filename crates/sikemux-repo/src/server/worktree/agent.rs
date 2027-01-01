@@ -67,7 +67,7 @@ pub fn stamp_owner(worktree_path: &Path, project_id: &str, agent_id: &str, repo_
             .unwrap_or_else(|_| repo_path.to_path_buf()),
         created_at: sikemux_process::clock::epoch_ms(),
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&stamp) {
+    if let Ok(bytes) = sikemux_base::json::to_vec_pretty(&stamp) {
         let _ =
             sikemux_process::files::write_atomic(&git_dir.join(OWNER_STAMP_FILE), &bytes, false);
     }
@@ -79,7 +79,7 @@ pub fn read_owner(worktree_path: &Path) -> Option<WorktreeOwner> {
         .trimmed(&["rev-parse", "--path-format=absolute", "--git-dir"])
         .ok()?;
     let bytes = std::fs::read(Path::new(&git_dir).join(OWNER_STAMP_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    sikemux_base::json::from_slice(&bytes).ok()
 }
 
 /// A worktree of the repository `checkout` is in, cut from where it is now on
@@ -212,7 +212,22 @@ pub fn resumed_in(cwd: &Path, branch: Option<&str>) -> Result<ResumedIn, String>
             made_again: false,
         });
     }
-    let worktree = make_again(cwd, branch).map_err(|why| {
+    let (repo, path) = lost_worktree(cwd).ok_or_else(|| {
+        format!(
+            "the folder the session ran in, {}, is gone, and it was not a worktree beside a repository, so it cannot be made again",
+            cwd.display()
+        )
+    })?;
+    let lock = super::path_lock(&repo);
+    let _guard = sikemux_process::sync::Locked::locked(&*lock);
+    if cwd.is_dir() {
+        return Ok(ResumedIn {
+            worktree: read_back(cwd),
+            cwd: cwd.to_owned(),
+            made_again: false,
+        });
+    }
+    let worktree = make_again(&repo, &path, branch).map_err(|why| {
         format!(
             "the folder the session ran in, {}, is gone, and {why}",
             cwd.display()
@@ -263,7 +278,7 @@ pub fn set_up_made_again(core: &Arc<Core>, agent_id: &str, resumed: &ResumedIn) 
     };
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
     let (repo, cwd) = (tree.repo.clone(), resumed.cwd.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Some(error) = set_up(&core, &repo, &cwd).await {
             eprintln!(
                 "sikemux core: {agent_id}'s worktree made again is not fully set up: {error}"
@@ -274,24 +289,22 @@ pub fn set_up_made_again(core: &Arc<Core>, agent_id: &str, resumed: &ResumedIn) 
 
 /// Makes the worktree that held `cwd` again at the same path: on its branch while that has work
 /// the project's branch lacks, else on the branch reset to where the project is now.
-fn make_again(cwd: &Path, branch: Option<&str>) -> Result<AgentWorktree, String> {
-    let (repo, path) = lost_worktree(cwd)
-        .ok_or("it was not a worktree beside a repository, so it cannot be made again")?;
+fn make_again(repo: &Path, path: &Path, branch: Option<&str>) -> Result<AgentWorktree, String> {
     let folder = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let base = base_branch(&repo).ok();
-    let now = Git::quick(&repo)
+    let base = base_branch(repo).ok();
+    let now = Git::quick(repo)
         .trimmed(&["rev-parse", "--verify", "HEAD"])
         .map_err(|_| "the project has no commit to make it from")?;
     let kept = match branch {
-        Some(branch) => Some(branch.to_owned()).filter(|branch| branch_exists(&repo, branch)),
-        None => branch_for_folder(&repo, &folder),
+        Some(branch) => Some(branch.to_owned()).filter(|branch| branch_exists(repo, branch)),
+        None => branch_for_folder(repo, &folder),
     };
     let (branch, start_sha, start) = match kept {
-        Some(branch) if !landed(&repo, &branch, &now) => {
-            let start_sha = Git::quick(&repo).trimmed(&["merge-base", &now, &branch])?;
+        Some(branch) if !landed(repo, &branch, &now) => {
+            let start_sha = Git::quick(repo).trimmed(&["merge-base", &now, &branch])?;
             (branch.clone(), start_sha, branch)
         }
         Some(branch) => (branch, now.clone(), now),
@@ -300,11 +313,11 @@ fn make_again(cwd: &Path, branch: Option<&str>) -> Result<AgentWorktree, String>
             (branch, now.clone(), now)
         }
     };
-    add_again(&repo, &path, &branch, &start)?;
-    left::take_up(&path)?;
+    add_again(repo, path, &branch, &start)?;
+    left::take_up(path)?;
     Ok(AgentWorktree {
-        repo,
-        path,
+        repo: repo.to_owned(),
+        path: path.to_owned(),
         branch,
         base,
         start_sha,

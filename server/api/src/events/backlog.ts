@@ -23,6 +23,7 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
     const own = ownKey === null ? eb.lit(false) : eb("subject", "=", ownKey);
     const accountDeleted = eb("type", "=", "account.deleted");
     const stash = eb("type", "in", STASH_EVENTS);
+    const askInbox = eb("type", "=", "ask_inbox.changed");
     if (role === "host") {
       const mods = eb("type", "=", "mods.changed");
       return eb.and([
@@ -30,6 +31,7 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
           own,
           accountDeleted,
           stash,
+          askInbox,
           eb("type", "in", [
             "vault.changed",
             "plan.changed",
@@ -37,7 +39,6 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
             "shares.changed",
             "catalog.changed",
             "federation.changed",
-            "dead_drop.ready",
           ]),
           mods,
           eb.and([
@@ -52,7 +53,13 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
         eb.not(eb.and([mods, own])),
       ]);
     }
-    return eb.or([own, accountDeleted, stash, eb("subject_role", "=", "host")]);
+    return eb.or([
+      own,
+      accountDeleted,
+      stash,
+      askInbox,
+      eb("subject_role", "=", "host"),
+    ]);
   };
 }
 
@@ -71,7 +78,7 @@ export async function backlog(
 ): Promise<AccountEvent[]> {
   const rows = await db
     .selectFrom("events")
-    .select(["id", "type", "subject", "subject_role", "reason", "at"])
+    .select(["id", "type", "subject", "subject_role", "reason", "meta", "at"])
     .where("user_id", "=", userId)
     .where("id", ">", String(after))
     .where(visibleTo(role, key))
@@ -88,7 +95,20 @@ export async function backlog(
       event.stashId = row.subject;
     else if (row.subject && row.type === "orgs.changed")
       event.foldId = row.subject;
-    else if (row.subject) event.key = row.subject;
+    else if (row.subject && row.type === "ask_inbox.changed") {
+      event.askId = row.subject;
+      if (row.meta && typeof row.meta === "object") {
+        const version = row.meta["askVersion"];
+        const status = row.meta["askStatus"];
+        if (
+          typeof version === "number" &&
+          Number.isSafeInteger(version) &&
+          version >= 1
+        )
+          event.askVersion = version;
+        if (typeof status === "string") event.askStatus = status;
+      }
+    } else if (row.subject) event.key = row.subject;
     if (row.subject_role) event.role = row.subject_role;
     if (row.reason) event.reason = row.reason;
     return event;

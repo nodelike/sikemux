@@ -67,7 +67,7 @@ impl Saved {
     pub(super) fn load(&self) -> Vec<Run> {
         let kept: Vec<Kept> = (self.file.as_ref())
             .and_then(|file| std::fs::read(file).ok())
-            .and_then(|json| serde_json::from_slice(&json).ok())
+            .and_then(|json| sikemux_base::json::from_slice(&json).ok())
             .unwrap_or_default();
         kept.into_iter()
             .filter(|run| {

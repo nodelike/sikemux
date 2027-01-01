@@ -51,9 +51,14 @@ pub(super) fn project_asks(
             }
         }
     }
-    active.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-    snoozed.sort_by_key(|call| call.snoozed_until.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut active, |call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut snoozed, |call| call.snoozed_until.unwrap_or(u64::MAX));
     (active, snoozed)
+}
+
+/// How many of `calls` wait on the person, not on a new version from their agent.
+pub(super) fn waiting(calls: &[PersonCall]) -> usize {
+    (calls.iter()).filter(|call| !call.is_updating()).count()
 }
 
 pub(super) fn filter_asks(calls: &[PersonCall], query: &str) -> Vec<PersonCall> {
@@ -141,7 +146,7 @@ pub(super) fn page(
     let mut sections: Vec<AnyElement> = Vec::new();
 
     if query.is_empty() {
-        let hero_text = match all_active.len() {
+        let hero_text = match waiting(&all_active) {
             0 => t!("Nothing needs you").to_owned(),
             1 => t!("1 thing needs you").to_owned(),
             count => t!("{count} things need you", count = count),
@@ -266,8 +271,8 @@ pub(super) fn page(
                 .into_any_element()
         };
 
-        let count_str =
-            (!active_asks.is_empty()).then(|| SharedString::from(active_asks.len().to_string()));
+        let waits = waiting(&active_asks);
+        let count_str = (waits > 0).then(|| SharedString::from(waits.to_string()));
         sections.push(
             div()
                 .mt(if query.is_empty() { px(22.) } else { px(0.) })

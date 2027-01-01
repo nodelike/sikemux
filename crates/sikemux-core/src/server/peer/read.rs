@@ -111,7 +111,7 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
         let member = person.member.clone();
         let connected = Arc::new(AtomicBool::new(false));
         let session_connected = connected.clone();
-        let task = tokio::spawn({
+        let task = sikemux_base::runtime::spawn_task({
             let open = open.clone();
             async move { session(&core, open, person, session_connected).await }
         });
@@ -244,7 +244,7 @@ async fn read_once(
                         let core = core.clone();
                         let org = open.org.clone();
                         let member = person.member.clone();
-                        tokio::spawn(async move {
+                        sikemux_base::runtime::spawn_task(async move {
                             super::super::peer_send::flush_outbox(&core, Some(&org), Some(&member))
                                 .await;
                         });
@@ -318,11 +318,11 @@ fn owners_key(core: &Core) -> Option<String> {
         return None;
     }
     if let [(server_id, owner)] = owners.as_slice() {
-        if server_id == core.servers().primary().server_id.as_str() {
+        if server_id == sikemux_accounts::ServerId::cloud().as_str() {
             return Some(owner.clone());
         }
     }
-    owners.sort_by(|a, b| a.0.cmp(&b.0));
+    sikemux_base::sort::by(&mut owners, |a, b| a.0.cmp(&b.0));
     Some(
         owners
             .into_iter()
@@ -416,7 +416,16 @@ pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
 }
 
 pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<String> {
+    if shares::hidden(core, org) || !shares::active(core, org) {
+        return Vec::new();
+    }
     let mut hosts: Vec<String> = Vec::new();
+    let mut push_host = |raw: &str| {
+        let host = raw.trim();
+        if !host.is_empty() && !hosts.iter().any(|existing| existing == host) {
+            hosts.push(host.to_owned());
+        }
+    };
     {
         let reading = core.peer().reading.locked();
         for (open, session) in reading.iter() {
@@ -424,28 +433,34 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
                 && session.member == member
                 && !session.task.is_finished()
                 && session.connected.load(Ordering::Acquire)
-                && !hosts.contains(&open.host)
             {
-                hosts.push(open.host.clone());
+                push_host(&open.host);
             }
         }
         for (open, session) in reading.iter() {
-            if shares::orgs_equal(core, &open.org, org)
-                && session.member == member
-                && !hosts.contains(&open.host)
-            {
-                hosts.push(open.host.clone());
+            if shares::orgs_equal(core, &open.org, org) && session.member == member {
+                push_host(&open.host);
             }
         }
     }
     if let Some(registry) = core.peer().registry.locked().as_ref() {
         for list in &registry.orgs {
-            if !shares::orgs_equal(core, &list.org, org) {
+            if !shares::orgs_equal(core, &list.org, org)
+                || shares::hidden(core, &list.org)
+                || !shares::active(core, &list.org)
+            {
                 continue;
             }
             for share in &list.shares {
-                if share.member == member && !hosts.contains(&share.host) {
-                    hosts.push(share.host.clone());
+                if share.member == member {
+                    push_host(&share.host);
+                }
+            }
+            for entry in &list.members {
+                if !entry.you && entry.id == member {
+                    for host in entry.hosts.as_deref().unwrap_or(&[]) {
+                        push_host(host);
+                    }
                 }
             }
         }
@@ -496,6 +511,40 @@ pub(crate) fn online_members(core: &Core) -> HashSet<(String, String)> {
         .collect()
 }
 
+pub(crate) fn registry_online_members(core: &Core) -> HashSet<(String, String)> {
+    let Some(registry) = core.peer().registry.locked().clone() else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for list in &registry.orgs {
+        if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
+            continue;
+        }
+        for member in list.members.iter().filter(|m| !m.you) {
+            if member.online == Some(true) {
+                out.insert((list.org.clone(), member.id.clone()));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn is_member_online(core: &Core, org: &str, member: &str) -> bool {
+    if online_members(core)
+        .iter()
+        .any(|(known_org, known_member)| {
+            known_member == member && shares::orgs_equal(core, known_org, org)
+        })
+    {
+        return true;
+    }
+    registry_online_members(core)
+        .iter()
+        .any(|(known_org, known_member)| {
+            known_member == member && shares::orgs_equal(core, known_org, org)
+        })
+}
+
 pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
     let Some(registry) = core.peer().registry.locked().clone() else {
         return Vec::new();
@@ -507,7 +556,16 @@ pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, 
         }
         let org_name = shares::org_name(core, &list.org).unwrap_or_default();
         for member in list.members.iter().filter(|m| !m.you) {
-            let has_host = list.shares.iter().any(|s| s.member == member.id);
+            let has_host = list
+                .shares
+                .iter()
+                .any(|s| s.member == member.id && !s.host.trim().is_empty())
+                || member
+                    .hosts
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|h| !h.trim().is_empty());
             out.push((
                 list.org.clone(),
                 org_name.clone(),
@@ -529,8 +587,21 @@ pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) ->
         return Some(folder);
     }
     for known in core.workspaces().projects() {
+        let folder = known.path.to_string_lossy().into_owned();
+        let org_matches = known
+            .org_project
+            .as_ref()
+            .is_some_and(|link| shares::orgs_equal(core, &link.org_id, org))
+            || shares::space_home_org(core, &folder)
+                .is_some_and(|space_org| shares::orgs_equal(core, &space_org, org))
+            || shares::shared_with(core, &folder)
+                .as_deref()
+                .is_some_and(|shared| shares::orgs_equal(core, shared, org));
+        if !org_matches {
+            continue;
+        }
         if shares::match_share_key(core, &known.path, project_key).is_some() {
-            return Some(known.path.to_string_lossy().into_owned());
+            return Some(folder);
         }
     }
     None
@@ -546,7 +617,7 @@ pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> 
             }
         }
     }
-    out.sort_by_key(|(_, baton)| std::cmp::Reverse(baton.created_at));
+    sikemux_base::sort::by_key(&mut out, |(_, baton)| std::cmp::Reverse(baton.created_at));
     out
 }
 
@@ -594,7 +665,7 @@ fn tasks_from(copies: &[Copy]) -> Vec<TeammateTask> {
         }
     }
     let mut tasks: Vec<TeammateTask> = seen.into_values().collect();
-    tasks.sort_by(|one, other| {
+    sikemux_base::sort::by(&mut tasks, |one, other| {
         (one.row.section.cmp(&other.row.section)).then(other.row.since.cmp(&one.row.since))
     });
     tasks
@@ -631,7 +702,9 @@ fn shared_by_from(core: &Core, copies: &[Copy]) -> Vec<SharedBy> {
 
 pub(crate) fn heed_asking_sync(core: &Core, orgs: &mut [SharedBy]) {
     for org in orgs.iter_mut().filter(|org| org.can_ask) {
-        org.can_ask = crate::server::account::org_policy_cached(core, &org.org).asking;
+        if let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(&org.org) {
+            org.can_ask = crate::server::account::org_policy_cached(core, &canonical).asking;
+        }
     }
 }
 
@@ -649,14 +722,14 @@ pub(super) async fn receive_frame<T: DeserializeOwned>(
     if frame.kind != FrameKind::Control {
         return Err(std::io::Error::other("unexpected frame"));
     }
-    Ok(serde_json::from_slice(&frame.payload)?)
+    Ok(sikemux_base::json::from_slice(&frame.payload)?)
 }
 
 pub(super) fn frames<T: DeserializeOwned + Send + 'static>(
     mut reader: RecvStream,
 ) -> mpsc::Receiver<T> {
     let (send, receive) = mpsc::channel(8);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         while let Ok(frame) = receive_frame::<T>(&mut reader, MAX_FRAME_BYTES).await {
             if send.send(frame).await.is_err() {
                 return;

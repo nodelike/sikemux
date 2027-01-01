@@ -1,4 +1,6 @@
+export { freezeAccount } from "./account/deletion.ts";
 export { createApp, type Services } from "./app.ts";
+export { appHostOf } from "./auth.ts";
 export {
   clerkIdentityDirectory,
   clerkSessionRevoker,
@@ -22,6 +24,8 @@ export {
   type PurgeConfig,
 } from "./config.ts";
 export { openDatabase, type Database, type Tables } from "./db.ts";
+export { notifyAccount } from "./events/log.ts";
+export { Hub, type PresenceSource } from "./live/hub.ts";
 export {
   type AccountMergeConflict,
   type AccountMergeExtensionResult,
@@ -35,7 +39,14 @@ export {
   type DeviceStandingResult,
   type OrgAutonomyPolicy,
   type OrgAutonomyPolicyExtension,
+  type PageAccessExtension,
+  type PageAccessLevel,
+  type PageAccessPublishDecision,
+  type PageAccessViewDecision,
+  type PagePublishAuthzInput,
+  type PagePublishPhase,
   type ServerExtension,
+  type SessionStandingInput,
 } from "./extension.ts";
 export { createLogger, type Logger } from "./log.ts";
 export {

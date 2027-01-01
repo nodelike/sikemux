@@ -123,6 +123,10 @@ impl Plugins for PluginHost {
         PluginHost::remote_names(self)
     }
 
+    fn configured_remotes(&self) -> Vec<(String, String)> {
+        PluginHost::configured_remotes(self)
+    }
+
     fn is_remote_mcp(&self, plugin: &str) -> bool {
         PluginHost::is_remote_mcp(self, plugin)
     }
@@ -184,7 +188,7 @@ static SHELL_VARIABLES: OnceLock<Vec<String>> = OnceLock::new();
 /// person's shell sets and the core was not started with.
 fn core_environment() -> UserEnvironment {
     let mut environment = crate::environment::user_environment();
-    let shell = sikemux_pty::user_shell::login_shell_environment();
+    let shell = sikemux_process::user_shell::login_shell_environment();
     for name in SHELL_VARIABLES.get().into_iter().flatten() {
         if std::env::var_os(name).is_some() {
             continue;
@@ -218,7 +222,7 @@ pub fn provide_to_core(data_dir: &Path) -> Option<Provided> {
     };
     sikemux_process::user_environment::provide(
         core_environment,
-        sikemux_pty::user_shell::login_shell_generation,
+        sikemux_process::user_shell::login_shell_generation,
     );
     plugins
 }

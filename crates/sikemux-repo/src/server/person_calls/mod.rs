@@ -30,8 +30,8 @@ use sikemux_process::sync::Locked;
 use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
-    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, CallWork, PersonCall,
-    SnoozeCallParams,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallUpdateState, CallUpdating,
+    CallWhy, CallWork, PersonCall, SnoozeCallParams,
 };
 use sikemux_view::playbook::GraduationCandidate;
 use sikemux_view::teammates::Teammate;
@@ -114,6 +114,8 @@ pub(super) struct AfterStart {
     pub(super) interrupted: Vec<String>,
     /// Other calls whose answer may not have reached their askers.
     pub(super) undelivered: Vec<String>,
+    /// Open calls saved in `Updating` or `Replied` state before restart.
+    pub(super) updating: Vec<String>,
 }
 
 /// Every call open, and those settled lately, as their entries left them.
@@ -177,7 +179,7 @@ pub struct Raise {
 }
 
 impl Raise {
-    fn into_entry(self, id: String) -> Entry {
+    fn into_entry(self, id: String, from_person: Option<Teammate>) -> Entry {
         let call = PersonCall {
             id,
             project: self.project,
@@ -186,7 +188,7 @@ impl Raise {
             asker: self.asker,
             joined: Vec::new(),
             about: None,
-            from_person: None,
+            from_person,
             from_note: None,
             forwarded: None,
             returned_by: None,
@@ -223,6 +225,9 @@ impl Raise {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -246,7 +251,7 @@ pub struct AgentCall {
 pub(super) fn client_of(peer: &Peer) -> Option<CallClient> {
     match peer {
         Peer::App => Some(CallClient::App),
-        Peer::Device { id } => Some(CallClient::Device { id: id.clone() }),
+        Peer::Device { id, .. } => Some(CallClient::Device { id: id.clone() }),
         Peer::Local | Peer::Share { .. } => None,
     }
 }
@@ -408,7 +413,25 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             }
         }
         Entry::Started { at, .. } => kept.started = Some(at),
-        Entry::Edited { call: edited, .. } => {
+        Entry::Edited {
+            call: mut edited,
+            at,
+            ..
+        } => {
+            let kept_pages: HashMap<String, (Option<u64>, Option<u64>)> = call
+                .pages()
+                .map(|page| (page.id.clone(), (page.version, page.updated_at)))
+                .collect();
+            for page in edited.page.iter_mut().chain(&mut edited.more_pages) {
+                if let Some((version, updated_at)) = kept_pages.get(&page.id) {
+                    if page.version.is_none() {
+                        page.version = *version;
+                    }
+                    if page.updated_at.is_none() {
+                        page.updated_at = *updated_at;
+                    }
+                }
+            }
             call.title = edited.title;
             call.question = edited.question;
             call.context = edited.context;
@@ -426,6 +449,88 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.work_id = edited.work_id;
             }
             call.snoozed_until = None;
+            if call.state == CallState::Open && (at.is_some() || call.updating.is_some()) {
+                let updated_at = at.unwrap_or_else(epoch_ms);
+                let agent = call
+                    .updating
+                    .as_ref()
+                    .map(|updating| updating.agent.clone())
+                    .unwrap_or_else(|| call.asker.clone());
+                call.updated_at = Some(updated_at);
+                call.updating = Some(CallUpdating {
+                    state: CallUpdateState::Updated,
+                    agent,
+                    at: updated_at,
+                    page_id: call.page.as_ref().map(|page| page.id.clone()),
+                    page_title: call.page.as_ref().map(|page| page.title.clone()),
+                });
+            }
+        }
+        Entry::Updating {
+            updating,
+            replied_version,
+            updated_at,
+            wake_snooze,
+            ..
+        } => {
+            if call.state == CallState::Open {
+                if updating.is_none() && replied_version.is_none() && call.updated_at.is_none() {
+                    call.replied_version = None;
+                }
+                call.updating = updating;
+                if replied_version.is_some() {
+                    call.replied_version = replied_version;
+                }
+                if updated_at.is_some() {
+                    call.updated_at = updated_at;
+                }
+                if wake_snooze {
+                    call.snoozed_until = None;
+                }
+            }
+        }
+        Entry::PageUpdated {
+            page_id,
+            title,
+            version,
+            by,
+            at,
+            ..
+        } => {
+            if call.state == CallState::Open {
+                for page in call.page.iter_mut().chain(&mut call.more_pages) {
+                    if page.id == page_id {
+                        if !title.trim().is_empty() {
+                            page.title = title.clone();
+                        }
+                        if version.is_some() {
+                            page.version = version;
+                        }
+                        page.updated_at = Some(at);
+                    }
+                }
+                let agent = by
+                    .or_else(|| {
+                        call.updating
+                            .as_ref()
+                            .map(|updating| updating.agent.clone())
+                    })
+                    .unwrap_or_else(|| call.asker.clone());
+                let page_title = (!title.trim().is_empty()).then_some(title).or_else(|| {
+                    call.pages()
+                        .find(|page| page.id == page_id)
+                        .map(|page| page.title.clone())
+                });
+                call.updated_at = Some(at);
+                call.snoozed_until = None;
+                call.updating = Some(CallUpdating {
+                    state: CallUpdateState::Updated,
+                    agent,
+                    at,
+                    page_id: Some(page_id),
+                    page_title,
+                });
+            }
         }
         Entry::Snoozed { until, .. } => {
             if call.state == CallState::Open {
@@ -455,11 +560,13 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.state = CallState::Answered;
             call.snoozed_until = None;
             call.forwarded = None;
+            call.updating = None;
             call.answer = Some(answer);
         }
         Entry::Reopened { .. } => {
             call.state = CallState::Open;
             call.snoozed_until = None;
+            call.updating = None;
             call.answer = None;
             call.outcome = None;
             kept.started = None;
@@ -470,13 +577,27 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             }
             call.snoozed_until = None;
             call.forwarded = None;
+            call.updating = None;
             call.outcome = Some(outcome);
         }
     }
 }
 
+fn page_identity(page: &CallPage) -> (&str, &str) {
+    (&page.id, &page.title)
+}
+
+fn waits_on_person_at(call: &PersonCall, now: u64) -> bool {
+    call.state == CallState::Open
+        && !is_snoozed(call, now)
+        && !call.is_forwarded()
+        && !call.is_updating()
+}
+
 /// Whether `now` asks something other than what the open `call` shows.
 fn edited(call: &PersonCall, now: &PersonCall) -> bool {
+    let call_pages: Vec<(&str, &str)> = call.pages().map(page_identity).collect();
+    let now_pages: Vec<(&str, &str)> = now.pages().map(page_identity).collect();
     (
         &call.title,
         &call.question,
@@ -484,8 +605,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &call.against,
         &call.options,
         &call.pick,
-        &call.page,
-        &call.more_pages,
+        call_pages,
         &call.link,
         &call.front,
     ) != (
@@ -495,8 +615,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &now.against,
         &now.options,
         &now.pick,
-        &now.page,
-        &now.more_pages,
+        now_pages,
         &now.link,
         &now.front,
     )
@@ -606,12 +725,20 @@ impl PersonCalls {
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
                 closing.push(Entry::Came { id, outcome });
-            } else if kept.call.snoozed_until.is_some_and(|until| until <= now) {
-                closing.push(Entry::Snoozed {
-                    id,
-                    until: None,
-                    at: now,
-                });
+            } else {
+                if kept.call.snoozed_until.is_some_and(|until| until <= now) {
+                    closing.push(Entry::Snoozed {
+                        id: id.clone(),
+                        until: None,
+                        at: now,
+                    });
+                }
+                if matches!(
+                    kept.call.updating.as_ref().map(|u| u.state),
+                    Some(CallUpdateState::Updating | CallUpdateState::Replied)
+                ) {
+                    after_start.updating.push(id);
+                }
             }
         }
         for kept in book.iter() {
@@ -716,7 +843,7 @@ impl PersonCalls {
             match by {
                 Some(CallClient::App) => self.activity.call_closed("ask", Some(&Peer::App), waited),
                 Some(CallClient::Device { id }) => {
-                    let peer = Peer::Device { id };
+                    let peer = Peer::device("cloud", id);
                     self.activity.call_closed("ask", Some(&peer), waited);
                 }
                 Some(CallClient::Chat) => self.activity.call_answered_in_chat("ask", waited),
@@ -828,13 +955,13 @@ impl PersonCalls {
                 call
             })
             .collect();
-        open.sort_by_key(|call| call.raised_at);
+        sikemux_base::sort::by_key(&mut open, |call| call.raised_at);
         let mut closed: Vec<PersonCall> = (book.iter())
             .filter(|kept| kept.call.state != CallState::Open)
             .filter(|kept| now.saturating_sub(settled_at(&kept.call)) < SHOWN_AFTER_MS)
             .map(|kept| kept.call.clone())
             .collect();
-        closed.sort_by_key(|call| std::cmp::Reverse(settled_at(call)));
+        sikemux_base::sort::by_key(&mut closed, |call| std::cmp::Reverse(settled_at(call)));
         closed.truncate(MAX_SHOWN_CLOSED);
         open.into_iter().chain(closed).collect()
     }
@@ -846,9 +973,7 @@ impl PersonCalls {
         let book = self.book.locked();
         let open: Vec<&PersonCall> = (book.iter())
             .map(|kept| &kept.call)
-            .filter(|call| {
-                call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
-            })
+            .filter(|call| waits_on_person_at(call, now) && waits_on(call, agent_id))
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
         Some(AgentCall {
@@ -869,6 +994,280 @@ impl PersonCalls {
 
     pub fn question_snoozed_until(&self, id: &str) -> Option<u64> {
         self.source_snoozed_until(&Source::Question(id.to_owned()))
+    }
+
+    /// Whether the open call for `question_id` currently waits on the person
+    /// (open, not snoozed, not forwarded, and not held by an updating agent).
+    pub fn question_waits_on_person(&self, id: &str) -> bool {
+        let now = epoch_ms();
+        let source = Source::Question(id.to_owned());
+        match (self.book.locked().iter())
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, &source))
+        {
+            Some(kept) => waits_on_person_at(&kept.call, now),
+            None => true,
+        }
+    }
+
+    /// Whether the open call for `question_id` currently has a `Replied` or `Updating` marker
+    /// owned by `agent_id`.
+    pub fn question_is_updating_by(&self, id: &str, agent_id: &str) -> bool {
+        let source = Source::Question(id.to_owned());
+        self.book
+            .locked()
+            .iter()
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, &source))
+            .is_some_and(|kept| {
+                kept.call.updating.as_ref().is_some_and(|updating| {
+                    updating.agent.agent_id == agent_id
+                        && matches!(
+                            updating.state,
+                            CallUpdateState::Replied | CallUpdateState::Updating
+                        )
+                })
+            })
+    }
+
+    /// Records that the person replied to open ask `call_id` in chat.
+    /// Never holds the ask; if already `Updating`, preserves `Updating`.
+    pub fn note_replied(
+        &self,
+        core: &Core,
+        call_id: &str,
+        agent: CallAsker,
+        page_version: Option<u64>,
+    ) -> bool {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let Some(kept) = book
+            .get(call_id)
+            .filter(|kept| kept.call.state == CallState::Open)
+        else {
+            return false;
+        };
+        if kept.call.is_updating() {
+            return false;
+        }
+        let page_id = kept.call.page.as_ref().map(|page| page.id.clone());
+        let page_title = kept.call.page.as_ref().map(|page| page.title.clone());
+        let entry = Entry::Updating {
+            id: call_id.to_owned(),
+            updating: Some(CallUpdating {
+                state: CallUpdateState::Replied,
+                agent,
+                at,
+                page_id,
+                page_title,
+            }),
+            replied_version: page_version,
+            updated_at: None,
+            wake_snooze: false,
+            at,
+        };
+        self.write(&mut book, entry);
+        drop(book);
+        self.changed(core);
+        true
+    }
+
+    /// Marks open ask `call_id` as actively being updated by `agent`, holding it off the bell.
+    pub fn note_updating(
+        &self,
+        core: &Core,
+        call_id: &str,
+        agent: CallAsker,
+        page_version: Option<u64>,
+    ) -> Result<PersonCall, String> {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let Some(kept) = book
+            .get(call_id)
+            .filter(|kept| kept.call.state == CallState::Open)
+        else {
+            return Err(format!("no open ask {call_id}"));
+        };
+        let page_id = kept.call.page.as_ref().map(|page| page.id.clone());
+        let page_title = kept.call.page.as_ref().map(|page| page.title.clone());
+        let replied_version = kept.call.replied_version.or(page_version);
+        let entry = Entry::Updating {
+            id: call_id.to_owned(),
+            updating: Some(CallUpdating {
+                state: CallUpdateState::Updating,
+                agent,
+                at,
+                page_id,
+                page_title,
+            }),
+            replied_version,
+            updated_at: None,
+            wake_snooze: false,
+            at,
+        };
+        self.write(&mut book, entry);
+        let updated = book
+            .get(call_id)
+            .map(|kept| kept.call.clone())
+            .ok_or_else(|| format!("no open ask {call_id}"))?;
+        drop(book);
+        self.changed_now(core);
+        Ok(updated)
+    }
+
+    /// Marks every open ask linked to `page_id` as updated with the new artifact version.
+    pub fn note_page_updated(
+        &self,
+        core: &Core,
+        page_id: &str,
+        title: &str,
+        version: Option<u64>,
+        by: Option<CallAsker>,
+    ) -> Vec<PersonCall> {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let ids: Vec<String> = book
+            .iter()
+            .filter(|kept| {
+                kept.call.state == CallState::Open
+                    && kept.call.pages().any(|page| page.id == page_id)
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut updated = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = Entry::PageUpdated {
+                id: id.clone(),
+                page_id: page_id.to_owned(),
+                title: title.to_owned(),
+                version,
+                by: by.clone(),
+                at,
+            };
+            self.write(&mut book, entry);
+            if let Some(kept) = book.get(&id) {
+                updated.push(kept.call.clone());
+            }
+        }
+        drop(book);
+        self.changed_now(core);
+        updated
+    }
+
+    /// Transitions open asks tracked by `agent_id` when that agent finishes its turn or stops:
+    /// `Replied` clears silently; `Updating` becomes `StoppedWithoutUpdate` (without waking snooze).
+    /// Returns `(any_changed, any_stopped_from_updating)`.
+    pub fn note_updater_stopped(&self, core: &Core, agent_id: &str) -> (bool, bool) {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let pending: Vec<(String, CallUpdating)> = book
+            .iter()
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| {
+                let updating = kept.call.updating.as_ref()?;
+                if updating.agent.agent_id != agent_id {
+                    return None;
+                }
+                matches!(
+                    updating.state,
+                    CallUpdateState::Replied | CallUpdateState::Updating
+                )
+                .then(|| (kept.call.id.clone(), updating.clone()))
+            })
+            .collect();
+        if pending.is_empty() {
+            return (false, false);
+        }
+        let mut stopped_from_updating = false;
+        for (id, updating) in pending {
+            let next = match updating.state {
+                CallUpdateState::Replied => None,
+                CallUpdateState::Updating => {
+                    stopped_from_updating = true;
+                    Some(CallUpdating {
+                        state: CallUpdateState::StoppedWithoutUpdate,
+                        agent: updating.agent,
+                        at,
+                        page_id: updating.page_id,
+                        page_title: updating.page_title,
+                    })
+                }
+                _ => continue,
+            };
+            let entry = Entry::Updating {
+                id,
+                updating: next,
+                replied_version: None,
+                updated_at: None,
+                wake_snooze: false,
+                at,
+            };
+            self.write(&mut book, entry);
+        }
+        drop(book);
+        if stopped_from_updating {
+            self.changed_now(core);
+        } else {
+            self.changed(core);
+        }
+        (true, stopped_from_updating)
+    }
+
+    /// On core restart, transitions persisted `Updating` calls whose agent is no longer running
+    /// to `StoppedWithoutUpdate` (preserving snooze), and clears stale `Replied` markers.
+    /// Returns `(any_changed, any_stopped_from_updating)`.
+    pub fn recover_updating_after_restart(
+        &self,
+        is_running: impl Fn(&str) -> bool,
+    ) -> (bool, bool) {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let stale: Vec<(String, CallUpdating)> = book
+            .iter()
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| {
+                let updating = kept.call.updating.as_ref()?;
+                if !matches!(
+                    updating.state,
+                    CallUpdateState::Updating | CallUpdateState::Replied
+                ) || is_running(&updating.agent.agent_id)
+                {
+                    return None;
+                }
+                Some((kept.call.id.clone(), updating.clone()))
+            })
+            .collect();
+        if stale.is_empty() {
+            return (false, false);
+        }
+        let mut stopped_from_updating = false;
+        for (id, updating) in stale {
+            let next = match updating.state {
+                CallUpdateState::Updating => {
+                    stopped_from_updating = true;
+                    Some(CallUpdating {
+                        state: CallUpdateState::StoppedWithoutUpdate,
+                        agent: updating.agent,
+                        at,
+                        page_id: updating.page_id,
+                        page_title: updating.page_title,
+                    })
+                }
+                CallUpdateState::Replied => None,
+                _ => continue,
+            };
+            let entry = Entry::Updating {
+                id,
+                updating: next,
+                replied_version: None,
+                updated_at: None,
+                wake_snooze: false,
+                at,
+            };
+            self.write(&mut book, entry);
+        }
+        (true, stopped_from_updating)
     }
 
     pub fn known_ids(&self) -> HashSet<String> {
@@ -936,6 +1335,7 @@ impl PersonCalls {
                     entries.push(Entry::Edited {
                         id: kept.call.id.clone(),
                         call: Box::new(call),
+                        at: Some(epoch_ms()),
                     });
                 }
                 Some(_) => {}
@@ -1134,12 +1534,13 @@ fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
             .map(|option| (plain(&option.label), option.detail.as_deref().map(plain)))
             .collect()
     };
+    let one_pages: Vec<(&str, &str)> = one.pages().map(page_identity).collect();
+    let other_pages: Vec<(&str, &str)> = other.pages().map(page_identity).collect();
     one.project == other.project
         && plain(&one.question) == plain(&other.question)
         && options(one) == options(other)
         && one.assumption.is_some() == other.assumption.is_some()
-        && one.page == other.page
-        && one.more_pages == other.more_pages
+        && one_pages == other_pages
         && one.link == other.link
         && one.context.as_deref().map(plain) == other.context.as_deref().map(plain)
         && one.against.as_deref().map(plain) == other.against.as_deref().map(plain)
@@ -1154,6 +1555,20 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// Puts a call to the person, or joins `raise.asker` to the open call of the project with the
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
+    raise_inner(core, raise, None)
+}
+
+/// Like [`raise`], attributing the card to a teammate (`from_person`) so Story Deck surfaces it
+/// cleanly even when `raise.asker.agent_id` is empty.
+pub fn raise_with_from_person(
+    core: &Core,
+    raise: Raise,
+    from_person: Teammate,
+) -> Result<String, String> {
+    raise_inner(core, raise, Some(from_person))
+}
+
+fn raise_inner(core: &Core, raise: Raise, from_person: Option<Teammate>) -> Result<String, String> {
     let calls = core.person_calls();
     let (id, newly_raised) = {
         let mut book = calls.book.locked();
@@ -1177,7 +1592,7 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
             }
             None => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                let raised = raise.into_entry(id.clone());
+                let raised = raise.into_entry(id.clone(), from_person);
                 let call = match &raised {
                     Entry::Raised { call, .. } => Some((**call).clone()),
                     _ => None,
@@ -1199,7 +1614,7 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
 /// Puts a call the person is only told of, already settled with `outcome`. It never waits on them.
 pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let raised = raise.into_entry(id.clone());
+    let raised = raise.into_entry(id.clone(), None);
     {
         let mut book = core.person_calls().book.locked();
         core.person_calls().write(&mut book, raised);
@@ -1427,11 +1842,7 @@ pub fn asked_by(core: &Core, id: &str) -> Option<PersonCall> {
 pub fn raised_open(core: &Core) -> Vec<PersonCall> {
     let now = epoch_ms();
     (core.person_calls().book.locked().iter())
-        .filter(|kept| {
-            kept.source == Source::Raised
-                && kept.call.state == CallState::Open
-                && !is_snoozed(&kept.call, now)
-        })
+        .filter(|kept| kept.source == Source::Raised && waits_on_person_at(&kept.call, now))
         .map(|kept| kept.call.clone())
         .collect()
 }
@@ -1439,15 +1850,17 @@ pub fn raised_open(core: &Core) -> Vec<PersonCall> {
 impl super::part::Part for PersonCalls {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let left = std::mem::take(&mut *self.after_start.locked());
-        let nothing =
-            left.lapsed.is_empty() && left.interrupted.is_empty() && left.undelivered.is_empty();
+        let nothing = left.lapsed.is_empty()
+            && left.interrupted.is_empty()
+            && left.undelivered.is_empty()
+            && left.updating.is_empty();
         if nothing {
             return Vec::new();
         }
         let core = core.clone();
-        vec![tokio::spawn(
-            async move { after_restart(&core, left).await },
-        )]
+        vec![sikemux_base::runtime::spawn_task(async move {
+            after_restart(&core, left).await
+        })]
     }
 }
 
@@ -1464,7 +1877,7 @@ pub fn history(core: &Core, project: &str) -> Option<Vec<PersonCall>> {
         apply_with(&mut book, entry, false);
     }
     let mut listed: Vec<PersonCall> = book.into_values().map(|kept| kept.call).collect();
-    listed.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut listed, |call| std::cmp::Reverse(call.raised_at));
     calls
         .history_cache
         .locked()
@@ -1674,7 +2087,9 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
             })
         })
         .collect();
-    candidates.sort_by_key(|a| std::cmp::Reverse((a.matches, a.last_at)));
+    sikemux_base::sort::by_key(&mut candidates, |a| {
+        std::cmp::Reverse((a.matches, a.last_at))
+    });
     candidates
 }
 
@@ -1902,6 +2317,8 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             page: share.work.is_none().then_some(CallPage {
                 id: share.item_id,
                 title: share.title,
+                version: None,
+                updated_at: None,
             }),
             more_pages: Vec::new(),
             shown_in: Vec::new(),
@@ -1940,6 +2357,9 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2088,6 +2508,9 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2194,6 +2617,9 @@ pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> Stri
             work_id: None,
             org_project_request: Some(ask.metadata),
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2490,6 +2916,9 @@ mod tests {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         }
     }
 
@@ -2515,6 +2944,8 @@ mod tests {
         diff_page.page = Some(CallPage {
             id: "p1".into(),
             title: "Mockup A".into(),
+            version: None,
+            updated_at: None,
         });
         assert!(!same_decision(&base, &diff_page));
 

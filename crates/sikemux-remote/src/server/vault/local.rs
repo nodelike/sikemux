@@ -165,7 +165,7 @@ pub fn load(data_dir: Option<&Path>, account: &str, vault: &str) -> Local {
 pub fn save(data_dir: Option<&Path>, local: &Local) -> Result<(), String> {
     let Some(dir) = data_dir else { return Ok(()) };
     let value = serde_json::to_value(local).map_err(|error| error.to_string())?;
-    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+    let bytes = sikemux_base::json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(&path(dir), &bytes, true)
         .map(drop)
         .map_err(|error| error.to_string())
@@ -344,7 +344,7 @@ pub fn change_marks(
 fn save_marks(data_dir: Option<&Path>, marks: &Marks) -> Result<(), String> {
     let Some(dir) = data_dir else { return Ok(()) };
     let value = serde_json::to_value(marks).map_err(|error| error.to_string())?;
-    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
+    let bytes = sikemux_base::json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(&marks_path(dir), &bytes, true)
         .map(drop)
         .map_err(|error| error.to_string())

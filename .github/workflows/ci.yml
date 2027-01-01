@@ -3,18 +3,25 @@ name: CI
 on:
   push:
     branches: [main]
-    # README.md and CONTRIBUTING.md stay out of this list because format:check covers them.
-    paths-ignore:
-      - "docs/**"
-      - AGENTS.md
-      - CLAUDE.md
-      - DESIGN.md
-      - RELEASE_NOTES.md
-      # server.yml checks and deploys the backend.
-      - "server/**"
+    # README.md and CONTRIBUTING.md stay out of the exclusions because format:check covers them.
+    # GitHub Actions ignores `!` negations inside `paths-ignore`, so use `paths` starting with `**`
+    # and re-include shared cross-language vectors/fixtures after excluding `server/**`.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!AGENTS.md"
+      - "!CLAUDE.md"
+      - "!DESIGN.md"
+      - "!RELEASE_NOTES.md"
+      # server.yml checks and deploys the backend, except shared cross-language vectors/fixtures
+      # which Rust parity tests read directly and must always trigger CI on main pushes.
+      - "!server/**"
+      - "server/protocol/vectors/**"
+      - "server/protocol/fixtures/**"
+      - "server/protocol/fixtures-core/**"
       # The phone workflows check the phone app.
-      - "mobile/**"
-      - ".github/workflows/mobile-*.yml"
+      - "!mobile/**"
+      - "!.github/workflows/mobile-*.yml"
   # A PR that skipped the whole workflow would leave its required checks waiting forever,
   # so PRs always start it and the changes job skips what they don't touch.
   pull_request:
@@ -73,6 +80,9 @@ jobs:
       simulator: ${{ steps.areas.outputs.simulator }}
       helpers: ${{ steps.areas.outputs.helpers }}
       packaging: ${{ steps.areas.outputs.packaging }}
+      mac_route: ${{ steps.mac_runner.outputs.mac_route || 'github' }}
+      mac_build_mode: ${{ steps.mac_runner.outputs.mac_build_mode || 'github' }}
+      mac_cloud_runner: ${{ steps.mac_runner.outputs.mac_cloud_runner || 'macos-15' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -177,6 +187,7 @@ jobs:
                   "GPUI on Linux in a real window") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" core gpui" ;;
                   "iOS Simulator helper") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" simulator" ;;
                   "Notch and voice helpers") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" helpers" ;;
+                  "macOS checks (sikemux-release)") not_a_failure "$id" "$conclusion" "$runner" "$steps" || rerun+=" gpui backdrop helpers simulator" ;;
                   *) base="" ;;
                 esac
               done <<<"$failed"
@@ -253,6 +264,30 @@ jobs:
           area simulator '^(helpers/sim/|crates/sikemux-simulator/|crates/helper_build\.rs$|scripts/build-sim-(helper|fixture)\.mjs$|scripts/lib/build\.mjs$|rust-toolchain\.toml$)'
           area helpers '^(helpers/(notch|voice|desktop)/|scripts/build-(notch|voice|desktop)-helper\.mjs$|scripts/generate-(notch-icons|notch-sources|wire-types)\.mjs$|crates/sikemux-(wire|view)/src/|shared/(ui|buddies|assets/agent-logos)/|brand/mark/|app/assets/icons/|crates/sikemux-core/src/assets/agent-catalog\.json$|scripts/lib/build\.mjs$|scripts/app-metadata\.mjs$)'
           area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/package-browserd\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/(linux|shed)/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
+
+      # Route direct trusted main checks to private sikemux/sikemux-release (Own Mac + Blacksmith failover).
+      # Pull requests (including all forks) and workflow_call callers (such as release.yml's
+      # mac_runner=github-macos-15 override) never enter this step and stay on GitHub-hosted macOS runners.
+      - name: Probe macOS check runner
+        id: mac_runner
+        if: >-
+          inputs.skip_macos != true &&
+          !inputs.ref &&
+          github.repository == 'nodelike/sikemux' &&
+          github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          github.ref == 'refs/heads/main' &&
+          (steps.areas.outputs.gpui == 'true' || steps.areas.outputs.helpers == 'true' || steps.areas.outputs.simulator == 'true')
+        env:
+          RELEASE_ORCHESTRATOR_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+        run: |
+          probe="$(./scripts/probe-mac-runner.sh)"
+          echo "$probe" >>"$GITHUB_OUTPUT"
+          reason="$(sed -n 's/^mac_probe_reason=//p' <<<"$probe")"
+          route="$(sed -n 's/^mac_route=//p' <<<"$probe")"
+          mode="$(sed -n 's/^mac_build_mode=//p' <<<"$probe")"
+          cloud="$(sed -n 's/^mac_cloud_runner=//p' <<<"$probe")"
+          echo "macOS checks runner route: $route (mode=$mode, cloud=$cloud) - $reason" | tee -a "$GITHUB_STEP_SUMMARY"
 
   frontend:
     name: Frontend quality, build, and tests
@@ -584,11 +619,61 @@ jobs:
           require "Linux compile check and core tests (aarch64)" "$LINUX_RESULT" "$linux_required"
           exit "$failed"
 
+  # Direct trusted main pushes route macOS checks (GPUI app tests, backdrop stills, helpers,
+  # and iOS Simulator helper) directly to sikemux/sikemux-release up front to avoid
+  # GitHub-hosted macos-15 runner starvation. Pull requests and workflow_call callers stay
+  # on GitHub-hosted macOS runners below and never touch RELEASE_ORCHESTRATOR_TOKEN.
+  macos-checks:
+    name: macOS checks (sikemux-release)
+    needs: changes
+    if: >-
+      inputs.skip_macos != true &&
+      !inputs.ref &&
+      github.repository == 'nodelike/sikemux' &&
+      github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.outputs.mac_route == 'orchestrator' &&
+      (needs.changes.outputs.gpui == 'true' || needs.changes.outputs.helpers == 'true' || needs.changes.outputs.simulator == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout orchestrator helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Run macOS checks on sikemux/sikemux-release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+          SOURCE_SHA: ${{ github.sha }}
+          MAC_BUILD_MODE: ${{ needs.changes.outputs.mac_build_mode || 'host' }}
+          MAC_CLOUD_RUNNER: ${{ needs.changes.outputs.mac_cloud_runner || 'blacksmith-6vcpu-macos-26' }}
+          RUN_GPUI: ${{ needs.changes.outputs.gpui }}
+          RUN_BACKDROP: ${{ needs.changes.outputs.backdrop }}
+          RUN_HELPERS: ${{ needs.changes.outputs.helpers }}
+          RUN_SIMULATOR: ${{ needs.changes.outputs.simulator }}
+        run: |
+          ./scripts/dispatch-mac-release.sh \
+            --kind checks \
+            --sha "$SOURCE_SHA" \
+            --channel nightly \
+            --build-mode "$MAC_BUILD_MODE" \
+            --cloud-runner "$MAC_CLOUD_RUNNER" \
+            --run-gpui "$RUN_GPUI" \
+            --run-backdrop "$RUN_BACKDROP" \
+            --run-helpers "$RUN_HELPERS" \
+            --run-simulator "$RUN_SIMULATOR"
+
   # The test jobs above leave out the GPUI app, which this one builds alongside them.
   gpui:
     name: GPUI app tests
     needs: changes
-    if: inputs.skip_macos != true && needs.changes.outputs.gpui == 'true'
+    if: inputs.skip_macos != true && needs.changes.outputs.mac_route != 'orchestrator' && needs.changes.outputs.gpui == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -686,6 +771,36 @@ jobs:
       - name: Build the app with its in-app driver
         run: cargo build --locked --features drive --bin sikemux --example fake_chat
         working-directory: app
+
+      - name: Restore binary size baseline
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/binary-size-baseline
+          key: binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Report binary sizes
+        continue-on-error: true
+        env:
+          CURRENT_SHA: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          scripts/report-binary-sizes.sh \
+            --baseline "$RUNNER_TEMP/binary-size-baseline/linux-window.json" \
+            --write-baseline "$RUNNER_TEMP/binary-size-baseline/linux-window.json" \
+            --sha "$CURRENT_SHA" \
+            --title "Binary sizes (Linux debug=0)" \
+            "sikemux=target/debug/sikemux" \
+            "sikemux-core=target/debug/sikemux-core"
+
+      - name: Save binary size baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/binary-size-baseline
+          key: binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - *sccache_stats
 
@@ -876,7 +991,7 @@ jobs:
   simulator-helper:
     name: iOS Simulator helper
     needs: changes
-    if: inputs.skip_macos != true && needs.changes.outputs.simulator == 'true'
+    if: inputs.skip_macos != true && needs.changes.outputs.mac_route != 'orchestrator' && needs.changes.outputs.simulator == 'true'
     # idb's simulator libraries need Xcode 26 or newer.
     runs-on: macos-26
     timeout-minutes: 50
@@ -950,7 +1065,7 @@ jobs:
   helpers:
     name: Notch and voice helpers
     needs: changes
-    if: inputs.skip_macos != true && needs.changes.outputs.helpers == 'true'
+    if: inputs.skip_macos != true && needs.changes.outputs.mac_route != 'orchestrator' && needs.changes.outputs.helpers == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:

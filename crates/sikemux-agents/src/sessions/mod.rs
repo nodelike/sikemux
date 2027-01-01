@@ -57,7 +57,7 @@ use sikemux_process::clock::epoch_ms_of;
 use sikemux_process::command::AsyncCommand;
 
 use crate::agent_catalog::AgentKind;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 
 pub use claude::{claude_path_slug, claude_project_dir, MAX_PROJECT_DIR_NAME};
 pub use opencode::opencode_data_dirs;

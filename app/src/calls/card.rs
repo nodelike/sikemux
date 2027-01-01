@@ -11,14 +11,14 @@ use gpui_kit::{
     WeakEntity, Window,
 };
 use sikemux_view::calls::{
-    CallAnswer, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
+    CallAnswer, CallAsker, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
 };
 
 use super::answered::{self, Answered};
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
 use super::{
-    settled_at, Cards, EVIDENCE_HEIGHT, EVIDENCE_WIDTH, FACE, PICTURE_SIZE, ROW_HEIGHT,
+    settled_at, updating, Cards, EVIDENCE_HEIGHT, EVIDENCE_WIDTH, FACE, PICTURE_SIZE, ROW_HEIGHT,
     STRIP_HEIGHT, STRIP_LEAD,
 };
 use crate::core::Target;
@@ -30,11 +30,11 @@ use crate::ui::{self, selectable, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
 /// The asker's own face, or its agent's mark; the chief wears Sikemux's.
-pub(super) fn asker_mark(bench: &Workbench, call: &PersonCall, size: f32, cx: &App) -> AnyElement {
-    if call.asker.chief {
+pub(super) fn asker_mark(bench: &Workbench, asker: &CallAsker, size: f32, cx: &App) -> AnyElement {
+    if asker.chief {
         return ui::chief_mark(size);
     }
-    bench.agent_mark(&call.asker.agent_id, &call.asker.cli, size, cx)
+    bench.agent_mark(&asker.agent_id, &asker.cli, size, cx)
 }
 
 /// What a card answers through: the core of its call, the cards' store and the window's store.
@@ -353,19 +353,20 @@ pub(super) fn linked_page(
         bench,
     } = through;
     let owner = call.about.as_ref().unwrap_or(&call.asker);
+    let stale = cards.read(cx).waits_for_update(call);
     let rows: Vec<AnyElement> = (call.pages().enumerate())
         .map(|(at, page)| {
             let (picture, load) = {
                 let cards = cards.read(cx);
                 (
-                    cards.page_picture_cached(&page.id),
-                    cards.needs_page_picture(&page.id),
+                    cards.page_picture_cached(page),
+                    cards.needs_page_picture(page),
                 )
             };
             if load {
-                let (cards, id, target) = (cards.clone(), page.id.clone(), target.clone());
+                let (cards, page, target) = (cards.clone(), page.clone(), target.clone());
                 cx.defer(move |cx| {
-                    cards.update(cx, |cards, cx| cards.load_page_picture(&id, &target, cx));
+                    cards.update(cx, |cards, cx| cards.load_page_picture(&page, &target, cx));
                 });
             }
             let place = if owner.agent_id.is_empty() {
@@ -389,18 +390,45 @@ pub(super) fn linked_page(
                     });
                 })
             };
+            let mark = updating::page_mark(call, page, Tokens::get(cx));
             let page = sikemux_view::chat::PageRef {
                 id: page.id.clone(),
                 title: page.title.clone(),
             };
-            crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx)
+            let mut row = crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx);
+            row.mark = mark;
+            if stale {
+                row.thumb = div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(updating::STALE)
+                    .child(row.thumb)
+                    .into_any_element();
+            }
+            row.render(cx)
         })
         .collect();
     (!rows.is_empty()).then(|| crate::chat::page::tab_frame(id, rows, cx))
 }
 
+/// Whether `call` only tells what a teammate did with a request, which takes no option and no words.
+fn is_notice(call: &PersonCall) -> bool {
+    call.work.is_some() && !call.is_work_request()
+}
+
+/// The options the card of `call` draws. An org request is answered from the buttons, so its card
+/// holds only the note.
+pub(super) fn drawn_options(call: &PersonCall) -> &[sikemux_view::calls::CallOption] {
+    match call.org_project_request.is_some() || is_notice(call) {
+        true => &[],
+        false => &call.options,
+    }
+}
+
 /// The card of `call`: who asks, the question, its context and pictures, the options with the
-/// field under them, the point against, and the footer that answers it.
+/// field under them, the point against in the pick or on its own, and the footer that answers it.
 pub(super) fn card(
     call: &PersonCall,
     dismiss: crate::ui::list_picker::Dismiss,
@@ -415,12 +443,13 @@ pub(super) fn card(
         bench,
     } = through;
     let t = Tokens::get(cx).clone();
-    let (field, chosen, sending) = {
+    let (field, chosen, sending, waiting) = {
         let cards = cards.read(cx);
         (
             cards.held_field(&call.id),
             cards.chosen(call),
             cards.sending(&call.id),
+            cards.waits_for_update(call),
         )
     };
     if field.is_none() {
@@ -437,8 +466,7 @@ pub(super) fn card(
     let typed = field
         .as_ref()
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
-    // What a teammate did with a request is read and put away: it takes no option and no words.
-    let notice = call.work.is_some() && !call.is_work_request();
+    let notice = is_notice(call);
     let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
@@ -554,13 +582,21 @@ pub(super) fn card(
             })
         }
     };
-    // An org request is answered from the buttons, so its card holds only the note.
     let org_request = call.org_project_request.as_ref();
-    let options = match org_request {
-        Some(_) => &[],
-        None => call.options.as_slice(),
-    };
-    let rows = (options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
+    let options = drawn_options(call);
+    let mut in_pick = prose.against_in_pick(
+        SharedString::from(format!("call-against-{}", call.id)),
+        window,
+        cx,
+    );
+    let rows = options.iter().map(|option| {
+        let against = match call.pick.as_ref() == Some(&option.id) {
+            true => in_pick.take(),
+            false => None,
+        };
+        let state = (sending, waiting);
+        option_row(call, option, &chosen, state, against, cards, &t)
+    });
     let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
@@ -664,7 +700,26 @@ pub(super) fn card(
                     .ok();
             })
         });
+    let answer_anyway = (waiting && !typed).then(|| {
+        let (cards, call) = (cards.clone(), call.clone());
+        Button::new(
+            SharedString::from(format!("call-anyway-{}", call.id)),
+            t!("Answer anyway"),
+            Variant::Outline,
+        )
+        .sized(26., 11., 12.)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cards.update(cx, |cards, cx| cards.answer_anyway(&call, cx));
+        })
+    });
     let buttons = match (call.tab.as_ref(), takeover_state) {
+        _ if answer_anyway.is_some() => div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .children(open_ask)
+            .children(answer_anyway),
         (Some(_), Some(TabTakeoverState::Waiting)) => {
             let (bench_take, id_take, dismiss_take) =
                 (bench.clone(), call.id.clone(), dismiss.clone());
@@ -754,8 +809,15 @@ pub(super) fn card(
             }),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
+    let agent = updating::pill(call, target, 11.5_f32.into(), bench, cx);
+    let status = agent
+        .and_then(|agent| updating::status(call, agent, Some(&dismiss), 11.5_f32.into(), bench, cx))
+        .map(|line| div().mt(px(14.)).flex().child(line));
     let foot = div()
-        .mt(px(14.))
+        .mt(match status {
+            Some(_) => SPACE_2,
+            None => px(14.),
+        })
         .flex()
         .items_center()
         .justify_between()
@@ -784,6 +846,7 @@ pub(super) fn card(
         })
         .children(block)
         .children(runs)
+        .children(status)
         .child(foot)
         .into_any_element()
 }
@@ -804,7 +867,7 @@ pub(super) fn who(
     let has_agent = !call.asker.agent_id.is_empty();
     let asker_pill = has_agent.then(|| {
         let asker = (bench.upgrade())
-            .map(|strong| asker_mark(strong.read(cx), call, 13., cx))
+            .map(|strong| asker_mark(strong.read(cx), &call.asker, 13., cx))
             .unwrap_or_else(|| ui::mark(&call.asker.cli, 13., cx));
         crate::chat::agent_pill_of(
             &call.asker.agent_id,
@@ -848,7 +911,7 @@ pub(super) fn who(
                 .child(place.tag(12., cx).text_color(t.text_secondary))
         })
         .child(div().text_color(t.text_disabled).child("·"))
-        .child(div().flex_none().child(prose::age(call)))
+        .child(div().flex_none().child(updating::age(call, &t)))
         .when_some(call.about.as_ref(), |who, about| {
             who.child(div().text_color(t.text_disabled).child("·"))
                 .child(t!("about"))
@@ -876,16 +939,19 @@ pub(super) fn context_words(call: &PersonCall) -> Option<String> {
     }
 }
 
-/// One option of `call` as a row that chooses it, with the chief's pick marked.
+/// One option of `call` as a row that chooses it, with the chief's pick marked and holding the
+/// point `against` it.
 pub(super) fn option_row(
     call: &PersonCall,
     option: &sikemux_view::calls::CallOption,
     chosen: &[String],
-    sending: bool,
+    (sending, waiting): (bool, bool),
+    against: Option<prose::InPick>,
     cards: &Entity<Cards>,
     t: &Tokens,
 ) -> AnyElement {
     let on = chosen.contains(&option.id);
+    let select = against.as_ref().map(|against| against.select.clone());
     let key = radio(on, t);
     let pick = (call.pick.as_ref() == Some(&option.id)).then(|| pick_mark(t).ml_auto().pl(SPACE_2));
     let label = div()
@@ -906,6 +972,12 @@ pub(super) fn option_row(
                     SharedString::from(format!("call-detail-{}-{}", call.id, option.id)),
                     detail,
                 ))
+        }))
+        .children(against.map(|against| {
+            against.line.mt(match option.detail.is_some() {
+                true => px(4.),
+                false => px(1.),
+            })
         }));
     let (cards, call) = (cards.clone(), call.clone());
     let option = option.id.clone();
@@ -919,12 +991,17 @@ pub(super) fn option_row(
         .items_center()
         .gap(px(10.))
         .text_size(theme::ui_text(13.))
-        .text_color(t.text_primary)
-        .disabled(sending)
+        .text_color(match waiting {
+            true => t.text_tertiary,
+            false => t.text_primary,
+        })
+        .disabled(sending || waiting)
         .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
             cx.stop_propagation();
-            if selectable::selected_by(click, window, cx) {
+            if selectable::selected_by(click, window, cx)
+                || prose::dragged_over(select.as_ref(), click)
+            {
                 return;
             }
             cards.update(cx, |cards, cx| cards.choose(&call, &option, cx));

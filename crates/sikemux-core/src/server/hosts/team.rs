@@ -3,11 +3,12 @@
 //! the host it runs on and its agent id, and shown under its own name with
 //! the host's. Kept in `host-team.json`, so a team outlives a restart.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sikemux_drivers::policy::OrgAutonomyPolicy;
 use sikemux_process::sync::Locked;
 
 use sikemux_view::inbox::{AgentShown, InboxItem};
@@ -126,6 +127,35 @@ pub(crate) struct Tree {
     /// Attached repository alias on the lead's project for remote completion summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_alias: Option<String>,
+    /// True when the remote worker runs read-only against a shared/local checkout with no
+    /// worktree cut, git bundle transfer, or commit return.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
+/// Org autonomy policy propagated over the remote spawn/reopen wire so dynamically materialized
+/// `host-projects/` checkouts enforce org policy even without a local workspace project entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteOrgPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<OrgAutonomyPolicy>,
+    pub cwd: PathBuf,
+}
+
+/// Launch options remembered per remote worker on the lead host so remote reopen preserves
+/// model, effort, and read-only posture alongside permission mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -139,6 +169,12 @@ struct Record {
     /// Lightweight `(worker_id, parent_id)` lineage for closed remote workers, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed_leads: Vec<(String, String)>,
+    /// Wire-propagated org autonomy policies for remote workers running here, keyed by agent id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    org_policies: HashMap<String, RemoteOrgPolicy>,
+    /// Remembered launch specs for remote workers spawned from here, keyed by agent id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    worker_specs: HashMap<String, WorkerSpec>,
 }
 
 pub(crate) struct Team {
@@ -240,6 +276,11 @@ impl Team {
                 }
                 if let Some(next) = rebase_path(&tree.path) {
                     tree.path = next;
+                }
+            }
+            for entry in record.org_policies.values_mut() {
+                if let Some(next) = rebase_path(&entry.cwd) {
+                    entry.cwd = next;
                 }
             }
         });
@@ -348,8 +389,120 @@ impl Team {
         edges
     }
 
+    /// Direct parent/lead of `agent_id`, across active, closed, and evicted remote workers.
+    pub(crate) fn lead_of(&self, agent_id: &str) -> Option<String> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .find(|foreign| foreign.agent_id == agent_id)
+            .and_then(|foreign| foreign.parent.clone())
+            .or_else(|| {
+                record
+                    .closed_leads
+                    .iter()
+                    .find(|(worker, _)| worker == agent_id)
+                    .map(|(_, parent)| parent.clone())
+            })
+    }
+
+    /// Whether `agent_id` is known as an active, closed, or historically recorded remote agent.
+    pub(crate) fn knows(&self, agent_id: &str) -> bool {
+        let record = self.record.locked();
+        record.agents.iter().any(|f| f.agent_id == agent_id)
+            || record.closed.iter().any(|f| f.agent_id == agent_id)
+            || record.closed_leads.iter().any(|(w, _)| w == agent_id)
+    }
+
+    /// Lineage entries for remote workers descending from `lead`, with `active_elsewhere` set
+    /// only when the worker is still in `agents` on a currently connected host.
+    pub(crate) fn lineage_entries(
+        &self,
+        lead: &str,
+        connected: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Vec<crate::server::names::LineageEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let record = self.record.locked();
+        let parent_of = |id: &str| -> Option<&str> {
+            record
+                .agents
+                .iter()
+                .chain(&record.closed)
+                .find(|f| f.agent_id == id)
+                .and_then(|f| f.parent.as_deref())
+                .or_else(|| {
+                    record
+                        .closed_leads
+                        .iter()
+                        .find(|(w, _)| w == id)
+                        .map(|(_, p)| p.as_str())
+                })
+        };
+        let descends = |id: &str| -> bool {
+            let mut seen = HashSet::from([id]);
+            let mut cursor = id;
+            while let Some(parent) = parent_of(cursor) {
+                if parent == lead {
+                    return true;
+                }
+                if !seen.insert(parent) {
+                    break;
+                }
+                cursor = parent;
+            }
+            false
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |entry: crate::server::names::LineageEntry| {
+            if out.len() < limit && seen.insert(entry.agent_id.clone()) {
+                out.push(entry);
+            }
+        };
+        for foreign in &record.agents {
+            if foreign.agent_id != lead && descends(&foreign.agent_id) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: foreign.agent_id.clone(),
+                    name: Some(foreign.name.clone()),
+                    lead: foreign.parent.clone(),
+                    project: Some(foreign.project.clone()),
+                    active_elsewhere: connected(&foreign.host),
+                });
+            }
+        }
+        for foreign in &record.closed {
+            if foreign.agent_id != lead && descends(&foreign.agent_id) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: foreign.agent_id.clone(),
+                    name: Some(foreign.name.clone()),
+                    lead: foreign.parent.clone(),
+                    project: Some(foreign.project.clone()),
+                    active_elsewhere: false,
+                });
+            }
+        }
+        for (worker, parent) in &record.closed_leads {
+            if worker != lead && descends(worker) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: worker.clone(),
+                    name: None,
+                    lead: Some(parent.clone()),
+                    project: None,
+                    active_elsewhere: false,
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn remove(&self, agent_id: &str) -> Option<Foreign> {
         self.change(|record| {
+            record.worker_specs.remove(agent_id);
+            record.org_policies.remove(agent_id);
             let index = record
                 .agents
                 .iter()
@@ -379,6 +532,17 @@ impl Team {
                 record.closed.insert(0, gone.clone());
                 record.closed.truncate(MAX_CLOSED);
             }
+            // Keep worker_specs only for active or reopenable closed workers.
+            let active_or_closed: HashSet<&str> = record
+                .agents
+                .iter()
+                .chain(&record.closed)
+                .map(|foreign| foreign.agent_id.as_str())
+                .collect();
+            record
+                .worker_specs
+                .retain(|id, _| active_or_closed.contains(id.as_str()));
+            record.org_policies.remove(agent_id);
             Some(gone)
         })
     }
@@ -409,11 +573,28 @@ impl Team {
 
     pub(crate) fn remove_host(&self, host: &str) -> Vec<Foreign> {
         self.change(|record| {
-            let (gone, kept) = std::mem::take(&mut record.agents)
+            let (gone, kept): (Vec<Foreign>, Vec<Foreign>) = std::mem::take(&mut record.agents)
                 .into_iter()
                 .partition(|agent| agent.host == host);
             record.agents = kept;
-            record.closed.retain(|closed| closed.host != host);
+            let (gone_closed, kept_closed): (Vec<Foreign>, Vec<Foreign>) =
+                std::mem::take(&mut record.closed)
+                    .into_iter()
+                    .partition(|closed| closed.host == host);
+            record.closed = kept_closed;
+            for foreign in gone.iter().chain(&gone_closed) {
+                record.worker_specs.remove(&foreign.agent_id);
+                record.org_policies.remove(&foreign.agent_id);
+                if let Some(parent) = &foreign.parent {
+                    record
+                        .closed_leads
+                        .retain(|(worker, _)| worker != &foreign.agent_id);
+                    record
+                        .closed_leads
+                        .insert(0, (foreign.agent_id.clone(), parent.clone()));
+                    record.closed_leads.truncate(MAX_CLOSED_LEADS);
+                }
+            }
             gone
         })
     }
@@ -482,12 +663,85 @@ impl Team {
 
     pub(crate) fn remove_tree(&self, agent_id: &str) -> Option<Tree> {
         self.change(|record| {
+            record.org_policies.remove(agent_id);
             let index = record
                 .trees
                 .iter()
                 .position(|tree| tree.agent_id == agent_id)?;
             Some(record.trees.remove(index))
         })
+    }
+
+    pub(crate) fn set_remote_org_policy(&self, agent_id: &str, entry: RemoteOrgPolicy) {
+        self.change(|record| {
+            record.org_policies.insert(agent_id.to_owned(), entry);
+        });
+    }
+
+    pub(crate) fn remote_org_policy(&self, agent_id: &str) -> Option<RemoteOrgPolicy> {
+        self.record.locked().org_policies.get(agent_id).cloned()
+    }
+
+    pub(crate) fn remote_org_policy_for_cwd(&self, cwd: &Path) -> Option<RemoteOrgPolicy> {
+        if cwd.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved_cwd = sikemux_process::files::real_path(cwd).ok();
+        let record = self.record.locked();
+        let mut matches: Vec<(&str, &RemoteOrgPolicy)> = record
+            .org_policies
+            .iter()
+            .filter_map(|(agent_id, entry)| {
+                let matched = cwd.starts_with(&entry.cwd)
+                    || resolved_cwd.as_deref().is_some_and(|real| {
+                        real.starts_with(&entry.cwd)
+                            || sikemux_process::files::real_path(&entry.cwd)
+                                .ok()
+                                .is_some_and(|entry_real| real.starts_with(&entry_real))
+                    });
+                matched.then_some((agent_id.as_str(), entry))
+            })
+            .collect();
+        // Sort deterministically (most-specific path first, tie-broken by agent_id) and fold
+        // every matching entry via `OrgAutonomyPolicy::strictest()` so shared checkouts never
+        // depend on HashMap iteration order.
+        matches.sort_by(|(id_a, a), (id_b, b)| {
+            b.cwd
+                .as_os_str()
+                .len()
+                .cmp(&a.cwd.as_os_str().len())
+                .then_with(|| id_a.cmp(id_b))
+        });
+        let primary_cwd = matches.first()?.1.cwd.clone();
+        let org_id = matches.iter().find_map(|(_, entry)| entry.org_id.clone());
+        let policy = matches
+            .iter()
+            .filter_map(|(_, entry)| entry.policy.as_ref())
+            .fold(None, |acc: Option<OrgAutonomyPolicy>, next| match acc {
+                Some(current) => Some(current.strictest(next)),
+                None => Some(next.clone()),
+            });
+        Some(RemoteOrgPolicy {
+            org_id,
+            policy,
+            cwd: primary_cwd,
+        })
+    }
+
+    pub(crate) fn remove_remote_org_policy(&self, agent_id: &str) {
+        self.change(|record| {
+            record.org_policies.remove(agent_id);
+        });
+    }
+
+    pub(crate) fn set_worker_spec(&self, agent_id: &str, spec: WorkerSpec) {
+        self.change(|record| {
+            record.worker_specs.insert(agent_id.to_owned(), spec);
+        });
+    }
+
+    pub(crate) fn worker_spec(&self, agent_id: &str) -> Option<WorkerSpec> {
+        self.record.locked().worker_specs.get(agent_id).cloned()
     }
 }
 

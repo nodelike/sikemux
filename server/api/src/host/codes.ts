@@ -219,6 +219,7 @@ export async function finishSignIn(
   db: Kysely<Tables>,
   finish: HostSignInFinish,
   extension?: ServerExtension,
+  appOrigin?: string,
 ) {
   const row = await waiting(db, finish.code);
   if (!row?.approved_by) throw gone();
@@ -241,6 +242,7 @@ export async function finishSignIn(
       signature: finish.signature,
     },
     extension,
+    { appOrigin },
   );
   await db
     .deleteFrom("host_sign_ins")

@@ -261,10 +261,7 @@ impl Tab {
     pub fn close(&self) {
         let id = self.id.clone();
         self.run(move |webview| {
-            crate::macos::out_of_fullscreen(webview, move |webview| {
-                crate::macos::forget(&id);
-                webview.removeFromSuperview();
-            })
+            crate::macos::close_tab(webview, &id);
         });
     }
 
@@ -282,9 +279,50 @@ impl Tab {
         });
     }
 
+    pub fn reload_from_origin(&self) {
+        self.run(|webview| {
+            // SAFETY: as above.
+            crate::macos::out_of_fullscreen(webview, |webview| unsafe {
+                let _ = webview.reloadFromOrigin();
+            })
+        });
+    }
+
+    /// Reloads skipping the cache when the live view is still on `expected_url` (ignoring hash
+    /// fragments), or navigates back to `expected_url` if the document drifted (e.g. `pushState`).
+    pub fn reload_from_origin_at(&self, expected_url: &str) {
+        let expected = expected_url.to_owned();
+        self.run(move |webview| {
+            let current = crate::macos::current_url(webview);
+            if same_document_url(current.as_deref(), &expected) {
+                // SAFETY: as above.
+                crate::macos::out_of_fullscreen(webview, |webview| unsafe {
+                    let _ = webview.reloadFromOrigin();
+                });
+            } else {
+                crate::macos::load(webview, &expected);
+            }
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         let url = url.to_owned();
         self.run(move |webview| crate::macos::load(webview, &url));
+    }
+
+    pub(crate) fn navigate_after(
+        &self,
+        url: &str,
+        on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
+        let url = url.to_owned();
+        self.run(move |webview| crate::macos::load_after(webview, &url, on_started));
+    }
+
+    pub(crate) fn set_user_agent(&self, agent: &'static str) {
+        self.run(move |webview| {
+            crate::macos::set_user_agent(webview, agent);
+        });
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window.
@@ -353,6 +391,14 @@ impl Tab {
     }
 }
 
+/// True when `current` and `expected` refer to the same document (ignoring hash fragments).
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+pub(crate) fn same_document_url(current: Option<&str>, expected: &str) -> bool {
+    let current = current.and_then(|url| url.split('#').next()).unwrap_or("");
+    let expected = expected.split('#').next().unwrap_or("");
+    !current.is_empty() && !expected.is_empty() && current == expected
+}
+
 #[cfg(target_os = "linux")]
 pub use crate::linux::Tab;
 
@@ -360,3 +406,31 @@ pub use crate::linux::Tab;
 pub use crate::no_engine::Tab;
 #[cfg(windows)]
 pub use crate::windows::Tab;
+
+#[cfg(test)]
+mod same_document_url_tests {
+    use super::same_document_url;
+
+    #[test]
+    fn rejects_empty_and_mismatched_urls_and_ignores_fragments() {
+        assert!(!same_document_url(None, "http://127.0.0.1:8080/tok/a.html"));
+        assert!(!same_document_url(Some(""), ""));
+        assert!(!same_document_url(Some("#a"), "#b"));
+        assert!(!same_document_url(
+            Some(""),
+            "http://127.0.0.1:8080/tok/a.html"
+        ));
+        assert!(!same_document_url(
+            Some("http://127.0.0.1:8080/tok/a.html"),
+            ""
+        ));
+        assert!(!same_document_url(
+            Some("http://127.0.0.1:8080/tok/b.html"),
+            "http://127.0.0.1:8080/tok/a.html",
+        ));
+        assert!(same_document_url(
+            Some("http://127.0.0.1:8080/tok/a.html#section-1"),
+            "http://127.0.0.1:8080/tok/a.html#section-2",
+        ));
+    }
+}

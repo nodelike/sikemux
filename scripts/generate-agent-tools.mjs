@@ -167,12 +167,12 @@ const functionBody = (name) => {
 };
 const armBody = (method) => {
   const arm = new RegExp(
-    `\\n {8}(?:"[a-z.]+" \\| )*"${method.replaceAll(".", "\\.")}"[^\\n]*=>`,
+    `\\n {8}(?:"[a-z.]+"\\s*\\|\\s*)*"${method.replaceAll(".", "\\.")}"(?:\\s*\\|\\s*"[a-z.]+")*(?:\\s+if\\b(?:(?!=>)[\\s\\S])*?)?\\s*=>`,
     "u",
   ).exec(coreDispatch);
   if (!arm) return null;
   const rest = coreDispatch.slice(arm.index + arm[0].length);
-  const next = /\n {8}(?:"[a-z.]+"|[A-Z_]+|_)\s*(?:\||=>)/u.exec(rest);
+  const next = /\n {8}(?:"[a-z.]+"|[A-Z_]+|_)\s*(?:\||=>|if\b)/u.exec(rest);
   const body = next ? rest.slice(0, next.index) : rest;
   const called = [...body.matchAll(/\b([a-z_]+)\(core,/gu)].map(([, name]) =>
     functionBody(name),

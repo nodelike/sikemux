@@ -45,6 +45,10 @@ pub(crate) fn logs_dir() -> Option<PathBuf> {
     Folders::of_this_system().map(|folders| folders.logs)
 }
 
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    Folders::of_this_system().map(|folders| folders.data)
+}
+
 struct Folders {
     data: PathBuf,
     config: PathBuf,
@@ -101,7 +105,9 @@ pub(super) fn start_at_login(home: &Home, remote_on: Option<bool>) {
     let (Some(enabled), Some(launch)) = (remote_on, home.launch.clone()) else {
         return;
     };
-    tokio::task::spawn_blocking(move || login_item::sync(IDENTIFIER, Some(&launch), enabled));
+    sikemux_base::runtime::spawn_blocking(move || {
+        login_item::sync(IDENTIFIER, Some(&launch), enabled)
+    });
 }
 
 pub fn utc_offset_minutes() -> i32 {

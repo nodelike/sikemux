@@ -7,7 +7,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg, ServerAccountView};
 
@@ -117,6 +117,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let bench_entity = cx.weak_entity();
     let picked = shown.clone();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
+    let counts_fit = menu_width >= COUNTS_MIN_MENU_WIDTH;
     let menu = ui::menu_button(
         "account-menu",
         Anchor::BottomLeft,
@@ -127,7 +128,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             for (at, workspace) in workspaces.iter().cloned().enumerate() {
                 let (bench, id) = (bench_entity.clone(), workspace.id.clone());
                 let chosen = workspace.id == picked;
-                popup = popup.item(workspace_item(workspace, at, chosen).on_click(
+                popup = popup.item(workspace_item(workspace, at, chosen, counts_fit).on_click(
                     move |_, _, cx| {
                         let _ = bench.update(cx, |bench, cx| bench.show_space(id.clone(), cx));
                     },
@@ -253,9 +254,18 @@ fn workspaces(
     std::iter::once(all).chain(spaces).collect()
 }
 
+/// Below this the switcher leaves out how many people are online, so names stay readable.
+const COUNTS_MIN_MENU_WIDTH: Pixels = px(220.);
+
 /// A workspace in the switcher: its mark, its name, its shortcut, and a tick on the one shown.
-fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuItem {
+fn workspace_item(
+    workspace: Workspace,
+    at: usize,
+    chosen: bool,
+    counts_fit: bool,
+) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
+        let show_count = counts_fit && workspace.offline.is_none() && workspace.online > 0;
         let t = Tokens::get(cx);
         let keys = (at < 9)
             .then(|| keymap::hint_named(&format!("space.goto{}", at + 1), cx))
@@ -280,9 +290,11 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             )
             .child(
                 div()
+                    .id(("switch-name", at))
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .tooltip(ui::tooltip(workspace.name.clone()))
                     .child(workspace.name.clone()),
             )
             .when(workspace.lapsed, |row| {
@@ -291,29 +303,37 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             .children((workspace.offline.as_ref()).map(|server| {
                 crate::servers::offline_ring(&format!("switch-{}", workspace.name), server, cx)
             }))
-            .when(workspace.online > 0, |row| {
+            .when(show_count, |row| {
                 row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .font_features(crate::theme::tabular())
-                        .text_color(t.text_tertiary)
-                        .child(t!("{count} online", count = workspace.online)),
+                    quiet_words(t!("{count} online", count = workspace.online), t)
+                        .font_features(crate::theme::tabular()),
                 )
             })
-            .when_some(keys, |row, keys| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(keys),
-                )
-            })
-            .when(chosen, |row| {
-                row.child(ui::icon(Icon::Check, 12.).text_color(t.text_secondary))
-            })
+            .child(keys_and_tick(keys, chosen, t))
     })
+}
+
+/// The end of a row in the account menu: its shortcut, then the tick's column, kept while empty so
+/// shortcuts line up down the menu.
+fn keys_and_tick(keys: Option<SharedString>, ticked: bool, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .children(keys.map(|keys| quiet_words(keys, t)))
+        .child(div().flex_none().size(px(12.)).when(ticked, |tick| {
+            tick.child(ui::icon(Icon::Check, 12.).text_color(t.text_secondary))
+        }))
+}
+
+fn quiet_words(words: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(crate::theme::ui_text(TEXT_2XS))
+        .text_color(t.text_tertiary)
+        .child(words.into())
 }
 
 fn join_org_item() -> PopupMenuItem {
@@ -330,7 +350,7 @@ fn join_org_item() -> PopupMenuItem {
             .py(SPACE_1H)
             .text_size(crate::theme::ui_text(TEXT_SM))
             .text_color(t.text_primary)
-            .child(ui::icon(Icon::Plus, 15.).text_color(t.accent))
+            .child(ui::icon(Icon::Plus, 16.).text_color(t.accent))
             .child(div().flex_1().min_w_0().truncate().child(t!("Join org…")))
     })
 }
@@ -474,11 +494,7 @@ fn account_item(label: &'static str, icon: Icon, trailing: Option<Trailing>) -> 
             )
             .children(trailing.clone().map(|trailing| {
                 match trailing {
-                    Trailing::Keys(keys) => div()
-                        .text_size(crate::theme::ui_text(TEXT_XS))
-                        .text_color(t.text_tertiary)
-                        .child(keys)
-                        .into_any_element(),
+                    Trailing::Keys(keys) => keys_and_tick(Some(keys), false, t).into_any_element(),
                     Trailing::Icon(icon) => ui::icon(icon, 13.)
                         .text_color(t.text_tertiary)
                         .into_any_element(),

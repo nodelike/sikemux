@@ -23,6 +23,9 @@ pub mod skills;
 #[cfg(windows)]
 pub mod tcp_table;
 
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use sikemux_accounts as accounts;
 use sikemux_base::http;
 use sikemux_corekit::{android_sdk, cli, flights, text, timeout, trailers};

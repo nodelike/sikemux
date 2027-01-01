@@ -86,7 +86,7 @@ pub fn list_reports(directory: &Path) -> Vec<HangReportSummary> {
 
 fn read_summary(directory: &Path) -> Option<HangReportSummary> {
     let report = directory.join(REPORT_FILE);
-    let header: ReportHeader = serde_json::from_slice(&fs::read(&report).ok()?).ok()?;
+    let header: ReportHeader = sikemux_base::json::from_slice(&fs::read(&report).ok()?).ok()?;
     let stacks = header
         .samples
         .iter()

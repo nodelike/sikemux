@@ -326,7 +326,7 @@ pub(crate) async fn get_attachment(
         }
         raw_bytes.extend_from_slice(&chunk);
     }
-    let raw: RawAttachment = serde_json::from_slice(&raw_bytes)
+    let raw: RawAttachment = sikemux_base::json::from_slice(&raw_bytes)
         .map_err(|error| format!("failed to parse Microsoft Graph attachment JSON: {error}"))?;
     if let Some(reported_size) = raw.size {
         if reported_size > max_bytes {
@@ -774,7 +774,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(
         .text()
         .await
         .map_err(|error| format!("failed to read {label} response: {error}"))?;
-    serde_json::from_str(&text)
+    sikemux_base::json::from_str(&text)
         .map_err(|error| format!("failed to parse {label} JSON response: {error}"))
 }
 

@@ -52,7 +52,7 @@ final class ShareSession {
         self.serverOrigin = serverOrigin
     }
 
-    private var plane: ServerPlane {
+    private var plane: ServerPlane? {
         ServerRegistry.shared.plane(forOrigin: serverOrigin)
     }
 
@@ -121,6 +121,7 @@ final class ShareSession {
     // MARK: The socket
 
     private func open() {
+        guard let plane else { return finish(.signedOut) }
         var url = URLComponents(url: plane.origin.appending(path: "v1/share"), resolvingAgainstBaseURL: false)!
         url.scheme = url.scheme == "https" ? "wss" : "ws"
         let socket = URLSession.shared.webSocketTask(with: url.url!)
@@ -188,6 +189,7 @@ final class ShareSession {
     private func handle(_ socket: URLSessionWebSocketTask, _ message: ShareServerMessage) async {
         switch message {
         case .challenge:
+            guard let plane else { return finish(.signedOut) }
             let token: String
             do { token = try await plane.token(fresh: false) } catch { return finish(.signedOut) }
             send(
@@ -233,6 +235,7 @@ final class ShareSession {
         renewing = Task {
             try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow - 15)))
             guard !Task.isCancelled else { return }
+            guard let plane else { return finish(.signedOut) }
             do {
                 send(socket, .auth(ShareAuth(token: try await plane.token(fresh: true))))
             } catch {

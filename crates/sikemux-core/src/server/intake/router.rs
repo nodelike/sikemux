@@ -1177,8 +1177,8 @@ fn parse_stage1_response(
 ) -> Result<Vec<CandidatePart>, String> {
     let trimmed = raw.trim();
     let json_slice = extract_json_object(trimmed).unwrap_or(trimmed);
-    let parsed: LlmRouterResponse =
-        serde_json::from_str(json_slice).map_err(|e| format!("invalid router JSON: {e}"))?;
+    let parsed: LlmRouterResponse = sikemux_base::json::from_str(json_slice)
+        .map_err(|e| format!("invalid router JSON: {e}"))?;
 
     let mut out = Vec::with_capacity(parsed.parts.len());
     for part in parsed.parts {

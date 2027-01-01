@@ -153,6 +153,9 @@ pub trait ServeCore {
     /// Ends the connections of one paired device, or of every one.
     fn close_device_clients(&self, id: Option<&str>);
 
+    /// Ends the connections of one paired device (or every paired device) belonging to `server_id`.
+    fn close_device_clients_on(&self, server_id: &str, id: Option<&str>);
+
     fn schedule_task_output_notice(self: &Arc<Self>, id: SessionId, delay: Duration);
 
     /// Drops the oldest exited sessions nobody is watching once there are too
@@ -263,6 +266,14 @@ impl ServeCore for Core {
                 None => !client.peer.is_local(),
             };
             if closing {
+                client.close();
+            }
+        }
+    }
+
+    fn close_device_clients_on(&self, server_id: &str, id: Option<&str>) {
+        for client in self.clients() {
+            if client.peer.is_device_on(server_id, id) {
                 client.close();
             }
         }

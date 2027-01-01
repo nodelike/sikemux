@@ -27,18 +27,7 @@ pub struct ShedAuthHeaders {
 
 /// Normalizes a request path to match EE `normalizePath` (strip trailing slash except `/`).
 pub fn normalize_shed_request_path(raw_path: &str) -> String {
-    let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/".to_owned();
-    }
-    let stripped = trimmed.trim_end_matches('/');
-    if stripped.is_empty() {
-        "/".to_owned()
-    } else if stripped.starts_with('/') {
-        stripped.to_owned()
-    } else {
-        format!("/{stripped}")
-    }
+    sikemux_accounts::shed::normalize_shed_request_path(raw_path)
 }
 
 /// Builds the exact canonical message verified by EE `authenticateShedCaller`:
@@ -49,10 +38,13 @@ pub fn canonical_shed_request_message(
     timestamp_secs: u64,
     raw_body: &[u8],
 ) -> String {
-    let method_upper = method.trim().to_ascii_uppercase();
-    let normalized_path = normalize_shed_request_path(path);
     let body_hash = hex::encode(Sha256::digest(raw_body));
-    format!("{method_upper}|{normalized_path}|{timestamp_secs}|{body_hash}")
+    sikemux_accounts::shed::shed_request_signature_message(
+        method,
+        path,
+        timestamp_secs as i64,
+        &body_hash,
+    )
 }
 
 /// Decodes a 32-byte Ed25519 private seed from hex, base64url, or standard base64
@@ -305,5 +297,54 @@ mod tests {
 
         assert!(parse_shed_ticket_json("\"just-a-string\"").is_err());
         assert!(parse_shed_ticket_json("not-json").is_err());
+    }
+
+    #[test]
+    fn shared_golden_vector_shed_ticket_v1_in_shed_auth() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/shed-ticket-v1.json"
+        ));
+        let vec: Value = serde_json::from_str(raw).expect("parse shared shed-ticket-v1.json");
+
+        // 1. Verify production parse_shed_ticket_json accepts both raw JSON and base64url ticket.
+        let ticket_val = &vec["validTicket"]["ticket"];
+        let ticket_raw = serde_json::to_string(ticket_val).expect("serialize ticket");
+        assert_eq!(parse_shed_ticket_json(&ticket_raw), Ok(ticket_val.clone()));
+        let ticket_b64 = URL_SAFE_NO_PAD.encode(ticket_raw.as_bytes());
+        assert_eq!(parse_shed_ticket_json(&ticket_b64), Ok(ticket_val.clone()));
+
+        // 2. Verify production canonical_shed_request_message, sign_shed_request, and
+        //    verify_shed_signature against both standard and whitespace/trailing-slash cases.
+        for key in ["requestSignature", "requestSignatureNormalized"] {
+            let tc = &vec[key];
+            let seed = decode_ed25519_seed(tc["testFixtureSeedHex"].as_str().unwrap())
+                .expect("decode seed");
+            let pubkey: [u8; 32] = hex::decode(tc["publicKeyHex"].as_str().unwrap())
+                .expect("decode pubkey")
+                .try_into()
+                .expect("32-byte pubkey");
+            let method = tc["method"].as_str().unwrap();
+            let path = tc["path"].as_str().unwrap();
+            let ts = tc["timestampSecs"].as_u64().unwrap();
+            let body = tc["rawBodyUtf8"].as_str().unwrap().as_bytes();
+            let expected_msg = tc["canonicalMessage"].as_str().unwrap();
+            let expected_sig = tc["signatureBase64Url"].as_str().unwrap();
+
+            let msg = canonical_shed_request_message(method, path, ts, body);
+            assert_eq!(msg, expected_msg, "{key} canonical message drifted");
+
+            let headers =
+                sign_shed_request("shed-golden-01", &seed, method, path, ts, body).expect("sign");
+            assert_eq!(headers.principal, "shed:shed-golden-01");
+            assert_eq!(headers.timestamp, ts.to_string());
+            assert_eq!(headers.signature, expected_sig, "{key} signature drifted");
+            assert!(verify_shed_signature(&pubkey, &msg, &headers.signature));
+            assert!(!verify_shed_signature(
+                &pubkey,
+                &format!("{msg}|tampered"),
+                &headers.signature
+            ));
+        }
     }
 }

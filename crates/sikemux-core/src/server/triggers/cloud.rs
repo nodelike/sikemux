@@ -30,9 +30,10 @@ use sikemux_view::chat::{TriggerFired, TriggerWhen};
 
 use crate::accounts::live::parse_rfc3339;
 use crate::cloud_state::{CloudStateSyncEngine, SyncPolicy};
-use crate::server::account::api::host_request;
+use crate::server::account::api::host_request_on;
 use crate::server::parts::Parts;
 use crate::server::person_calls::{self, Raise};
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 
@@ -251,7 +252,8 @@ pub(crate) fn open_spec(
     let plain = open_bytes(key, &aad, &ciphertext).ok_or_else(|| {
         "decrypt trigger sealed_spec failed (wrong key or tampered AAD)".to_owned()
     })?;
-    serde_json::from_slice(&plain).map_err(|err| format!("parse unsealed trigger spec: {err}"))
+    sikemux_base::json::from_slice(&plain)
+        .map_err(|err| format!("parse unsealed trigger spec: {err}"))
 }
 
 /// AAD binding Tier-1 trigger cursor/dedupe state ciphertext to its `(scope_id, epoch)` tuple.
@@ -291,7 +293,7 @@ pub(crate) fn open_trigger_sync_state(
     let plain = open_bytes(key, &aad, &ciphertext).ok_or_else(|| {
         "decrypt trigger sync state failed (wrong key or tampered AAD)".to_owned()
     })?;
-    serde_json::from_slice(&plain)
+    sikemux_base::json::from_slice(&plain)
         .map_err(|err| format!("parse unsealed trigger sync state: {err}"))
 }
 
@@ -326,7 +328,7 @@ fn org_variants_for(core: &Core, org_id: &str) -> Vec<String> {
     let canonical = crate::server::shares::canonical_org_id(core, org_id);
     push(canonical);
     if let Some((_, raw)) = core.servers().for_org_str(org_id) {
-        push(raw);
+        push(raw.into_inner());
     }
     variants
 }
@@ -587,7 +589,10 @@ pub(crate) fn latest_scope_trigger_key(core: &Core, scope_id: &str) -> Option<(i
 /// Resolves the org-agnostic default scope id (`personal:*`, `org:*`, `space:*`, `project:*`)
 /// for a trigger on this host when none is explicitly set.
 pub(super) fn default_scope_id(core: &Core) -> Option<String> {
-    if let Some(owner) = core.servers().primary().remote.owner() {
+    if let Some(owner) = crate::server::shares::default_personal_server(core)
+        .remote
+        .owner()
+    {
         return Some(format!("personal:{owner}"));
     }
     let keys = core.triggers().scope_keys.locked();
@@ -597,6 +602,13 @@ pub(super) fn default_scope_id(core: &Core) -> Option<String> {
     (scopes.len() == 1)
         .then(|| scopes.into_iter().next().cloned())
         .flatten()
+}
+
+/// Strictly resolves the signed-in server owning `scope_id` for cloud trigger RPCs.
+/// Returns `None` rather than silently falling back to Cloud `primary()`.
+pub(crate) fn server_for_trigger_scope(core: &Core, scope_id: &str) -> Option<Arc<ServerContext>> {
+    crate::server::shares::server_for_scope(core, scope_id)
+        .filter(|server| server.remote.signed_in_api().is_some())
 }
 
 /// Resolves the org-agnostic scope id used for poller leases (`mail`, `ci`, `rundeck`).
@@ -679,16 +691,23 @@ pub(super) fn build_put_payload(
         .as_deref()
         .and_then(super::repo_path::repo_capability_for)
         .map(|cap| vec![cap]);
+    let host_key = crate::server::shares::server_for_scope(core, &scope_id)
+        .and_then(|server| server.remote.core_id())
+        .or_else(|| {
+            crate::server::shares::default_personal_server(core)
+                .remote
+                .core_id()
+        });
     let spec = SealedTriggerSpec {
         title: trigger.title.clone(),
         prompt: trigger.prompt.clone(),
         target,
         local_trigger_id: Some(trigger.id),
-        created_by_host_key: core.remote().core_id(),
+        created_by_host_key: host_key.clone(),
         repo_dir,
     };
     let sealed_spec = seal_spec(&scope_id, &cloud_id, epoch, &key, &spec).ok()?;
-    let preferred_host_key = core.remote().core_id();
+    let preferred_host_key = host_key;
 
     let put = ScopeTriggerPut {
         scope_id,
@@ -814,36 +833,40 @@ fn build_target_spec(core: &Core, trigger: &Trigger) -> (TriggerTargetKind, Trig
 }
 
 /// Non-blocking best-effort PUT to `/v1/triggers/{id}` for Class B triggers when signed in.
-/// Strict no-op for Class A triggers or when offline / signed out.
+/// Strict no-op for Class A triggers, offline/signed-out mode, or scopes whose server is disconnected.
 pub(super) fn sync_put_async(core: &Arc<Core>, trigger: &Trigger) {
-    if core.servers().primary().remote.signed_in_api().is_none() {
-        return;
-    }
     let Some((cloud_id, payload)) = build_put_payload(core, trigger) else {
+        return;
+    };
+    let Some(server) = server_for_trigger_scope(core, &payload.scope_id) else {
         return;
     };
     let Ok(body) = serde_json::to_value(&payload) else {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
-        if let Err(error) = host_request(&core, Method::PUT, &path, Some(body)).await {
+        if let Err(error) = host_request_on(&core, &server, Method::PUT, &path, Some(body)).await {
             eprintln!("sikemux core: cloud trigger {cloud_id} sync deferred: {error}");
             return;
         }
-        super::super::hooks::connect(&core);
+        super::super::hooks::connect_on(&core, server);
     });
 }
 
 /// Non-blocking best-effort PATCH to toggle `enabled` on `/v1/triggers/{id}` for Class B triggers.
 pub(super) fn sync_patch_enabled_async(core: &Arc<Core>, trigger: &Trigger) {
-    if classify(trigger) == TriggerClass::HostEphemeral
-        || core.servers().primary().remote.signed_in_api().is_none()
-    {
+    if classify(trigger) == TriggerClass::HostEphemeral {
         return;
     }
     let Some(cloud_id) = trigger.cloud_id.clone() else {
+        return;
+    };
+    let Some(scope_id) = trigger.scope_id.clone().or_else(|| default_scope_id(core)) else {
+        return;
+    };
+    let Some(server) = server_for_trigger_scope(core, &scope_id) else {
         return;
     };
     let patch = ScopeTriggerPatch {
@@ -864,9 +887,10 @@ pub(super) fn sync_patch_enabled_async(core: &Arc<Core>, trigger: &Trigger) {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
-        if let Err(error) = host_request(&core, Method::PATCH, &path, Some(body)).await {
+        if let Err(error) = host_request_on(&core, &server, Method::PATCH, &path, Some(body)).await
+        {
             eprintln!("sikemux core: cloud trigger {cloud_id} pause sync deferred: {error}");
         }
     });
@@ -874,17 +898,21 @@ pub(super) fn sync_patch_enabled_async(core: &Arc<Core>, trigger: &Trigger) {
 
 /// Non-blocking best-effort DELETE to `/v1/triggers/{id}` for Class B triggers.
 pub(super) fn sync_delete_async(core: &Core, trigger: &Trigger) {
-    if classify(trigger) == TriggerClass::HostEphemeral
-        || core.servers().primary().remote.signed_in_api().is_none()
-    {
+    if classify(trigger) == TriggerClass::HostEphemeral {
         return;
     }
+    let Some(scope_id) = trigger.scope_id.clone().or_else(|| default_scope_id(core)) else {
+        return;
+    };
+    let Some(server) = server_for_trigger_scope(core, &scope_id) else {
+        return;
+    };
     let (Some(cloud_id), Some(core)) = (trigger.cloud_id.clone(), core.arc()) else {
         return;
     };
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
-        if let Err(error) = host_request(&core, Method::DELETE, &path, None).await {
+        if let Err(error) = host_request_on(&core, &server, Method::DELETE, &path, None).await {
             eprintln!("sikemux core: cloud trigger {cloud_id} delete deferred: {error}");
         }
     });
@@ -893,7 +921,48 @@ pub(super) fn sync_delete_async(core: &Core, trigger: &Trigger) {
 /// Handles a leased cloud trigger delivery over `/v1/hooks/live`.
 /// Returns `true` to ACK (handled, duplicate, or permanently malformed), or `false` to NACK
 /// so another capable online host in the scope can claim the delivery.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerDelivery) -> bool {
+    let Some(server) =
+        crate::server::shares::server_for_scope(core, &delivery.scope_id).or_else(|| {
+            delivery
+                .scope_id
+                .starts_with("personal:")
+                .then(|| crate::server::shares::default_personal_server(core))
+        })
+    else {
+        eprintln!(
+            "sikemux core: dropped trigger delivery {} for unresolved non-personal scope {}",
+            delivery.id, delivery.scope_id
+        );
+        return true;
+    };
+    handle_trigger_delivery_on(core, &server, delivery).await
+}
+
+/// Handles a leased cloud trigger delivery received from a specific `server`.
+pub(crate) async fn handle_trigger_delivery_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    delivery: TriggerDelivery,
+) -> bool {
+    match crate::server::shares::server_for_scope(core, &delivery.scope_id) {
+        Some(owner) if owner.server_id != server.server_id => {
+            eprintln!(
+                "sikemux core: dropped cross-server trigger delivery {} for scope {} from {}",
+                delivery.id, delivery.scope_id, server.server_id
+            );
+            return true;
+        }
+        None if !delivery.scope_id.starts_with("personal:") => {
+            eprintln!(
+                "sikemux core: dropped trigger delivery {} for unresolved non-personal scope {} from {}",
+                delivery.id, delivery.scope_id, server.server_id
+            );
+            return true;
+        }
+        _ => {}
+    }
     if super::super::swarm_safety::is_frozen(core) || core.host_mode().is_draining_or_standby() {
         return false;
     }
@@ -1066,7 +1135,7 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
 
             // 2. Strictly pinned to another host's unavailable local checkout -> graceful NACK.
             if let Some(pin) = pinned_host_key.as_deref() {
-                if core.remote().core_id().as_deref() != Some(pin) {
+                if server.remote.core_id().as_deref() != Some(pin) {
                     return false;
                 }
             }
@@ -1087,7 +1156,8 @@ pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerD
             // 4. Cross-host chat failover: attempt Tier-1/2 Cloud-Canonical State archive restore.
             let archive_chat_id = session_id.as_deref().unwrap_or(agent_id.as_str());
             if let Some(restored_summary) =
-                restore_chat_archive_on_host(core, &delivery.scope_id, archive_chat_id).await
+                restore_chat_archive_on_host(core, server, &delivery.scope_id, archive_chat_id)
+                    .await
             {
                 if let Some(chief_id) = resolve_local_chief(
                     core,
@@ -1285,10 +1355,10 @@ fn resolve_local_role_agent(
 
 async fn restore_chat_archive_on_host(
     core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     scope_id: &str,
     chat_id: &str,
 ) -> Option<String> {
-    let server = core.servers().primary();
     server.remote.signed_in_api()?;
     let user_id = server.remote.owner()?;
     let data_dir: PathBuf = core.work_graph().data_dir()?.to_path_buf();

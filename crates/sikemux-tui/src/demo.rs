@@ -212,6 +212,7 @@ fn org_link(slug: &str, org_sync_state: OrgSyncState) -> OrgProjectLink {
         last_synced_at: None,
         discoverable: false,
         paused: false,
+        pending_server_move: None,
     }
 }
 
@@ -583,6 +584,9 @@ fn sample_device_view() -> DeviceView {
         work_id: None,
         org_project_request: None,
         approval_preview: None,
+        updating: None,
+        replied_version: None,
+        updated_at: None,
     };
 
     DeviceView {

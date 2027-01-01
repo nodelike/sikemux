@@ -277,7 +277,7 @@ impl Line {
                 _ => state.waiting.push(run),
             }
         }
-        state.waiting.sort_by_key(|run| run.order);
+        sikemux_base::sort::by_key(&mut state.waiting, |run| run.order);
         Self {
             state: Mutex::new(state),
             turned: Notify::new(),
@@ -353,7 +353,7 @@ impl Line {
                 until_turn_ends: run.held == Held::Turn,
             })
             .collect();
-        held.sort_by_key(|held| held.since);
+        sikemux_base::sort::by_key(&mut held, |held| held.since);
         held
     }
 

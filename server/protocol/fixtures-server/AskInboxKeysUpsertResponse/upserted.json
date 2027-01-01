@@ -1,0 +1,18 @@
+{
+  "askId": "question-0194b8c0-7a12-7000-8000-000000000001",
+  "version": 1,
+  "addedDeviceIds": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  ],
+  "updatedDeviceIds": [],
+  "keySlots": [
+    {
+      "recipientDeviceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "recipientRole": "client",
+      "envelopeVersion": 1,
+      "wrappedDek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "createdAt": "2026-12-31T04:00:00.000Z",
+      "updatedAt": "2026-12-31T04:00:00.000Z"
+    }
+  ]
+}

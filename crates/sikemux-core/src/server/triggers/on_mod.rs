@@ -204,7 +204,7 @@ pub(super) fn gather(core: &Arc<Core>, id: u64) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(GATHER).await;
         core.triggers().gathering.locked().remove(&id);
         let firing = core.triggers().change(|state| {

@@ -72,7 +72,9 @@ pub(crate) async fn run(core: Arc<Core>) {
 /// account, sealed under its key rather than this host's own. Entries marked local only stay.
 pub async fn move_in(core: &Arc<Core>) -> CoreResult<Personal> {
     let account = core
-        .remote()
+        .servers()
+        .primary_for_cloud_only("personal_agent_vault")
+        .remote
         .owner()
         .ok_or_else(|| CoreError::from("Sign in to an account first."))?;
     if core.vault().key().is_none_or(|(held, ..)| held != account) {
@@ -90,10 +92,14 @@ pub async fn move_in(core: &Arc<Core>) -> CoreResult<Personal> {
 
 /// Sets how this host keeps the person's own vault.
 pub async fn keep(core: &Arc<Core>, mode: VaultHostMode) -> CoreResult<()> {
-    let me = (core.remote().host_key())
-        .ok_or_else(|| CoreError::from("This computer is not on an account."))?
-        .public()
-        .to_string();
+    let me = (core
+        .servers()
+        .primary_for_cloud_only("personal_vault")
+        .remote
+        .host_key())
+    .ok_or_else(|| CoreError::from("This computer is not on an account."))?
+    .public()
+    .to_string();
     account::set_mode(core, &me, mode).await?;
     core.agent_vault().personal_wake.notify_one();
     Ok(())
@@ -292,7 +298,7 @@ fn plan(
             continue;
         }
         let Some(item) = account::open_item(key, listed)
-            .and_then(|plain| serde_json::from_slice::<Item>(&plain).ok())
+            .and_then(|plain| sikemux_base::json::from_slice::<Item>(&plain).ok())
         else {
             eprintln!(
                 "sikemux core: item {} in the account's vault does not open",
@@ -455,7 +461,14 @@ async fn round(core: &Arc<Core>) -> CoreResult<()> {
     let Some(account) = account else {
         return Ok(());
     };
-    if core.remote().owner().as_deref() != Some(account.as_str()) {
+    if core
+        .servers()
+        .primary_for_cloud_only("personal_vault")
+        .remote
+        .owner()
+        .as_deref()
+        != Some(account.as_str())
+    {
         return Ok(());
     }
     let Some((held, generation, key)) = core.vault().key() else {

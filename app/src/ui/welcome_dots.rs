@@ -532,7 +532,8 @@ struct MarkGrain {
 fn mark_grains() -> &'static [MarkGrain] {
     static GRAINS: OnceLock<Vec<MarkGrain>> = OnceLock::new();
     GRAINS.get_or_init(|| {
-        let Ok(decoded) = image::load_from_memory(MARK_PNG) else {
+        let Ok(decoded) = crate::picture::decode_slice(MARK_PNG, Some(image::ImageFormat::Png))
+        else {
             return Vec::new();
         };
         let rgba = decoded.into_rgba8();

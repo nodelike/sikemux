@@ -11,6 +11,17 @@ import type {
   AccountProfile,
   Allowance,
   ApprovedHost,
+  AskInboxCreateRequest,
+  AskInboxCursor,
+  AskInboxItem,
+  AskInboxKeysUpsertRequest,
+  AskInboxKeysUpsertResponse,
+  AskInboxLimit,
+  AskInboxListResponse,
+  AskInboxOrgId,
+  AskInboxStatusFilter,
+  AskInboxTimestamp,
+  AskInboxTransitionRequest,
   AuthConfig,
   BillingCatalog,
   BillingLink,
@@ -38,10 +49,13 @@ import type {
   CloudStateQuota,
   CloudStateTier,
   Device,
+  DeviceKey,
   DeviceList,
   DeviceRegistration,
   DeviceRename,
   DeviceRole,
+  ExternalRequestAgentStatusResult,
+  ExternalRequestAgentStatusUpdate,
   ExternalRequestCreate,
   ExternalRequestCreated,
   ExternalRequestForward,
@@ -50,6 +64,8 @@ import type {
   ExternalRequestRespondResult,
   ExternalRequestRevoke,
   ExternalRequestRevokeResult,
+  ExternalRequestSenderMessage,
+  ExternalRequestSenderMessageResult,
   ExternalRequestState,
   ExternalRequestView,
   FoldCatch,
@@ -135,6 +151,7 @@ import type {
   OrgVaultState,
   OrgVaultVouches,
   PaddleCheckout,
+  PageAccessUpdate,
   PageAssetUrl,
   PageShare,
   PageShareState,
@@ -149,6 +166,12 @@ import type {
   PollerLeaseReleaseResult,
   PollerLeaseRenew,
   PollerLeaseRenewResult,
+  PushReminder,
+  PushReminderAck,
+  PushReminderAckResult,
+  PushReminderCancel,
+  PushReminderCancelResult,
+  PushReminderUpsert,
   PushTokenRegistration,
   PushTokenState,
   ReviewAccount,
@@ -607,6 +630,13 @@ export function apiClient(send: Send) {
       send<PageShare>(
         "POST",
         `/v1/pages/${encodeURIComponent(id)}/uploads/${encodeURIComponent(revision)}/commit`,
+      ),
+    /** Switch an existing shared page's access scope (public, org, or project) in place without changing its URL.. */
+    updatePageAccess: (id: string, body: PageAccessUpdate) =>
+      send<PageShareState>(
+        "PATCH",
+        `/v1/pages/${encodeURIComponent(id)}/access`,
+        body,
       ),
     /** How a page the account shared stands: its views, expiry and whether it was stopped. */
     getPageState: (id: string) =>
@@ -1148,6 +1178,29 @@ export function apiClient(send: Send) {
         `/v1/triggers/leases/release`,
         body,
       ),
+    /** Mirror or update a user-facing timed trigger as a server-side push reminder. */
+    upsertPushReminder: (body: PushReminderUpsert) =>
+      send<PushReminder>("PUT", `/v1/triggers/reminders`, body),
+    /** Acknowledge that a host fired a mirrored reminder locally, suppressing server push fallback. */
+    ackPushReminder: (triggerId: string, body?: PushReminderAck) =>
+      send<PushReminderAckResult>(
+        "POST",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}/ack`,
+        body,
+      ),
+    /** Cancel pending server-side push reminders for a trigger. */
+    cancelPushReminder: (triggerId: string, body?: PushReminderCancel) =>
+      send<PushReminderCancelResult>(
+        "POST",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}/cancel`,
+        body,
+      ),
+    /** Cancel all pending server-side push reminders for a trigger. */
+    deletePushReminder: (triggerId: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}`,
+      ),
     /** Create a scoped external magic approval link that requires no recipient login. */
     createExternalRequest: (body: ExternalRequestCreate) =>
       send<ExternalRequestCreated>("POST", `/v1/requests`, body),
@@ -1189,6 +1242,67 @@ export function apiClient(send: Send) {
       send<void>(
         "GET",
         `/v1/requests/${encodeURIComponent(id)}/uploads/${encodeURIComponent(uploadId)}`,
+      ),
+    /** Download an encrypted file attached anywhere in an external magic approval link thread (verified by capability token and optional passcode). */
+    downloadExternalRequestThreadFile: (token: string, uploadId: string) =>
+      send<void>(
+        "GET",
+        `/v1/requests/${encodeURIComponent(token)}/files/${encodeURIComponent(uploadId)}`,
+      ),
+    /** Post a follow-up message or file update from the owning sender or agent into an active external request thread. */
+    postExternalRequestMessage: (
+      id: string,
+      body: ExternalRequestSenderMessage,
+    ) =>
+      send<ExternalRequestSenderMessageResult>(
+        "POST",
+        `/v1/requests/${encodeURIComponent(id)}/messages`,
+        body,
+      ),
+    /** Update live agent status (working/idle) or attached page revision on an active external request thread. */
+    updateExternalRequestStatus: (
+      id: string,
+      body: ExternalRequestAgentStatusUpdate,
+    ) =>
+      send<ExternalRequestAgentStatusResult>(
+        "PATCH",
+        `/v1/requests/${encodeURIComponent(id)}/status`,
+        body,
+      ),
+    /** Create or CAS-upsert an E2EE person-scoped ask envelope with per-device wrapped DEK slots. */
+    createAskInboxItem: (body: AskInboxCreateRequest) =>
+      send<AskInboxItem>("POST", `/v1/ask-inbox`, body),
+    /** List open and updated E2EE person-scoped asks with per-device key slot isolation. */
+    listAskInboxItems: (
+      query: {
+        status?: AskInboxStatusFilter;
+        since?: AskInboxTimestamp;
+        cursor?: AskInboxCursor;
+        originHostId?: DeviceKey;
+        orgId?: AskInboxOrgId;
+        deviceId?: DeviceKey;
+        limit?: AskInboxLimit;
+      } = {},
+    ) => send<AskInboxListResponse>("GET", `/v1/ask-inbox${search(query)}`),
+    /** Fetch a single E2EE person-scoped ask envelope with per-device key slot isolation. */
+    getAskInboxItem: (id: string, query: { deviceId?: DeviceKey } = {}) =>
+      send<AskInboxItem>(
+        "GET",
+        `/v1/ask-inbox/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Add or rotate per-device wrapped DEK slots for an existing E2EE ask. */
+    upsertAskInboxKeySlots: (id: string, body: AskInboxKeysUpsertRequest) =>
+      send<AskInboxKeysUpsertResponse>(
+        "POST",
+        `/v1/ask-inbox/${encodeURIComponent(id)}/keys`,
+        body,
+      ),
+    /** Atomically transition or update an E2EE ask using optimistic Postgres CAS on version. */
+    transitionAskInboxItem: (id: string, body: AskInboxTransitionRequest) =>
+      send<AskInboxItem>(
+        "PATCH",
+        `/v1/ask-inbox/${encodeURIComponent(id)}`,
+        body,
       ),
   };
 }

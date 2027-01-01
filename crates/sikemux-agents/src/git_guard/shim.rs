@@ -858,7 +858,7 @@ fn gh_remote_urls(cwd: &Path) -> Vec<String> {
         "origin" => 3,
         _ => 4,
     };
-    remotes.sort_by_key(|(name, _)| rank(name));
+    sikemux_base::sort::by_key(&mut remotes, |(name, _)| rank(name));
     remotes
         .into_iter()
         .take(1)

@@ -543,6 +543,9 @@ fn publish(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
         told: true,
         strip_speaker_notes: true,
         share_id: None,
+        access_level: None,
+        org_id: None,
+        project_id: None,
     });
     let reader = held.reader.clone();
     redraw(&reader, cx);

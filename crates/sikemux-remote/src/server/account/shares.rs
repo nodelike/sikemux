@@ -86,7 +86,7 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
         .for_org_str(&registration.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareRegistration {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: registration.project.clone(),
         host: registration.host.clone(),
         repo: registration.repo.clone(),
@@ -98,10 +98,14 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
         let response = send_on(&server, Method::PUT, PATH, &outbound).await?;
         let status = response.status();
         if status.is_success() {
+            if server.account.pending_approval_reason().is_some() {
+                server.account.clear_pending_approval();
+                super::show_on(core, &server).await;
+            }
             return Ok(());
         }
         if status != StatusCode::CONFLICT || tries == 2 {
-            return Err(refused(response).await);
+            return Err(refused_on(core, &server, response).await);
         }
     }
 }
@@ -113,7 +117,7 @@ pub async fn move_share(core: &Core, share: &ShareMove) -> CoreResult<()> {
         .for_org_str(&share.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareMove {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: share.project.clone(),
         host: share.host.clone(),
     };
@@ -149,10 +153,34 @@ pub async fn rename_share(core: &Core, rename: &ShareRename) -> CoreResult<Renam
         }
         match send_on(&server, Method::POST, &format!("{PATH}/rename"), rename).await {
             Ok(response) => match response.status() {
-                status if status.is_success() => return Ok(Renamed::Moved),
+                status if status.is_success() => {
+                    if server.account.pending_approval_reason().is_some() {
+                        server.account.clear_pending_approval();
+                        super::show_on(core, &server).await;
+                    }
+                    return Ok(Renamed::Moved);
+                }
                 StatusCode::CONFLICT => {}
-                StatusCode::FORBIDDEN => outcome = Renamed::HeldElsewhere,
-                _ => last_error = Some(refused(response).await),
+                StatusCode::FORBIDDEN => {
+                    let said = response.text().await.unwrap_or_default();
+                    if let Some(reason) =
+                        crate::accounts::auth_config::device_pending_approval_reason(
+                            StatusCode::FORBIDDEN.as_u16(),
+                            &said,
+                        )
+                    {
+                        server.account.set_pending_approval(Some(reason.clone()));
+                        server.set_reach(
+                            sikemux_view::device::ServerReach::PendingApproval,
+                            Some(reason.clone()),
+                        );
+                        super::show_on(core, &server).await;
+                        last_error = Some(reason.into());
+                    } else {
+                        outcome = Renamed::HeldElsewhere;
+                    }
+                }
+                _ => last_error = Some(refused_on(core, &server, response).await),
             },
             Err(error) => last_error = Some(error),
         }
@@ -180,10 +208,21 @@ async fn send_on(
     host_send_any_on(server, method, path, Some(body)).await
 }
 
-async fn refused(response: reqwest::Response) -> CoreError {
+async fn refused_on(core: &Core, server: &ServerContext, response: reqwest::Response) -> CoreError {
     let status = response.status();
     let said = response.text().await.unwrap_or_default();
-    if let Ok(parsed) = serde_json::from_str::<ApiError>(&said) {
+    if let Some(reason) =
+        crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
+    {
+        server.account.set_pending_approval(Some(reason.clone()));
+        server.set_reach(
+            sikemux_view::device::ServerReach::PendingApproval,
+            Some(reason.clone()),
+        );
+        super::show_on(core, server).await;
+        return reason.into();
+    }
+    if let Ok(parsed) = sikemux_base::json::from_str::<ApiError>(&said) {
         return parsed.error.message.into();
     }
     format!("the accounts server answered {status}: {said}").into()
@@ -199,13 +238,13 @@ pub async fn request_repo_approval(
         .servers()
         .for_org_str(org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
-    let path = format!("/v1/orgs/{raw_org}/repo-requests");
+    let path = format!("/v1/orgs/{}/repo-requests", raw_org.as_str());
     let body = OrgRepoRequestCreate {
         target: target.to_owned(),
     };
     let response = send_on(&server, Method::POST, &path, &body).await?;
     if !response.status().is_success() {
-        return Err(refused(response).await);
+        return Err(refused_on(core, &server, response).await);
     }
     let bytes = response
         .bytes()
@@ -223,7 +262,7 @@ pub async fn remove(core: &Core, removal: &ShareRemoval) -> CoreResult<()> {
         .for_org_str(&removal.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareRemoval {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: removal.project.clone(),
     };
     let body = serde_json::to_value(&outbound)?;
@@ -246,7 +285,7 @@ pub async fn ticket(core: &Core, request: &PeerTicketRequest) -> CoreResult<Peer
         .for_org_str(&request.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = PeerTicketRequest {
-        org: raw_org,
+        org: raw_org.into_inner(),
         host: request.host.clone(),
     };
     ticket_on(core, &server, &outbound).await

@@ -205,7 +205,7 @@ pub(super) fn page(
         .filter(|e| is_rule(e))
         .filter(matches_filters)
         .collect();
-    rules.sort_by_key(|e| e.id);
+    sikemux_base::sort::by_key(&mut rules, |e| e.id);
 
     let mut knowledge: Vec<&Entry> = entries
         .iter()
@@ -213,7 +213,7 @@ pub(super) fn page(
         .filter(|e| !is_rule(e))
         .filter(matches_filters)
         .collect();
-    knowledge.sort_by_key(|e| std::cmp::Reverse(e.learned.at));
+    sikemux_base::sort::by_key(&mut knowledge, |e| std::cmp::Reverse(e.learned.at));
 
     let has_project_rules = !space_home
         && entries

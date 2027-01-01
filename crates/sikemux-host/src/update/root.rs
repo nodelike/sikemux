@@ -93,7 +93,7 @@ fn request() -> Result<HostRequest, String> {
         .take(MAX_REQUEST_BYTES)
         .read_line(&mut line)
         .map_err(|error| error.to_string())?;
-    serde_json::from_str(&line).map_err(|error| format!("an unreadable request: {error}"))
+    sikemux_base::json::from_str(&line).map_err(|error| format!("an unreadable request: {error}"))
 }
 
 /// Installs the newest release on `channel` for `person`, unless they turned
@@ -682,7 +682,7 @@ struct Waiting {
 }
 
 fn read_waiting(dir: &Path) -> Option<Waiting> {
-    serde_json::from_slice(&fs::read(dir.join(WAITING)).ok()?).ok()
+    sikemux_base::json::from_slice(&fs::read(dir.join(WAITING)).ok()?).ok()
 }
 
 fn write_waiting(dir: &Path, waiting: &Waiting) {
@@ -773,7 +773,7 @@ fn own_version() -> Result<Version, String> {
 }
 
 fn read_checked(dir: &Path) -> Option<Checked> {
-    serde_json::from_slice(&fs::read(dir.join(".update.json")).ok()?).ok()
+    sikemux_base::json::from_slice(&fs::read(dir.join(".update.json")).ok()?).ok()
 }
 
 fn write_checked(dir: &Path, channel: UpdateChannel, installed: &Version, inode: u64) {

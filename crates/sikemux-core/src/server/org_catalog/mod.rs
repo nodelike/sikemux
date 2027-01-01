@@ -108,23 +108,38 @@ fn validate_clone_url(url: &str) -> CoreResult<String> {
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn resolve_org_server_typed(
+    core: &Core,
+    org_id: &sikemux_accounts::CanonicalOrgId,
+) -> CoreResult<(
+    Arc<crate::server::registry::ServerContext>,
+    sikemux_accounts::RawOrgId,
+    sikemux_accounts::CanonicalOrgId,
+)> {
+    let Some((server, raw)) = core.servers().for_org(org_id) else {
+        return Err(CoreError::from(
+            "no connected server owns that organization",
+        ));
+    };
+    let canonical = server.canonical_org(&raw);
+    Ok((server, raw, canonical))
+}
+
 pub(crate) fn resolve_org_server(
     core: &Core,
     org_id: &str,
-) -> CoreResult<(Arc<crate::server::registry::ServerContext>, String, String)> {
+) -> CoreResult<(
+    Arc<crate::server::registry::ServerContext>,
+    sikemux_accounts::RawOrgId,
+    sikemux_accounts::CanonicalOrgId,
+)> {
     let trimmed = org_id.trim();
     if trimmed.is_empty() {
         return Err(CoreError::from("orgId is required"));
     }
-    if let Some((server, raw)) = core.servers().for_org_str(trimmed) {
-        let raw_validated = validate_path_segment("orgId", &raw)?;
-        let canonical = server.canonical_org_id(&raw_validated);
-        return Ok((server, raw_validated, canonical));
-    }
-    let raw_validated = validate_path_segment("orgId", trimmed)?;
-    let primary = core.servers().primary();
-    let canonical = primary.canonical_org_id(&raw_validated);
-    Ok((primary, raw_validated, canonical))
+    let parsed = sikemux_accounts::CanonicalOrgId::parse(trimmed)
+        .ok_or_else(|| CoreError::from("invalid orgId"))?;
+    resolve_org_server_typed(core, &parsed)
 }
 
 async fn as_host_for_org<T: DeserializeOwned>(
@@ -379,7 +394,7 @@ pub(crate) async fn fetch_catalog_if_modified(
             _ => Err(error),
         };
     }
-    let mut catalog: OrgCatalogResponse = serde_json::from_str(&body).map_err(|error| {
+    let mut catalog: OrgCatalogResponse = sikemux_base::json::from_str(&body).map_err(|error| {
         CoreError::from(format!(
             "the accounts server sent an unreadable catalog: {error}"
         ))
@@ -387,7 +402,7 @@ pub(crate) async fn fetch_catalog_if_modified(
     catalog.normalize();
     core.peer()
         .a2a
-        .set_min_revocation_epoch(&canonical_org, catalog.revocation_epoch);
+        .set_min_revocation_epoch(canonical_org.as_str(), catalog.revocation_epoch);
     Ok(CatalogFetch::Modified {
         catalog,
         etag: next_etag,
@@ -402,7 +417,7 @@ pub async fn list(core: &Core, params: OrgCatalogListParams) -> CoreResult<OrgCa
     catalog.normalize();
     core.peer()
         .a2a
-        .set_min_revocation_epoch(&canonical_org, catalog.revocation_epoch);
+        .set_min_revocation_epoch(canonical_org.as_str(), catalog.revocation_epoch);
     Ok(catalog)
 }
 
@@ -411,21 +426,7 @@ pub async fn sync_catalog(
     core: &Arc<Core>,
     params: OrgCatalogSyncParams,
 ) -> CoreResult<OrgCatalogSyncResult> {
-    if params.org_id.is_some() {
-        return sync::sync_all(core, params.org_id.as_deref(), false).await;
-    }
-    // A server that never said which organizations there are has none to sync, so it is asked first.
-    let mut unread = 0;
-    for server in core.servers().list() {
-        let none = (server.account.shown()).is_some_and(|account| account.orgs.is_empty());
-        if none || (server.account.shown().is_some() && !server.account.orgs_policy_reachable()) {
-            super::account::refresh_orgs_on(core, &server).await;
-            unread += usize::from(!server.account.orgs_policy_reachable());
-        }
-    }
-    let mut synced = sync::sync_all(core, None, false).await?;
-    synced.unread += unread;
-    Ok(synced)
+    sync::sync_all(core, params.org_id.as_deref(), false).await
 }
 
 /// Mints a short-lived repo-scoped Git credential via `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.
@@ -438,7 +439,7 @@ pub async fn git_token(
 
     let local_link = core.workspaces().projects().into_iter().find_map(|p| {
         let link = p.org_project?;
-        ((link.org_id == canonical_org || link.org_id == raw_org)
+        ((link.org_id == canonical_org.as_str() || link.org_id == raw_org.as_str())
             && link.org_project_id == project_id)
             .then_some(link)
     });
@@ -456,19 +457,12 @@ pub async fn git_token(
 
     let path = format!("/ee/v1/orgs/{raw_org}/projects/{project_id}/git-token");
 
-    let host_key = params
-        .host_key
-        .or_else(|| {
-            server
-                .remote
-                .host_key()
-                .map(|secret| secret.public().to_string())
-        })
-        .or_else(|| {
-            core.remote()
-                .host_key()
-                .map(|secret| secret.public().to_string())
-        });
+    let host_key = params.host_key.or_else(|| {
+        server
+            .remote
+            .host_key()
+            .map(|secret| secret.public().to_string())
+    });
     let device_id = params.device_id.or_else(|| host_key.clone());
 
     let mut body = serde_json::Map::new();
@@ -534,9 +528,12 @@ pub(crate) async fn refresh_org_catalog_cached(
     use_etag: bool,
 ) -> CoreResult<sync::CachedOrgCatalog> {
     let (_, _, canonical_org) = resolve_org_server(core, org_id)?;
-    let has_cache = core.org_catalog_sync().cached(&canonical_org).is_some();
+    let has_cache = core
+        .org_catalog_sync()
+        .cached(canonical_org.as_str())
+        .is_some();
     sync::sync_all(core, Some(org_id), use_etag && has_cache).await?;
-    if let Some(cached) = core.org_catalog_sync().cached(&canonical_org) {
+    if let Some(cached) = core.org_catalog_sync().cached(canonical_org.as_str()) {
         return Ok(cached);
     }
     let catalog = list(
@@ -548,7 +545,7 @@ pub(crate) async fn refresh_org_catalog_cached(
     .await?;
     let now_ms = sikemux_process::clock::epoch_ms();
     core.org_catalog_sync()
-        .store_cached(canonical_org.clone(), catalog.clone(), None, now_ms);
+        .store_cached(canonical_org.into_inner(), catalog.clone(), None, now_ms);
     Ok(sync::CachedOrgCatalog {
         catalog,
         synced_at: now_ms,
@@ -639,10 +636,10 @@ pub(crate) fn keep_personal(
         let project = (projects.iter_mut())
             .find(|project| project.id == params.project_id)
             .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-        let mut marks = vec![org_kept_away(&org_id)];
+        let mut marks = vec![org_kept_away(org_id.as_str())];
         let hinted = (project.org_match_hint)
-            .take_if(|hint| sync::org_ids_match(&hint.org_id, &org_id))
-            .map(|hint| org_project_identity(&org_id, &hint.org_project_id));
+            .take_if(|hint| sync::org_ids_match(&hint.org_id, org_id.as_str()))
+            .map(|hint| org_project_identity(org_id.as_str(), &hint.org_project_id));
         marks.extend(hinted);
         for mark in marks {
             if !project.kept_separate.contains(&mark) {
@@ -900,7 +897,7 @@ pub async fn clone_repo(
     core: &Arc<Core>,
     params: OrgCatalogCloneRepoParams,
 ) -> CoreResult<OrgCatalogCloneRepoResult> {
-    let (_, raw_org, canonical_org) = resolve_org_server(core, &params.org_id)?;
+    let (server, raw_org, canonical_org) = resolve_org_server(core, &params.org_id)?;
     let org_project_id = validate_path_segment("projectId", &params.project_id)?;
 
     let minted = git_token(
@@ -933,7 +930,7 @@ pub async fn clone_repo(
         Some(
             format_credential_helper_command(
                 &sikemux_bin,
-                &raw_org,
+                raw_org.as_str(),
                 &org_project_id,
                 Some(&minted.repo_alias),
                 Some(&minted.repo_id),
@@ -943,7 +940,7 @@ pub async fn clone_repo(
         )
     };
 
-    let account = core.account().shown();
+    let account = server.account.shown();
     let author_name = minted
         .author
         .name
@@ -1008,21 +1005,21 @@ pub async fn clone_repo(
                 space
                     .org_id
                     .as_deref()
-                    .is_some_and(|oid| super::shares::orgs_equal(core, oid, &canonical_org))
+                    .is_some_and(|oid| super::shares::orgs_equal(core, oid, canonical_org.as_str()))
             })
             .map(|space| space.id)
     });
     let cached_project = core
         .org_catalog_sync()
-        .cached_projects(&canonical_org)
+        .cached_projects(canonical_org.as_str())
         .into_iter()
         .find(|p| p.id == org_project_id);
     let now_ms = sikemux_process::clock::epoch_ms();
-    let cloned_link = cached_project
+    let mut cloned_link = cached_project
         .as_ref()
-        .map(|cproj| sync::build_org_link(&canonical_org, cproj, now_ms))
+        .map(|cproj| sync::build_org_link(canonical_org.as_str(), cproj, now_ms))
         .unwrap_or_else(|| OrgProjectLink {
-            org_id: canonical_org.clone(),
+            org_id: canonical_org.as_str().to_owned(),
             org_name: None,
             org_logo: None,
             org_project_id: org_project_id.clone(),
@@ -1044,7 +1041,11 @@ pub async fn clone_repo(
             last_synced_at: Some(now_ms),
             discoverable: false,
             paused: false,
+            pending_server_move: None,
         });
+    if let Some(org) = super::shares::known_org(core, canonical_org.as_str()) {
+        super::shares::name_link(&mut cloned_link, &org);
+    }
 
     let attached = core.workspaces().mutate_projects(|projects, _, _| {
         let target_idx = params
@@ -1054,7 +1055,7 @@ pub async fn clone_repo(
             .or_else(|| {
                 projects.iter().position(|p| {
                     p.org_project.as_ref().is_some_and(|link| {
-                        sync::org_ids_match(&link.org_id, &canonical_org)
+                        sync::org_ids_match(&link.org_id, canonical_org.as_str())
                             && link.org_project_id == org_project_id
                     })
                 })
@@ -1066,7 +1067,10 @@ pub async fn clone_repo(
                 .ok_or_else(|| CoreError::from("target project vanished during clone"))?;
             if existing.org_project.is_none() {
                 existing.org_project = Some(cloned_link.clone());
-                existing.identity = Some(org_project_identity(&canonical_org, &org_project_id));
+                existing.identity = Some(org_project_identity(
+                    canonical_org.as_str(),
+                    &org_project_id,
+                ));
             }
             if let Some(space_id) = org_space_id.as_ref() {
                 existing.space = Some(space_id.clone());
@@ -1084,7 +1088,10 @@ pub async fn clone_repo(
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| repo_label.clone()),
                 space: org_space_id.clone(),
-                identity: Some(org_project_identity(&canonical_org, &org_project_id)),
+                identity: Some(org_project_identity(
+                    canonical_org.as_str(),
+                    &org_project_id,
+                )),
                 org_project: Some(cloned_link.clone()),
                 ..ProjectInfo::default()
             });
@@ -1147,7 +1154,7 @@ pub async fn clone_repo(
 
     Ok(OrgCatalogCloneRepoResult {
         project,
-        org_id: canonical_org,
+        org_id: canonical_org.into_inner(),
         org_project_id,
         repo_id: minted.repo_id,
         repo_alias: minted.repo_alias,
@@ -1304,7 +1311,7 @@ pub async fn scan_and_link(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(org_id) => Some(resolve_org_server(core, org_id)?.2),
+        Some(org_id) => Some(resolve_org_server(core, org_id)?.2.into_inner()),
         None => None,
     };
 
@@ -1533,7 +1540,7 @@ fn scan_git_repos_under(root: &Path, max_depth: usize) -> Vec<ScannedGitRepo> {
                 .map(|entry| (entry.path(), depth + 1)),
         );
     }
-    found.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+    sikemux_base::sort::by(&mut found, |a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
     found.into_iter().map(|(_, repo)| repo).collect()
 }
 
@@ -1678,7 +1685,7 @@ pub(crate) fn reconcile_attached_org_repo(
     repo: sikemux_calls::org_catalog::OrgCatalogRepo,
 ) {
     let canonical_org = resolve_org_server(core, org_id)
-        .map(|(_, _, canonical)| canonical)
+        .map(|(_, _, canonical)| canonical.into_inner())
         .unwrap_or_else(|_| org_id.to_owned());
     core.org_catalog_sync()
         .upsert_cached_repo(&canonical_org, org_project_id, repo.clone());
@@ -1718,7 +1725,7 @@ pub async fn connect_project(
     let mut final_project = connect_project_with_catalog(
         core,
         &params.org_id,
-        &canonical_org,
+        canonical_org.as_str(),
         &params.local_project_id,
         &params.org_project_id,
         catalog,
@@ -1862,7 +1869,6 @@ pub(crate) async fn connect_project_with_catalog(
         catalog.revocation_epoch,
         cproj.vault_epoch,
     );
-    core.changed(What::View);
     Ok(updated)
 }
 
@@ -2322,7 +2328,7 @@ pub(crate) async fn reconcile_local_repos_to_ee(
     }
 
     let canonical_org = resolve_org_server(core, &link.org_id)
-        .map(|(_, _, canonical)| canonical)
+        .map(|(_, _, canonical)| canonical.into_inner())
         .unwrap_or_else(|_| link.org_id.clone());
     let catalog = match core.org_catalog_sync().cached(&canonical_org) {
         Some(cached) => cached.catalog,
@@ -2476,7 +2482,6 @@ pub(crate) async fn keep_local_inner(
         super::board::clear_legacy_share(core, project.path.to_string_lossy().into_owned()).await;
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
-    core.changed(What::View);
     Ok(project)
 }
 
@@ -3145,6 +3150,7 @@ mod tests {
                     last_synced_at: None,
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 }
             };
 

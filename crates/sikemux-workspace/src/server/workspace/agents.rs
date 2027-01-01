@@ -86,7 +86,8 @@ impl Workspaces {
         agent_id: &str,
         edit: impl FnOnce(&mut WorkspaceAgent),
     ) -> CoreResult<WorkspaceAgent> {
-        self.change(|saved| {
+        let mut paths_changed = false;
+        let updated = self.change(|saved| {
             let previous = saved
                 .kept(agent_id)
                 .ok_or_else(|| CoreError::from("that agent is not on this host"))?;
@@ -99,6 +100,8 @@ impl Workspaces {
                 .or_else(|| previous.account.as_ref().map(|account| account.id.clone()));
             let remembered = previous.accounts.clone();
             edit(&mut agent);
+            paths_changed =
+                agent.cwd != previous.agent.cwd || agent.worktree != previous.agent.worktree;
             let provider_changed = agent.provider != previous_provider;
             let profile_changed = agent.profile_id != previous.agent.profile_id;
             if provider_changed && agent.profile_id.is_none() {
@@ -132,7 +135,11 @@ impl Workspaces {
                 kept.agent = agent.clone();
             }
             Ok(agent)
-        })
+        })?;
+        if paths_changed {
+            self.invalidate_canonical_paths();
+        }
+        Ok(updated)
     }
 
     /// Gives the agent the title its chat earned, unless the person named it.
@@ -719,7 +726,16 @@ pub fn create_agent(core: &Core, mut params: CreateAgentParams) -> CoreResult<Wo
         let id = (core.names()).returning_id(provider, session, core.open_agents());
         draft.insert("id".into(), Value::String(id));
     }
-    core.workspaces().put_agent_draft(params.agent)
+    if !draft.contains_key("id") {
+        let id = crate::server::names::new_agent_id();
+        draft.insert("id".into(), Value::String(id));
+    }
+    if !draft.contains_key("createdAt") {
+        draft.insert("createdAt".into(), epoch_ms().into());
+    }
+    let agent: WorkspaceAgent = serde_json::from_value(Value::Object(params.agent))
+        .map_err(|error| CoreError::from(format!("that is not an agent: {error}")))?;
+    core.workspaces().put_agent(agent)
 }
 
 pub trait AgentPatchExt: Sized {
@@ -797,13 +813,18 @@ pub fn close_agent(core: &Core, agent_id: String) -> CoreResult<()> {
 }
 
 pub fn close(core: &Core, agent_ids: &[String]) -> CoreResult<()> {
+    let mut closing_runs = Vec::new();
     for agent in agent_ids
         .iter()
         .filter_map(|id| core.workspaces().agent(id))
     {
+        closing_runs.push((agent.id.clone(), agent.profile_id.clone(), agent.terminal));
         core.names()
             .note_look(&agent.id, agent.buddy.clone(), named(&agent));
         (core.workspace_above().agent_closing)(core, &agent);
+    }
+    if !closing_runs.is_empty() {
+        core.names().note_runs(closing_runs);
     }
     let trees: Vec<_> = (agent_ids.iter())
         .filter_map(|id| core.workspaces().agent(id)?.worktree)

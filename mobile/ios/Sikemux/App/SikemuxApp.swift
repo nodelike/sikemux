@@ -209,7 +209,8 @@ struct ScreenFor: View {
         case .newChat(let core, let project, let launcher):
             NewChatScreen(core: core, project: project, launcher: launcher)
         case .pairing(let core): HostScoped(core: core) { PairingScreen(core: core) }
-        case .hostSignIn: HostSignInScreen()
+        case .hostSignIn(let code, let serverOrigin):
+            HostSignInScreen(code: code, serverOrigin: serverOrigin)
         case .deleteAccount: DeleteAccountScreen()
         case .share(let id, let key, let serverOrigin):
             ShareScreen(id: id, key: key, serverOrigin: serverOrigin)

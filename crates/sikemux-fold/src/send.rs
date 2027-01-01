@@ -1147,11 +1147,7 @@ impl Fold {
             Some(session) => fold.subs.remove(session).map(|sub| sub.rows),
             None => Some(std::mem::take(&mut fold.main.rows)),
         };
-        let mut rows: Vec<Row> = folded
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| wanted.keeps(row.index))
-            .collect();
+        let mut rows: Vec<Row> = folded.unwrap_or_default();
         for row in &mut rows {
             for part in &mut row.msg.parts {
                 match part {
@@ -1170,8 +1166,61 @@ impl Fold {
             }
         }
         if session.is_none() {
-            super::turns::settle_all(&mut rows);
+            // Settle over the whole turns read from history before filtering to `wanted`, so a
+            // mid-turn split keeps its full fold without prematurely settling a live or unfollowed
+            // failed last turn.
+            let after_page: &[Row] = rows.last().map_or(&[], |last| {
+                self.main
+                    .rows
+                    .iter()
+                    .position(|row| row.index > last.index)
+                    .and_then(|pos| self.main.rows.get(pos..))
+                    .unwrap_or(&[])
+            });
+            let has_later_turn = after_page
+                .iter()
+                .any(|row| row.msg.role != ChatRole::Assistant || row.msg.opens_turn.is_some());
+            let final_run_ended = rows.last().is_some_and(|last| {
+                if last.msg.role != ChatRole::Assistant {
+                    return false;
+                }
+                let start = rows
+                    .iter()
+                    .rposition(|row| {
+                        row.msg.role != ChatRole::Assistant || row.msg.opens_turn.is_some()
+                    })
+                    .map_or(0, |pos| {
+                        if rows
+                            .get(pos)
+                            .is_some_and(|row| row.msg.role == ChatRole::Assistant)
+                        {
+                            pos
+                        } else {
+                            pos + 1
+                        }
+                    });
+                rows.get(start..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|row| row.finished || row.stopped)
+            });
+            let running = self.head.running
+                && !has_later_turn
+                && !final_run_ended
+                && fold.head.error.is_none();
+            let tail_settled = after_page
+                .iter()
+                .any(|row| row.finished || row.stopped || row.msg.fold.is_some())
+                || after_page
+                    .last()
+                    .is_some_and(super::stream::row_has_visible_text);
+            let cut_end = !running
+                && matches!(wanted, PageOf::Before(_))
+                && !after_page.is_empty()
+                && (has_later_turn || tail_settled);
+            super::turns::settle_all(&mut rows, running, cut_end);
         }
+        rows.retain(|row| wanted.keeps(row.index));
         let mut sent: Vec<ChatMessage> = rows.iter().map(whole_row).collect();
         let cut = within(&mut sent, budget, matches!(wanted, PageOf::Before(_)));
         let kept: Vec<&Row> = rows

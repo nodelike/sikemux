@@ -89,6 +89,8 @@ jobs:
 
   build:
     name: ${{ matrix.part.name }} for Windows ${{ matrix.target.arch }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -120,17 +122,26 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
       - name: Set the version
         id: version
         env:
           VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$VERSION" ]; then
             VERSION="$(scripts/stamp-nightly.sh)"
-          elif ! grep -q "\"version\": \"$VERSION\"" package.json; then
-            scripts/set-version.sh "$VERSION"
+          elif [ -f scripts/release-history.mjs ] && [[ "$VERSION" == *-nightly.* ]]; then
+            VERSION="$(scripts/stamp-nightly.sh "$VERSION")"
+          else
+            if ! grep -q "\"version\": \"$VERSION\"" package.json; then
+              scripts/set-version.sh "$VERSION"
+            fi
+            if [ -f scripts/release-history.mjs ]; then
+              node scripts/release-history.mjs "$VERSION" HEAD --stable >RELEASE_CHANGES.md
+            fi
           fi
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
 
@@ -320,7 +331,8 @@ jobs:
         id: version
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ inputs.version || needs.build.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$VERSION" ]; then
             VERSION="$(scripts/stamp-nightly.sh)"

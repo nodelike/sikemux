@@ -26,7 +26,6 @@ use crate::core::ChatAsk;
 use crate::ui::list_picker::{Choose, Close, Next, Previous};
 use crate::worktrees::switch::Switch;
 use sikemux_calls::workspace::AgentPatch;
-use sikemux_calls::workspace::UpdateAgentParams;
 
 /// Puts `text` at the end of the draft after a blank line, keeping what it holds, chips
 /// and all, with the caret after it.
@@ -124,6 +123,8 @@ pub struct Composing {
     pub tracked_context: HashMap<String, ChatContext>,
     /// Why the core turned down the last message, until the next is sent.
     pub refusal: Option<SharedString>,
+    /// Whether `refusal` came from a transport disconnect and should clear on reconnect.
+    pub refusal_transient: bool,
     /// Where a stash operation on this composer stands: idle, saving in flight, or just stashed
     /// with its snapshot so Undo can put it back immediately.
     pub stash: StashState,
@@ -185,6 +186,14 @@ pub struct Sent {
 }
 
 impl Composing {
+    /// Says `hint` while the draft is empty.
+    pub fn say(&mut self, hint: SharedString, cx: &mut App) {
+        if self.hint != hint {
+            self.hint = hint;
+            cx.notify(self.view.entity_id());
+        }
+    }
+
     pub fn is_stashing(&self) -> bool {
         matches!(self.stash, StashState::Stashing)
     }
@@ -224,6 +233,25 @@ impl Composing {
     /// Whether nothing is written and no file is going.
     pub fn is_empty(&self, cx: &App) -> bool {
         self.draft.read(cx).value().is_empty() && self.attachments.is_empty()
+    }
+
+    pub fn set_refusal(&mut self, error: impl Into<SharedString>, transient: bool) {
+        self.refusal = Some(error.into());
+        self.refusal_transient = transient;
+    }
+
+    pub fn clear_refusal(&mut self) {
+        self.refusal = None;
+        self.refusal_transient = false;
+    }
+
+    pub fn clear_transient_refusal(&mut self) -> bool {
+        if self.refusal_transient && self.refusal.is_some() {
+            self.refusal = None;
+            self.refusal_transient = false;
+            return true;
+        }
+        false
     }
 }
 
@@ -581,6 +609,7 @@ pub fn drafting(
     let notice = sent_notice(composing, owner, &this);
     let acts = bench.dictation_acts(owner, cx);
     let composer = Composer::new(&composing.draft, provider, label, on_send, on_stop)
+        .hint(composing.hint.clone())
         .notice(notice)
         .attachments(
             tiles,
@@ -766,7 +795,7 @@ pub(super) fn composer(
             composer.snapshot(snapshot(&agent.id, &this))
         })
         .live_call(call_active, on_live_call)
-        .suggestion(composing.suggested.clone());
+        .suggested(composing.suggested.is_some());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
     let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
@@ -913,11 +942,11 @@ pub(super) fn composer(
     if model.is_some() || effort.is_some() {
         composer = composer.pickers(model, effort, pick.clone());
     }
-    let mode = (head.map(|head| head.permission_mode))
-        .or_else(|| saved.map(|saved| saved.permission_mode))
+    let mode = bench
+        .effective_permission_mode(&agent.id)
         .filter(|_| kind.is_some_and(|kind| kind.bypass));
     if let Some(mode) = mode {
-        let held = head.is_some_and(|head| head.changing_mode || !head.permissions.is_empty());
+        let held = head.is_some_and(|head| !head.permissions.is_empty());
         let agent = agent.id.clone();
         let offered = [
             Some(PermissionMode::WorkspaceWrite),
@@ -930,7 +959,7 @@ pub(super) fn composer(
             offered: offered.into_iter().flatten().collect(),
             held,
             pick: Rc::new(move |chosen, _, cx| {
-                this.update(cx, |bench, _| bench.switch_mode(&agent, chosen))
+                this.update(cx, |bench, cx| bench.switch_mode(&agent, chosen, cx))
                     .ok();
             }),
             work: head
@@ -1318,7 +1347,7 @@ impl Chat {
         open: &[&Question],
     ) -> Option<Answering> {
         if let Some(composing) = self.composer.as_mut() {
-            composing.refusal = None;
+            composing.clear_refusal();
             composing.attachments.clear();
             composing.context.clear();
             composing.tracked_context.clear();
@@ -1476,6 +1505,7 @@ impl Workbench {
                         if let Some(composing) = bench.composing_mut(&owner) {
                             composing.focused = true;
                         }
+                        crate::keyboard::reclaim_native_keyboard(window);
                     }
                     InputEvent::Blur => {
                         if let Some(composing) = bench.composing_mut(&owner) {
@@ -1491,7 +1521,8 @@ impl Workbench {
                 self.voice.clone(),
                 crate::chat::dictate(owner, cx.weak_entity()),
             );
-            cx.new(|cx| crate::voice::MicButton::new(voice, toggle, cx))
+            let slim = About::slim(owner);
+            cx.new(|cx| crate::voice::MicButton::new(voice, toggle, slim, cx))
         };
         let bench = cx.weak_entity();
         let agent = self.agent_by_id(owner);
@@ -1518,6 +1549,7 @@ impl Workbench {
             tracked: None,
             tracked_context: HashMap::new(),
             refusal: None,
+            refusal_transient: false,
             stash: StashState::Idle,
             stage: ComposeStage::Writing,
             synced: Default::default(),
@@ -1549,6 +1581,7 @@ impl Workbench {
             crate::terminal::hand_to(self, key, text, cx);
             if let Some(focus) = self.terminals.focus(key) {
                 window.focus(focus, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
             }
             return;
         }
@@ -1683,17 +1716,12 @@ impl Workbench {
         });
         let hint = suggested.clone().unwrap_or(hint);
         composing.suggested = suggested;
-        if composing.hint == hint {
-            return;
-        }
-        composing.hint = hint.clone();
-        composing
-            .draft
-            .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
+        composing.say(hint, cx);
     }
 
     fn chat_may_take_focus(&self, agent: &str, cx: &App) -> bool {
         if self.stage_covered(cx)
+            || self.popover_focus(cx).is_some()
             || self.overlays.take_keys()
             || self.front_asks().is_some()
             || self.waits_for_keys()
@@ -1780,7 +1808,14 @@ impl Workbench {
             return;
         }
         match About::of(agent) {
-            Some(About::Call(call)) if primary => return self.follow_up(call, window, cx),
+            Some(About::Call(call))
+                if primary
+                    && self
+                        .call_at(call)
+                        .is_some_and(|(_, call)| crate::calls::reply::can_follow_up(call)) =>
+            {
+                return self.follow_up(call, window, cx);
+            }
             Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
@@ -1852,7 +1887,7 @@ impl Workbench {
                 .get_mut(agent)
                 .and_then(|chat| chat.composer.as_mut())
             {
-                composing.refusal = Some(refused.into());
+                composing.set_refusal(refused, false);
             }
             self.redraw_composer(agent, cx);
             self.parts.redraw(&self.parts.stage, cx);
@@ -1916,19 +1951,69 @@ impl Workbench {
         }
     }
 
-    /// Whether the agent asks before it acts, kept for its next session and changed in the one running.
-    pub fn switch_mode(&self, agent: &str, mode: PermissionMode) {
-        self.chat_target(agent)
-            .call_typed::<call::UpdateAgent>(UpdateAgentParams::new(
-                agent,
-                AgentPatch {
-                    permission_mode: Some(mode),
-                    ..AgentPatch::default()
-                },
-            ));
+    /// The live permission mode shown in the composer and menus: optimistic user
+    /// selection first, then running chat head, then persisted workspace agent.
+    pub(crate) fn effective_permission_mode(&self, agent: &str) -> Option<PermissionMode> {
+        if let Some(opt) = self.chats.optimistic_modes.get(agent) {
+            return Some(opt.mode);
+        }
+        self.authoritative_permission_mode(agent)
+    }
+
+    pub(crate) fn authoritative_permission_mode(&self, agent: &str) -> Option<PermissionMode> {
+        self.chats
+            .open
+            .get(agent)
+            .filter(|chat| chat.mark.is_some())
+            .and_then(|chat| chat.state.as_ref())
+            .map(|head| head.permission_mode)
+            .or_else(|| self.saved_agent(agent).map(|saved| saved.permission_mode))
+            .or_else(|| {
+                self.chats
+                    .open
+                    .get(agent)
+                    .and_then(|chat| chat.state.as_ref())
+                    .map(|head| head.permission_mode)
+            })
+    }
+
+    pub(crate) fn reconcile_optimistic_mode(&mut self, agent: &str) -> bool {
+        let Some(opt) = self.chats.optimistic_modes.get(agent).copied() else {
+            return false;
+        };
+        if opt.in_flight {
+            return false;
+        }
+        let confirmed = self.authoritative_permission_mode(agent) == Some(opt.mode);
+        let expired = opt
+            .settled_at
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+        if confirmed || expired {
+            self.chats.optimistic_modes.remove(agent);
+            return true;
+        }
+        false
+    }
+
+    /// Whether the agent asks before it acts, flipped optimistically in UI and
+    /// reconciled with the core in strict per-agent click order.
+    pub fn switch_mode(&mut self, agent: &str, mode: PermissionMode, cx: &mut Context<Self>) {
+        let generation = crate::chat::next_mode_generation();
+        self.chats.optimistic_modes.insert(
+            agent.to_owned(),
+            crate::chat::OptimisticMode {
+                mode,
+                generation,
+                in_flight: true,
+                settled_at: None,
+            },
+        );
+        self.redraw_composer(agent, cx);
+        self.parts.redraw_set(crate::workbench::PartSet::AGENTS, cx);
         self.ask_chat(ChatAsk::Mode {
             agent: agent.to_owned(),
             mode,
+            generation,
         });
     }
 }

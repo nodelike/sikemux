@@ -130,7 +130,7 @@ pub(crate) fn move_project(core: &Core, moving: &ProjectMove, items: &mut Items)
         }
         let log = saved.closed.entry(moving.into.id.clone()).or_default();
         log.extend(took);
-        log.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+        sikemux_base::sort::by_key(log, |entry| std::cmp::Reverse(entry.at));
     });
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn projects<'a>(
     let mut projects: Vec<ProjectNow> = (workspace.projects().into_iter())
         .filter_map(|project| {
             let mut rows = strips.remove(&project.id).unwrap_or_default();
-            rows.sort_by_key(|row| (row.group, row.since));
+            sikemux_base::sort::by_key(&mut rows, |row| (row.group, row.since));
             let closed = closed.get(&project.id).cloned().unwrap_or_default();
             let release =
                 (reads.get(&*project.path.to_string_lossy())).and_then(|read| read.release.clone());
@@ -236,7 +236,7 @@ pub(crate) fn projects<'a>(
         })
         .collect();
     drop(reads);
-    projects.sort_by(|a, b| a.project.cmp(&b.project));
+    sikemux_base::sort::by(&mut projects, |a, b| a.project.cmp(&b.project));
     projects
 }
 
@@ -579,10 +579,10 @@ const CI_AGAIN: Duration = Duration::from_secs(60);
 /// its agents' fixes is.
 pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
     let (core, path) = (core.clone(), path.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let read = {
             let (core, path) = (core.clone(), path.clone());
-            tokio::task::spawn_blocking(move || release_of(&core, &path)).await
+            sikemux_base::runtime::spawn_blocking(move || release_of(&core, &path)).await
         };
         let Ok(Some((mut release, tip))) = read else {
             return;
@@ -626,7 +626,7 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
         );
         if tip_moved || tag_moved {
             let (core, path) = (core.clone(), path.clone());
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
                 if tip_moved {
                     super::turn_state::branch_moved(&core, &path);
                 }
@@ -641,7 +641,7 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
         }
         if going {
             let weak = Arc::downgrade(&core);
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 tokio::time::sleep(CI_AGAIN).await;
                 if let Some(core) = weak.upgrade() {
                     refs_moved(&core, &path);

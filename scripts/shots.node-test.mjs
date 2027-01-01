@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { removeTempDir } from "./lib/shots-cache.mjs";
 import {
   fetchCommitArgs,
   guardCheckout,
@@ -18,6 +19,7 @@ import {
   isShallowRepo,
   SAFE_SHOOTER,
 } from "./lib/shots-checkout.mjs";
+import { filmEnv } from "./lib/shots-env.mjs";
 
 // On 22 Nov a teammate ran the shots.mjs of its own branch, behind the fix, and the throwaway core
 // it started opened Google's Antigravity sign-in page in the person's browser.
@@ -230,3 +232,138 @@ test(
     }
   },
 );
+
+test("removeTempDir recovers from late writes during teardown (ENOTEMPTY race)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shots-enotempty-"));
+  const home = join(dir, "run", "home");
+  mkdirSync(home, { recursive: true });
+  for (let i = 0; i < 40; i += 1) {
+    writeFileSync(join(home, `f${i}`), "x");
+  }
+  const writer = spawn(process.execPath, [
+    "-e",
+    `
+      const fs = require("node:fs");
+      const target = ${JSON.stringify(join(home, ".zsh_history"))};
+      const end = Date.now() + 150;
+      while (Date.now() < end) {
+        try { fs.writeFileSync(target, "cmd\\n"); } catch {}
+      }
+    `,
+  ]);
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const warnings = [];
+    const removed = removeTempDir(dir, {
+      warn: (msg) => warnings.push(msg),
+      maxPasses: 3,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+    assert.equal(removed, true);
+    assert.equal(existsSync(dir), false);
+    assert.deepEqual(warnings, []);
+  } finally {
+    writer.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "zlogin disables zsh history saving in a throwaway HOME even after /etc/zshrc",
+  { skip: process.platform === "win32" || !existsSync("/bin/zsh") },
+  () => {
+    const home = mkdtempSync(join(tmpdir(), "shots-zlogin-"));
+    try {
+      writeFileSync(join(home, ".zshrc"), 'PROMPT="%1~ > "\n');
+      writeFileSync(join(home, ".zlogin"), "unset HISTFILE\nSAVEHIST=0\n");
+      const res = spawnSync(
+        "/bin/zsh",
+        [
+          "-i",
+          "-l",
+          "-c",
+          "print -r -- HISTFILE=${HISTFILE:-} SAVEHIST=$SAVEHIST",
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            HOME: home,
+            HISTFILE: "/dev/null",
+            SAVEHIST: "0",
+          },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /HISTFILE= SAVEHIST=0/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+);
+
+test("filmEnv strips host model, provider, XDG, and Sikemux env vars while isolating paths", () => {
+  const work = "/tmp/sxshot-test";
+  const env = filmEnv(work, {
+    HOME: "/Users/alice",
+    PATH: "/usr/bin:/bin",
+    TMPDIR: "/tmp",
+    SIKEMUX_SANDBOX_LOOPBACK_PORTS: "41001,41002",
+    SIKEMUX_DATA_DIR: "/Users/alice/private-data",
+    SIKEMUX_CORE_SOCKET: "/Users/alice/live.sock",
+    SIKEMUX_API_URL: "https://internal.example",
+    XDG_CONFIG_HOME: "/Users/alice/.config",
+    XDG_DATA_HOME: "/Users/alice/.local/share",
+    XDG_CACHE_HOME: "/Users/alice/.cache",
+    ZDOTDIR: "/Users/alice/.zsh",
+    GH_TOKEN: "ghp_secret",
+    OLLAMA_HOST: "http://127.0.0.1:11434",
+    OMLX_API_KEY: "omlx-secret",
+    LMSTUDIO_API_TOKEN: "lms-secret",
+    ANTHROPIC_API_KEY: "sk-ant-secret",
+    CLAUDE_CONFIG_DIR: "/Users/alice/.claude",
+    OPENAI_API_KEY: "sk-openai-secret",
+    OPENROUTER_API_KEY: "sk-or-secret",
+    GEMINI_API_KEY: "gem-secret",
+    GOOGLE_API_KEY: "goog-secret",
+    ZHIPU_API_KEY: "zhipu-secret",
+    DEEPSEEK_API_KEY: "ds-secret",
+  });
+
+  assert.equal(env.HOME, "/Users/alice");
+  assert.equal(env.PATH, "/usr/bin:/bin");
+  assert.equal(env.TMPDIR, "/tmp");
+  assert.equal(env.SIKEMUX_SANDBOX_LOOPBACK_PORTS, "41001,41002");
+
+  assert.equal(env.SIKEMUX_CONFIG_DIR, join(work, "config"));
+  assert.equal(env.XDG_CONFIG_HOME, join(work, "xdg/config"));
+  assert.equal(env.XDG_DATA_HOME, join(work, "xdg/data"));
+  assert.equal(env.XDG_CACHE_HOME, join(work, "xdg/cache"));
+  assert.equal(env.XDG_STATE_HOME, join(work, "xdg/state"));
+  assert.equal(env.SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY, "1");
+  assert.equal(env.HISTFILE, "/dev/null");
+  assert.equal(env.SAVEHIST, "0");
+
+  for (const key of [
+    "SIKEMUX_DATA_DIR",
+    "SIKEMUX_CORE_SOCKET",
+    "SIKEMUX_API_URL",
+    "ZDOTDIR",
+    "GH_TOKEN",
+    "OLLAMA_HOST",
+    "OMLX_API_KEY",
+    "LMSTUDIO_API_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CONFIG_DIR",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ZHIPU_API_KEY",
+    "DEEPSEEK_API_KEY",
+  ]) {
+    assert.equal(key in env, false, `expected ${key} to be stripped`);
+  }
+});

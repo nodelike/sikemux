@@ -86,6 +86,11 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
                     })
                 })
                 .collect();
+            let domains = if entry.category == VaultCategory::Payments {
+                Vec::new()
+            } else {
+                entry.domains
+            };
             let mut obj = json!({
                 "id": entry.id,
                 "ref": format!("vault:{}", entry.id),
@@ -93,7 +98,7 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
                 "category": entry.category.as_str(),
                 "scope": entry.scope,
                 "source": entry.source.kind_str(),
-                "domains": entry.domains,
+                "domains": domains,
                 "deliveryMode": entry.delivery_mode,
                 "deliveryNote": entry.delivery_note,
                 "agentReadable": entry.agent_readable,
@@ -732,7 +737,7 @@ pub(crate) async fn tool_read_local(
         // Extract with a full scan window so a private key embedded inside compressed DOCX/PDF
         // text is still caught even when the caller requested a small maxChars slice.
         let scan_limit = MAX_READ_MAX_CHARS;
-        let extracted = tokio::task::spawn_blocking(move || {
+        let extracted = sikemux_base::runtime::spawn_blocking(move || {
             sikemux_pages::office::extract_text_from_bytes(
                 &bytes,
                 Some(&filename),

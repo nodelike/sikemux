@@ -259,3 +259,100 @@ async fn proof_badge_is_not_attached_to_asks() {
     let chief_about = placed(&team.core, chief_about);
     assert!(chief_about.proof.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a2a_trust_call_surfaces_on_story_deck_with_deterministic_placement() {
+    use sikemux_view::teammates::Teammate;
+
+    let team = Team::new().await;
+    // Create a second project that has a chief, while `team.path` has none open yet.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_proj = crate::server::workspace::add_project(
+        &team.core,
+        AddProjectParams::at(other_dir.path().to_owned()),
+    )
+    .await
+    .expect("other project");
+    let other_path = other_proj.path.to_string_lossy().into_owned();
+    team.core.names().give(
+        Starting {
+            agent_id: "z-chief",
+            project: other_path.clone(),
+            provider: None,
+            resume_id: None,
+        },
+        HashSet::new(),
+    );
+    let chief_draft = json!({
+        "id": "z-chief",
+        "provider": "claude",
+        "project": other_proj.id,
+        "cwd": other_dir.path(),
+        "title": "Chief",
+        "permissionMode": "auto",
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    team.core
+        .workspaces()
+        .put_agent_draft(chief_draft)
+        .expect("chief draft");
+    team.core
+        .workspaces()
+        .set_chief(&other_proj.id, "z-chief", 1)
+        .expect("set other chief");
+
+    // Raise a trust call with empty asker.agent_id and from_person set (matching ensure_a2a_trust_call).
+    let call_id = person_calls::raise_with_from_person(
+        &team.core,
+        Raise {
+            project: team.path.clone(),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: "Alice".into(),
+                cli: String::new(),
+                chief: false,
+            },
+            question: "Allow Alice's agents to contact yours?".into(),
+            context: None,
+            options: Vec::new(),
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            key: Some("a2a-trust:org-1:mem-alice".into()),
+            yes: None,
+        },
+        Teammate {
+            member: "mem-alice".into(),
+            name: "Alice".into(),
+            picture: None,
+            you: false,
+        },
+    )
+    .expect("trust call raised");
+
+    // 1. With no open chats in team.path, falls back deterministically to the other project's chief.
+    let mut calls = person_calls::shown(&team.core);
+    place(&team.core, &mut calls);
+    let shown = calls
+        .into_iter()
+        .find(|c| c.id == call_id)
+        .expect("trust call must be shown");
+    assert_eq!(
+        shown.from_person.as_ref().map(|p| p.name.as_str()),
+        Some("Alice")
+    );
+    assert_eq!(shown.shown_in, vec!["z-chief"]);
+
+    // 2. Once team.path has top chats open, the trust call surfaces on its own project's top chats.
+    team.open("chat-a", None);
+    assert_eq!(team.desks(&call_id), vec!["chat-a"]);
+
+    // 3. Once team.path gets a chief, the trust call routes straight to that chief.
+    team.chief();
+    assert_eq!(team.desks(&call_id), vec!["chief"]);
+}

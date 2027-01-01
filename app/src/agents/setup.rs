@@ -25,7 +25,6 @@ use sikemux_calls::params::NoParams;
 use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 use sikemux_view::agent_accounts::FREE_MODELS;
-use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
 
@@ -89,6 +88,11 @@ impl Found {
     /// Whether Sikemux knows how to install it.
     pub fn has_install(&self) -> bool {
         self.install.is_some()
+    }
+
+    /// Whether it has a sign-in of its own.
+    pub fn has_login(&self) -> bool {
+        self.login.is_some()
     }
 }
 
@@ -168,14 +172,13 @@ pub struct Setup {
     pub elsewhere: Vec<Elsewhere>,
     sheet: Option<Sheet>,
     behind: Vec<Sheet>,
-    /// An install or sign-in ended, however it did, since this was last cleared.
-    pub ended: bool,
     /// Status is being read again at the person's asking.
     pub checking: bool,
     /// Why the initial load of this host's agents failed, while `found` is still absent.
     pub load_error: Option<String>,
     /// Incremented on each read so late answers from a previous read are dropped.
     read_generation: u64,
+    reads: u64,
     /// A read is due shortly, to follow an account host's update.
     following: bool,
     /// The last exits heard, for a command whose spawn reply came after its exit.
@@ -228,10 +231,45 @@ impl Setup {
         matches!(sheet.phase, Phase::Running | Phase::Checking).then(|| sheet.doing())
     }
 
-    /// What the sheet tried to do to `kind`, when it failed and is still up.
+    /// What the sheet tried to do to `kind` and could not: it stopped short, or ended with the
+    /// agent still not found or not signed in.
     pub fn failure(&self, kind: &str) -> Option<Doing> {
         let sheet = self.sheet.as_ref().filter(|sheet| sheet.kind == kind)?;
-        matches!(sheet.phase, Phase::Failed(_) | Phase::Refused(_)).then(|| sheet.doing())
+        let failed = match &sheet.phase {
+            Phase::Failed(_) | Phase::Refused(_) | Phase::Done(None) => true,
+            Phase::Done(Some(AgentStatus::SignedOut { .. })) => !sheet.install,
+            Phase::Done(Some(AgentStatus::Broken { .. })) => sheet.install,
+            Phase::Running | Phase::Checking | Phase::Done(_) => false,
+        };
+        failed.then(|| sheet.doing())
+    }
+
+    /// The agent whose install worked and which now needs a sign-in.
+    pub fn wants_sign_in(&self) -> Option<&str> {
+        let sheet = self.sheet.as_ref().filter(|sheet| sheet.install)?;
+        matches!(
+            sheet.phase,
+            Phase::Done(Some(AgentStatus::SignedOut { .. }))
+        )
+        .then_some(sheet.kind.as_str())
+    }
+
+    /// The agent whose step ended with it usable.
+    pub fn worked(&self) -> Option<&str> {
+        let sheet = self.sheet.as_ref()?;
+        matches!(&sheet.phase, Phase::Done(Some(status)) if usable(status))
+            .then_some(sheet.kind.as_str())
+    }
+
+    /// How many times this host's agents have been read.
+    pub fn reads(&self) -> u64 {
+        self.reads
+    }
+
+    /// The agent the sheet is about, the command it ran, and which of its two jobs that was.
+    pub fn ran(&self) -> Option<(&str, &str, Doing)> {
+        let sheet = self.sheet.as_ref()?;
+        Some((&sheet.kind, &sheet.shown, sheet.doing()))
     }
 
     /// Whether the sheet shows `session`, whose last output stays readable after it ends.
@@ -246,18 +284,6 @@ impl Setup {
         self.sheet.as_ref().map(state)
     }
 
-    /// Whether a sheet is up, running or not.
-    pub fn shown(&self) -> bool {
-        self.sheet.is_some()
-    }
-
-    /// Whether the sheet's command stopped short.
-    pub fn sheet_failed(&self) -> bool {
-        self.sheet
-            .as_ref()
-            .is_some_and(|sheet| matches!(sheet.phase, Phase::Failed(_) | Phase::Refused(_)))
-    }
-
     /// Whether the sheet's command is still going, which another must wait for.
     pub fn busy(&self) -> bool {
         self.sheet
@@ -265,7 +291,7 @@ impl Setup {
             .is_some_and(|sheet| matches!(sheet.phase, Phase::Running | Phase::Checking))
     }
 
-    /// Forgets the sheet once its command is over, leaving one still running to Settings.
+    /// Forgets the sheet once its command is over.
     pub fn drop_finished(&mut self) {
         if !self.busy() {
             self.sheet = None;
@@ -370,6 +396,7 @@ impl Setup {
             return false;
         }
         self.checking = false;
+        self.reads = self.reads.wrapping_add(1);
         match result {
             Ok(found) => {
                 self.load_error = None;
@@ -1192,7 +1219,9 @@ fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
         let _ = window.update(cx, |_, window, cx| {
             this.update(cx, |bench, _| {
                 // Output already printed at another width would wrap again, its top out of sight.
-                let (cols, rows) = crate::terminal::fit(bench, terminal_room(), window);
+                let room = crate::screens::welcome::strip_room(bench, window)
+                    .unwrap_or_else(terminal_room);
+                let (cols, rows) = crate::terminal::fit(bench, room, window);
                 let _ = bench.asks.send(Ask::Spawn {
                     spawn: Box::new(TerminalSpawn {
                         cols,
@@ -1214,27 +1243,16 @@ fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
                 .iter_mut()
                 .chain(setup.behind.iter_mut())
                 .find(|sheet| sheet.kind == kind && sheet.session.is_none());
-            let refused = match (waiting, session) {
-                (Some(sheet), Ok(Ok(session))) => {
-                    sheet.session = Some(session);
-                    false
-                }
-                (Some(sheet), Ok(Err(error))) => {
-                    sheet.phase = Phase::Refused(error);
-                    true
-                }
+            match (waiting, session) {
+                (Some(sheet), Ok(Ok(session))) => sheet.session = Some(session),
+                (Some(sheet), Ok(Err(error))) => sheet.phase = Phase::Refused(error),
                 (Some(sheet), Err(_)) => {
                     sheet.phase = Phase::Refused(t!("the core is not connected").to_owned());
-                    true
                 }
                 (None, Ok(Ok(session))) => {
                     let _ = bench.asks.send(Ask::Terminal(session, TerminalAsk::Kill));
-                    false
                 }
-                (None, _) => false,
-            };
-            if refused {
-                note_tried(bench);
+                (None, _) => {}
             }
             settle(bench, cx);
             redraw(bench, cx);
@@ -1242,15 +1260,6 @@ fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
     })
     .detach();
     redraw(bench, cx);
-}
-
-/// Remembers that a step has ended, across a relaunch, so the setup can offer a way past it.
-fn note_tried(bench: &mut Workbench) {
-    bench.agent_setup.ended = true;
-    let preferences = bench.preferences();
-    if !preferences.onboarding_complete && !preferences.onboarding_tried {
-        crate::settings::set(bench, PreferenceChange::OnboardingTried(true));
-    }
 }
 
 /// Reads again where every agent stands, past what the core last heard.
@@ -1330,7 +1339,6 @@ fn ended(
     };
     if code != Some(0) {
         sheet.phase = Phase::Failed(code);
-        note_tried(bench);
         read(bench, cx);
         return redraw(bench, cx);
     }
@@ -1338,7 +1346,6 @@ fn ended(
     let kind = sheet.kind.clone();
     let install = sheet.install;
     let config_path = sheet.config_path.clone();
-    note_tried(bench);
     let config = match install {
         true => bench
             .accounts
@@ -1392,14 +1399,23 @@ fn ended(
     redraw(bench, cx);
 }
 
+/// Lets a running install go on with no sheet, and ends a sign-in, which needs one.
+pub fn put_behind(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let setup = &mut bench.agent_setup;
+    setup.drop_finished();
+    let Some(sheet) = setup.sheet.take_if(|sheet| sheet.install) else {
+        return close(bench, cx);
+    };
+    setup.behind.retain(|each| each.kind != sheet.kind);
+    setup.behind.push(sheet);
+    redraw(bench, cx);
+}
+
 /// Closes the sheet, ending its command when it still runs.
 pub fn close(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let Some(sheet) = bench.agent_setup.sheet.take() else {
         return;
     };
-    if matches!(sheet.phase, Phase::Running | Phase::Checking) {
-        note_tried(bench);
-    }
     if let (Some(session), Phase::Running) = (sheet.session, &sheet.phase) {
         let _ = bench.asks.send(Ask::Terminal(session, TerminalAsk::Kill));
     }
@@ -1549,6 +1565,31 @@ fn body(
     Some(screen)
 }
 
+/// The sheet's terminal alone, for the first run, which draws it under the agent's own tile.
+pub fn output(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let session = bench.agent_setup.sheet.as_ref()?.session?;
+    let session = session.to_string();
+    Some(crate::terminal::pane(
+        bench,
+        this,
+        &Place::This,
+        &session,
+        cx,
+    ))
+}
+
+/// What takes the keys while a sign-in asks its questions in the sheet's terminal.
+pub fn asking(bench: &Workbench) -> Option<(SessionId, FocusHandle)> {
+    let sheet = bench.agent_setup.sheet.as_ref()?;
+    let asks = !sheet.install && matches!(sheet.phase, Phase::Running);
+    let session = sheet.session.filter(|_| asks)?;
+    Some((session, terminal_focus(bench)?))
+}
+
 /// What takes the keys in the running command's terminal, once it has been drawn.
 fn terminal_focus(bench: &Workbench) -> Option<FocusHandle> {
     let session = bench.agent_setup.sheet.as_ref()?.session?;
@@ -1556,12 +1597,16 @@ fn terminal_focus(bench: &Workbench) -> Option<FocusHandle> {
 }
 
 /// The install or sign-in box over the window while one shows. Its terminal takes the keys
-/// once it is drawn, and Escape and Enter answer the box once the command has ended.
+/// once it is drawn, and Escape and Enter answer the box once the command has ended. The first
+/// run draws both in the agent's tile instead.
 pub fn sheet(
     bench: &Workbench,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
+    if crate::screens::welcome::is_up(bench) {
+        return None;
+    }
     let screen = body(bench, this, cx)?;
     let sheet = bench.agent_setup.sheet.as_ref()?;
     let terminal = match sheet.phase {

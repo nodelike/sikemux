@@ -1,5 +1,5 @@
-//! Swarm, Devices, the Library and Thoughts take the stage's place while the rails and the tab bar
-//! stay, as Settings do: neither adds a tab, and closing one shows the tab that was in front again.
+//! Devices, the Library and Thoughts take the stage's place while the rails and the tab bar stay,
+//! as Settings do: none adds a tab, and closing one shows the tab that was in front again.
 
 use std::cell::Cell;
 
@@ -9,7 +9,6 @@ use crate::workbench::{PartSet, Workbench};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
-    Swarm,
     Devices,
     Library,
     Thoughts,
@@ -70,7 +69,6 @@ impl Workbench {
     /// What holds the keys while the screen is shown.
     pub(crate) fn screen_focus(&self, cx: &gpui_kit::App) -> Option<FocusHandle> {
         Some(match self.screen()? {
-            Screen::Swarm => self.swarm.focus.clone(),
             Screen::Devices => self.hosts_page.focus.clone(),
             Screen::Library => self.library.focus.clone(),
             Screen::Thoughts => self.thoughts_focus(cx),
@@ -78,7 +76,6 @@ impl Workbench {
     }
 
     fn screen_changed(&mut self, cx: &mut Context<Self>) {
-        self.watch_swarm();
         self.watch_hosts_page();
         self.watch_thoughts(cx);
         if self.screen() != Some(Screen::Library) {
@@ -101,7 +98,6 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         });
     }
     let page = match shown.screen {
-        Screen::Swarm => crate::swarm::pane(bench, cx),
         Screen::Devices => crate::hosts::page::pane(bench, cx),
         Screen::Library => crate::pages::library::pane(bench, window, cx),
         Screen::Thoughts => crate::thoughts::pane(bench, cx),

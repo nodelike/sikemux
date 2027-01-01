@@ -663,8 +663,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(http: &Client, url: &Url) ->
     if !response.status().is_success() {
         return Err(format!("HTTP {} from {url}", response.status()));
     }
-    response
-        .json::<T>()
+    sikemux_base::json::response_json::<T>(response)
         .await
         .map_err(|error| format!("invalid JSON from {url}: {error}"))
 }
@@ -1681,24 +1680,22 @@ fn attach_broker_auth(
     let signer = signer.ok_or_else(|| {
         "Sign in to your Sikemux account to use this OAuth integration.".to_owned()
     })?;
-    let signed_origin = signer.api_origin().ok_or_else(|| {
-        "Sign in to your Sikemux account to use this OAuth integration.".to_owned()
-    })?;
-    if origin_url(url) != signed_origin.trim_end_matches('/') {
-        return Err(format!(
-            "Refusing to send Sikemux host credentials to OAuth broker origin {} (signed in to {})",
-            origin_url(url),
-            signed_origin.trim_end_matches('/')
-        ));
-    }
     let mut path = url.path().to_owned();
     if let Some(query) = url.query() {
         path.push('?');
         path.push_str(query);
     }
     let (authorization, body_sha256) = signer
-        .sign(method.as_str(), &path, body)
-        .map_err(|error| format!("Could not sign OAuth broker request: {error}"))?;
+        .sign_for_origin(&origin_url(url), method.as_str(), &path, body)
+        .map_err(|error| {
+            if error.starts_with("Sign in to your Sikemux account")
+                || error.starts_with("Refusing to send Sikemux host credentials")
+            {
+                error
+            } else {
+                format!("Could not sign OAuth broker request: {error}")
+            }
+        })?;
     let auth_value = HeaderValue::from_str(&authorization)
         .map_err(|error| format!("invalid OAuth broker authorization header: {error}"))?;
     headers.insert(AUTHORIZATION, auth_value);

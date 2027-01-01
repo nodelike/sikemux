@@ -5,7 +5,7 @@ use alacritty_terminal::term::TermMode;
 use sikemux_wire::terminal::{Mods, MouseAction, MouseButton, TerminalInput};
 
 use super::Terminal;
-use crate::user_shell::configured_shell;
+use sikemux_process::user_shell::configured_shell;
 
 fn modifier(mods: Mods) -> u8 {
     1 + u8::from(mods.shift)

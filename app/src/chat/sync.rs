@@ -166,6 +166,7 @@ impl Chat {
         match news {
             ChatNews::Attached(attachment) | ChatNews::Arrived(attachment) => {
                 self.move_failed = false;
+                self.clear_transient_refusal();
                 if let Some(next) = self.attached(agent, attachment, cx) {
                     ask(self, next);
                 }
@@ -175,6 +176,7 @@ impl Chat {
                 self.stopped(cx);
             }
             ChatNews::Taken(attachment) => {
+                self.clear_transient_refusal();
                 if let Some(composing) = self.composer.as_mut() {
                     if matches!(composing.stage, ComposeStage::Sent(_)) {
                         composing.stage = ComposeStage::Writing;
@@ -238,12 +240,25 @@ impl Chat {
             ChatNews::Found { .. } => {}
             ChatNews::Detail { tool, detail } => self.detail(tool, detail, cx),
             ChatNews::LeftOut { message, parts } => self.left_out(message, parts, cx),
-            ChatNews::Replied { request, error } => self.replied(&request, error),
-            ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
+            ChatNews::Replied {
+                request,
+                error,
+                transient,
+            } => self.replied(&request, error, transient),
+            ChatNews::TaskStopped {
+                task,
+                error,
+                transient,
+            } => self.task_stopped(&task, error, transient),
             ChatNews::MoveFailed { error } => self.move_failed(error),
-            ChatNews::Refused { error, text } => {
+            ChatNews::ModeSettled { .. } => {}
+            ChatNews::Refused {
+                error,
+                text,
+                transient,
+            } => {
                 if let Some(composing) = self.composer.as_mut() {
-                    composing.refusal = Some(error.into());
+                    composing.set_refusal(error, transient);
                     let held = match std::mem::take(&mut composing.stage) {
                         ComposeStage::Sent(sent) if sent.content.text().trim() == text => {
                             Some(sent)
@@ -565,7 +580,7 @@ fn rows_by_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
     use serde_json::json;
     use sikemux_view::chat::{
@@ -581,7 +596,7 @@ mod tests {
     use crate::hosts::Place;
     use crate::workbench::Workbench;
 
-    fn settle(window: &mut VisualTestContext) {
+    pub(crate) fn settle(window: &mut VisualTestContext) {
         for _ in 0..4 {
             window.update(|window, _| window.refresh());
             window.run_until_parked();
@@ -589,7 +604,7 @@ mod tests {
     }
 
     /// A window on the chat of `worker-1`, with both ends of its line to the core.
-    fn chatting(
+    pub(crate) fn chatting(
         cx: &mut gpui::TestAppContext,
     ) -> (
         Entity<Workbench>,
@@ -784,6 +799,7 @@ mod tests {
                 ChatNews::Refused {
                     error: "The chat is not running".into(),
                     text: "ping worker".into(),
+                    transient: false,
                 },
             ))
             .expect("send refused");
@@ -838,6 +854,125 @@ mod tests {
             saw_prompt_attach,
             "expected ChatAsk::Prompt with attach: true after AttachFailed"
         );
+    }
+
+    #[gpui::test]
+    fn transient_disconnect_refusal_clears_on_reconnect_while_core_refusal_persists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, _asked, window) = chatting(cx);
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        settle(window);
+
+        // 1. A transport disconnect refusal surfaces above the composer and clears once core reconnects.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "the connection to the Sikemux core closed".into(),
+                    text: "retry me".into(),
+                    transient: true,
+                },
+            ))
+            .expect("send transient refusal");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("the connection to the Sikemux core closed")
+            );
+            assert!(composing.refusal_transient);
+            assert_eq!(composing.draft.read(cx).value().as_ref(), "retry me");
+        });
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("reconnected");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(composing.refusal.as_deref(), None);
+            assert!(!composing.refusal_transient);
+        });
+
+        // 2. A transient refusal from TaskStopped also clears when ChatNews::Attached arrives.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::TaskStopped {
+                    task: "task-1".into(),
+                    error: Some("the connection to the Sikemux core closed".into()),
+                    transient: true,
+                },
+            ))
+            .expect("send transient task stop error");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("the connection to the Sikemux core closed")
+            );
+        });
+
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
+                    view: json!({
+                        "head": ChatHead::default(),
+                        "rows": [],
+                        "subagents": {},
+                        "olderBefore": null,
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 2,
+                    },
+                })),
+            ))
+            .expect("send attached");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(composing.refusal.as_deref(), None);
+            assert!(!composing.refusal_transient);
+        });
+
+        // 3. A non-transient refusal from core persists across reconnect so the person still sees why it failed.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "The chat is not running".into(),
+                    text: "ping".into(),
+                    transient: false,
+                },
+            ))
+            .expect("send permanent refusal");
+        settle(window);
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("reconnected again");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("The chat is not running")
+            );
+            assert!(!composing.refusal_transient);
+        });
     }
 
     /// Row `at` of one long running turn, whose work is thoughts but for a line the agent wrote
@@ -1265,5 +1400,515 @@ mod tests {
             cx.notify();
         });
         assert_eq!(calls_drawn(window), 2, "a finished turn's open fold");
+    }
+
+    #[gpui::test]
+    fn completed_zero_tool_thinking_turn_and_cut_off_thinking_fold_shut_with_chevron(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        window.update(|_, cx| crate::motion::set_motion(Motion::Off, cx));
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+
+        let has_toggle = |window: &mut VisualTestContext, id: &str| {
+            settle(window);
+            window.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .filter(|element| element.visible())
+                    .filter_map(|element| Some(element.path().last()?.to_string()))
+                    .any(|found| found == id)
+            })
+        };
+        let has_more_clamp = |window: &mut VisualTestContext| {
+            settle(window);
+            window.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .filter(|element| element.visible())
+                    .filter_map(|element| Some(element.path().last()?.to_string()))
+                    .any(|found| found.starts_with("trace-more:"))
+            })
+        };
+        let scroll_max = |bench: &Entity<Workbench>, window: &mut VisualTestContext| {
+            settle(window);
+            window.update(|_, cx| {
+                let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+                chat.transcript.read(cx).list().max_offset_for_scrollbar().y
+            })
+        };
+
+        let thoughts: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "kind": "thought",
+                    "id": format!("th-{i}"),
+                    "text": format!(
+                        "Step {i}: Target validation shows successful execution on CIQ-1655 and CIQ-1656. Scheduled triggers remain pending for the upcoming verification window."
+                    ),
+                })
+            })
+            .collect();
+
+        // 1. Cut-off thinking run (mid-turn steer, thought: true, shown: []):
+        // must render a chevron fold toggle (`work:m1`) and keep all thinking shut until opened.
+        let cut_rows = vec![
+            json!({
+                "id": "m0",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u0", "text": "fix that shit." }],
+                "fromEvent": 0,
+            }),
+            json!({
+                "id": "m1",
+                "role": "assistant",
+                "parts": thoughts.clone(),
+                "fold": {
+                    "id": "m1",
+                    "last": "m1",
+                    "from": 25,
+                    "shown": [],
+                    "calls": 0,
+                    "took": 14988,
+                    "thought": true,
+                },
+                "fromEvent": 1,
+            }),
+            json!({
+                "id": "m2",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u2", "text": "see bruv." }],
+                "fromEvent": 2,
+            }),
+        ];
+        attach(&updates, None, cut_rows, None, window);
+        assert!(
+            has_toggle(window, "work:m1"),
+            "cut-off thinking fold must render a chevron toggle"
+        );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "cut-off thinking fold must keep its thinking trace shut"
+        );
+
+        let reader = window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            chat.reader.clone()
+        });
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m1".into());
+            cx.notify();
+        });
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "opening the chevron toggle reveals the full folded thinking trace"
+        );
+        assert!(
+            !has_more_clamp(window),
+            "expanded thinking trace must render unclipped without more/less clamps"
+        );
+
+        // 2. Completed 0-tool-call thinking + reply turn (reproduces Task #4527 / 17:10 IST):
+        // must start folded shut with a chevron toggle (`work:m11`), hide all thinking rows while
+        // shut (even if legacy wire JSON includes `staysOpen: true`), and expand to full unclipped
+        // thinking tokens when clicked.
+        let mut pure_parts = thoughts.clone();
+        pure_parts.push(json!({
+            "kind": "text",
+            "id": "reply-1",
+            "text": "Holding for Rundeck #10084 (marketingiq-worker DEV deploy check at 17:11 IST) before waking @Shigeru.",
+        }));
+        let pure_rows = vec![
+            json!({
+                "id": "m10",
+                "role": "assistant",
+                "parts": [{
+                    "kind": "text",
+                    "id": "prev-1",
+                    "text": "Compacted. Waiting on Trigger 12317.",
+                }],
+                "fromEvent": 10,
+            }),
+            json!({
+                "id": "m11",
+                "role": "assistant",
+                "parts": pure_parts,
+                "fold": {
+                    "id": "m11",
+                    "last": "m11",
+                    "from": 25,
+                    "shown": [25],
+                    "calls": 0,
+                    "took": 14375,
+                    "thought": true,
+                    "staysOpen": true,
+                },
+                "fromEvent": 11,
+            }),
+        ];
+        attach(&updates, None, pure_rows, None, window);
+        assert!(
+            has_toggle(window, "work:m11"),
+            "completed 0-tool-call thinking turn must render a chevron toggle"
+        );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "completed 0-tool-call thinking turn must hide its thinking rows while shut"
+        );
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m11".into());
+            cx.notify();
+        });
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "clicking the chevron expands full thinking rows on a 0-tool-call turn"
+        );
+        assert!(
+            !has_more_clamp(window),
+            "expanded 0-tool-call thinking trace must render unclipped without more/less clamps"
+        );
+
+        // 3. Mid-turn trigger cut-off thinking run folds shut with a chevron and opens cleanly.
+        let trigger_rows = vec![
+            json!({
+                "id": "m20",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u20", "text": "Watch deploy" }],
+                "fromEvent": 20,
+            }),
+            json!({
+                "id": "m21",
+                "role": "assistant",
+                "parts": thoughts,
+                "fold": {
+                    "id": "m21",
+                    "last": "m21",
+                    "from": 25,
+                    "shown": [],
+                    "calls": 0,
+                    "took": 9000,
+                    "thought": true,
+                },
+                "fromEvent": 21,
+            }),
+            json!({
+                "id": "m22",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u22", "text": "Rundeck #10084 finished" }],
+                "letters": [{
+                    "agentId": "sikemux",
+                    "name": "Sikemux",
+                    "cli": "sikemux",
+                    "text": "Rundeck #10084 finished",
+                    "kind": "trigger",
+                    "trigger": { "title": "Rundeck #10084", "prompt": "Check deploy" },
+                }],
+                "fromEvent": 22,
+            }),
+        ];
+        attach(&updates, None, trigger_rows, None, window);
+        assert!(
+            has_toggle(window, "work:m21"),
+            "trigger-cut thinking fold must render a chevron toggle"
+        );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "trigger-cut thinking fold must hide its thinking rows while shut"
+        );
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m21".into());
+            cx.notify();
+        });
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "clicking the chevron expands trigger-cut thinking rows"
+        );
+    }
+
+    #[gpui::test]
+    fn optimistic_permission_mode_flips_immediately_coalesces_and_reconciles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use sikemux_wire::protocol::PermissionMode;
+
+        let (bench, updates, mut asked, window) = chatting(cx);
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            ..ChatHead::default()
+        };
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
+                    view: json!({
+                        "head": head,
+                        "rows": [],
+                        "subagents": {},
+                        "olderBefore": null,
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                })),
+            ))
+            .expect("attached");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 1. Clicking Safe -> YOLO updates effective_permission_mode synchronously before any core reply.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::WorkspaceWrite)
+                );
+                bench.switch_mode("worker-1", PermissionMode::Bypass, cx);
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::Bypass)
+                );
+            });
+        });
+
+        let gen1 = match asked.try_recv().expect("ask 1") {
+            Ask::Chat(ChatAsk::Mode {
+                agent,
+                mode,
+                generation,
+            }) => {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(mode, PermissionMode::Bypass);
+                generation
+            }
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+
+        // 2. Rapid second toggle flips back to WorkspaceWrite using optimistic state, not stale view.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert_eq!(
+                    bench.effective_permission_mode("worker-1"),
+                    Some(PermissionMode::WorkspaceWrite)
+                );
+            });
+        });
+        let gen2 = match asked.try_recv().expect("ask 2") {
+            Ask::Chat(ChatAsk::Mode {
+                mode, generation, ..
+            }) => {
+                assert_eq!(mode, PermissionMode::WorkspaceWrite);
+                assert!(generation > gen1);
+                generation
+            }
+            _ => panic!("expected second ChatAsk::Mode"),
+        };
+
+        // 3. Stale gen1 settle + stale ChatHead(Bypass) must NOT flicker back to Bypass.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen1,
+                    mode: PermissionMode::Bypass,
+                    error: None,
+                },
+            ))
+            .expect("stale settle");
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Changes {
+                    seq: 2,
+                    changes: crate::chat::changes::read(json!([
+                        { "op": "head", "set": { "permissionMode": "bypass" } }
+                    ])),
+                },
+            ))
+            .expect("stale head");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::WorkspaceWrite),
+                "stale gen1 reply/head must never overwrite newer gen2 optimistic selection"
+            );
+        });
+
+        // 4. Error on latest generation (e.g. org policy denial) rolls back cleanly to authoritative head.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen2,
+                    mode: PermissionMode::WorkspaceWrite,
+                    error: Some("Blocked by org policy".into()),
+                },
+            ))
+            .expect("gen2 error");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass),
+                "error on current generation must revert optimistic override to authoritative head"
+            );
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "optimistic entry must be cleared on rollback"
+            );
+        });
+
+        // 5. Multi-window coalescing: if another window supersedes our in-flight generation and
+        // settles with generation > opt_gen, clear our stale in-flight override instead of wedging.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert!(bench.chats.optimistic_modes.contains_key("worker-1"));
+            });
+        });
+        let gen_window_a = match asked.try_recv().expect("ask window a") {
+            Ask::Chat(ChatAsk::Mode { generation, .. }) => generation,
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+        let gen_window_b = crate::chat::next_mode_generation();
+        assert!(gen_window_b > gen_window_a);
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_window_b,
+                    mode: PermissionMode::Bypass,
+                    error: None,
+                },
+            ))
+            .expect("window b settled");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "newer generation settled from another window must clear superseded in-flight override"
+            );
+            assert_eq!(
+                bench.read(cx).effective_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass)
+            );
+        });
+
+        // 5b. Same when Window A already settled (in_flight: false, <2s grace) and Window B settles newer gen.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+            });
+        });
+        let gen_settled_a = match asked.try_recv().expect("ask settled a") {
+            Ask::Chat(ChatAsk::Mode { generation, .. }) => generation,
+            _ => panic!("expected ChatAsk::Mode"),
+        };
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_settled_a,
+                    mode: PermissionMode::WorkspaceWrite,
+                    error: None,
+                },
+            ))
+            .expect("settled a");
+        settle(window);
+        window.update(|_, cx| {
+            let opt = bench
+                .read(cx)
+                .chats
+                .optimistic_modes
+                .get("worker-1")
+                .expect("still in <2s settled grace window while head is Bypass");
+            assert!(!opt.in_flight);
+        });
+        let gen_later_b = crate::chat::next_mode_generation();
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::ModeSettled {
+                    generation: gen_later_b,
+                    mode: PermissionMode::Bypass,
+                    error: Some("other window error".into()),
+                },
+            ))
+            .expect("later b");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "newer generation from another window must also clear settled <2s override"
+            );
+        });
+
+        // 6. Disconnect (Update::Lost) clears any stuck in-flight optimistic override.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert!(bench.chats.optimistic_modes.contains_key("worker-1"));
+            });
+        });
+        updates
+            .send(Update::Lost("connection dropped".into()))
+            .expect("lost");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "disconnect must clear in-flight optimistic overrides"
+            );
+        });
+
+        // 7. Stopped-but-open chat (mark == None with frozen head=Bypass) prefers saved DeviceView mode (Auto).
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).authoritative_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass),
+                "live attached chat uses live ChatHead mode"
+            );
+        });
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::Missing),
+            ))
+            .expect("stopped");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).authoritative_permission_mode("worker-1"),
+                Some(PermissionMode::Auto),
+                "stopped open chat must prefer saved workspace mode over frozen ChatHead"
+            );
+        });
     }
 }

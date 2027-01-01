@@ -32,15 +32,32 @@ pub(super) fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-pub fn spawn(work: impl std::future::Future<Output = ()> + Send + 'static) {
+type BoxedDeskTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type BoxedDeskAny = Box<dyn std::any::Any + Send>;
+type BoxedDeskAnyTask = std::pin::Pin<Box<dyn std::future::Future<Output = BoxedDeskAny> + Send>>;
+
+// Type-erase desk tasks so Workbench/Simulators callers share one Tokio task harness.
+fn spawn_boxed(work: BoxedDeskTask) {
     runtime().spawn(work);
+}
+
+async fn run_boxed(work: BoxedDeskAnyTask) -> Option<BoxedDeskAny> {
+    runtime().spawn(work).await.ok()
+}
+
+pub fn spawn(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    spawn_boxed(Box::pin(work));
 }
 
 /// Runs `work` on the engines' threads and waits for it, from the window's.
 pub async fn run<T: Send + 'static>(
     work: impl std::future::Future<Output = T> + Send + 'static,
 ) -> Option<T> {
-    runtime().spawn(work).await.ok()
+    let boxed = run_boxed(Box::pin(
+        async move { Box::new(work.await) as BoxedDeskAny },
+    ))
+    .await?;
+    boxed.downcast::<T>().ok().map(|value| *value)
 }
 
 #[cfg(target_os = "macos")]

@@ -396,7 +396,7 @@ fn team_fact(core: &Core, lead: &str, started: &str) -> Option<Value> {
     if active <= 1 && idle_warm.is_empty() {
         return None;
     }
-    idle_warm.sort_by_key(|a| std::cmp::Reverse(a.0));
+    sikemux_base::sort::by_key(&mut idle_warm, |a| std::cmp::Reverse(a.0));
     let total_warm = idle_warm.len();
     let shown: Vec<String> = idle_warm
         .into_iter()

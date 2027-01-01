@@ -3,8 +3,9 @@
 //! starts what keeps no state of its own.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use sikemux_process::lanes::Lane;
 use tokio::task::JoinHandle;
 
 use super::connection::ClientId;
@@ -33,5 +34,24 @@ pub trait Part: Send + Sync {
 
 /// Runs `work` each time the wake `of` the core is woken.
 pub fn on_wake(core: &Arc<Core>, of: fn(&Core) -> &Wake, work: fn(&Arc<Core>)) -> JoinHandle<()> {
-    tokio::spawn(wake::serve(core.clone(), of, work))
+    sikemux_base::runtime::spawn_task(wake::serve(core.clone(), of, work))
+}
+
+/// Coalesces wakes for `debounce` and runs blocking `work` on `lane` off the async pool.
+pub fn on_wake_debounced_on_lane(
+    core: &Arc<Core>,
+    of: fn(&Core) -> &Wake,
+    debounce: Duration,
+    lane: Lane,
+    tag: &'static str,
+    work: fn(&Arc<Core>),
+) -> JoinHandle<()> {
+    sikemux_base::runtime::spawn_task(wake::serve_debounced_on_lane(
+        core.clone(),
+        of,
+        debounce,
+        lane,
+        tag,
+        work,
+    ))
 }

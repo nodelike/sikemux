@@ -49,7 +49,7 @@ impl LeaseStore {
         let mut state: State = path
             .as_ref()
             .and_then(|file| fs::read(file).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
             .unwrap_or_default();
         reap_expired(&mut state, epoch_ms());
         Self {

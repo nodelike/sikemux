@@ -84,7 +84,7 @@ pub(super) async fn smoke_check(alias: &str) -> Option<crate::server::host_docto
     let ran = run(alias, &script, SMOKE_TIMEOUT, |_| {}).await;
     let (_, after) = ran.stdout.rsplit_once(SMOKE_MARK)?;
     let json_body = after.find('{').and_then(|start| after.get(start..))?;
-    serde_json::from_str(json_body).ok()
+    sikemux_base::json::from_str(json_body).ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,7 +158,7 @@ pub(crate) fn ask(core: &Arc<Core>, alias: &str, why: Why) {
     }
     core.changed(What::Read(Topic::Hosts));
     let (core, alias) = (core.clone(), alias.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let probe = probe(&core, &alias).await;
         let same = match (&probe.answer, &probe.reached) {
             (Answer::Found(Found::Same), Some(reached)) => Some(reached.key.clone()),
@@ -195,7 +195,10 @@ pub(crate) fn reached(core: &Core, alias: &str) -> Option<String> {
 
 async fn probe(core: &Arc<Core>, alias: &str) -> Probe {
     let ran = run(alias, &probe_script(), PROBE_TIMEOUT, |_| {}).await;
-    let (answer, reached) = read(&ran, core.remote().owner().as_deref());
+    let (answer, reached) = read(
+        &ran,
+        core.servers().personal_default().remote.owner().as_deref(),
+    );
     Probe {
         answer,
         reached,
@@ -301,12 +304,12 @@ pub(crate) async fn run_until(
     };
     if let Some(mut stdin) = child.stdin.take() {
         let script = script.to_owned();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = stdin.write_all(script.as_bytes()).await;
         });
     }
     let mut stderr = child.stderr.take();
-    let stderr = tokio::spawn(async move {
+    let stderr = sikemux_base::runtime::spawn_task_value(async move {
         let mut text = String::new();
         if let Some(stderr) = stderr.as_mut() {
             let _ = stderr.read_to_string(&mut text).await;

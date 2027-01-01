@@ -30,6 +30,8 @@ const DRIVE_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const DRIVE_STACK_LIMIT: usize = 512 * 1024;
 const MAX_DRIVE_STEPS: usize = 200;
 const MAX_TIMERS: usize = 64;
+const MAX_LOG_LINES: usize = 64;
+const MAX_LOG_CHARS: usize = 1024;
 
 const DESKTOP_SDK_JS: &str = r##"
 (() => {
@@ -37,10 +39,36 @@ const DESKTOP_SDK_JS: &str = r##"
     const __sleepNative = globalThis.__sikemuxSleep;
     const __waitTimerNative = globalThis.__sikemuxWaitTimer;
     const __cancelTimerNative = globalThis.__sikemuxCancelTimer;
+    const __logNative = globalThis.__sikemuxLog;
     delete globalThis.__sikemuxInvoke;
     delete globalThis.__sikemuxSleep;
     delete globalThis.__sikemuxWaitTimer;
     delete globalThis.__sikemuxCancelTimer;
+    delete globalThis.__sikemuxLog;
+
+    const __fmtArg = (v) => {
+        if (typeof v === "string") return v;
+        if (v === null) return "null";
+        if (v === undefined) return "undefined";
+        if (typeof v === "number" || typeof v === "boolean" || typeof v === "bigint") return String(v);
+        try {
+            return JSON.stringify(v, (_k, val) => (typeof val === "function" || typeof val === "symbol") ? undefined : (typeof val === "bigint" ? String(val) : val));
+        } catch {
+            return String(v);
+        }
+    };
+    const __emitLog = (level, args) => {
+        if (typeof __logNative === "function") {
+            __logNative(level, args.map(__fmtArg).join(" "));
+        }
+    };
+    globalThis.console = Object.freeze({
+        log: (...a) => __emitLog("log", a),
+        info: (...a) => __emitLog("info", a),
+        warn: (...a) => __emitLog("warn", a),
+        error: (...a) => __emitLog("error", a),
+        debug: (...a) => __emitLog("debug", a),
+    });
 
     let __nextTimerId = 1;
     const __activeTimers = new Set();
@@ -76,6 +104,137 @@ const DESKTOP_SDK_JS: &str = r##"
         return String(text);
     };
 
+    const isRefString = (s) => typeof s === "string" && /^(?:e\d+|s\d+:\d+)$/.test(s.trim());
+
+    const parseKeyChord = (key, modifiers, opts) => {
+        if (Array.isArray(modifiers)) {
+            return { key: String(key), modifiers: modifiers.map(String), extra: opts || {} };
+        }
+        const extra = (modifiers && typeof modifiers === "object") ? modifiers : (opts || {});
+        const raw = String(key || "").trim();
+        if (!raw.includes("+") || raw === "+") {
+            return { key: raw, modifiers: [], extra };
+        }
+        const parts = raw.split("+");
+        let finalKey = "";
+        if (parts.length >= 2 && parts[parts.length - 1] === "" && parts[parts.length - 2] === "") {
+            finalKey = "=";
+            parts.pop();
+            parts.pop();
+        } else {
+            finalKey = (parts.pop() || "").trim();
+        }
+        const mods = [];
+        for (const rawMod of parts) {
+            const m = rawMod.trim().toLowerCase();
+            if (!m) continue;
+            if (m === "cmd" || m === "command" || m === "meta" || m === "super" || m === "⌘") {
+                mods.push("cmd");
+            } else if (m === "ctrl" || m === "control" || m === "⌃") {
+                mods.push("ctrl");
+            } else if (m === "alt" || m === "opt" || m === "option" || m === "⌥") {
+                mods.push("alt");
+            } else if (m === "shift" || m === "⇧") {
+                mods.push("shift");
+            } else {
+                mods.push(m);
+            }
+        }
+        return { key: finalKey || raw, modifiers: mods, extra };
+    };
+
+    const parseMenuPath = (menuPath) => {
+        if (Array.isArray(menuPath)) {
+            return menuPath.map((s) => String(s).trim()).filter(Boolean);
+        }
+        return String(menuPath || "")
+            .split(/[>→]/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+    };
+
+    const centerOf = (b) => {
+        if (!b || typeof b !== "object") return null;
+        if (typeof b.x === "number" && typeof b.y === "number" && typeof b.w === "number" && typeof b.h === "number") {
+            return { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 };
+        }
+        if (typeof b.x === "number" && typeof b.y === "number") {
+            return { x: b.x, y: b.y };
+        }
+        return null;
+    };
+
+    const INTERACTIVE_ROLES = new Set([
+        "button", "textfield", "textarea", "checkbox", "radio", "link",
+        "menuitem", "menubaritem", "combobox", "slider", "row", "tab",
+    ]);
+
+    const matchNodes = (nodes, predOrQuery, roleArg) => {
+        if (!Array.isArray(nodes) || nodes.length === 0) return [];
+        if (typeof predOrQuery === "function") return nodes.filter(predOrQuery);
+
+        let text = "";
+        let role = roleArg ? String(roleArg).toLowerCase() : null;
+        let near = null;
+        let exact = false;
+
+        if (typeof predOrQuery === "string") {
+            text = predOrQuery.trim().toLowerCase();
+        } else if (predOrQuery && typeof predOrQuery === "object") {
+            const rawText = predOrQuery.text !== undefined ? predOrQuery.text : predOrQuery.name;
+            text = rawText !== undefined && rawText !== null ? String(rawText).trim().toLowerCase() : "";
+            if (predOrQuery.role) role = String(predOrQuery.role).toLowerCase();
+            if (predOrQuery.near !== undefined) near = predOrQuery.near;
+            exact = Boolean(predOrQuery.exact);
+        }
+
+        let anchorPt = null;
+        if (near) {
+            if (typeof near === "string") {
+                const anchorMatches = matchNodes(nodes, near);
+                if (anchorMatches.length > 0) anchorPt = centerOf(anchorMatches[0].bounds);
+            } else if (typeof near === "object") {
+                anchorPt = centerOf(near.bounds || near);
+            }
+        }
+
+        const scored = [];
+        for (const n of nodes) {
+            const nRole = String(n.role || "").toLowerCase();
+            if (role && nRole !== role) continue;
+            const fields = [n.name, n.value, n.description]
+                .filter((s) => typeof s === "string" && s.length > 0)
+                .map((s) => s.trim().toLowerCase());
+            let quality = 0;
+            if (text) {
+                const hasExact = fields.some((f) => f === text);
+                const hasContains = hasExact || fields.some((f) => f.includes(text));
+                if (exact && !hasExact) continue;
+                if (!hasContains) continue;
+                quality = hasExact ? 2 : 1;
+            } else {
+                quality = 1;
+            }
+            const interactiveBonus = INTERACTIVE_ROLES.has(nRole) ? 1 : 0;
+            const enabledBonus = n.enabled === false ? 0 : 1;
+            let dist = 0;
+            if (anchorPt) {
+                const pt = centerOf(n.bounds);
+                dist = pt ? Math.hypot(pt.x - anchorPt.x, pt.y - anchorPt.y) : 1e9;
+            }
+            scored.push({ node: n, quality, interactiveBonus, enabledBonus, dist });
+        }
+
+        scored.sort((a, b) => {
+            if (anchorPt && Math.abs(a.dist - b.dist) > 1) return a.dist - b.dist;
+            if (b.quality !== a.quality) return b.quality - a.quality;
+            if (b.enabledBonus !== a.enabledBonus) return b.enabledBonus - a.enabledBonus;
+            return b.interactiveBonus - a.interactiveBonus;
+        });
+
+        return scored.map((s) => s.node);
+    };
+
     const resolvePointArg = (arg, name) => {
         if (arg && typeof arg === "object") {
             if (typeof arg.x === "number" && typeof arg.y === "number") {
@@ -107,9 +266,126 @@ const DESKTOP_SDK_JS: &str = r##"
         }
     };
 
+    const defineHidden = (obj, name, value) => {
+        Object.defineProperty(obj, name, {
+            value,
+            enumerable: false,
+            writable: true,
+            configurable: true,
+        });
+    };
+
+    const attachTreeHelpers = (res, includeNodesInJson) => {
+        if (!res || typeof res !== "object") return res;
+        const nodes = Array.isArray(res.nodes) ? res.nodes : [];
+        const out = { ...res };
+        if (!includeNodesInJson) {
+            delete out.nodes;
+            defineHidden(out, "nodes", nodes);
+        }
+        defineHidden(out, "find", (predOrQuery, role) => {
+            const matches = matchNodes(nodes, predOrQuery, role);
+            return matches.length > 0 ? matches[0] : null;
+        });
+        defineHidden(out, "all", (predOrQuery, role) => matchNodes(nodes, predOrQuery, role));
+        defineHidden(out, "filter", (predOrQuery, role) => matchNodes(nodes, predOrQuery, role));
+        defineHidden(out, "toJSON", () => {
+            const plain = {};
+            for (const k of Object.keys(out)) {
+                if (!includeNodesInJson && k === "nodes") continue;
+                const v = out[k];
+                if (typeof v !== "function") plain[k] = v;
+            }
+            return plain;
+        });
+        return out;
+    };
+
+    const matchOcrObservations = (observations, predOrQuery) => {
+        if (!Array.isArray(observations) || observations.length === 0) return [];
+        if (typeof predOrQuery === "function") return observations.filter(predOrQuery);
+
+        let text = "";
+        let exact = false;
+        let near = null;
+        if (typeof predOrQuery === "string") {
+            text = predOrQuery.trim().toLowerCase();
+        } else if (predOrQuery && typeof predOrQuery === "object") {
+            const rawText = predOrQuery.text !== undefined ? predOrQuery.text : predOrQuery.name;
+            text = rawText !== undefined && rawText !== null ? String(rawText).trim().toLowerCase() : "";
+            exact = Boolean(predOrQuery.exact);
+            if (predOrQuery.near !== undefined) near = predOrQuery.near;
+        }
+        if (!text) return observations.slice();
+
+        let anchorPt = null;
+        if (near) {
+            if (typeof near === "string") {
+                const anchors = matchOcrObservations(observations, near);
+                if (anchors.length > 0) anchorPt = centerOf(anchors[0].bounds);
+            } else if (typeof near === "object") {
+                anchorPt = centerOf(near.bounds || near);
+            }
+        }
+
+        const scored = [];
+        for (const obs of observations) {
+            const val = String(obs.text || "").trim().toLowerCase();
+            if (!val) continue;
+            const hasExact = val === text;
+            const hasContains = hasExact || val.includes(text);
+            if (exact && !hasExact) continue;
+            if (!hasContains) continue;
+            const quality = hasExact ? 2 : 1;
+            const conf = typeof obs.confidence === "number" ? obs.confidence : 0;
+            let dist = 0;
+            if (anchorPt) {
+                const pt = centerOf(obs.bounds);
+                dist = pt ? Math.hypot(pt.x - anchorPt.x, pt.y - anchorPt.y) : 1e9;
+            }
+            scored.push({ obs, quality, conf, dist });
+        }
+        scored.sort((a, b) => {
+            if (anchorPt && Math.abs(a.dist - b.dist) > 1) return a.dist - b.dist;
+            if (b.quality !== a.quality) return b.quality - a.quality;
+            return b.conf - a.conf;
+        });
+        return scored.map((s) => s.obs);
+    };
+
+    const attachOcrHelpers = (res) => {
+        if (!res || typeof res !== "object") return res;
+        const rawObs = Array.isArray(res.observations) ? res.observations : [];
+        const observations = rawObs.map((o, idx) => ({
+            ...o,
+            ref: o.ref || `v${idx + 1}`,
+            source: "ocr",
+            name: o.text,
+        }));
+        const out = { ...res, observations };
+        defineHidden(out, "find", (query) => {
+            const matches = matchOcrObservations(observations, query);
+            return matches.length > 0 ? matches[0] : null;
+        });
+        defineHidden(out, "all", (query) => matchOcrObservations(observations, query));
+        defineHidden(out, "toJSON", () => {
+            const plain = {};
+            for (const k of Object.keys(out)) {
+                const v = out[k];
+                if (typeof v !== "function") plain[k] = v;
+            }
+            return plain;
+        });
+        return out;
+    };
+
+    const WIN_VALID_METHODS =
+        "snapshot, tree, find, readText, ocr, invoke, click, clickText, doubleClick, rightClick, move, setValue, fill, type, pasteText, pasteImage, attachFile, saveAs, search, key, scroll, drag, selectText, menu, invokeMenu, setFrame, activate, park, restore, screenshot, waitForSettle, waitFor";
+
     const makeWindow = (meta, sessionId) => {
         const windowId = meta.windowId;
         const pid = meta.pid;
+        let currentStateId = null;
 
         const base = (extra) => ({
             windowId,
@@ -118,101 +394,381 @@ const DESKTOP_SDK_JS: &str = r##"
             ...(extra || {}),
         });
 
-        const targetParams = (target, opts) => {
-            if (typeof target === "string") return { token: target, ...(opts || {}) };
+        const describeTarget = (target) => {
+            if (typeof target === "string") return `"${target}"`;
             if (target && typeof target === "object") {
-                if (typeof target.token === "string") return { token: target.token, ...(opts || {}) };
-                return { ...target, ...(opts || {}) };
+                const parts = [];
+                if (target.role) parts.push(`role=${target.role}`);
+                if (target.text !== undefined) parts.push(`text="${target.text}"`);
+                else if (target.name !== undefined) parts.push(`name="${target.name}"`);
+                if (target.near !== undefined) parts.push("near=...");
+                if (parts.length > 0) return parts.join(" ");
             }
-            return { ...(opts || {}) };
+            return "target";
         };
 
-        const attachTreeHelpers = (res) => {
-            if (!res || typeof res !== "object") return res;
-            const nodes = Array.isArray(res.nodes) ? res.nodes : [];
-            return {
-                ...res,
-                ...(Array.isArray(res.nodes) ? { nodes } : {}),
-                find(predOrQuery, role) {
-                    if (typeof predOrQuery === "function") return nodes.find(predOrQuery) || null;
-                    const q = String(predOrQuery || "").toLowerCase();
-                    return nodes.find((n) => {
-                        if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
-                        const nm = String(n.name || "").toLowerCase();
-                        const vl = String(n.value || "").toLowerCase();
-                        return nm.includes(q) || vl.includes(q);
-                    }) || null;
-                },
-                filter(predOrQuery, role) {
-                    if (typeof predOrQuery === "function") return nodes.filter(predOrQuery);
-                    const q = String(predOrQuery || "").toLowerCase();
-                    return nodes.filter((n) => {
-                        if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
-                        const nm = String(n.name || "").toLowerCase();
-                        const vl = String(n.value || "").toLowerCase();
-                        return nm.includes(q) || vl.includes(q);
+        const isSemanticQuery = (target) => {
+            if (typeof target === "string") return !isRefString(target);
+            if (!target || typeof target !== "object") return false;
+            if (typeof target.token === "string" || typeof target.ref === "string") return false;
+            if (typeof target.x === "number" && typeof target.y === "number") return false;
+            return (
+                target.text !== undefined ||
+                target.name !== undefined ||
+                target.role !== undefined ||
+                target.near !== undefined
+            );
+        };
+
+        const fetchSnapshot = async (opts) => {
+            const userOpts = opts || {};
+            const includeNodesInJson = userOpts.includeNodes === true;
+            const wantDiff = userOpts.diff === true;
+            const p = base({
+                ...userOpts,
+                includeNodes: wantDiff ? includeNodesInJson : true,
+                bounds: Boolean(userOpts.bounds),
+            });
+            const res = await invoke("desktop.state", p);
+            if (res && typeof res.stateId === "string") {
+                currentStateId = res.stateId;
+            }
+            return attachTreeHelpers(res, includeNodesInJson);
+        };
+
+        const clampTimeout = (raw, fallback) =>
+            (typeof raw === "number" && Number.isFinite(raw))
+                ? Math.min(30000, Math.max(0, raw))
+                : fallback;
+
+        const resolveTarget = async (target, opts, requireActionable) => {
+            const cleanOpts = { ...(opts || {}) };
+            const timeoutMs = clampTimeout(cleanOpts.timeoutMs, 3000);
+            const ocrFallback = cleanOpts.ocr !== false && cleanOpts.ocrFallback === true;
+            const ocrMinConfidence = cleanOpts.minConfidence;
+            const ocrAccurate = cleanOpts.accurate;
+            delete cleanOpts.timeoutMs;
+            delete cleanOpts.ocr;
+            delete cleanOpts.ocrFallback;
+            delete cleanOpts.minConfidence;
+            delete cleanOpts.accurate;
+
+            if (typeof target === "string") {
+                if (isRefString(target)) {
+                    return {
+                        token: target.trim(),
+                        ...(currentStateId && !cleanOpts.stateId ? { stateId: currentStateId } : {}),
+                        ...cleanOpts,
+                    };
+                }
+            } else if (target && typeof target === "object") {
+                if (target.source === "ocr" && target.bounds) {
+                    const pt = centerOf(target.bounds);
+                    if (pt) {
+                        return { x: pt.x, y: pt.y, ...cleanOpts };
+                    }
+                }
+                if (typeof target.token === "string") {
+                    return {
+                        token: target.token,
+                        ...(currentStateId && !cleanOpts.stateId ? { stateId: currentStateId } : {}),
+                        ...cleanOpts,
+                    };
+                }
+                if (typeof target.ref === "string") {
+                    return {
+                        token: target.ref,
+                        ...(currentStateId && !cleanOpts.stateId ? { stateId: currentStateId } : {}),
+                        ...cleanOpts,
+                    };
+                }
+                if (typeof target.x === "number" && typeof target.y === "number") {
+                    return { x: target.x, y: target.y, ...cleanOpts };
+                }
+            }
+
+            if (!isSemanticQuery(target)) {
+                return { ...(target && typeof target === "object" ? target : {}), ...cleanOpts };
+            }
+
+            const tryOcrMatch = async () => {
+                if (!ocrFallback) return null;
+                if (target && typeof target === "object" && target.role) return null;
+                try {
+                    const ocrRes = await methods.ocr({
+                        ...(ocrMinConfidence !== undefined ? { minConfidence: ocrMinConfidence } : {}),
+                        ...(ocrAccurate !== undefined ? { accurate: ocrAccurate } : {}),
                     });
-                },
+                    const ocrMatches = matchOcrObservations(ocrRes.observations || [], target);
+                    const hit = ocrMatches[0];
+                    if (hit && hit.bounds) {
+                        const pt = centerOf(hit.bounds);
+                        if (pt) {
+                            return { x: pt.x, y: pt.y, ...cleanOpts };
+                        }
+                    }
+                } catch {
+                    // Graceful fallback: keep original AX error if OCR is unsupported or denied.
+                }
+                return null;
             };
+
+            const started = Date.now();
+            let triedEarlyOcr = false;
+            while (true) {
+                const snap = await fetchSnapshot({ includeNodes: false });
+                const nodes = snap.nodes || [];
+                const matches = matchNodes(nodes, target);
+                const chosen = requireActionable
+                    ? (matches.find((n) => n.enabled !== false) || null)
+                    : (matches[0] || null);
+                if (chosen) {
+                    return {
+                        token: chosen.token || chosen.ref,
+                        ...(snap.stateId ? { stateId: snap.stateId } : {}),
+                        ...cleanOpts,
+                    };
+                }
+                if (ocrFallback && !triedEarlyOcr && nodes.length <= 8) {
+                    triedEarlyOcr = true;
+                    const ocrHit = await tryOcrMatch();
+                    if (ocrHit) return ocrHit;
+                }
+                const elapsed = Date.now() - started;
+                if (elapsed >= timeoutMs) {
+                    if (ocrFallback && !triedEarlyOcr) {
+                        const ocrHit = await tryOcrMatch();
+                        if (ocrHit) return ocrHit;
+                    }
+                    throw new Error(
+                        `Could not find ${describeTarget(target)} in ${meta.app} after ${timeoutMs}ms.\nHint: call win.snapshot() or win.ocr() to inspect available elements or pass a different role/label.`
+                    );
+                }
+                await sleep(Math.min(150, Math.max(25, timeoutMs - elapsed)));
+            }
         };
 
         const act = async (params) => {
             const res = await invoke("desktop.act", base(params));
+            if (res && typeof res.stateId === "string") {
+                currentStateId = res.stateId;
+            }
             if (res && typeof res === "object" && res.afterSnapshot && typeof res.afterSnapshot === "object") {
-                return { ...res, afterSnapshot: attachTreeHelpers(res.afterSnapshot) };
+                const wantNodes = Boolean(params && params.afterSnapshot && params.afterSnapshot.includeNodes === true);
+                return { ...res, afterSnapshot: attachTreeHelpers(res.afterSnapshot, wantNodes) };
             }
             return res;
         };
 
-        const win = {
-            get id() { return windowId; },
-            get windowId() { return windowId; },
-            get pid() { return pid; },
-            get app() { return meta.app; },
-            get bundleId() { return meta.bundleId || null; },
-            get title() { return meta.title || ""; },
-            get bounds() { return meta.bounds; },
-            get elevated() { return Boolean(meta.elevated); },
-
-            async tree(opts) {
-                const userOpts = opts || {};
-                const defaultNodes = userOpts.diff === true ? false : true;
-                const p = base({ includeNodes: defaultNodes, ...userOpts });
-                const res = await invoke("desktop.state", p);
-                return attachTreeHelpers(res);
+        const proto = {};
+        const methods = {
+            toJSON() {
+                return {
+                    windowId,
+                    pid,
+                    app: meta.app,
+                    bundleId: meta.bundleId || null,
+                    title: meta.title || "",
+                    bounds: meta.bounds,
+                    onCurrentSpace: Boolean(meta.onCurrentSpace),
+                    frontmost: Boolean(meta.frontmost),
+                    minimized: Boolean(meta.minimized),
+                    scale: typeof meta.scale === "number" ? meta.scale : 1,
+                    elevated: Boolean(meta.elevated),
+                };
             },
-
-            invoke(target, opts) {
-                return act({ kind: "invoke", ...targetParams(target, opts) });
+            snapshot(opts) {
+                return fetchSnapshot(opts);
             },
-            click(target, opts) {
-                return act({ kind: "click", ...targetParams(target, opts) });
+            tree(opts) {
+                return fetchSnapshot(opts);
             },
-            doubleClick(target, opts) {
-                return act({ kind: "double_click", ...targetParams(target, opts) });
+            async find(query, opts) {
+                const snap = await fetchSnapshot({ includeNodes: false });
+                const matches = matchNodes(snap.nodes || [], query, opts && opts.role);
+                if (matches.length > 0) {
+                    return (opts && opts.all === true) ? matches : matches[0];
+                }
+                const canOcr =
+                    !(opts && opts.ocr === false) &&
+                    !(opts && opts.role) &&
+                    !(query && typeof query === "object" && query.role) &&
+                    typeof query !== "function";
+                if (canOcr) {
+                    try {
+                        const ocrRes = await methods.ocr({
+                            ...(opts && opts.minConfidence !== undefined ? { minConfidence: opts.minConfidence } : {}),
+                            ...(opts && opts.accurate !== undefined ? { accurate: opts.accurate } : {}),
+                        });
+                        const ocrMatches = matchOcrObservations(ocrRes.observations || [], query);
+                        if (ocrMatches.length > 0) {
+                            return (opts && opts.all === true) ? ocrMatches : ocrMatches[0];
+                        }
+                    } catch {
+                        // Ignore OCR errors in fallback path so AX-only platforms behave identically.
+                    }
+                }
+                return (opts && opts.all === true) ? [] : null;
             },
-            rightClick(target, opts) {
-                return act({ kind: "right_click", ...targetParams(target, opts) });
+            async ocr(opts) {
+                const o = opts || {};
+                const res = await invoke("desktop.ocr", base({
+                    accurate: o.accurate !== false,
+                    ...o,
+                }));
+                return attachOcrHelpers(res);
             },
-            move(target, opts) {
-                return act({ kind: "move", ...targetParams(target, opts) });
+            async readText(opts) {
+                const snap = await fetchSnapshot({ includeNodes: false, ...(opts || {}) });
+                const lines = [];
+                let last = "";
+                for (const n of (snap.nodes || [])) {
+                    const role = String(n.role || "").toLowerCase();
+                    if (
+                        role === "text" || role === "heading" || role === "cell" ||
+                        role === "textfield" || role === "textarea" || role === "button" ||
+                        role === "link" || role === "menuitem"
+                    ) {
+                        const part = (n.value && String(n.value).trim()) || (n.name && String(n.name).trim()) || "";
+                        if (part && part !== last) {
+                            lines.push(part);
+                            last = part;
+                        }
+                    }
+                }
+                return lines.join("\n");
             },
-            setValue(target, text, opts) {
+            async invoke(target, opts) {
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "invoke", ...resolved });
+            },
+            async click(target, opts) {
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "click", ...resolved });
+            },
+            clickText(label, opts) {
+                const query = {
+                    text: requireText(label, "win.clickText"),
+                    ...(opts && opts.role ? { role: opts.role } : {}),
+                    ...(opts && opts.near !== undefined ? { near: opts.near } : {}),
+                    ...(opts && opts.exact ? { exact: true } : {}),
+                };
+                const rest = { ocrFallback: true, ...(opts || {}) };
+                delete rest.role;
+                delete rest.near;
+                delete rest.exact;
+                return methods.click(query, rest);
+            },
+            async doubleClick(target, opts) {
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "double_click", ...resolved });
+            },
+            async rightClick(target, opts) {
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "right_click", ...resolved });
+            },
+            async move(target, opts) {
+                const resolved = await resolveTarget(target, opts, false);
+                return act({ kind: "move", ...resolved });
+            },
+            async setValue(target, text, opts) {
                 const value = requireText(text, "win.setValue");
-                return act({ kind: "set_value", ...targetParams(target, opts), text: value });
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "set_value", ...resolved, text: value });
             },
-            fill(target, text, opts) {
+            async fill(target, text, opts) {
                 const value = requireText(text, "win.fill");
-                return act({ kind: "fill", replace: true, ...targetParams(target, opts), text: value });
+                const resolved = await resolveTarget(target, opts, true);
+                return act({ kind: "fill", replace: true, ...resolved, text: value });
             },
             type(text, opts) {
                 const value = requireText(text, "win.type");
                 return act({ kind: "type", text: value, ...(opts || {}) });
             },
+            async pasteText(textOrTarget, textOrOpts, maybeOpts) {
+                if (typeof textOrOpts === "string") {
+                    const value = requireText(textOrOpts, "win.pasteText");
+                    const resolved = await resolveTarget(textOrTarget, maybeOpts, true);
+                    return act({ kind: "paste_text", ...resolved, text: value });
+                }
+                const value = requireText(textOrTarget, "win.pasteText");
+                return act({ kind: "paste_text", text: value, ...(textOrOpts || {}) });
+            },
+            async pasteImage(path, opts) {
+                const filePath = requireText(path, "win.pasteImage").trim();
+                const extra = { ...(opts || {}) };
+                if (extra.target !== undefined) {
+                    const tgt = extra.target;
+                    delete extra.target;
+                    const resolved = await resolveTarget(tgt, extra, true);
+                    return act({ kind: "paste_image", ...resolved, path: filePath });
+                }
+                return act({ kind: "paste_image", path: filePath, ...extra });
+            },
+            async attachFile(path, opts) {
+                const rawPath = requireText(path, "win.attachFile").trim();
+                const checked = await invoke("desktop.validate_path", {
+                    path: rawPath,
+                    allowMissingLeaf: false,
+                });
+                const filePath = (checked && checked.path) || rawPath;
+                const o = opts || {};
+                if (o.trigger !== undefined) {
+                    await methods.click(o.trigger, { delivery: "foreground" });
+                    await sleep(250);
+                } else if (o.shortcut) {
+                    await methods.key(o.shortcut, { delivery: "foreground" });
+                    await sleep(250);
+                }
+                await methods.key("Cmd+Shift+G", { delivery: "foreground" });
+                await sleep(200);
+                await methods.pasteText(filePath, { delivery: "foreground" });
+                await sleep(150);
+                await methods.key("Enter", { delivery: "foreground" });
+                await sleep(250);
+                await methods.key("Enter", { delivery: "foreground" });
+                return { ok: true, path: filePath };
+            },
+            async saveAs(path, opts) {
+                const rawPath = requireText(path, "win.saveAs").trim();
+                const checked = await invoke("desktop.validate_path", {
+                    path: rawPath,
+                    allowMissingLeaf: true,
+                });
+                const filePath = (checked && checked.path) || rawPath;
+                const o = opts || {};
+                if (!o.dialogOpen) {
+                    await methods.key(o.shortcut || "Cmd+Shift+S", { delivery: "foreground" });
+                    await sleep(250);
+                }
+                await methods.key("Cmd+Shift+G", { delivery: "foreground" });
+                await sleep(200);
+                await methods.pasteText(filePath, { delivery: "foreground" });
+                await sleep(150);
+                await methods.key("Enter", { delivery: "foreground" });
+                await sleep(250);
+                await methods.key("Enter", { delivery: "foreground" });
+                return { ok: true, path: filePath };
+            },
+            async search(query, opts) {
+                const text = requireText(query, "win.search");
+                const o = opts || {};
+                if (o.target !== undefined) {
+                    await methods.click(o.target);
+                } else {
+                    await methods.key(o.shortcut || "Cmd+K");
+                }
+                await sleep(150);
+                await methods.type(text, { replace: Boolean(o.replace) });
+                if (o.submit !== false) {
+                    await sleep(150);
+                    await methods.key("Enter");
+                }
+                return { ok: true, query: text };
+            },
             key(key, modifiers, opts) {
-                const mods = Array.isArray(modifiers) ? modifiers : [];
-                const extra = Array.isArray(modifiers) ? (opts || {}) : (modifiers || {});
-                return act({ kind: "key", key: String(key), modifiers: mods, ...extra });
+                const parsed = parseKeyChord(key, modifiers, opts);
+                return act({ kind: "key", key: parsed.key, modifiers: parsed.modifiers, ...parsed.extra });
             },
             scroll(opts) {
                 const p = typeof opts === "number" ? { deltaY: opts } : (opts || {});
@@ -230,35 +786,124 @@ const DESKTOP_SDK_JS: &str = r##"
                     ...(opts || {}),
                 });
             },
-            selectText(target, start, length, opts) {
+            async selectText(target, start, length, opts) {
+                const resolved = await resolveTarget(target, opts, true);
                 return act({
                     kind: "select_text",
-                    ...targetParams(target, opts),
+                    ...resolved,
                     selectionStart: start,
                     selectionLength: length,
                 });
             },
+            menu(menuPath, opts) {
+                return act({ kind: "invoke_menu", menuPath: parseMenuPath(menuPath), ...(opts || {}) });
+            },
             invokeMenu(menuPath, opts) {
-                const path = Array.isArray(menuPath) ? menuPath.map(String) : [String(menuPath)];
-                return act({ kind: "invoke_menu", menuPath: path, ...(opts || {}) });
+                return act({ kind: "invoke_menu", menuPath: parseMenuPath(menuPath), ...(opts || {}) });
             },
             setFrame(frame, opts) {
                 return act({ kind: "window_frame", frame, ...(opts || {}) });
             },
-            activate(opts) {
-                return act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
+            async activate(opts) {
+                const res = await act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
+                if (res && res.ok) {
+                    meta = {
+                        ...meta,
+                        ...(typeof res.onCurrentSpace === "boolean" ? { onCurrentSpace: res.onCurrentSpace } : {}),
+                        ...(typeof res.frontmost === "boolean" ? { frontmost: res.frontmost } : {}),
+                    };
+                }
+                return res;
+            },
+            async park(opts) {
+                const o = typeof opts === "string"
+                    ? (opts.trim() ? { sessionId: opts.trim() } : {})
+                    : (opts && typeof opts === "object" ? opts : {});
+                const res = await invoke("desktop.isolated", {
+                    operation: "park",
+                    windowId,
+                    pid,
+                    ...(sessionId ? { sessionId } : {}),
+                    ...o,
+                });
+                if (res && res.frame && typeof res.frame === "object") {
+                    meta = { ...meta, bounds: res.frame, onCurrentSpace: true };
+                }
+                return res;
+            },
+            restore(opts) {
+                const o = typeof opts === "string"
+                    ? (opts.trim() ? { sessionId: opts.trim() } : {})
+                    : (opts && typeof opts === "object" ? opts : {});
+                return invoke("desktop.isolated", {
+                    operation: "restore",
+                    windowId,
+                    pid,
+                    ...(sessionId ? { sessionId } : {}),
+                    ...o,
+                });
             },
             screenshot(opts) {
                 return invoke("desktop.screenshot", base(opts));
             },
             waitForSettle(opts) {
-                return invoke("desktop.wait", base(opts));
+                const o = { ...(opts || {}) };
+                if (o.timeoutMs !== undefined) {
+                    o.timeoutMs = clampTimeout(o.timeoutMs, 5000);
+                }
+                return invoke("desktop.wait", base(o));
             },
-            waitFor(opts) {
-                const p = typeof opts === "string" ? { labelContains: opts } : (opts || {});
-                return invoke("desktop.wait", base(p));
+            async waitFor(targetOrOpts, opts) {
+                if (typeof targetOrOpts === "string") {
+                    const extra = opts || {};
+                    const p = {
+                        ...extra,
+                        labelContains: targetOrOpts,
+                        timeoutMs: clampTimeout(extra.timeoutMs, 3000),
+                    };
+                    const res = await invoke("desktop.wait", base(p));
+                    if (res && typeof res.stateId === "string") currentStateId = res.stateId;
+                    return res;
+                }
+                const o = targetOrOpts || {};
+                const timeoutMs = clampTimeout(o.timeoutMs, 3000);
+                if (o.near !== undefined || o.exact === true) {
+                    const resolved = await resolveTarget(o, { timeoutMs }, false);
+                    return { met: true, stateId: resolved.stateId, match: { token: resolved.token } };
+                }
+                const p = {
+                    ...(o.text !== undefined ? { labelContains: String(o.text) } : {}),
+                    ...(o.name !== undefined && o.text === undefined ? { labelContains: String(o.name) } : {}),
+                    ...o,
+                    timeoutMs,
+                };
+                delete p.text;
+                delete p.name;
+                const res = await invoke("desktop.wait", base(p));
+                if (res && typeof res.stateId === "string") currentStateId = res.stateId;
+                return res;
             },
         };
+
+        for (const [k, fn] of Object.entries(methods)) {
+            defineHidden(proto, k, fn);
+        }
+
+        const win = Object.create(proto);
+        Object.defineProperties(win, {
+            id: { get: () => windowId, enumerable: false },
+            windowId: { get: () => windowId, enumerable: true },
+            pid: { get: () => pid, enumerable: true },
+            app: { get: () => meta.app, enumerable: true },
+            bundleId: { get: () => meta.bundleId || null, enumerable: true },
+            title: { get: () => meta.title || "", enumerable: true },
+            bounds: { get: () => meta.bounds, enumerable: true },
+            onCurrentSpace: { get: () => Boolean(meta.onCurrentSpace), enumerable: true },
+            frontmost: { get: () => Boolean(meta.frontmost), enumerable: true },
+            minimized: { get: () => Boolean(meta.minimized), enumerable: true },
+            scale: { get: () => (typeof meta.scale === "number" ? meta.scale : 1), enumerable: true },
+            elevated: { get: () => Boolean(meta.elevated), enumerable: true },
+        });
 
         return new Proxy(win, {
             get(target, prop, receiver) {
@@ -266,11 +911,23 @@ const DESKTOP_SDK_JS: &str = r##"
                     return Reflect.get(target, prop, receiver);
                 }
                 return () => {
-                    throw new TypeError(`win.${prop} is not a method. Valid methods: tree, invoke, click, doubleClick, rightClick, move, setValue, fill, type, key, scroll, drag, selectText, invokeMenu, setFrame, activate, screenshot, waitForSettle, waitFor`);
+                    throw new TypeError(`win.${prop} is not a method. Valid methods: ${WIN_VALID_METHODS}`);
                 };
             },
         });
     };
+
+    const clipboardApi = Object.freeze({
+        read() {
+            return invoke("desktop.clipboard_read", {});
+        },
+        write(text, opts) {
+            return invoke("desktop.clipboard_write", {
+                text: requireText(text, "desktop.clipboard.write"),
+                transient: Boolean(opts && opts.transient),
+            });
+        },
+    });
 
     const desktopApi = Object.freeze({
         capabilities() {
@@ -285,6 +942,46 @@ const DESKTOP_SDK_JS: &str = r##"
             const res = await invoke("desktop.windows", opts || {});
             const list = (res && res.windows) || [];
             return list.map((w) => makeWindow(w, sid));
+        },
+        async focusedWindow(opts) {
+            const list = await desktopApi.windows(opts);
+            return list.find((w) => w.frontmost) || list.find((w) => w.onCurrentSpace) || list[0] || null;
+        },
+        async open(appOrBundleId, opts) {
+            const query = String(appOrBundleId || "").trim();
+            if (!query) throw new Error("desktop.open requires an app name or bundleId");
+            const o = opts || {};
+            const sid = o.sessionId;
+            const isoRaw = o.isolatedDesktop !== undefined ? o.isolatedDesktop : o.isolated_desktop;
+            const isolatedDesktop = Boolean(isoRaw);
+            const parkSession = (typeof isoRaw === "string" && isoRaw.trim()) ? isoRaw.trim() : sid;
+            const shouldActivate = o.activate !== false && !isolatedDesktop;
+            const timeoutMs = (typeof o.timeoutMs === "number" && Number.isFinite(o.timeoutMs))
+                ? Math.min(30000, Math.max(0, o.timeoutMs))
+                : 8000;
+            const findExisting = async () => {
+                const res = await invoke("desktop.windows", { app: query, ...(sid ? { sessionId: sid } : {}) });
+                return (res && res.windows) || [];
+            };
+            let list = await findExisting();
+            if (list.length === 0) {
+                await invoke("desktop.launch", { app: query, ...(!shouldActivate ? { background: true } : {}) });
+                const started = Date.now();
+                while (list.length === 0 && Date.now() - started < timeoutMs) {
+                    await sleep(200);
+                    list = await findExisting();
+                }
+            }
+            if (list.length === 0) {
+                throw new Error(`Launched '${query}', but no window appeared within ${timeoutMs}ms.`);
+            }
+            const win = makeWindow(list[0], sid);
+            if (isolatedDesktop) {
+                await win.park(parkSession ? { sessionId: parkSession } : undefined);
+            } else if (shouldActivate) {
+                await win.activate();
+            }
+            return win;
         },
         async app(nameOrBundleId, opts) {
             const query = String(nameOrBundleId || "").trim();
@@ -305,12 +1002,19 @@ const DESKTOP_SDK_JS: &str = r##"
             };
         },
         async window(windowId, opts) {
+            const id = (typeof windowId === "string" && /^\d+$/.test(windowId.trim()))
+                ? Number(windowId.trim())
+                : windowId;
+            if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) {
+                throw new Error(`invalid windowId: ${windowId}`);
+            }
             const sid = opts && opts.sessionId;
-            const res = await invoke("desktop.windows", sid ? { sessionId: sid } : {});
-            const found = ((res && res.windows) || []).find((w) => w.windowId === windowId);
-            if (!found) throw new Error(`window ${windowId} not found`);
+            const res = await invoke("desktop.windows", { windowId: id, ...(sid ? { sessionId: sid } : {}) });
+            const found = ((res && res.windows) || []).find((w) => w.windowId === id);
+            if (!found) throw new Error(`window ${id} not found`);
             return makeWindow(found, sid);
         },
+        clipboard: clipboardApi,
         isolated(opts) {
             return invoke("desktop.isolated", opts || { operation: "list" });
         },
@@ -322,7 +1026,7 @@ const DESKTOP_SDK_JS: &str = r##"
                 return Reflect.get(target, prop, receiver);
             }
             return () => {
-                throw new TypeError(`desktop.${prop} is not a method. Valid methods: capabilities, apps, windows, app, window, isolated`);
+                throw new TypeError(`desktop.${prop} is not a method. Valid methods: capabilities, apps, windows, focusedWindow, open, app, window, clipboard, isolated`);
             };
         },
     });
@@ -336,8 +1040,13 @@ const ALLOWED_METHODS: &[&str] = &[
     "desktop.state",
     "desktop.act",
     "desktop.screenshot",
+    "desktop.ocr",
     "desktop.wait",
     "desktop.isolated",
+    "desktop.clipboard_read",
+    "desktop.clipboard_write",
+    "desktop.launch",
+    "desktop.validate_path",
 ];
 
 pub(crate) trait DriveBackend {
@@ -391,9 +1100,17 @@ struct LeaseGuard<'a> {
     lease_id: u64,
 }
 
+impl LeaseGuard<'_> {
+    fn disarm(&mut self) {
+        self.lease_id = 0;
+    }
+}
+
 impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
-        self.manager.end_lease(self.lease_id);
+        if self.lease_id != 0 {
+            self.manager.end_lease(self.lease_id);
+        }
     }
 }
 
@@ -441,7 +1158,7 @@ pub(crate) async fn run_tool(
 
     let (cancel_flag, cancel_notify) = manager.begin_agent_run(agent_id);
     let (lease_id, escape_gen) = manager.start_lease().await?;
-    let _lease = LeaseGuard { manager, lease_id };
+    let mut lease = LeaseGuard { manager, lease_id };
 
     let backend = LiveBackend {
         manager,
@@ -462,6 +1179,11 @@ pub(crate) async fn run_tool(
         Some(on_abort),
     )
     .await;
+
+    // Await lease teardown (restoring parked windows & dropping empty virtual displays) before
+    // returning; disarm only afterward so future cancellation mid-await still runs LeaseGuard::drop.
+    manager.end_lease_await(lease_id).await;
+    lease.disarm();
 
     let secrets = manager.blind_secrets(agent_id);
     if !secrets.is_empty() {
@@ -490,7 +1212,7 @@ fn step_summary(method: &str, params: &Value) -> String {
             let delivery = params
                 .get("delivery")
                 .and_then(Value::as_str)
-                .unwrap_or("background");
+                .unwrap_or("auto");
             format!("{kind} ({delivery})")
         }
         "desktop.state" => {
@@ -501,6 +1223,7 @@ fn step_summary(method: &str, params: &Value) -> String {
             }
         }
         "desktop.screenshot" => "screenshot".into(),
+        "desktop.ocr" => "ocr".into(),
         "desktop.wait" => "wait".into(),
         _ => method.strip_prefix("desktop.").unwrap_or(method).to_owned(),
     }
@@ -523,6 +1246,7 @@ struct InFlight<'a> {
     step: usize,
     method: String,
     summary: String,
+    started: Instant,
     reply: Option<oneshot::Sender<Result<Value, String>>>,
     future: Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>,
 }
@@ -598,7 +1322,9 @@ pub(crate) async fn run_drive<'a>(
     let (req_tx, mut req_rx) = mpsc::unbounded_channel::<InvokeRequest>();
     let timers: Arc<Mutex<std::collections::HashMap<u64, oneshot::Sender<()>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let timers_for_js = Arc::clone(&timers);
+    let logs_for_js = Arc::clone(&logs);
     let gate_for_timers = Arc::clone(&gate_aborted);
     let cancel_for_timers = Arc::clone(&agent_cancel);
     let notify_for_js = Arc::clone(&abort_notify);
@@ -733,6 +1459,24 @@ pub(crate) async fn run_drive<'a>(
                     .set("__sikemuxCancelTimer", cancel_timer_fn)
                     .map_err(|e| format!("could not set cancelTimer: {e}"))?;
 
+                let logs_push = Arc::clone(&logs_for_js);
+                let log_fn = Function::new(ctx.clone(), move |level: String, text: String| {
+                    let mut buf = logs_push.locked();
+                    if buf.len() >= MAX_LOG_LINES {
+                        return;
+                    }
+                    let trimmed: String = text.chars().take(MAX_LOG_CHARS).collect();
+                    if level == "log" || level == "info" {
+                        buf.push(trimmed);
+                    } else {
+                        buf.push(format!("[{level}] {trimmed}"));
+                    }
+                })
+                .map_err(|e| format!("could not register log: {e}"))?;
+                globals
+                    .set("__sikemuxLog", log_fn)
+                    .map_err(|e| format!("could not set log: {e}"))?;
+
                 ctx.eval::<(), _>(DESKTOP_SDK_JS)
                     .catch(&ctx)
                     .map_err(format_caught_error)?;
@@ -742,7 +1486,8 @@ pub(crate) async fn run_drive<'a>(
                      const __val = await (async () => {{\n{script_owned}\n}})();\n\
                      const __seen = new WeakSet();\n\
                      return JSON.stringify(__val === undefined ? null : __val, (_k, v) => {{\n\
-                         if (typeof v === 'bigint' || typeof v === 'function' || typeof v === 'symbol') return String(v);\n\
+                         if (typeof v === 'function' || typeof v === 'symbol') return undefined;\n\
+                         if (typeof v === 'bigint') return String(v);\n\
                          if (typeof v === 'object' && v !== null) {{\n\
                              if (__seen.has(v)) return '[circular]';\n\
                              __seen.add(v);\n\
@@ -752,10 +1497,8 @@ pub(crate) async fn run_drive<'a>(
                      }})()"
                 );
 
-                let promise: Promise<'_> = ctx
-                    .eval(wrapped)
-                    .catch(&ctx)
-                    .map_err(format_caught_error)?;
+                let promise: Promise<'_> =
+                    ctx.eval(wrapped).catch(&ctx).map_err(format_caught_error)?;
                 promise
                     .into_future::<String>()
                     .await
@@ -831,6 +1574,7 @@ pub(crate) async fn run_drive<'a>(
                 step: next_step,
                 method: req.method,
                 summary,
+                started: Instant::now(),
                 reply: Some(req.reply),
                 future,
             });
@@ -851,6 +1595,7 @@ pub(crate) async fn run_drive<'a>(
             };
             if let Some(res) = ready {
                 let mut done = in_flight.swap_remove(idx);
+                let elapsed_ms = done.started.elapsed().as_millis() as u64;
                 progressed = true;
                 match &res {
                     Ok(_) => {
@@ -858,6 +1603,7 @@ pub(crate) async fn run_drive<'a>(
                             "step": done.step,
                             "method": done.method,
                             "summary": done.summary,
+                            "elapsedMs": elapsed_ms,
                             "ok": true,
                         }));
                     }
@@ -866,6 +1612,7 @@ pub(crate) async fn run_drive<'a>(
                             "step": done.step,
                             "method": done.method,
                             "summary": done.summary,
+                            "elapsedMs": elapsed_ms,
                             "ok": false,
                             "error": err,
                         }));
@@ -908,8 +1655,17 @@ pub(crate) async fn run_drive<'a>(
     drop(in_flight);
     drop(cancel_guard);
 
+    let captured_logs: Vec<String> = std::mem::take(&mut *logs.locked());
+    let attach_logs = |out: &mut Value| {
+        if !captured_logs.is_empty() {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("logs".into(), json!(captured_logs));
+            }
+        }
+    };
+
     if let Some(held) = held_write {
-        return json!({
+        let mut out = json!({
             "ok": false,
             "heldAt": {
                 "step": held.step,
@@ -920,22 +1676,28 @@ pub(crate) async fn run_drive<'a>(
             "error": held.error,
             "completedSteps": completed_steps,
         });
+        attach_logs(&mut out);
+        return out;
     }
 
     if agent_cancel.load(Ordering::Acquire) {
-        return json!({
+        let mut out = json!({
             "ok": false,
             "error": "[human_takeover] desktop_drive cancelled",
             "completedSteps": completed_steps,
         });
+        attach_logs(&mut out);
+        return out;
     }
 
     if timed_out.load(Ordering::Acquire) {
-        return json!({
+        let mut out = json!({
             "ok": false,
             "error": format!("desktop_drive timed out after {} ms", timeout.as_millis()),
             "completedSteps": completed_steps,
         });
+        attach_logs(&mut out);
+        return out;
     }
 
     match js_outcome {
@@ -949,47 +1711,77 @@ pub(crate) async fn run_drive<'a>(
             if let Some(out_map) = out.as_object_mut() {
                 out_map.insert("value".into(), value);
             }
+            attach_logs(&mut out);
             out
         }
-        Some(Err(error)) => json!({
-            "ok": false,
-            "error": error,
-            "completedSteps": completed_steps,
-        }),
-        None => json!({
-            "ok": false,
-            "error": "desktop_drive terminated early",
-            "completedSteps": completed_steps,
-        }),
+        Some(Err(error)) => {
+            let mut out = json!({
+                "ok": false,
+                "error": error,
+                "completedSteps": completed_steps,
+            });
+            attach_logs(&mut out);
+            out
+        }
+        None => {
+            let mut out = json!({
+                "ok": false,
+                "error": "desktop_drive terminated early",
+                "completedSteps": completed_steps,
+            });
+            attach_logs(&mut out);
+            out
+        }
     }
 }
 
-/// Lifts a screenshot `{ data, mimeType }` returned directly OR nested under `value.screenshot`
-/// to the top level so MCP renders it as a native image block without duplicating base64 text.
+/// Recursively lifts all `{ data, mimeType: "image/..." }` payloads anywhere inside `value`
+/// to the top level (`data`/`mimeType` for the first image, plus `images` array when multiple
+/// images are returned) so MCP renders them as native image blocks without duplicating base64.
 fn lift_image_payload(value: &mut Value, out: &mut Value) {
-    let extract_from = |obj: &mut serde_json::Map<String, Value>| -> Option<(Value, Value)> {
-        let is_img = obj
-            .get("mimeType")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.starts_with("image/"));
-        if is_img && obj.get("data").and_then(Value::as_str).is_some() {
-            let data = obj.remove("data")?;
-            let mime = obj.remove("mimeType")?;
-            return Some((data, mime));
+    fn collect(val: &mut Value, images: &mut Vec<(Value, Value)>) {
+        match val {
+            Value::Object(obj) => {
+                let is_img = obj
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.starts_with("image/"));
+                if is_img && obj.get("data").and_then(Value::as_str).is_some() {
+                    if let (Some(data), Some(mime)) = (obj.remove("data"), obj.remove("mimeType")) {
+                        images.push((data, mime));
+                    }
+                }
+                for child in obj.values_mut() {
+                    collect(child, images);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, images);
+                }
+            }
+            _ => {}
         }
-        None
-    };
+    }
 
-    let lifted = value.as_object_mut().and_then(|obj| {
-        extract_from(obj).or_else(|| {
-            obj.get_mut("screenshot")
-                .and_then(Value::as_object_mut)
-                .and_then(extract_from)
-        })
-    });
-    if let (Some((data, mime)), Some(out_map)) = (lifted, out.as_object_mut()) {
-        out_map.insert("data".into(), data);
-        out_map.insert("mimeType".into(), mime);
+    let mut images = Vec::new();
+    collect(value, &mut images);
+    if images.is_empty() {
+        return;
+    }
+    let Some(out_map) = out.as_object_mut() else {
+        return;
+    };
+    if let Some((first_data, first_mime)) = images.first() {
+        out_map.insert("data".into(), first_data.clone());
+        out_map.insert("mimeType".into(), first_mime.clone());
+    }
+    if images.len() > 1 {
+        let arr: Vec<Value> = images
+            .into_iter()
+            .map(|(data, mime)| json!({ "data": data, "mimeType": mime }))
+            .collect();
+        out_map.insert("images".into(), Value::Array(arr));
     }
 }
 

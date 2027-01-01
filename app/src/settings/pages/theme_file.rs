@@ -122,7 +122,7 @@ pub fn export(bench: &Workbench, cx: &mut Context<Workbench>) {
             return;
         };
         let Ok(text) = serde_json::to_value(&palette.theme)
-            .and_then(|value| serde_json::to_string_pretty(&value))
+            .and_then(|value| sikemux_base::json::to_string_pretty(&value))
         else {
             return;
         };
@@ -281,14 +281,14 @@ mod picture {
             return None;
         }
         let bytes = std::fs::read(out.path()).ok()?;
-        Some(image::load_from_memory(&bytes).ok()?.to_rgba8())
+        Some(crate::picture::decode_bytes(&bytes, None).ok()?.to_rgba8())
     }
 
     #[cfg(not(target_os = "macos"))]
     fn shrunk(path: &Path) -> Option<image::RgbaImage> {
         let bytes = std::fs::read(path).ok()?;
         Some(
-            image::load_from_memory(&bytes)
+            crate::picture::decode_bytes(&bytes, None)
                 .ok()?
                 .thumbnail(SIZE, SIZE)
                 .to_rgba8(),

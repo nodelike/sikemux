@@ -20,6 +20,10 @@ export interface ViewerLink {
   readonly userId: string;
   /** The host a Mac watches with, or empty for a viewer signed in with a token. */
   readonly key: string;
+  /** The session id of a token-authenticated viewer, when present. */
+  readonly sessionId?: string | undefined;
+  /** Whether a token-authenticated viewer signed in from the web app or a phone client. */
+  readonly sessionRole?: "web" | "client" | undefined;
   send(message: ShareServerMessage): void;
   /** A message already written out, sent as it is to every viewer it is for. */
   sendText(text: string): void;

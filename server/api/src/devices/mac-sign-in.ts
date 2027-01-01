@@ -145,7 +145,7 @@ export function macSignInRoutes({
           : error;
       });
       if (identity.via !== "mac" || !identity.issuedAt) throw refused();
-      await checkStanding(db, identity);
+      await checkStanding(db, identity, { appOrigin: c.get("appOrigin") });
       const { nonce, expiresAt } = await issueChallenge(db, identity.userId, {
         macSignedInAt: identity.issuedAt,
       });
@@ -159,6 +159,7 @@ export function macSignInRoutes({
         { userId, via: "mac", issuedAt: signedInAt, macSignIn: true },
         { ...host, role: "host", nonce },
         extension,
+        { appOrigin: c.get("appOrigin") },
       );
       c.get("log").info(
         { key: row.key, added },

@@ -298,7 +298,7 @@ fn process_epoch_key(epoch: u64) -> [u8; 32] {
 fn load_or_rotate_epoch_key(data_dir: &Path, epoch: u64) -> [u8; 32] {
     let path = data_dir.join(EPOCH_KEY_FILE);
     if let Ok(bytes) = std::fs::read(&path) {
-        if let Ok(stored) = serde_json::from_slice::<StoredEpochKey>(&bytes) {
+        if let Ok(stored) = sikemux_base::json::from_slice::<StoredEpochKey>(&bytes) {
             if stored.epoch == epoch {
                 if let Ok(decoded) = hex::decode(stored.key_hex.trim()) {
                     if let Ok(arr) = <[u8; 32]>::try_from(decoded.as_slice()) {

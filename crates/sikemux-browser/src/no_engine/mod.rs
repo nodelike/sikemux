@@ -63,7 +63,27 @@ impl Tab {
         match self.0 {}
     }
 
+    pub fn reload_from_origin(&self) {
+        match self.0 {}
+    }
+
+    pub fn reload_from_origin_at(&self, _expected_url: &str) {
+        match self.0 {}
+    }
+
     pub fn navigate(&self, _url: &str) {
+        match self.0 {}
+    }
+
+    pub(crate) fn navigate_after(
+        &self,
+        _url: &str,
+        _on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
+        match self.0 {}
+    }
+
+    pub(crate) fn set_user_agent(&self, _agent: &'static str) {
         match self.0 {}
     }
 

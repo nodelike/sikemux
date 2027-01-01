@@ -1,0 +1,42 @@
+# Every agent frozen: the top bar at rest, its "Frozen · Resume" chip, and the card a reached
+# spending limit opens in its place.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies freeze.json
+project storefront shop
+chat Mira
+title "Order emails"
+say "Fix the order emails."
+chat Otter
+title "Check the refund totals"
+say "Check the refund totals."
+settle 6
+move 680,300
+snap freeze-resting-dark
+prefer themeId aura-day
+settle 3
+snap freeze-resting-light
+key cmd->
+settle 14
+snap freeze-frozen-light
+prefer themeId aura-noir
+settle 3
+snap freeze-frozen-dark
+key cmd->
+settle 6
+core setSwarmSafetyConfig {"spendLimitUsd":50}
+chat Wren
+title "Cart totals come out a cent off"
+say "Fix the cart totals."
+settle 12
+snap freeze-limit-dark
+click 1199,23
+settle 2
+snap freeze-limit-open-dark
+prefer themeId aura-day
+settle 3
+snap freeze-limit-open-light

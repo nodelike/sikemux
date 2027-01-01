@@ -64,7 +64,7 @@ pub fn keep_in(file: PathBuf) {
 fn read(file: &Path) -> BTreeMap<String, Refusal> {
     std::fs::read(file)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 

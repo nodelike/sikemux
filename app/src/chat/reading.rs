@@ -8,6 +8,8 @@ use gpui_kit::{
 };
 use sikemux_view::chat::{ChatPart, WorkFold, WorkStretch, WorkWake};
 
+use super::live_window::{LiveWindow, Staged};
+use super::working::Live;
 use super::{bug_cards, edit, status, tools, vault_cards, ChatRow};
 use crate::workbench::Workbench;
 
@@ -115,9 +117,15 @@ pub(super) struct Reading {
     pub(super) live_open: bool,
     /// The line that heads the running turn's work, saying what the agent is doing.
     pub(super) live_head: Option<AnyView>,
+    /// The window that work streams through in `Quiet`, and the one before it, until the reply
+    /// under that has settled.
+    pub(super) live_window: Option<Staged>,
+    pub(super) held_window: Option<Staged>,
     pub(super) tools: tools::Opened,
     pub(super) subagents: HashMap<String, Vec<ChatRow>>,
     pub(super) running: Rc<Cell<bool>>,
+    /// What the line under the last row says.
+    pub(super) foot: status::Foot,
     pub(super) editable: bool,
     pub(super) editing: Option<edit::Editing>,
     pub(super) earlier_lost: bool,
@@ -196,6 +204,20 @@ impl Reading {
         self.folds.clear();
         self.teams.clear();
         self.live_open = false;
+    }
+
+    /// The window over the work now under way.
+    pub(super) fn open_window(&mut self, live: &Live, new: impl FnOnce() -> Entity<LiveWindow>) {
+        let staged =
+            (self.live_window).get_or_insert_with(|| Staged::new(live.from.clone(), new()));
+        (staged.from, staged.began) = (live.from.clone(), live.began);
+    }
+
+    /// Leaves the window to the work it was over, now done, which the reader had open or not.
+    pub(super) fn pass_window(&mut self, open: bool) {
+        if let Some(staged) = self.live_window.take() {
+            self.held_window = Some(staged.hold(open));
+        }
     }
 }
 

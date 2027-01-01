@@ -317,7 +317,7 @@ pub fn closed(core: &Core, agent_ids: &[String], trees: Vec<AgentWorktree>) {
             live_agent_keeper(core, &tree.path, real_tree.as_deref()).is_none()
         })
         .collect();
-    left.sort_by(|a, b| a.path.cmp(&b.path));
+    sikemux_base::sort::by(&mut left, |a, b| a.path.cmp(&b.path));
     left.dedup_by(|a, b| a.path == b.path);
     if left.is_empty() {
         return;

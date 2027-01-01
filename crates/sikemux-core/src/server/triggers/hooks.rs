@@ -338,7 +338,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
                         ));
                     }
                     let core = core.clone();
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         drop(super::super::hooks::remove_hook(&core, &delivery.hook_id).await)
                     });
                     return Ok(());
@@ -421,7 +421,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
                 request: None,
                 in_flight,
             };
-            tokio::spawn(fire(core.clone(), firing));
+            sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
             return Ok(());
         }
         if let Some(updated) = outcome.updated_watch {
@@ -456,7 +456,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
             request: None,
             in_flight: guard,
         };
-        tokio::spawn(fire(core.clone(), firing));
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
         return Ok(());
     }
     if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {
@@ -479,9 +479,9 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
     if let (Some(project), Some(work_id)) = (trigger.work_project.clone(), trigger.work_id) {
         let request = fired_request(delivery);
         let core = core.clone();
-        tokio::spawn(
-            async move { on_work(core, &trigger, &project, work_id, Some(&request)).await },
-        );
+        sikemux_base::runtime::spawn_task(async move {
+            on_work(core, &trigger, &project, work_id, Some(&request)).await
+        });
         return Ok(());
     }
     if let Some(project) = trigger.board.clone() {
@@ -492,9 +492,9 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         };
         let request = fired_request(delivery);
         let core = core.clone();
-        tokio::spawn(
-            async move { on_board(core, &trigger, &project, Some(&request), subject).await },
-        );
+        sikemux_base::runtime::spawn_task(async move {
+            on_board(core, &trigger, &project, Some(&request), subject).await
+        });
         return Ok(());
     }
     let in_flight = core.triggers().begin_firing(core, &trigger);
@@ -505,7 +505,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         request: Some(fired_request(delivery)),
         in_flight,
     };
-    tokio::spawn(fire(core.clone(), firing));
+    sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     Ok(())
 }
 

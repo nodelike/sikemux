@@ -221,7 +221,7 @@ pub(super) fn acting_remote(folder: &Path, urls: impl FnOnce() -> Vec<String>) -
 
 fn read(folder: &Path) -> Option<List> {
     sikemux_process::files::read_or_set_aside(&folder.join(LIST), |bytes| {
-        serde_json::from_slice::<List>(bytes)
+        sikemux_base::json::from_slice::<List>(bytes)
     })
     .filter(|list| !list.remotes.is_empty())
 }

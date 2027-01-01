@@ -30,7 +30,6 @@ sikemux-tasks = { path = "../sikemux-tasks" }
 sikemux-fold = { path = "../sikemux-fold" }
 sikemux-plugin-api = { path = "../sikemux-plugin-api" }
 sikemux-process = { path = "../sikemux-process" }
-sikemux-pty = { path = "../sikemux-pty" }
 sikemux-view = { path = "../sikemux-view" }
 sikemux-wire = { path = "../sikemux-wire" }
 serde = { version = "1", features = ["derive", "rc"] }

@@ -17,7 +17,7 @@ use serde_json::Value;
 use sikemux_process::command::Command;
 use sikemux_process::sync::Locked;
 use sikemux_process::user_environment;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::agent_accounts::Installed;
@@ -69,7 +69,7 @@ pub(super) fn add_versions(core: &Arc<Core>, agents: &mut [Installed]) {
             .filter(|chat| chat.provider() == def.kind)
             .filter_map(|chat| release(&chat.cli_version()?))
             .collect();
-        running.sort_by(|a, b| newer_first(a, b));
+        sikemux_base::sort::by(&mut running, |a, b| newer_first(a, b));
         running.dedup();
         agent.running = running;
         agent.latest = latest(core, def, program);
@@ -118,7 +118,7 @@ fn latest(core: &Arc<Core>, def: &'static AgentEntry, program: Option<PathBuf>) 
     );
     drop(known_now);
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let found = look_up(source, program.as_deref()).await;
         let mut kept = looked().locked();
         let before = kept.get(def.kind).and_then(|known| known.latest.clone());
@@ -315,7 +315,7 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
     }
     core.changed(What::Read(Topic::AgentStatus));
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let _turn = TURN.lock().await;
         set(&core, def.kind, Some(Updating::Running { said: None }));
         let command = installer_command(script);
@@ -421,7 +421,7 @@ pub(super) async fn update(core: &Arc<Core>, asked: UpdateAgents) -> super::Core
     core.changed(What::Read(Topic::AgentStatus));
     for (kind, program) in queued {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _turn = TURN.lock().await;
             let Some(def) = agent_catalog::agent(&kind) else {
                 return;
@@ -491,7 +491,7 @@ async fn run_command(
         Box::new(stderr),
     ] {
         let lines = lines.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let mut read = BufReader::new(out);
             let mut buf = Vec::new();
             loop {

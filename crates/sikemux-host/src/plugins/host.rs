@@ -219,7 +219,7 @@ impl PluginHost {
             return;
         };
         let ids = sikemux_process::files::read_or_set_aside(file, |bytes| {
-            serde_json::from_slice::<Vec<String>>(bytes)
+            sikemux_base::json::from_slice::<Vec<String>>(bytes)
         })
         .unwrap_or_default();
         self.keep_disabled(ids);
@@ -243,6 +243,10 @@ impl PluginHost {
 
     pub fn remote_names(&self) -> Vec<String> {
         self.remote_mcp.known_names()
+    }
+
+    pub fn configured_remotes(&self) -> Vec<(String, String)> {
+        self.remote_mcp.configured_connectors()
     }
 
     pub fn is_remote_mcp(&self, id: &str) -> bool {

@@ -59,7 +59,7 @@ fn omp_sessions_from_dirs(cwd: &str, roots: Vec<PathBuf>) -> Vec<AgentSession> {
                 .map(|found| found.session)
         })
         .collect();
-    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    sikemux_base::sort::by_key(&mut out, |item| std::cmp::Reverse(item.mtime));
     out
 }
 

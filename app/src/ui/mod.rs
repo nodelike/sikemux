@@ -52,7 +52,8 @@ pub mod welcome_dots;
 pub mod yolo;
 
 pub use controls::{
-    corner_dot, count_badge, Button, Field, IconButton, Segmented, Toggle, Variant, LABEL_LINE,
+    corner_dot, count_badge, Button, Field, IconButton, OnClick, Segmented, Toggle, Variant,
+    LABEL_LINE,
 };
 pub use dialog::{Cheatsheet, Choice, Choices, Confirm, Prompt, Section};
 pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
@@ -83,8 +84,8 @@ use std::f32::consts::TAU;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
+    canvas, div, img, point, px, size, svg, AnyElement, App, Bounds, Context, Div, ElementId,
+    FontWeight, HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, PathBuilder, Render, SharedString, Stateful, Styled, StyledImage, StyledText,
     Svg, Window,
 };
@@ -611,6 +612,29 @@ pub fn working(size: f32, tint: Hsla) -> AnyElement {
         .with_size(px(size))
         .color(tint)
         .into_any_element()
+}
+
+/// Ticks `tick` wide across, lit in `ink` as far as `share` of the way; the last one lights only
+/// when it is full.
+pub fn ruler(share: f32, tick: f32, ink: Hsla, faint: Hsla) -> gpui_kit::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let ticks = (f32::from(bounds.size.width) / 4.).floor() as usize;
+            let lit = match share < 1. {
+                true => ((ticks as f32 * share).ceil() as usize).min(ticks.saturating_sub(1)),
+                false => ticks,
+            };
+            for at in 0..ticks {
+                let left = bounds.origin.x + px(at as f32 * 4.);
+                let mark = Bounds::new(
+                    point(left, bounds.origin.y),
+                    size(px(tick), bounds.size.height),
+                );
+                window.paint_quad(gpui_kit::fill(mark, if at < lit { ink } else { faint }));
+            }
+        },
+    )
 }
 
 /// A ring `size` across, filled clockwise from the top in its tint as far as the percent,

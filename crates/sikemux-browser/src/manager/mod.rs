@@ -29,7 +29,6 @@ use crate::{
     documents, downloads, favicon, history, local_files, viewport, BrowserBounds, PageDialog,
     ParentView, Tab, TabStall, WindowKey, BLANK_URL,
 };
-pub(crate) use page::introduce_as;
 
 mod artifacts;
 mod layout;
@@ -589,12 +588,14 @@ pub struct BrowserManager {
     drawing_windows: Mutex<HashSet<WindowKey>>,
     pub(crate) host: Arc<dyn Host>,
     pub(crate) me: Weak<BrowserManager>,
-    /// The view off screen that pictures of pages at other widths are taken in, made once.
-    pub(crate) picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+    /// The view off screen that pictures of pages at other widths are taken in, reaped when idle.
+    pub(crate) picturer: crate::preview::PicturerSlot,
     /// The view the core's own pictures are taken in, which shares nothing with the desk.
-    pub(crate) private_picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+    pub(crate) private_picturer: crate::preview::PicturerSlot,
     /// Bounded pool of private off-screen views for concurrent Library card captures.
     pub(crate) card_pool: crate::preview::CardPool,
+    #[cfg(test)]
+    pub(crate) recorded_refreshes: Mutex<Vec<(String, artifacts::SameDocRefresh, String)>>,
 }
 
 impl BrowserManager {
@@ -625,9 +626,11 @@ impl BrowserManager {
             drawing_windows: Mutex::default(),
             host,
             me: me.clone(),
-            picturer: tokio::sync::Mutex::new(None),
-            private_picturer: tokio::sync::Mutex::new(None),
+            picturer: crate::preview::PicturerSlot::new(),
+            private_picturer: crate::preview::PicturerSlot::new(),
             card_pool: crate::preview::CardPool::new(),
+            #[cfg(test)]
+            recorded_refreshes: Mutex::default(),
         });
         crate::discard::watch_pressure(Arc::downgrade(&manager));
         crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));
@@ -1076,6 +1079,8 @@ impl BrowserManager {
 
     pub fn drain(&self, why: &str) {
         self.card_pool.clear();
+        self.picturer.clear_if_idle();
+        self.private_picturer.clear_if_idle();
         self.tab_display_desk
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

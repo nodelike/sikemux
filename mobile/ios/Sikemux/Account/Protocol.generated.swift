@@ -37,6 +37,12 @@ struct AccountEvent: Codable, Hashable, Sendable {
     var stashId: StashItemId?
     /// The fold that finished, on orgs.changed.
     var foldId: String?
+    /// The person-scoped ask that changed, on ask_inbox.changed.
+    var askId: String?
+    /// Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.
+    var askVersion: Int?
+    /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
+    var askStatus: String?
 }
 
 enum AccountEventType: String, Codable, Hashable, Sendable {
@@ -56,6 +62,7 @@ enum AccountEventType: String, Codable, Hashable, Sendable {
     case catalogChanged = "catalog.changed"
     case federationChanged = "federation.changed"
     case deadDropReady = "dead_drop.ready"
+    case askInboxChanged = "ask_inbox.changed"
     /// A value added after this build, which it cannot act on.
     case unknown
 
@@ -351,6 +358,8 @@ enum LiveCloseCode: Int, Sendable {
     case helloTimeout = 4408
     /// A newer connection for the same device took over. Reconnecting at once would push that one off.
     case replaced = 4409
+    /// The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.
+    case pendingApproval = 4423
     /// Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute.
     case overLimit = 4429
     /// Something failed on the server. Reconnect with backoff.

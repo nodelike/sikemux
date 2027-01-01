@@ -90,10 +90,15 @@ pub(super) fn story_card(
             })
         })
         .map(|link| div().mt(px(12.)).child(link_tile(call, link, through, &t)));
+    let in_pick = prose.against_in_pick(
+        SharedString::from(format!("call-page-against-{}", call.id)),
+        window,
+        cx,
+    );
     let tiles = has_tiles.then(|| {
         div()
             .mt(px(12.))
-            .child(tiles(call, &chosen, sending, through, &t))
+            .child(tiles(call, &chosen, sending, in_pick, through, &t, cx))
     });
     let context = context_block(call, has_tiles, through, prose, window, &t, cx);
     let banner = forwarded_ask_banner(call, through, &t, cx);
@@ -302,6 +307,7 @@ fn hero_preview(
         .enumerate()
         .filter(|(_, opt)| opt.picture.is_some())
         .collect();
+    let waiting = through.cards.read(cx).waits_for_update(call);
     if !pictured_opts.is_empty() {
         let active_ix = active_opt
             .and_then(|opt| pictured_opts.iter().position(|(_, item)| item.id == opt.id))
@@ -319,6 +325,7 @@ fn hero_preview(
             .size_full()
             .rounded(px(4.))
             .border_0()
+            .when(waiting, |picture| picture.opacity(updating::STALE))
         });
         let dots = pictured_opts.iter().enumerate().map(|(ix, (_, opt))| {
             let on = ix == active_ix;
@@ -327,6 +334,7 @@ fn hero_preview(
                 "call-hero-dot-{}-{ix}",
                 call.id
             )))
+            .disabled(waiting)
             .size(px(8.))
             .rounded_full()
             .bg(if on { t.accent } else { t.line })
@@ -446,7 +454,8 @@ fn hero_preview(
     )
 }
 
-/// What led to the call, the case against it, and what it rests on, for reading before a choice.
+/// What led to the call, the case against it when no option holds it, and what it rests on, for
+/// reading before a choice.
 fn context_block(
     call: &PersonCall,
     body_apart: bool,

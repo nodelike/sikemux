@@ -468,13 +468,16 @@ impl PendingStart {
         if let Some(agent) = self.session.agent.as_ref() {
             agent::publish_start(core, agent);
         }
-        tokio::spawn(write_input(Arc::downgrade(&self.session), self.input_jobs));
-        tokio::spawn(pump_frames(
+        sikemux_base::runtime::spawn_task(write_input(
+            Arc::downgrade(&self.session),
+            self.input_jobs,
+        ));
+        sikemux_base::runtime::spawn_task(pump_frames(
             core.clone(),
             Arc::downgrade(&self.session),
             self.session.frames.clone(),
         ));
-        tokio::spawn(read_output(core.clone(), self.session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), self.session));
         (core.above().ports_changed)(core);
     }
 }
@@ -486,21 +489,21 @@ pub fn start_adopted(
     session: Arc<Session>,
     input_jobs: mpsc::UnboundedReceiver<InputJob>,
 ) {
-    tokio::spawn(write_input(Arc::downgrade(&session), input_jobs));
-    tokio::spawn(pump_frames(
+    sikemux_base::runtime::spawn_task(write_input(Arc::downgrade(&session), input_jobs));
+    sikemux_base::runtime::spawn_task(pump_frames(
         core.clone(),
         Arc::downgrade(&session),
         session.frames.clone(),
     ));
     if !session.exit_reported() {
-        tokio::spawn(read_output(core.clone(), session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), session));
     }
 }
 
 /// Starts the readers a failed hand-over stopped.
 pub fn thaw(core: &Arc<Core>, session: Arc<Session>) {
     if session.reader_frozen.swap(false, Ordering::AcqRel) {
-        tokio::spawn(read_output(core.clone(), session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), session));
     }
 }
 
@@ -935,7 +938,7 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
     reply_to_program(session, replies);
     if retitled && !session.title_pending.swap(true, Ordering::AcqRel) {
         let (core, id) = (core.clone(), session.id);
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(TITLE_GAP).await;
             let Some(session) = core.session(id) else {
                 return;
@@ -970,7 +973,7 @@ fn look_at_command(core: &Arc<Core>, session: &Session) {
         return;
     }
     let (core, id) = (core.clone(), session.id);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut left = looks;
         while let Some(wait) = COMMAND_LOOKS.get(looks - left) {
             tokio::time::sleep(*wait).await;
@@ -1011,7 +1014,7 @@ pub async fn stop_command(core: &Arc<Core>, params: SessionParams) -> CoreResult
     };
     queue_input(&session, vec![0x03], Typist::Other, Box::new(|_| ()));
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for force in [false, true] {
             tokio::time::sleep(STOP_GRACE).await;
             let Some(session) = core.session(id) else {
@@ -1139,7 +1142,7 @@ pub fn type_when_ready(session: &Arc<Session>, draft: String, typist: Typist) {
         START_WAIT
     };
     let session = Arc::downgrade(session);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(wait).await;
         if let Some(session) = session.upgrade() {
             type_waiting(&session, &session.screen.locked());
@@ -1311,6 +1314,9 @@ pub fn attach(
 ) -> CoreResult<()> {
     let mut screen = session.screen.locked();
     let mut subscribers = session.subscribers.locked();
+    if client.is_closed() {
+        return Err("client disconnected".into());
+    }
     if subscribers.len() >= MAX_SUBSCRIBERS_PER_SESSION {
         return Err("pty: PTY subscriber capacity reached".into());
     }
@@ -1331,7 +1337,10 @@ pub fn attach(
         },
         &first,
     )?;
-    if !client.send(frame.into()) {
+    // Record the stream and subscriber before sending the snapshot frame so a concurrent
+    // Detach/Ack triggered by the snapshot always resolves stream_session(stream), and a
+    // racing unregister_client cannot miss this stream.
+    if !client.note_stream(stream, session.id) {
         return Err("client disconnected".into());
     }
     subscribers.insert(
@@ -1343,7 +1352,11 @@ pub fn attach(
             sent_at: Some(Instant::now()),
         },
     );
-    client.note_stream(stream, session.id);
+    if !client.send(frame.into()) {
+        subscribers.remove(&stream);
+        client.forget_stream(stream);
+        return Err("client disconnected".into());
+    }
     Ok(())
 }
 
@@ -1597,6 +1610,7 @@ pub fn typist(client: &ClientConn) -> Typist {
 #[cfg(test)]
 mod tests {
     use super::RESET_MODES;
+    use sikemux_process::sync::Locked;
     use sikemux_pty::screen::Screen;
     use sikemux_wire::terminal::{Mods, MouseAction, MouseButton, TerminalInput};
 
@@ -1629,5 +1643,114 @@ mod tests {
         };
         assert!(screen.terminal.encode(&click).is_empty());
         assert!(screen.terminal.all_text().contains("line 00"));
+    }
+
+    #[derive(Debug)]
+    struct DummyChild;
+
+    impl portable_pty::ChildKiller for DummyChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(DummyChild)
+        }
+    }
+
+    impl portable_pty::Child for DummyChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Ok(portable_pty::ExitStatus::with_exit_code(0))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    fn test_session(id: super::SessionId) -> std::sync::Arc<super::Session> {
+        let pair = super::master::open_pty(super::PtySize {
+            rows: 5,
+            cols: 20,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open_pty");
+        let io = super::Master::open(pair.master, None).expect("Master::open");
+        let permit = std::sync::Arc::new(super::super::Capacity {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            limit: 1,
+        })
+        .try_acquire()
+        .expect("capacity permit");
+        let (session, _input_jobs) = super::Session::assemble(
+            super::SessionParts {
+                id,
+                kind: super::SessionKind::Terminal,
+                pid: None,
+                owner: super::Owner::default(),
+                screen: Screen::new(5, 20, false),
+                shell_protocol: false,
+                last_activity_ms: 0,
+                trimmed: false,
+                killed: false,
+                exit: None,
+                exited_at_ms: 0,
+                task_log: None,
+                agent: None,
+                shell_integration: None,
+                setup: false,
+                model_grant: None,
+                egress_grant: None,
+            },
+            io,
+            Box::new(DummyChild),
+            permit,
+        );
+        session
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_closed_client_without_leaking_subscriber_or_stream() {
+        let session = test_session(77);
+        let (tx, _rx) = super::mpsc::unbounded_channel();
+        let client = super::ClientConn::for_test(11, super::Peer::App, tx);
+        client.close();
+
+        assert!(super::attach(&session, &client, 1).is_err());
+        assert!(!session.has_subscribers());
+        assert!(client.take_streams().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attach_records_stream_before_snapshot_is_visible_and_rolls_back_on_send_failure() {
+        let session = test_session(88);
+        let (tx, mut rx) = super::mpsc::unbounded_channel();
+        let client = super::ClientConn::for_test(12, super::Peer::App, tx);
+
+        super::attach(&session, &client, 5).expect("attach ok");
+        let frame = rx.try_recv().expect("snapshot frame queued");
+        assert_eq!(
+            frame.get(4).copied(),
+            Some(sikemux_wire::protocol::FrameKind::Snapshot as u8)
+        );
+        let payload = frame.get(5..).expect("snapshot payload");
+        let snapshot = sikemux_wire::protocol::decode_snapshot(payload).expect("decode snapshot");
+        assert_eq!(snapshot.request_id, 5);
+        assert_eq!(client.stream_session(snapshot.stream), Some(88));
+        assert!(session.has_subscribers());
+
+        // Dropping the receiver simulates a closed transport on send: attach must roll back both
+        // session.subscribers and client.streams.
+        let (dead_tx, dead_rx) = super::mpsc::unbounded_channel();
+        drop(dead_rx);
+        let dead_client = super::ClientConn::for_test(13, super::Peer::App, dead_tx);
+        assert!(super::attach(&session, &dead_client, 6).is_err());
+        assert!(dead_client.take_streams().is_empty());
+        assert_eq!(session.subscribers.locked().len(), 1);
     }
 }

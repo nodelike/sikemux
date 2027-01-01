@@ -32,6 +32,9 @@ pub(super) struct Letter {
     /// call, or starts an agent its lead stopped, so the agent reads it soon after its turn, as
     /// it would the person's own words.
     pub(super) awaited: bool,
+    /// Uses the short idle settle delay (1.5 s) instead of 30 s coalescing while still letting
+    /// a fresh person prompt run ahead via `after_turn`.
+    pub(super) prompt_wake: bool,
     /// When a worker's turn that ended with nothing for its lead to act on may start a lead's
     /// turn; until then it waits as one line for the lead's next turn.
     pub(super) calm: Option<CalmWait>,
@@ -70,6 +73,9 @@ pub(crate) struct Carried {
     pub question: Option<Answering>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_on: Option<String>,
+    /// Sender's Org/Space boundary metadata so receiving hosts enforce the same Space fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_boundary: Option<crate::server::hosts::peers::PeerBoundary>,
 }
 
 /// A lead's answer to the question `id`, and why it decided so.
@@ -156,6 +162,7 @@ impl Letter {
             paths: Vec::new(),
             waits: false,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             consult_hop: None,
             group: None,
@@ -168,6 +175,7 @@ impl Letter {
         to: &str,
         question: Option<Answering>,
         run_on: Option<String>,
+        from_boundary: Option<crate::server::hosts::peers::PeerBoundary>,
     ) -> Carried {
         Carried {
             to: to.to_owned(),
@@ -180,6 +188,7 @@ impl Letter {
             answered: self.answers.clone(),
             question,
             run_on,
+            from_boundary,
         }
     }
 }
@@ -368,9 +377,15 @@ pub(crate) fn task_with_tail(
 ) -> String {
     let lead = called(lead_name, lead_id);
     let lead_shown = at_name(lead_name);
+    let has_git = crate::server::launching::agent_has_git(core, agent_id, Some(lead_id));
     let answer = if reports {
+        let waiting_clause = if has_git {
+            "a trigger, land, or worker"
+        } else {
+            "a trigger or worker"
+        };
         format!(
-            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on a trigger, land, or worker). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
+            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on {waiting_clause}). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
         )
     } else {
         format!("Your answers do not go to {lead} by themselves: send it what it needs with `agent` (`send`) when you are done.")
@@ -388,6 +403,7 @@ pub(crate) fn task_with_tail(
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -440,6 +456,7 @@ pub(super) fn letter_from(
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,

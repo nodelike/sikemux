@@ -249,3 +249,120 @@ describe("sikemux.caddy app.sikemux.com access log redaction", () => {
     expect(redact("/settings")).toBe("/settings");
   });
 });
+
+describe("sikemux.caddy app.sikemux.com Content-Security-Policy", () => {
+  function parseAppCspDirectives(
+    matcher: "@app" | "@page",
+  ): Map<string, string[]> {
+    const appStart = CADDYFILE.indexOf("app.sikemux.com {");
+    const updatesStart = CADDYFILE.indexOf("updates.sikemux.com {");
+    const block = CADDYFILE.slice(appStart, updatesStart);
+    const pattern = new RegExp(
+      `^\\theader\\s+${matcher}\\s+Content-Security-Policy\\s+"([^"]+)"$`,
+      "m",
+    );
+    const match = pattern.exec(block);
+    if (!match?.[1]) {
+      throw new Error(`Missing ${matcher} Content-Security-Policy header`);
+    }
+    const directives = new Map<string, string[]>();
+    for (const part of match[1].split(";")) {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      const [name, ...sources] = tokens;
+      if (name) directives.set(name, sources);
+    }
+    return directives;
+  }
+
+  it("allows HTTPS GitHub App manifest form submissions on @app without weakening other directives", () => {
+    const appCsp = parseAppCspDirectives("@app");
+    expect(appCsp.get("form-action")).toEqual([
+      "'self'",
+      "https:",
+      "http://127.0.0.1:*",
+    ]);
+    expect(appCsp.get("script-src")).not.toContain("'unsafe-inline'");
+    expect(appCsp.get("script-src")).not.toContain("https:");
+    expect(appCsp.get("connect-src")).not.toContain("https:");
+    expect(appCsp.get("object-src")).toEqual(["'none'"]);
+    expect(appCsp.get("frame-ancestors")).toEqual(["'none'"]);
+    expect(appCsp.get("base-uri")).toEqual(["'self'"]);
+  });
+
+  it("keeps /p/* shared artifact pages locked to self and Clerk form-action", () => {
+    const pageCsp = parseAppCspDirectives("@page");
+    expect(pageCsp.get("form-action")).toEqual([
+      "'self'",
+      "https://clerk.sikemux.com",
+    ]);
+  });
+});
+
+describe("sikemux.caddy updates.sikemux.com EE channel manifests", () => {
+  const updatesStart = CADDYFILE.indexOf("updates.sikemux.com {");
+  const relayStart = CADDYFILE.indexOf("relay.sikemux.com {");
+  const block = CADDYFILE.slice(updatesStart, relayStart);
+
+  it("restricts @ee_channel to GET/HEAD on signed stable/nightly manifest files", () => {
+    const matcherMatch = /\t@ee_channel\s*\{([\s\S]*?)\n\t\}/.exec(block);
+    expect(matcherMatch?.[1]).toBeTruthy();
+    const matcherBody = matcherMatch?.[1] ?? "";
+
+    const methodsMatch = /^\t+method\s+(.+)$/m.exec(matcherBody);
+    const regexMatch = /^\t+path_regexp\s+ee_channel\s+(\S+)$/m.exec(
+      matcherBody,
+    );
+    expect(methodsMatch?.[1]?.trim().split(/\s+/)).toEqual(["GET", "HEAD"]);
+    expect(regexMatch?.[1]).toBeTruthy();
+
+    const pathRegex = new RegExp(regexMatch?.[1] ?? "");
+    for (const allowed of [
+      "/ee/channels/stable.json",
+      "/ee/channels/stable.json.sig",
+      "/ee/channels/nightly.json",
+      "/ee/channels/nightly.json.sig",
+    ]) {
+      expect(pathRegex.test(allowed), `expected ${allowed} to match`).toBe(
+        true,
+      );
+    }
+    for (const rejected of [
+      "/ee/channels/",
+      "/ee/channels",
+      "/ee/channels/canary.json",
+      "/ee/channels/stable.json.sig.bak",
+      "/ee/channels/stable.json/",
+      "/ee/channels/../manifest",
+      "/ee/other.json",
+      "/",
+    ]) {
+      expect(pathRegex.test(rejected), `expected ${rejected} to reject`).toBe(
+        false,
+      );
+    }
+  });
+
+  it("canonicalizes @ee_channel paths, strips auth/cookies, and preserves upstream error caching semantics", () => {
+    const handleMatch =
+      /\thandle @ee_channel\s*\{([\s\S]*?)\n\t\}\n\trespond 404/.exec(block);
+    expect(handleMatch?.[1]).toBeTruthy();
+    const handleBody = handleMatch?.[1] ?? "";
+
+    expect(handleBody).toContain(
+      "rewrite * /ee/channels/{re.ee_channel.1}.json{re.ee_channel.2}?",
+    );
+    expect(handleBody).toContain(
+      "reverse_proxy https://ee-updates-origin.sikemux.com {",
+    );
+    expect(handleBody).toContain("header_up Host {upstream_hostport}");
+    expect(handleBody).toContain("header_up -Authorization");
+    expect(handleBody).toContain("header_up -Cookie");
+    expect(handleBody).not.toContain("header_down Cache-Control");
+
+    // Keep existing routes and fail-closed 404 intact.
+    expect(block).toContain("handle /manifest {");
+    expect(block).toContain("route @asset {");
+    expect(block).toContain("handle @r2_asset {");
+    expect(block).toContain("\trespond 404\n");
+  });
+});

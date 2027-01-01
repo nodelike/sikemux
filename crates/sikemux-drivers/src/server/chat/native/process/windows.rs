@@ -75,6 +75,8 @@ impl Process {
     pub async fn release(self, _lines: Lines) -> Result<Released, String> {
         Err("A Windows core does not hand its agents over".into())
     }
+
+    pub(super) fn resume_reaping(&self) {}
 }
 
 /// Stops an agent; the thread waiting on it collects its exit.
@@ -87,10 +89,10 @@ pub async fn reap(
     _pid: u32,
     exit: Exit,
     reaping: Arc<Mutex<Reaping>>,
-    exited: watch::Sender<Option<String>>,
+    exited: Arc<watch::Sender<Option<String>>>,
 ) {
     let Exit(mut child) = exit;
-    let words = match tokio::task::spawn_blocking(move || child.wait()).await {
+    let words = match sikemux_base::runtime::spawn_blocking(move || child.wait()).await {
         Ok(Ok(status)) => exit_words(status.code()),
         _ => "The agent stopped".to_owned(),
     };

@@ -108,6 +108,9 @@ pub struct ChatAbove {
     /// block with no call in it is done with; written to another agent, its chief's next digest
     /// reads that chat.
     pub chief_person_wrote: fn(&Core, &str),
+    /// The person sent a prompt with `context` to `agent_id`; notifies any open ask referenced by
+    /// `sikemux://call/<id>` that the agent has their reply.
+    pub person_calls_replied: fn(&Core, &str, &[ChatContext]),
     /// Something the agents here show changed: the hosts their teammates run on hear each row
     /// that differs from what they were last told.
     pub hosts_rows_moved: fn(&Core),
@@ -190,12 +193,12 @@ pub struct ChatAbove {
     pub checkout_environment: fn(&Core, &Path) -> Vec<(String, String)>,
     /// Finds a saved session by its id, of this CLI when given.
     pub locate_saved: fn(&Core, &str, Option<&str>) -> Result<Saved, String>,
-    /// The note for an agent on a linked host.
-    pub note_elsewhere: fn(&Core, &str) -> Option<String>,
+    /// The note for an agent on a linked host, scoped to `caller`'s Space boundary.
+    pub note_elsewhere: fn(&Core, &str, &str) -> Option<String>,
     /// Resolves a team member on a linked host (open or closed) named `name` in `caller`'s project.
     pub mention_elsewhere: fn(&Core, &str, &str) -> Option<sikemux_view::chat::NamedAgent>,
     /// Asks the linked hosts for an agent by id, name or `Name on host`, when none here goes by it.
-    pub find_elsewhere: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, ()>,
+    pub find_elsewhere: for<'a> fn(&'a Arc<Core>, &'a str, &'a str) -> Doing<'a, ()>,
     /// The calls open to the person in the chat's project, what the chat waits on, and where
     /// each of its workers stands.
     pub open_work: fn(&Core, &str) -> Vec<String>,

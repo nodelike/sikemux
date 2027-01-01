@@ -22,6 +22,7 @@ import { buildJoinDeepLink } from "../joinLink.ts";
 import {
   AUTH_CALLBACK,
   isPagePath,
+  isRequestPath,
   isSharePath,
   JOIN,
   noteSignInProblem,
@@ -44,10 +45,13 @@ import {
   type OidcProviderKind,
 } from "./context.tsx";
 import {
+  buildOidcAuthorizeUrlWithBase,
   parseSafeReturnTo,
   parseTokenPayload,
   resolveCallbackReturnTo,
+  restorePageKeyInTarget,
 } from "./oidcPayload.ts";
+import { OidcRefreshCoordinator } from "./oidcRefreshCoordinator.ts";
 
 type OidcConfig = Extract<AuthConfig, { provider: "oidc" }>;
 
@@ -78,11 +82,11 @@ export function buildOidcAuthorizeUrl(
   oidc: OidcAuthConfig,
   { returnTo, prompt }: { returnTo?: string; prompt?: "login" } = {},
 ): string {
-  const url = new URL(oidc.authorizeUrl, location.href);
-  url.searchParams.set("flow", "web");
-  if (returnTo) url.searchParams.set("returnTo", sanitizeReturnPath(returnTo));
-  if (prompt) url.searchParams.set("prompt", prompt);
-  return url.toString();
+  return buildOidcAuthorizeUrlWithBase(oidc.authorizeUrl, location.href, {
+    returnTo,
+    prompt,
+    sanitize: sanitizeReturnPath,
+  });
 }
 
 /** Captures and scrubs the one-time OIDC callback code from the URL fragment/query immediately. */
@@ -110,13 +114,39 @@ function captureCallbackParams(): {
 }
 
 function navigateAfterCallback(target: string) {
-  const safe = sanitizeReturnPath(target);
-  if (isSharePath(safe) || isPagePath(safe)) {
+  const safe = restorePageKeyInTarget(sanitizeReturnPath(target));
+  if (isSharePath(safe) || isPagePath(safe) || isRequestPath(safe)) {
     location.replace(safe);
     return;
   }
   history.replaceState(null, "", safe);
   dispatchEvent(new PopStateEvent("popstate"));
+}
+
+const REFRESH_FETCH_TIMEOUT_MS = 15_000;
+
+function withTimeoutSignal(timeoutMs: number): {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+} {
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.timeout === "function"
+  ) {
+    return {
+      signal: AbortSignal.timeout(timeoutMs),
+      cleanup: () => undefined,
+    };
+  }
+  if (typeof AbortController !== "undefined") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return {
+      signal: controller.signal,
+      cleanup: () => clearTimeout(timer),
+    };
+  }
+  return { signal: undefined, cleanup: () => undefined };
 }
 
 /**
@@ -137,7 +167,6 @@ export function OidcAuthProvider({
   const [sessionCreatedAt, setSessionCreatedAt] = useState<Date | null>(null);
   const [reverify, setReverify] = useState<ReverifyPrompt | null>(null);
   const tokenRef = useRef<{ token: string; expiresAtMs: number } | null>(null);
-  const refreshInFlight = useRef<Promise<string | null> | null>(null);
   const bootstrapped = useRef(false);
 
   const exchangeUrl =
@@ -155,54 +184,125 @@ export function OidcAuthProvider({
     setSessionCreatedAt(null);
   }, []);
 
-  const refreshRef = useRef<() => Promise<string | null>>(async () => null);
+  const refreshRef = useRef<
+    (options?: { skipCache?: boolean }) => Promise<string | null>
+  >(async () => null);
 
   const reloadUser = useCallback(async () => {
-    await refreshRef.current();
+    await refreshRef.current({ skipCache: true });
   }, []);
 
-  const refreshSession = useCallback(async (): Promise<string | null> => {
-    if (refreshInFlight.current) return refreshInFlight.current;
-    const work = (async (): Promise<string | null> => {
-      try {
-        const response = await fetch(refreshUrl, {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            accept: "application/json",
-            "x-sikemux-auth": "1",
-          },
-        });
-        if (!response.ok) {
-          if (response.status === 401 || response.status === 403)
-            clearSession();
-          return null;
-        }
-        const parsed = parseTokenPayload(
-          await response.json(),
-          authConfig.oidc.providerKind,
-          reloadUser,
-        );
-        if (!parsed) {
-          clearSession();
-          return null;
-        }
-        tokenRef.current = {
-          token: parsed.accessToken,
-          expiresAtMs: parsed.expiresAtMs,
-        };
-        setUser(parsed.user);
-        setSessionCreatedAt(parsed.sessionCreatedAt);
-        return parsed.accessToken;
-      } catch {
+  const applyRawPayload = useCallback(
+    (raw: unknown) => {
+      const parsed = parseTokenPayload(
+        raw,
+        authConfig.oidc.providerKind,
+        reloadUser,
+      );
+      if (!parsed) {
+        clearSession();
         return null;
-      } finally {
-        refreshInFlight.current = null;
       }
-    })();
-    refreshInFlight.current = work;
-    return work;
-  }, [authConfig.oidc.providerKind, clearSession, refreshUrl, reloadUser]);
+      tokenRef.current = {
+        token: parsed.accessToken,
+        expiresAtMs: parsed.expiresAtMs,
+      };
+      setUser(parsed.user);
+      setSessionCreatedAt(parsed.sessionCreatedAt);
+      return parsed;
+    },
+    [authConfig.oidc.providerKind, clearSession, reloadUser],
+  );
+
+  const coordinatorRef = useRef<OidcRefreshCoordinator | null>(null);
+
+  const getCoordinator = useCallback(() => {
+    if (!coordinatorRef.current) {
+      coordinatorRef.current = new OidcRefreshCoordinator({
+        scopeKey: refreshUrl,
+        refreshSkewMs: REFRESH_SKEW_MS,
+        getCurrentToken: () => tokenRef.current,
+        parsePayload: (raw) => {
+          const parsed = parseTokenPayload(
+            raw,
+            authConfig.oidc.providerKind,
+            reloadUser,
+          );
+          return parsed
+            ? {
+                accessToken: parsed.accessToken,
+                expiresAtMs: parsed.expiresAtMs,
+              }
+            : null;
+        },
+        fetchRefresh: async () => {
+          const { signal, cleanup } = withTimeoutSignal(
+            REFRESH_FETCH_TIMEOUT_MS,
+          );
+          try {
+            const response = await fetch(refreshUrl, {
+              method: "POST",
+              credentials: "include",
+              headers: {
+                accept: "application/json",
+                "x-sikemux-auth": "1",
+              },
+              ...(signal ? { signal } : {}),
+            });
+            if (!response.ok) {
+              return response.status === 401 || response.status === 403
+                ? { kind: "unauthorized" }
+                : { kind: "error" };
+            }
+            const raw: unknown = await response.json();
+            const parsed = parseTokenPayload(
+              raw,
+              authConfig.oidc.providerKind,
+              reloadUser,
+            );
+            if (!parsed) return { kind: "unauthorized" };
+            return {
+              kind: "ok",
+              rawPayload: raw,
+              accessToken: parsed.accessToken,
+              expiresAtMs: parsed.expiresAtMs,
+            };
+          } catch {
+            return { kind: "error" };
+          } finally {
+            cleanup();
+          }
+        },
+        onAdoptPayload: (raw) => {
+          applyRawPayload(raw);
+        },
+        onSignedOut: clearSession,
+      });
+    }
+    return coordinatorRef.current;
+  }, [
+    applyRawPayload,
+    authConfig.oidc.providerKind,
+    clearSession,
+    refreshUrl,
+    reloadUser,
+  ]);
+
+  useEffect(() => {
+    const coordinator = getCoordinator();
+    return () => {
+      coordinator.close();
+      if (coordinatorRef.current === coordinator) {
+        coordinatorRef.current = null;
+      }
+    };
+  }, [getCoordinator]);
+
+  const refreshSession = useCallback(
+    (options?: { skipCache?: boolean }): Promise<string | null> =>
+      getCoordinator().refresh(options),
+    [getCoordinator],
+  );
 
   useEffect(() => {
     refreshRef.current = refreshSession;
@@ -249,24 +349,14 @@ export function OidcAuthProvider({
             navigateAfterCallback("/");
             return;
           }
-          const parsed = parseTokenPayload(
-            await response.json(),
-            authConfig.oidc.providerKind,
-            async () => {
-              await refreshSession();
-            },
-          );
+          const rawPayload: unknown = await response.json();
+          const parsed = applyRawPayload(rawPayload);
           if (!parsed) {
             noteSignInProblem("Sign-in returned an incomplete session.");
             navigateAfterCallback("/");
             return;
           }
-          tokenRef.current = {
-            token: parsed.accessToken,
-            expiresAtMs: parsed.expiresAtMs,
-          };
-          setUser(parsed.user);
-          setSessionCreatedAt(parsed.sessionCreatedAt);
+          getCoordinator().publishSession(rawPayload, parsed.expiresAtMs);
           const storedReturn = takeReturn();
           navigateAfterCallback(
             resolveCallbackReturnTo({
@@ -286,7 +376,7 @@ export function OidcAuthProvider({
     }
 
     void refreshSession().finally(finish);
-  }, [authConfig.oidc.providerKind, exchangeUrl, refreshSession]);
+  }, [applyRawPayload, exchangeUrl, getCoordinator, refreshSession]);
 
   const getToken = useCallback(
     async (options?: GetTokenOptions): Promise<string | null> => {
@@ -298,7 +388,7 @@ export function OidcAuthProvider({
       ) {
         return current.token;
       }
-      return refreshSession();
+      return refreshSession({ skipCache: Boolean(options?.skipCache) });
     },
     [refreshSession],
   );
@@ -315,11 +405,12 @@ export function OidcAuthProvider({
         /* local state clears even if the network fails */
       }
       clearSession();
+      getCoordinator().broadcastSignOut();
       if (options?.redirectUrl) {
         location.assign(options.redirectUrl);
       }
     },
-    [clearSession, logoutUrl],
+    [clearSession, getCoordinator, logoutUrl],
   );
 
   const requestReverification = useCallback(async () => {
@@ -376,8 +467,7 @@ export function OidcAuthProvider({
                     rememberReturn();
                     location.assign(
                       buildOidcAuthorizeUrl(authConfig.oidc, {
-                        returnTo:
-                          location.pathname + location.search + location.hash,
+                        returnTo: location.pathname + location.search,
                         prompt: "login",
                       }),
                     );
@@ -440,7 +530,7 @@ export function OidcSignIn({
     rememberReturn();
     location.assign(
       buildOidcAuthorizeUrl(oidc, {
-        returnTo: location.pathname + location.search + location.hash,
+        returnTo: location.pathname + location.search,
       }),
     );
   };

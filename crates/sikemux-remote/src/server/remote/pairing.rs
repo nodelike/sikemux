@@ -1,6 +1,7 @@
 //! Letting devices in: join tickets, the person's answer to each new device, and what each may do.
 
 use super::*;
+use crate::server::access;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::notify::Signal;
@@ -9,7 +10,20 @@ pub use sikemux_calls::remote::ApprovalSetting;
 pub use sikemux_calls::remote::{DeviceChange, PairingAnswer, RemotePairing};
 
 pub fn set_access(core: &Core, id: &str, access: DeviceAccess) -> CoreResult<RemoteStatus> {
-    core.remote().change(|stored| {
+    let server = core
+        .servers()
+        .for_device(id)
+        .ok_or_else(|| CoreError::from("no paired device has that id"))?;
+    set_access_on(core, &server, id, access)
+}
+
+pub fn set_access_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    id: &str,
+    access: DeviceAccess,
+) -> CoreResult<RemoteStatus> {
+    server.remote.change(|stored| {
         let device = stored
             .devices
             .iter_mut()
@@ -18,12 +32,15 @@ pub fn set_access(core: &Core, id: &str, access: DeviceAccess) -> CoreResult<Rem
         device.access = access;
         Ok(())
     })?;
-    Ok(announce(core))
+    Ok(announce_on(core, server))
 }
 
 /// Gives the device `id` paired here the name the account now has for it.
 pub fn rename_paired(core: &Core, id: &str, name: &str) -> CoreResult<()> {
-    rename_paired_on(core, &core.servers().primary(), id, name)
+    let Some(server) = core.servers().for_device(id) else {
+        return Ok(());
+    };
+    rename_paired_on(core, &server, id, name)
 }
 
 /// Gives the device `id` paired on `server` the name its account now has for it.
@@ -44,20 +61,108 @@ pub fn rename_paired_on(
 }
 
 pub fn pairing(core: &Core) -> RemotePairing {
-    let status = core.remote().status();
+    let mut pending = Vec::new();
+    let mut devices = Vec::new();
+    let mut pending_links = Vec::new();
+    for server in core.servers().list() {
+        let status = server.remote.status();
+        pending.extend(status.pending);
+        devices.extend(status.devices);
+        pending_links.extend(server.remote.pending_links());
+    }
+    RemotePairing {
+        pending,
+        devices,
+        links: (core.remote_above().linked_hosts)(core),
+        pending_links,
+    }
+}
+
+pub fn pairing_on(core: &Core, server: &crate::server::registry::ServerContext) -> RemotePairing {
+    let status = server.remote.status();
+    let server_links: std::collections::HashSet<String> = server
+        .remote
+        .links()
+        .into_iter()
+        .map(|link| link.id)
+        .collect();
+    let links = (core.remote_above().linked_hosts)(core)
+        .into_iter()
+        .filter(|link| server_links.contains(&link.id))
+        .collect();
     RemotePairing {
         pending: status.pending,
         devices: status.devices,
-        links: (core.remote_above().linked_hosts)(core),
-        pending_links: core.remote().pending_links(),
+        links,
+        pending_links: server.remote.pending_links(),
+    }
+}
+
+pub fn pairing_for_peer(core: &Core, peer: &Peer) -> CoreResult<RemotePairing> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let server = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(access::UNPAIRED))?;
+            Ok(pairing_on(core, &server))
+        }
+        _ => Ok(pairing(core)),
+    }
+}
+
+pub fn admissions_for_peer(
+    core: &Core,
+    peer: &Peer,
+) -> CoreResult<Vec<sikemux_calls::remote::Admission>> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let server = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(access::UNPAIRED))?;
+            Ok(server.remote.admissions())
+        }
+        _ => Ok(core
+            .servers()
+            .list()
+            .into_iter()
+            .flat_map(|server| server.remote.admissions())
+            .collect()),
     }
 }
 
 pub fn answer_pairing(core: &Core, answer: PairingAnswer) -> CoreResult<RemotePairing> {
-    core.remote()
+    let server = core
+        .servers()
+        .for_pending_device(&answer.id)
+        .ok_or_else(|| CoreError::from("no pending pairing request has that id"))?;
+    server
+        .remote
         .answer(&answer.id, answer.allow.then_some(answer.access))?;
-    announce(core);
+    announce_on(core, &server);
     Ok(pairing(core))
+}
+
+pub fn answer_pairing_for_peer(
+    core: &Core,
+    peer: &Peer,
+    answer: PairingAnswer,
+) -> CoreResult<RemotePairing> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let server = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(access::UNPAIRED))?;
+            server
+                .remote
+                .answer(&answer.id, answer.allow.then_some(answer.access))?;
+            announce_on(core, &server);
+            Ok(pairing_on(core, &server))
+        }
+        _ => answer_pairing(core, answer),
+    }
 }
 
 /// What the person here said to a device or host asking to be let in.
@@ -73,16 +178,39 @@ pub enum Answer {
 /// Asks the person here to let `device` in, as a card and a notification on every device acting
 /// as them.
 pub fn ask_person(core: &Core, device: PendingDevice, account: String, asking: Asking) -> Asked {
-    let asked = core.remote().ask(device, account, asking);
+    ask_person_on(core, &core.servers().primary(), device, account, asking)
+}
+
+/// Asks the person here to let `device` in on `server`.
+pub fn ask_person_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    device: PendingDevice,
+    account: String,
+    asking: Asking,
+) -> Asked {
+    let asked = server.remote.ask(device, account, asking);
     if asked.new {
-        announce(core);
-        core.notify().send(Signal::Pairing(asked.request.clone()));
+        announce_on(core, server);
+        core.notify().send(Signal::Pairing {
+            server_id: server.server_id.to_string(),
+            device: asked.request.clone(),
+        });
     }
     asked
 }
 
 /// Waits for what the person says to `asked`.
 pub async fn answer_to(core: &Core, asked: Asked) -> Answer {
+    answer_to_on(core, &core.servers().primary(), asked).await
+}
+
+/// Waits for what the person says to `asked` on `server`.
+pub async fn answer_to_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    asked: Asked,
+) -> Answer {
     let Asked {
         request,
         joining,
@@ -93,13 +221,15 @@ pub async fn answer_to(core: &Core, asked: Asked) -> Answer {
     let answer = match tokio::time::timeout(left, answered).await {
         Ok(Ok(Some(access))) => Answer::Allowed(access),
         Ok(Ok(None)) => Answer::Denied,
-        Ok(Err(_)) if core.remote().is_pending(&request.id) => return Answer::TakenOver,
+        Ok(Err(_)) if server.remote.is_pending(&request.id) => return Answer::TakenOver,
         _ => Answer::None,
     };
-    core.remote().forget_pending(&request.id);
-    announce(core);
-    core.notify()
-        .send(Signal::PairingSettled { id: request.id });
+    server.remote.forget_pending(&request.id);
+    announce_on(core, server);
+    core.notify().send(Signal::PairingSettled {
+        server_id: server.server_id.to_string(),
+        id: request.id,
+    });
     if joining == Joining::Host {
         look_again(core);
     }
@@ -114,17 +244,56 @@ fn look_again(core: &Core) {
     core.vault().orgs().wake();
 }
 
-/// Turns the lock of ADR 0018 on or off: whether each new device and host
+/// Reads the approval lock for `peer`'s owning server (fail-closed if unknown).
+pub fn require_approval_for_peer(core: &Core, peer: &Peer) -> CoreResult<ApprovalSetting> {
+    let server = match peer {
+        Peer::Device { server_id, .. } => core
+            .servers()
+            .for_server_str(server_id)
+            .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+        _ => core.servers().personal_default(),
+    };
+    Ok(ApprovalSetting {
+        require_approval: server.remote.requires_approval(),
+    })
+}
+
+/// Turns the lock of ADR 0018 on or off on `server`: whether each new device and host
 /// waits for the person rather than being let in on its account's word.
-pub fn set_require_approval(core: &Core, setting: ApprovalSetting) -> CoreResult<RemoteStatus> {
-    core.remote().change(|stored| {
+pub fn set_require_approval_on(
+    core: &Core,
+    server: &super::super::registry::ServerContext,
+    setting: ApprovalSetting,
+) -> CoreResult<RemoteStatus> {
+    server.remote.change(|stored| {
         stored.require_approval = setting.require_approval;
         Ok(())
     })?;
-    core.remote().inner.locked().asked_about.clear();
-    core.remote().settle_listed();
+    server.remote.inner.locked().asked_about.clear();
+    server.remote.settle_listed();
     look_again(core);
-    Ok(announce(core))
+    Ok(announce_on(core, server))
+}
+
+/// Turns the lock of ADR 0018 on or off on the primary server.
+pub fn set_require_approval(core: &Core, setting: ApprovalSetting) -> CoreResult<RemoteStatus> {
+    set_require_approval_on(core, &core.servers().primary(), setting)
+}
+
+/// Turns the lock of ADR 0018 on or off strictly on `peer`'s owning server (fail-closed if unknown).
+pub fn set_require_approval_for_peer(
+    core: &Core,
+    peer: &Peer,
+    setting: ApprovalSetting,
+) -> CoreResult<RemoteStatus> {
+    let server = match peer {
+        Peer::Device { server_id, .. } => core
+            .servers()
+            .for_server_str(server_id)
+            .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+        _ => core.servers().personal_default(),
+    };
+    set_require_approval_on(core, &server, setting)
 }
 
 pub fn change_device(core: &Core, change: DeviceChange) -> CoreResult<RemotePairing> {
@@ -135,27 +304,81 @@ pub fn change_device(core: &Core, change: DeviceChange) -> CoreResult<RemotePair
     Ok(pairing(core))
 }
 
+pub fn change_device_for_peer(
+    core: &Core,
+    peer: &Peer,
+    change: DeviceChange,
+) -> CoreResult<RemotePairing> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let server = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(access::UNPAIRED))?;
+            match change.access {
+                Some(access) => set_access_on(core, &server, &change.id, access)?,
+                None => {
+                    let known = server.remote.is_paired(&change.id)
+                        || server.remote.link(&change.id).is_some()
+                        || server
+                            .remote
+                            .admissions()
+                            .iter()
+                            .any(|admission| admission.key == change.id);
+                    if !known {
+                        return Err("no paired device has that id".into());
+                    }
+                    revoke_on(core, &server, &change.id)?
+                }
+            };
+            Ok(pairing_on(core, &server))
+        }
+        _ => change_device(core, change),
+    }
+}
+
 /// Tells the app what changed and who was let in, and answers with the same status.
 pub fn announce(core: &Core) -> RemoteStatus {
+    announce_on(core, &core.servers().primary())
+}
+
+/// Tells the app what changed on `server` and who was let in, and answers with that server's status.
+pub fn announce_on(core: &Core, server: &crate::server::registry::ServerContext) -> RemoteStatus {
     if let Some(core) = core.arc() {
-        tokio::spawn(async move { crate::server::account::show(&core).await });
+        let server_id = server.server_id.clone();
+        sikemux_base::runtime::spawn_task(async move {
+            if let Some(ctx) = core.servers().get(&server_id) {
+                crate::server::account::show_on(&core, &ctx).await;
+            }
+        });
     }
-    tell_admitted(core);
-    core.changed(What::Read(Topic::Hosts));
-    let status = core.remote().status();
-    core.changed(What::Event(&Event::Remote {
-        status: Box::new(status.clone()),
-    }));
+    if server.is_primary() {
+        tell_admitted(core);
+        core.changed(What::Read(Topic::Hosts));
+    } else {
+        core.changed(What::Read(Topic::Account));
+        core.changed(What::Read(Topic::Hosts));
+    }
+    let status = server.remote.status();
+    if server.is_primary() {
+        core.changed(What::Event(&Event::Remote {
+            status: Box::new(status.clone()),
+        }));
+    }
     status
 }
 
 impl Remote {
     pub fn join_keys(&self) -> TrustedKeys {
+        let inner = self.inner.locked();
         #[cfg(any(test, feature = "testing"))]
-        if let Some(keys) = self.inner.locked().join_keys.clone() {
+        if let Some(keys) = inner.test_join_keys.clone() {
             return keys;
         }
-        TrustedKeys::for_this_build()
+        if inner.server_id.is_cloud() {
+            return TrustedKeys::for_this_build();
+        }
+        inner.join_keys.clone().unwrap_or_default()
     }
 
     pub fn add_device(

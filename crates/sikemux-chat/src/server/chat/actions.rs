@@ -13,7 +13,7 @@ pub fn composing(core: &Arc<Core>, agent_id: &str) {
         chat.start_agent();
     } else if stopped(core, agent_id) {
         let (core, agent_id) = (core.clone(), agent_id.to_owned());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             match wake_shown(&core, &agent_id).await {
                 Ok(chat) => chat.start_agent(),
                 Err(error) => eprintln!(
@@ -42,9 +42,10 @@ pub async fn unshelve(core: &Arc<Core>, agent_id: &str, session: Option<&str>) {
         agent_id.to_owned(),
         session.map(str::to_owned),
     );
-    let taken =
-        tokio::task::spawn_blocking(move || reading.chats().unshelve(&agent, session.as_deref()))
-            .await;
+    let taken = sikemux_base::runtime::spawn_blocking(move || {
+        reading.chats().unshelve(&agent, session.as_deref())
+    })
+    .await;
     if let Ok(Some(feed)) = taken {
         core.chats().know_agents(core, agent_id, &feed);
         (core.chat_above().kept_feed_taken_up)(core, agent_id, &feed);
@@ -71,7 +72,7 @@ pub async fn attach(
                     draft: core.drafts().chat_draft(agent_id),
                 };
                 let client = client.clone();
-                if tokio::task::spawn_blocking(move || {
+                if sikemux_base::runtime::spawn_blocking(move || {
                     feed.attach(&client, request_id, standing, since);
                 })
                 .await
@@ -124,7 +125,7 @@ pub async fn attach(
     };
     let feed = chat.feed.clone();
     let client_conn = client.clone();
-    if tokio::task::spawn_blocking(move || {
+    if sikemux_base::runtime::spawn_blocking(move || {
         feed.attach(&client_conn, request_id, standing, since);
     })
     .await
@@ -284,6 +285,7 @@ pub fn prompt(
     (core.chat_above().messages_worked)(core, agent_id);
     if whose.person {
         (core.chat_above().messages_person_wrote)(core, agent_id);
+        (core.chat_above().person_calls_replied)(core, agent_id, &context);
         let words = context.first().map(|context| context.title.as_str());
         let title = feed::title(if text.trim().is_empty() {
             words.unwrap_or_default()
@@ -336,6 +338,7 @@ pub async fn edit(
 ) -> CoreResult<()> {
     bounded_text("message id", &message_id, 256)?;
     mentions::fill(core, agent_id, &mut context);
+    (core.chat_above().person_calls_replied)(core, agent_id, &context);
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Edit {
         message_id,
@@ -364,6 +367,7 @@ pub async fn steer(
     context.extend(mentions::quoted_terminals(core, &text));
     if whose.person {
         (core.chat_above().messages_person_wrote)(core, agent_id);
+        (core.chat_above().person_calls_replied)(core, agent_id, &context);
     }
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Steer {
@@ -499,7 +503,10 @@ async fn tell_sleeping(core: &Arc<Core>, agent_id: &str, before: Option<&str>, t
             }
         }
     }
-    let _ = tokio::task::spawn_blocking(move || feed.rest()).await;
+    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+        feed.rest();
+    })
+    .await;
 }
 
 const MOVE_ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -653,29 +660,72 @@ pub fn reply_permission(
     }
 }
 
-pub async fn set_permission_mode(
+const FAST_MODE_WAIT: Duration = Duration::from_millis(50);
+
+pub enum PendingPermissionMode {
+    Done(CoreResult<()>),
+    Waiting {
+        chat: Arc<Chat>,
+        answer: oneshot::Receiver<Result<(), String>>,
+    },
+}
+
+/// Validates and enqueues a permission mode switch synchronously so callers
+/// dispatching requests in wire order preserve strict last-write-wins ordering.
+pub fn start_permission_mode_switch(
     core: &Core,
     agent_id: &str,
     mode: PermissionMode,
-) -> CoreResult<()> {
+) -> CoreResult<PendingPermissionMode> {
     let chat = core.chats().running(agent_id)?;
+    if chat.prompted() {
+        return Err(CoreError::from(
+            "Stop the current turn before changing permissions",
+        ));
+    }
     if chat.unstarted() {
         let mut launch = chat.current_launch();
         launch.permission_mode = mode;
         chat.set_current(launch);
         chat.set_permission_mode(mode);
-        return Ok(());
+        return Ok(PendingPermissionMode::Done(Ok(())));
     }
     let (reply, answer) = oneshot::channel();
     chat.send(ChatCommand::SetPermissionMode { mode, reply })?;
-    chat.feed.set_changing_mode(true);
-    let _ = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
-    let answered = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
-    chat.feed.set_changing_mode(false);
-    answered
-        .map_err(|_| CoreError::from("Permission update timed out"))?
-        .map_err(|_| CoreError::from(STOPPED))?
-        .map_err(CoreError::from)
+    Ok(PendingPermissionMode::Waiting { chat, answer })
+}
+
+impl PendingPermissionMode {
+    pub async fn finish(self) -> CoreResult<()> {
+        let (chat, mut answer) = match self {
+            Self::Done(result) => return result,
+            Self::Waiting { chat, answer } => (chat, answer),
+        };
+        if let Ok(received) = tokio::time::timeout(FAST_MODE_WAIT, &mut answer).await {
+            return received
+                .map_err(|_| CoreError::from(STOPPED))?
+                .map_err(CoreError::from);
+        }
+        let _guard = chat.begin_changing_mode();
+        if !chat.is_ready() {
+            let _ = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
+        }
+        let answered = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
+        answered
+            .map_err(|_| CoreError::from("Permission update timed out"))?
+            .map_err(|_| CoreError::from(STOPPED))?
+            .map_err(CoreError::from)
+    }
+}
+
+pub async fn set_permission_mode(
+    core: &Core,
+    agent_id: &str,
+    mode: PermissionMode,
+) -> CoreResult<()> {
+    start_permission_mode_switch(core, agent_id, mode)?
+        .finish()
+        .await
 }
 
 /// Asks `agent_id`'s agent to sign in by `method_id`, one of the methods it

@@ -724,7 +724,8 @@ pub(crate) fn chip(
                 let open = *open;
                 let _ = told.update(cx, |bench, cx| bench.badge_opened(open, cx));
             })
-            .content(move |_, _, cx| {
+            .content(move |_, window, cx| {
+                crate::keyboard::keep_in_popover(&weak, window, cx);
                 let Some(bench) = weak.upgrade() else {
                     return div().into_any_element();
                 };

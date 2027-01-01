@@ -6,6 +6,7 @@ use gpui_kit::{ClickEvent, ElementId, Pixels, StyledText};
 
 use super::draft::Quoted;
 use super::reading::LiveRows;
+use super::status::Foot;
 use super::*;
 use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
@@ -68,6 +69,9 @@ pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
 pub(super) struct Drawn<'a> {
     pub(super) looks: &'a Looks,
     pub(super) reading: &'a Reading,
+    /// Set while the window over running work draws them: whether it draws itself again on
+    /// every frame, when nothing in it may ask for frames of its own.
+    pub(super) window: Option<bool>,
 }
 
 impl std::ops::Deref for Drawn<'_> {
@@ -160,18 +164,54 @@ pub(super) fn row(
                     (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
                 }))
     });
+    let staged = match (live, fold) {
+        (Some(_), None) => looks.reading.live_window.as_ref(),
+        (_, Some(fold)) => (looks.reading.held_window.as_ref())
+            .filter(|held| (folded || stretch.is_none()) && held.holds(rows, &fold.id)),
+        _ => None,
+    };
+    let staged = staged.map(|staged| (staged, staged.share(!folded, window, cx)));
     let work_shown = if user || team_open {
         1.
     } else if team.is_some() {
         0.
     } else {
-        motion::fold_share(
-            SharedString::from(format!("work-shown:{}", message.id)),
-            !folded,
-            window,
-            cx,
-        )
+        let key = SharedString::from(format!("work-shown:{}", message.id));
+        match staged {
+            Some((_, share)) => motion::fold_rest(key, share >= 1., window, cx),
+            None => motion::fold_share(key, !folded, window, cx),
+        }
     };
+    let word = word_column(rows, ix);
+    let room = staged
+        .filter(|(staged, _)| match live {
+            Some(from) => ix == from,
+            None => staged.stands(rows, ix),
+        })
+        .zip(pen.width())
+        .and_then(|((staged, share), width)| {
+            let width = width.min(super::column::rows(cx)) - px(2. * ROW_SIDE);
+            let place = live_window::Place {
+                live: fold.is_none(),
+                open: share,
+                width: width - px(trace::RAIL + trace::RAIL_GAP),
+                word,
+            };
+            staged.follow(rows, ix, place, window, cx);
+            let after = rows.get(ix + 1..).unwrap_or_default();
+            let latest = after.iter().all(|row| row.message.role != ChatRole::User);
+            let foot = looks.reading.foot;
+            let replying = latest
+                && looks.reading.live_work.is_none()
+                && (looks.reading.running.get() || foot == Foot::Due);
+            let ends = fold.map(|_| !replying);
+            let under = match latest {
+                true => foot.tall(window) + meta::room(row),
+                false => meta::room(row),
+            };
+            let room = staged.room(share, (ends, under), window, cx)?;
+            Some((staged, room))
+        });
     let mut segments: Vec<(bool, Vec<&ChatPart>)> = Vec::new();
     for (index, part) in message.parts.iter().enumerate() {
         let tucked = match (team, fold) {
@@ -203,7 +243,10 @@ pub(super) fn row(
         .filter(|_| summed > 0.)
         .map(|fold| {
             let stretch = looks.reading.row_index.stretch(rows, fold);
-            work(fold, stretch, !folded, looks, cx)
+            // The core says how long a turn that only thought took once all of it is over.
+            let worked = staged.and_then(|(staged, _)| staged.worked);
+            let took = stretch.map_or(fold.took.or(worked), |stretch| stretch.took);
+            work(fold, stretch, took, !folded, looks, cx)
         })
         .map(|line| {
             let key = format!("work-line-slot:{}", message.id);
@@ -213,7 +256,6 @@ pub(super) fn row(
         && live_head.is_none()
         && !segments.is_empty()
         && segments.iter().all(|(tucked, _)| *tucked);
-    let word = word_column(rows, ix);
     let says_something = |group: &Shown| match group {
         Shown::Part(part @ ChatPart::Text { .. }) if !user => {
             let restored = looks
@@ -317,19 +359,8 @@ pub(super) fn row(
     let trails = wake.is_some_and(|(_, (_, _, last))| !last) && !said;
     let trace_alone = leads && !said;
     if let Some((fold, (wake, first, last))) = wake {
-        let width =
-            (pen.width()).map(|width| width.min(super::column::rows(cx)) - px(2. * ROW_SIDE));
         let ends = last || said;
-        let drawn = stretch::wake(
-            rows,
-            ix,
-            fold,
-            (wake, first, ends),
-            width,
-            looks,
-            window,
-            cx,
-        );
+        let drawn = stretch::wake(rows, ix, fold, (wake, first, ends), looks, window, cx);
         let drawn = match trace_alone {
             true => drawn,
             false => {
@@ -350,6 +381,7 @@ pub(super) fn row(
         && message.letters.is_empty()
         && summary.is_none()
         && live_head.is_none()
+        && room.is_none()
         && !carried
     {
         return div().children(lost).into_any_element();
@@ -436,22 +468,21 @@ pub(super) fn row(
         }
     } else {
         let group = SharedString::from(format!("answer:{}", message.id));
+        parts.extend(left_out(row, looks, cx).map(IntoElement::into_any_element));
+        let column = || div().flex().flex_col().gap(px(PART_GAP)).min_w_0();
+        let head = column().children(live_head).children(summary);
         div()
             .group(group.clone())
             .flex()
             .flex_col()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(PART_GAP))
-                    .min_w_0()
-                    .children(live_head)
-                    .children(summary)
-                    .children(parts)
-                    .children(left_out(row, looks, cx)),
-            )
+            .child(match room {
+                Some((staged, room)) => {
+                    let under = (!parts.is_empty()).then(|| column().children(parts));
+                    head.child(staged.over(room, under))
+                }
+                None => head.children(parts),
+            })
             .children(
                 (stretch.is_none() || said)
                     .then(|| meta::line(rows, ix, &group, looks, cx))
@@ -543,15 +574,22 @@ fn plainly_sent(row: &ChatRow) -> bool {
     row.message.role == ChatRole::User && row.message.letters.is_empty()
 }
 
-/// The person's bubble: no border, its tail at the bottom right.
+/// The person's bubble: its tail at the bottom right, and no outline until it is see-through.
 pub(super) fn bubble(looks: &Looks) -> Div {
-    div()
+    let shape = || div().rounded(BUBBLE_RADIUS).rounded_br(SPACE_1H);
+    shape()
+        .relative()
         .max_w_full()
         .px(px(14.))
         .py(SPACE_2H)
-        .rounded(BUBBLE_RADIUS)
-        .rounded_br(SPACE_1H)
-        .bg(looks.bubble)
+        .bg(looks.bubble_fill)
+        .children(looks.bubble_outline.map(|outline| {
+            shape()
+                .absolute()
+                .inset_0()
+                .border(crate::theme::border())
+                .border_color(outline)
+        }))
 }
 
 /// How round a bubble is, but for the corner its tail sits at.
@@ -563,7 +601,7 @@ pub(super) const LATEST_RISE: f32 = 6.;
 pub(super) const PART_GAP: f32 = 10.;
 
 /// The space over and under what an agent's row holds.
-const ROW_PAD: f32 = 5.;
+pub(super) const ROW_PAD: f32 = 5.;
 
 /// Parts a finished turn folds away, drawn `shown` of the way open; the gap after them folds
 /// with them, so nothing below moves once they are gone.
@@ -1499,19 +1537,17 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
 pub(super) fn work(
     fold: &WorkFold,
     stretch: Option<&WorkStretch>,
+    took: Option<u64>,
     open: bool,
     looks: &Drawn,
     cx: &App,
 ) -> AnyElement {
-    let took = stretch.map_or(fold.took, |stretch| stretch.took);
     let time = took.and_then(trace::took);
-    let worked = match (fold.stopped, fold.thought && stretch.is_none(), time) {
-        (true, _, None) => t!("Stopped").to_owned(),
-        (true, _, Some(time)) => t!("Stopped after {time}", time = time),
-        (false, true, None) => t!("Thought").to_owned(),
-        (false, false, None) => t!("Worked").to_owned(),
-        (false, true, Some(time)) => t!("Thought for {time}", time = time),
-        (false, false, Some(time)) => t!("Worked for {time}", time = time),
+    let worked = match (fold.stopped, time) {
+        (true, None) => t!("Stopped").to_owned(),
+        (true, Some(time)) => t!("Stopped after {time}", time = time),
+        (false, None) => t!("Worked").to_owned(),
+        (false, Some(time)) => t!("Worked for {time}", time = time),
     };
     let did = match stretch {
         Some(stretch) => did_said(&stretch.did, stretch.calls),
@@ -1652,8 +1688,22 @@ pub(super) fn fold_line(
     looks: &Looks,
 ) -> gpui::Stateful<Div> {
     let (hover, ink) = (looks.hover, looks.ink);
-    div()
+    work_line(looks)
         .id(SharedString::from(format!("work:{key}")))
+        .cursor_pointer()
+        .hover(move |toggle| toggle.bg(hover).text_color(ink))
+        .children(says)
+        .child(div().flex_none().child(motion::turn(
+            format!("work-chevron:{key}"),
+            motion::fold_angle(open),
+            motion::DETAIL_FOLD,
+            ui::icon(Icon::Chevron, 10.).text_color(looks.quiet),
+        )))
+}
+
+/// The shape of the line over a turn's work.
+fn work_line(looks: &Looks) -> Div {
+    div()
         .h(px(22.))
         .ml(px(-6.))
         .px(SPACE_1H)
@@ -1665,15 +1715,6 @@ pub(super) fn fold_line(
         .text_size(crate::theme::ui_text(TEXT_XS_H))
         .font_weight(FontWeight::MEDIUM)
         .text_color(looks.quiet)
-        .cursor_pointer()
-        .hover(move |toggle| toggle.bg(hover).text_color(ink))
-        .children(says)
-        .child(div().flex_none().child(motion::turn(
-            format!("work-chevron:{key}"),
-            motion::fold_angle(open),
-            motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 10.).text_color(looks.quiet),
-        )))
 }
 
 /// Where the reader's choice to see what was left out of `row` is kept.

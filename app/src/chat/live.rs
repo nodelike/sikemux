@@ -1,13 +1,15 @@
 //! What is still going on under a chat's rows, stacked on its composer: the
-//! questions the agent waits on, its subagents at work, its background tasks,
-//! the messages waiting their turn, and those share viewers wrote.
+//! permissions and questions the agent waits on, its subagents at work, its
+//! background tasks, the messages waiting their turn, and those share viewers wrote.
+
+use std::rc::Rc;
 
 use crate::stash::Piece;
 use crate::ui::Clicks;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, px, AnyElement, Context, Div, FontWeight, Hsla,
+    div, linear_color_stop, linear_gradient, px, AnyElement, App, Context, Div, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
 };
 use sikemux_calls::call;
@@ -18,6 +20,7 @@ use sikemux_view::chat::{
     TriggerWhen, WorkflowAgent, WorkflowAgentState,
 };
 
+use super::asked::{CardRoom, PEEK};
 use super::tools::word;
 use super::Chat;
 use crate::agents::rows::AgentRow;
@@ -25,8 +28,8 @@ use crate::core::ChatAsk;
 use crate::icons::Icon;
 use crate::motion;
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
+    TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui;
 use crate::ui::shimmer::shimmer;
@@ -224,17 +227,19 @@ struct Group {
     rows: Vec<AnyElement>,
 }
 
-/// The sheet tucked under the composer's top edge, holding all that sits on the composer, a
+/// The sheet standing on the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
 /// turn, and what is running for it. Each group folds on its own; once all are folded they
-/// share one line.
+/// share one line. The permission `requests` are a half of their own, which alone gives way and
+/// scrolls in a short pane.
 pub fn dock(
     bench: &Workbench,
     agent: &AgentRow,
     chat: &Chat,
+    requests: Vec<AnyElement>,
     asks: Vec<AnyElement>,
     cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
+) -> Vec<Div> {
     let handoff = handoff(bench, agent, chat, cx);
     let guests = guests(&agent.id, chat, cx);
     let queued = queued(bench, &agent.id, chat, cx);
@@ -243,9 +248,6 @@ pub fn dock(
         .into_iter()
         .flatten()
         .collect();
-    if asks.is_empty() && groups.is_empty() {
-        return None;
-    }
     let t = Tokens::get(cx).clone();
     let folded = |group: &Group| chat.groups_folded.contains(group.key);
     let all_folded = !groups.is_empty() && groups.iter().all(folded);
@@ -255,7 +257,7 @@ pub fn dock(
         let mut words: Vec<AnyElement> = Vec::new();
         let mut action = None;
         let mut groups = groups;
-        groups.sort_by_key(|group| group.key != RUNNING);
+        sikemux_base::sort::by_key(&mut groups, |group| group.key != RUNNING);
         for (at, group) in groups.into_iter().enumerate() {
             if at > 0 {
                 words.push(
@@ -288,47 +290,73 @@ pub fn dock(
         }
         parts.extend(groups.map(|group| draw_group(&agent.id, group, chat, &t, cx)));
     }
-    let ruled = parts.into_iter().enumerate().map(|(at, part)| {
+    let (asking, more) = (!requests.is_empty(), !parts.is_empty());
+    let requests = asking.then(|| {
+        let requests = chat.card_room.holds(ruled(requests, false, &t));
+        half(requests, true, !more, &chat.card_room, cx).min_h(PEEK)
+    });
+    let rest = more.then(|| {
+        let rest = div().px(SPACE_1H).children(ruled(parts, asking, &t));
+        half(rest, !asking, true, &chat.card_room, cx)
+    });
+    requests.into_iter().chain(rest).collect()
+}
+
+/// The parts with a hairline between each, and one over the first when it `follows` others.
+fn ruled(parts: Vec<AnyElement>, follows: bool, t: &Tokens) -> impl Iterator<Item = Div> {
+    let line = t.line;
+    parts.into_iter().enumerate().map(move |(at, part)| {
         div()
-            .when(at > 0, |part| {
-                part.child(div().h(px(1.)).mx(SPACE_2).my(SPACE_0).bg(t.line))
+            .when(at > 0 || follows, |part| {
+                part.child(div().h(px(1.)).mx(SPACE_2).my(SPACE_0).bg(line))
             })
             .child(part)
-    });
-    let sheet = div()
+    })
+}
+
+/// A half of the sheet, `first` with its top edge and `last` down to the composer.
+fn half(parts: Div, first: bool, last: bool, room: &Rc<CardRoom>, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let inset = if room.tight() { SPACE_2 } else { SPACE_4 };
+    let room = Rc::clone(room);
+    let sheet = parts
         .w_full()
-        .pt(SPACE_1H)
-        .px(SPACE_1H)
-        .pb(DOCK_TUCK + SPACE_1H)
-        .flex()
-        .flex_col()
-        .rounded_t(theme::radius_3())
-        .border_t(crate::theme::border())
-        .border_l(crate::theme::border())
-        .border_r(crate::theme::border())
+        .border_l(theme::border())
+        .border_r(theme::border())
         .border_color(t.line)
-        .bg(linear_gradient(
-            180.,
-            linear_color_stop(t.surface_composer, 0.),
-            linear_color_stop(t.surface, 1.),
-        ))
-        .children(ruled);
-    Some(
-        div()
-            .w_full()
-            .px(SPACE_4)
-            .mb(-DOCK_TUCK)
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(super::column::composer(cx))
-                    .px(SPACE_4)
-                    .child(sheet),
-            )
-            .into_any_element(),
-    )
+        .when(first, |sheet| {
+            sheet
+                .pt(SPACE_1H)
+                .rounded_t(theme::radius_3())
+                .border_t(theme::border())
+        })
+        .map(|sheet| match last {
+            true => sheet.pb(SPACE_1H).bg(linear_gradient(
+                180.,
+                linear_color_stop(t.surface_composer, 0.),
+                linear_color_stop(t.surface, 1.),
+            )),
+            false => sheet.bg(t.surface_composer),
+        });
+    div()
+        .on_children_prepainted(move |bounds, window, cx| {
+            if let Some(column) = bounds.first() {
+                room.fits(column.size.width, window, cx);
+            }
+        })
+        .w_full()
+        .px(SPACE_4)
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .max_w(super::column::composer(cx))
+                .px(inset)
+                .flex()
+                .flex_col()
+                .child(sheet),
+        )
 }
 
 fn draw_group(
@@ -502,9 +530,6 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
         rows,
     })
 }
-
-/// How far the dock runs on under the composer's top edge.
-const DOCK_TUCK: gpui_kit::Pixels = SPACE_3H;
 
 /// A kind of running work in the folded header: its mark and how many.
 fn kind_count(mark: AnyElement, count: usize, t: &Tokens) -> AnyElement {

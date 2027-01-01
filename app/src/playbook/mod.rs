@@ -803,7 +803,7 @@ pub fn pane(
     let query_raw = settings.filter.read(cx).value().to_string();
     let query = query_raw.trim().to_lowercase();
     let (active_asks, _) = overview::project_asks(bench, folder, cx);
-    let has_waiting_asks = !active_asks.is_empty();
+    let has_waiting_asks = overview::waiting(&active_asks) > 0;
 
     let header = top_strip(
         bench,

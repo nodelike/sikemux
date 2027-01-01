@@ -14,7 +14,7 @@ front Wren
 settle 2
 click 700,655
 settle 1
-click "Put the new line in the shop's profile. Paste: Cards, wallets and bank transfer, all in one checkout."
+click "Put the new line in the shop's profile."
 settle 2
 snap calls-composer-do
 click 806,695

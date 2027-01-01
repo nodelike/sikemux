@@ -886,7 +886,7 @@ impl Workspaces {
     /// Lists the projects in the order of `ids`, leaving any it misses after them.
     pub(super) fn order_projects(&self, ids: &[String]) -> CoreResult<()> {
         self.change(|saved| {
-            saved.projects.sort_by_key(|project| {
+            sikemux_base::sort::by_key(&mut saved.projects, |project| {
                 ids.iter()
                     .position(|id| *id == project.id)
                     .unwrap_or(usize::MAX)

@@ -352,7 +352,7 @@ impl Driver {
             return;
         }
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(timeout).await;
             driver.sink.withdraw_permission(&dialogs::card_id(&id));
             if driver.session.locked().word_dialogs.remove(&id).is_some() {
@@ -985,6 +985,10 @@ impl Backend for Pi {
 
     fn pid(&self) -> u32 {
         self.process.pid()
+    }
+
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.process.exit_watch())
     }
 
     async fn stop(self) {

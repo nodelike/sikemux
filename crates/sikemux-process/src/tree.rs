@@ -36,3 +36,14 @@ fn spawn_hearing_ctrl_c<T>(spawn: impl FnOnce() -> T) -> T {
 pub fn terminate_tree(pid: u32, force: bool) {
     platform::terminate_tree(pid, force);
 }
+
+/// Terminates any surviving descendants in a job tree still owned for `pid`, without signaling
+/// an unrelated process if `pid` was already released.
+pub fn terminate_owned_tree(pid: u32) {
+    platform::terminate_owned_tree(pid);
+}
+
+/// Whether the job tree owned for `pid` still has active processes (always false on Unix).
+pub fn owned_tree_running(pid: u32) -> bool {
+    platform::owned_tree_running(pid)
+}

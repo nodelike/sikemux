@@ -174,7 +174,7 @@ impl WorkingStateStore {
     fn load_from_disk(&self, key: &str, work_id: u64) -> Option<WorkWorkingState> {
         let path = self.file_for(key, work_id)?;
         let bytes = std::fs::read(&path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        sikemux_base::json::from_slice(&bytes).ok()
     }
 
     fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -538,7 +538,9 @@ impl WorkingStateStore {
                         continue;
                     }
                     if let Ok(bytes) = std::fs::read(&path) {
-                        if let Ok(state) = serde_json::from_slice::<WorkWorkingState>(&bytes) {
+                        if let Ok(state) =
+                            sikemux_base::json::from_slice::<WorkWorkingState>(&bytes)
+                        {
                             by_work.insert(state.work_id, state);
                         }
                     }
@@ -552,7 +554,7 @@ impl WorkingStateStore {
             }
         }
         let mut out: Vec<WorkWorkingState> = by_work.into_values().collect();
-        out.sort_by_key(|state| state.work_id);
+        sikemux_base::sort::by_key(&mut out, |state| state.work_id);
         out
     }
 
@@ -636,7 +638,7 @@ pub fn enforce_bounds(state: &mut WorkWorkingState, now: u64) {
             MAX_WORKING_STATE_BELIEF_CHARS,
         );
     }
-    state.active_beliefs.sort_by(|left, right| {
+    sikemux_base::sort::by(&mut state.active_beliefs, |left, right| {
         right
             .updated_at
             .cmp(&left.updated_at)

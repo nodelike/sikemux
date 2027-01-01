@@ -189,6 +189,9 @@ impl Workbench {
                             bench.pages.upsert_page(at.place(), &agent, listed);
                             bench.redraw_pages(cx);
                         }
+                        if !local {
+                            bench.pages.record_staged_place(&id, at.place());
+                        }
                         let files = bench.desks.read(cx).page_files.clone();
                         Some(bench.swap_artifact_version(
                             &agent,

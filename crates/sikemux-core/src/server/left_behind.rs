@@ -138,7 +138,7 @@ pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
     }
     let open_calls: Vec<sikemux_view::calls::PersonCall> = super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| call.state == sikemux_view::calls::CallState::Open && !call.snoozed())
+        .filter(|call| call.waits_on_person())
         .collect();
     let mut told = Vec::new();
     let mut lines: HashMap<String, Vec<String>> = HashMap::new();
@@ -242,7 +242,7 @@ fn waiting_on_person_ask(
 pub(crate) fn tell_chiefs(core: &Arc<Core>, notes: Vec<Unowned>) {
     for note in notes {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let why = "because asks of the person's have nobody on them";
             if let Err(error) =
                 super::messages::work_from_sikemux(&core, note.chief, note.text, why).await

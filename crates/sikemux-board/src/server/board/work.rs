@@ -336,7 +336,8 @@ fn card_agent_ids(card: &Card) -> Vec<&str> {
 }
 
 fn call_priority_rank(call: &PersonCall, now_ms: u64) -> u8 {
-    if call.forwarded.is_none() && call_snoozed_until(call, now_ms).is_none() {
+    if call.forwarded.is_none() && call_snoozed_until(call, now_ms).is_none() && !call.is_updating()
+    {
         0
     } else if call.forwarded.is_some() {
         1
@@ -377,7 +378,7 @@ fn match_calls_for_card<'a>(
         .filter(|call| is_linked(call))
         .collect();
     if !linked.is_empty() {
-        linked.sort_by_key(|call| call_priority_rank(call, now_ms));
+        sikemux_base::sort::by_key(&mut linked, |call| call_priority_rank(call, now_ms));
         return linked;
     }
     if card.status != CardStatus::Progress {
@@ -404,7 +405,7 @@ fn match_calls_for_card<'a>(
         .copied()
         .filter(|call| by_agent(call))
         .collect();
-    matched.sort_by_key(|call| call_priority_rank(call, now_ms));
+    sikemux_base::sort::by_key(&mut matched, |call| call_priority_rank(call, now_ms));
     matched
 }
 
@@ -598,8 +599,11 @@ fn fold_card(
     let mut external_blockers = Vec::new();
     let mut internal_wait = None;
 
-    let actionable_call = matched_call
-        .filter(|call| call.forwarded.is_none() && call_snoozed_until(call, now_ms).is_none());
+    let actionable_call = matched_call.filter(|call| {
+        call.forwarded.is_none()
+            && call_snoozed_until(call, now_ms).is_none()
+            && !call.is_updating()
+    });
 
     let state = if let Some(call) = actionable_call {
         ask_id = Some(call.id.clone());
@@ -673,6 +677,14 @@ fn fold_card(
             owner = Some(forwarded.to.name.clone());
             owner_agent = false;
             WorkState::WithOthers
+        } else if let Some(updating) = call
+            .updating
+            .as_ref()
+            .filter(|updating| updating.state == sikemux_view::calls::CallUpdateState::Updating)
+        {
+            owner = Some(updating.agent.name.clone());
+            owner_agent = true;
+            WorkState::Running
         } else {
             owner = Some("You".to_owned());
             owner_agent = false;
@@ -1349,7 +1361,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         to_group: None,
     }];
 
-    let (state, owner, quick_actions, one_line_summary, updated_at) =
+    let (state, owner, owner_agent, quick_actions, one_line_summary, updated_at) =
         if let Some(forwarded) = call.forwarded.as_ref() {
             hops.push(BatonHop {
                 actor: forwarded.to.name.clone(),
@@ -1364,9 +1376,23 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
             (
                 WorkState::WithOthers,
                 Some(forwarded.to.name.clone()),
+                false,
                 Vec::new(),
                 format!("Waiting on {}", forwarded.to.name),
                 forwarded.at.max(call.raised_at),
+            )
+        } else if let Some(updating) = call
+            .updating
+            .as_ref()
+            .filter(|updating| updating.state == sikemux_view::calls::CallUpdateState::Updating)
+        {
+            (
+                WorkState::Running,
+                Some(updating.agent.name.clone()),
+                true,
+                Vec::new(),
+                format!("@{} is updating", updating.agent.name),
+                updating.at.max(call.raised_at),
             )
         } else {
             if let Some(returned) = call.returned_by.as_ref() {
@@ -1384,9 +1410,12 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
             (
                 WorkState::NeedsYou,
                 None,
+                false,
                 call_quick_actions(call),
                 call_summary(call),
-                call.raised_at,
+                call.updated_at
+                    .unwrap_or(call.raised_at)
+                    .max(call.raised_at),
             )
         };
 
@@ -1400,7 +1429,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         details: None,
         external_url: None,
         owner,
-        owner_agent: false,
+        owner_agent,
         owner_through: None,
         requester,
         requester_agent: false,
@@ -2044,7 +2073,7 @@ fn short_sha(sha: &str) -> &str {
 
 fn normalize_hops(mut hops: Vec<BatonHop>) -> Vec<BatonHop> {
     // Preserve lifecycle ordering (Started -> Picked up -> Completed) when timestamps tie.
-    hops.sort_by_key(|hop| hop.at);
+    sikemux_base::sort::by_key(&mut hops, |hop| hop.at);
     let mut unique: Vec<BatonHop> = Vec::with_capacity(hops.len());
     for hop in hops {
         let duplicate = unique.iter().any(|existing| {

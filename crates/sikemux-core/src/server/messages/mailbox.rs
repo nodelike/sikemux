@@ -52,6 +52,8 @@ pub(super) struct Origin {
     pub(super) kind: MessageKind,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) awaited: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) prompt_wake: bool,
     /// When a calm report may start the agent's turn; until then it rides on the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) calm: Option<CalmWait>,
@@ -133,6 +135,7 @@ pub(super) fn prompt_wake<'a>(
     queued.into_iter().any(|queued| {
         queued.origin.as_ref().is_none_or(|origin| {
             origin.awaited
+                || origin.prompt_wake
                 || origin.from == person
                 || origin.kind == MessageKind::Answer
                 || origin.kind == MessageKind::Question
@@ -232,13 +235,16 @@ pub(super) struct State {
     pub(super) held: Vec<Held>,
     /// Brief grace deadline after the person writes so their prompt starts ahead of deferred items.
     pub(super) prompt_until: HashMap<String, u64>,
+    /// Backoff deadline after `Pending::Chat` delivery was refused while idle, preventing a 0-ms
+    /// retry spin if a chat temporarily refuses letters (e.g. during compaction/edit).
+    pub(super) refused_until: HashMap<String, u64>,
     /// When each agent last reported, and to whom.
     pub(super) reported: HashMap<String, (String, u64)>,
     /// The agents whose chats show messages waiting for them.
     pub(super) shown: HashSet<String>,
-    /// The agents whose turn at work would not take what waits for them, so it is not
-    /// offered to that turn again.
-    pub(super) unsteered: HashSet<String>,
+    /// The agents whose running turn (`turn_seq`) genuinely refused mid-turn steering or
+    /// returned a letter unread, so it is not offered to that turn again.
+    pub(super) unsteered: HashMap<String, u64>,
     /// What each agent's turn at work was handed and is not yet known to have read, a batch
     /// for each message it went as.
     pub(super) offered: HashMap<String, Vec<Vec<Queued>>>,
@@ -254,6 +260,8 @@ pub(super) struct State {
     pub(super) consult_hops: HashMap<String, ConsultHop>,
     /// Active completion barriers keyed by `lead_id::group_id`, persisted in `agent-mailbox.json`.
     pub(super) group_barriers: HashMap<String, super::group::GroupBarrier>,
+    /// Monotonic generation counter for `group_barriers` so stale batch slots cannot touch retries.
+    pub(super) next_group_generation: u64,
 }
 
 impl State {
@@ -308,7 +316,7 @@ impl State {
         let group_barriers = self
             .group_barriers
             .iter()
-            .filter(|(_, barrier)| !barrier.disarmed)
+            .filter(|(_, barrier)| !barrier.disarmed && !barrier.members.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         MailboxRecord {
@@ -343,9 +351,9 @@ impl Mailbox {
         let kept = Kept::new(data_dir, FILE);
         let mut record: MailboxRecord = kept.load();
         record.waiting.retain(|agent_id, _| known(agent_id));
-        record
-            .group_barriers
-            .retain(|_, barrier| !barrier.disarmed && known(&barrier.lead_id));
+        record.group_barriers.retain(|_, barrier| {
+            !barrier.disarmed && !barrier.members.is_empty() && known(&barrier.lead_id)
+        });
         for barrier in record.group_barriers.values_mut() {
             for member in &mut barrier.members {
                 if matches!(member.status, super::group::GroupMemberStatus::Active)
@@ -355,10 +363,17 @@ impl Mailbox {
                 }
             }
         }
+        let next_group_generation = record
+            .group_barriers
+            .values()
+            .map(|barrier| barrier.generation)
+            .max()
+            .unwrap_or(0);
         Self {
             state: Mutex::new(State {
                 waiting: record.waiting,
                 group_barriers: record.group_barriers,
+                next_group_generation,
                 ..State::default()
             }),
             kept,
@@ -696,6 +711,7 @@ impl Mailbox {
                     from: worker.to_owned(),
                     kind: MessageKind::Report,
                     awaited: false,
+                    prompt_wake: false,
                     calm: None,
                     group: None,
                 }),
@@ -942,9 +958,11 @@ impl Mailbox {
     /// A message the agent was handed but dropped unread waits for its next
     /// turn, ahead of the rest, as what it was when it is known. The turn that dropped it is
     /// not offered it again.
-    pub(crate) fn returned(&self, agent_id: &str, text: String) {
+    pub(crate) fn returned(&self, agent_id: &str, text: String, turn_seq: Option<u64>) {
         self.change(|state| {
-            state.unsteered.insert(agent_id.to_owned());
+            if let Some(seq) = turn_seq {
+                state.unsteered.insert(agent_id.to_owned(), seq);
+            }
             let unread = state.take_offered(agent_id, &text).unwrap_or_else(|| {
                 vec![Queued {
                     text,
@@ -959,6 +977,46 @@ impl Mailbox {
             });
             put_back(state, agent_id, unread);
         });
+    }
+
+    /// A turn actually began in the backend: drop any pre-turn transient retry backoff and wake
+    /// the mailbox so urgent waiting messages steer right away.
+    pub(crate) fn turn_started(&self, agent_id: &str) {
+        let wake = {
+            let mut state = self.state.locked();
+            state.prompt_until.remove(agent_id);
+            let cleared = state.refused_until.remove(agent_id).is_some();
+            let has_urgent = state
+                .waiting
+                .get(agent_id)
+                .is_some_and(|waiting| waiting.iter().any(Queued::is_urgent));
+            cleared || has_urgent
+        };
+        if wake {
+            self.wake.now();
+        }
+    }
+
+    /// The agent's turn finished: clear turn-scoped refusal/backoff state, and clear `after_turn`
+    /// unless an unexpired `prompt_until` is actively shielding a queued person prompt for the
+    /// next turn (Decision #1083).
+    pub(crate) fn turn_ended(&self, agent_id: &str) {
+        let now = epoch_ms();
+        let mut state = self.state.locked();
+        state.unsteered.remove(agent_id);
+        state.refused_until.remove(agent_id);
+        let shielding_next_prompt = state
+            .prompt_until
+            .get(agent_id)
+            .is_some_and(|until| *until > now);
+        if !shielding_next_prompt {
+            state.prompt_until.remove(agent_id);
+            if let Some(waiting) = state.waiting.get_mut(agent_id) {
+                for queued in waiting.iter_mut() {
+                    queued.after_turn = false;
+                }
+            }
+        }
     }
 
     /// The task an agent in a terminal starts on waits for its CLI to take a prompt.

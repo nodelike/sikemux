@@ -328,10 +328,10 @@ fn take_loose(target: &mut Open, loose: &Path) -> CoreResult<()> {
             .optional()
             .map_err(failed)?;
         let ours: Document = match &stored {
-            Some(stamped) => serde_json::from_str(stamped)?,
+            Some(stamped) => sikemux_base::json::from_str(stamped)?,
             None => Document::default(),
         };
-        let merged = merge(ours.clone(), serde_json::from_str(&stamped)?);
+        let merged = merge(ours.clone(), sikemux_base::json::from_str(&stamped)?);
         let merged_text = serde_json::to_string(&merged)?;
         let value = shown(&merged).map(|fields| Value::Object(fields).to_string());
         let mod_counts = match counts.entry(module.clone()) {
@@ -506,7 +506,7 @@ fn version_of(row: &rusqlite::Row<'_>, names: Names<'_>) -> rusqlite::Result<Ver
         name: names(&by),
         by,
         at: row.get::<_, i64>(4)? as u64,
-        was: serde_json::from_str(&was).unwrap_or(Value::Null),
+        was: sikemux_base::json::from_str(&was).unwrap_or(Value::Null),
         existed: row.get(6)?,
     })
 }
@@ -626,7 +626,13 @@ impl Store {
 
     /// The account whose copy is read and written now.
     pub(super) fn account(&self) -> Option<String> {
-        self.core.get()?.upgrade()?.remote().owner()
+        self.core
+            .get()?
+            .upgrade()?
+            .servers()
+            .primary_for_cloud_only("personal_mods_data")
+            .remote
+            .owner()
     }
 
     pub(super) fn with<T>(&self, work: impl FnOnce(&mut Open) -> CoreResult<T>) -> CoreResult<T> {
@@ -679,7 +685,7 @@ impl Store {
             };
             Ok(Some(Listed {
                 id: document.to_owned(),
-                doc: serde_json::from_str(&text)?,
+                doc: sikemux_base::json::from_str(&text)?,
                 name: names(&by),
                 by,
                 at: ms as u64,
@@ -727,7 +733,7 @@ impl Store {
                     .clone();
                 listed.push(Listed {
                     id: document,
-                    doc: serde_json::from_str(&text)?,
+                    doc: sikemux_base::json::from_str(&text)?,
                     by,
                     name,
                     at: ms as u64,
@@ -970,7 +976,7 @@ impl Store {
                 .optional()
                 .map_err(failed)?;
             let stored: Document = match &stored {
-                Some(stamped) => serde_json::from_str(stamped)?,
+                Some(stamped) => sikemux_base::json::from_str(stamped)?,
                 None => Document::default(),
             };
             if shown(&stored) == fields {
@@ -1061,7 +1067,7 @@ pub(super) fn forget(transaction: &Connection, id: &str) -> CoreResult<()> {
 }
 
 fn written_back(collection: String, id: String, was: &str, existed: bool) -> CoreResult<Write> {
-    let change = match (existed, serde_json::from_str(was)?) {
+    let change = match (existed, sikemux_base::json::from_str(was)?) {
         (true, Value::Object(fields)) => Change::Put(fields),
         _ => Change::Remove,
     };
@@ -1099,7 +1105,7 @@ fn write_one(
         return Ok(None);
     }
     let (stored, old_size) = match &stored {
-        Some((stamped, _)) => (serde_json::from_str(stamped)?, stamped.len()),
+        Some((stamped, _)) => (sikemux_base::json::from_str(stamped)?, stamped.len()),
         None => (Document::default(), 0),
     };
     let before = shown(&stored);
@@ -1251,7 +1257,9 @@ fn namer(core: &Core) -> impl Fn(&str) -> Option<String> + '_ {
 }
 
 pub(crate) fn host_key(core: &Core) -> CoreResult<String> {
-    core.remote()
+    core.servers()
+        .primary_for_cloud_only("personal_mods_sync")
+        .remote
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded yet; try again"))
 }

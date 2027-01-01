@@ -199,10 +199,11 @@ final class OidcSessionClient {
                 fallbackUser: current.user,
                 fallbackRefreshToken: refreshToken
             )
+            guard session == current else { return next }
             persist(next)
             return next
         } catch let error as OidcAuthError {
-            if case .exchangeFailed(let status, _) = error, status == 401 {
+            if error.isTerminalAuthFailure, session == current {
                 expire()
             }
             throw error
@@ -222,16 +223,17 @@ final class OidcSessionClient {
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await urlSession.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
         } catch {
-            throw OidcAuthError.exchangeFailed(status: nil, message: AccountAPI.offline)
+            throw OidcAuthError.exchangeFailed(status: nil, code: nil, message: AccountAPI.offline)
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let detail = (try? JSONDecoder().decode(ApiError.self, from: data))?.error.message
-            throw OidcAuthError.exchangeFailed(
-                status: status,
-                message: detail ?? String(localized: "Sign-in failed (\(status)).")
-            )
+            let parsed = OidcSessionDecoder.parseError(status: status, data: data)
+            throw OidcAuthError.exchangeFailed(status: status, code: parsed.code, message: parsed.message)
         }
         return data
     }

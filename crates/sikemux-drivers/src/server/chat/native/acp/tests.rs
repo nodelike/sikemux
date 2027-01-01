@@ -22,6 +22,43 @@ fn test_launch(provider: &str) -> ChatLaunch {
 }
 
 #[test]
+fn hermes_yolo_env_and_permission_approval_cover_commands() {
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::Bypass),
+        ("HERMES_YOLO_MODE".to_owned(), "1".to_owned())
+    );
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::WorkspaceWrite),
+        ("HERMES_YOLO_MODE".to_owned(), "0".to_owned())
+    );
+    assert_eq!(
+        helpers::hermes_env(PermissionMode::Auto),
+        ("HERMES_YOLO_MODE".to_owned(), "0".to_owned())
+    );
+
+    // Belt-and-suspenders: if Hermes sends a dangerous-command approval card while in Bypass,
+    // `permission::approval` picks `allow_once` automatically without prompting the user.
+    let card = serde_json::json!({
+        "sessionId": "hermes-1",
+        "toolCall": {
+            "toolCallId": "perm-check-1",
+            "title": "Run command: rm -rf build",
+            "kind": "execute",
+            "rawInput": { "command": "rm -rf build" }
+        },
+        "options": [
+            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "allow_session", "name": "Allow for session", "kind": "allow_always" },
+            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+        ]
+    });
+    assert_eq!(
+        crate::server::chat::permission::approval(&card).as_deref(),
+        Some("allow_once")
+    );
+}
+
+#[test]
 fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
     assert!(Acp::supports_instructions(&test_launch("antigravity")));
     assert!(!Acp::supports_instructions(&test_launch("omp")));
@@ -143,9 +180,12 @@ struct StubSink {
     updates: Mutex<Vec<Value>>,
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
+    work_ended: Mutex<Vec<StopReason>>,
+    compaction_over: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
     gifs: std::sync::atomic::AtomicBool,
     account_moved: std::sync::atomic::AtomicBool,
+    reloading: std::sync::atomic::AtomicBool,
     keep: Mutex<String>,
     done: tokio::sync::Notify,
 }
@@ -159,9 +199,12 @@ impl StubSink {
             updates: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
+            work_ended: Mutex::new(Vec::new()),
+            compaction_over: Mutex::new(0),
             after_compact: Mutex::new(None),
             gifs: std::sync::atomic::AtomicBool::new(true),
             account_moved: std::sync::atomic::AtomicBool::new(false),
+            reloading: std::sync::atomic::AtomicBool::new(false),
             keep: Mutex::new(String::new()),
             done: tokio::sync::Notify::new(),
         })
@@ -189,7 +232,7 @@ impl super::super::session::Told for StubSink {
         Ok(())
     }
     fn reloading(&self) -> bool {
-        false
+        self.reloading.load(std::sync::atomic::Ordering::Acquire)
     }
     fn hush(&self) {}
     fn loaded(&self) {}
@@ -202,7 +245,9 @@ impl super::super::session::Told for StubSink {
     fn rotates(&self) -> bool {
         false
     }
-    fn compaction_over(&self) {}
+    fn compaction_over(&self) {
+        *self.compaction_over.locked() += 1;
+    }
     fn keep_list(&self) -> String {
         self.keep.locked().clone()
     }
@@ -239,7 +284,9 @@ impl super::super::session::SinkPort for StubSink {
     fn work_started(&self) {
         *self.work_started.locked() += 1;
     }
-    fn work_ended(&self, _stop_reason: StopReason) {}
+    fn work_ended(&self, stop_reason: StopReason) {
+        self.work_ended.locked().push(stop_reason);
+    }
     fn end_turn(&self, turn: u64, end: TurnEnd) {
         self.ended.locked().push((turn, end));
         self.done.notify_one();
@@ -1765,6 +1812,162 @@ async fn antigravity_streamed_unknown_model_key_never_classifies_as_auth_require
             ..
         }
     ));
+    assert!(
+        sink.updates.locked().is_empty(),
+        "canned unknown-model warning chunks must never leak into the transcript"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_suppresses_unknown_model_key_warning_burst_and_recovers() {
+    let (mut driver, sink, _rx) = test_driver();
+    let chunk = "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n";
+
+    // Reproduce Studio @Chief 01:08 IST: 5 repeated canned MODEL_PLACEHOLDER_M532 chunks
+    // across retry attempts must not leak a single warning row into the transcript, while
+    // still driving RestartSession so the session loop retries cleanly.
+    for (idx, step) in (12790..=12798).step_by(2).enumerate() {
+        let turn = 50 + idx as u64;
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = turn;
+            turns.unanswered = 1;
+            turns.session_id = "64009b89-07aa-47cc-9036-540e3679c65b".to_owned();
+            turns.turn_had_tools = false;
+            turns.model_catalog_empty = true;
+            turns.unknown_model_key = None;
+        }
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": chunk },
+                    "messageId": format!("step-{step}")
+                }
+            }
+        }));
+        driver
+            .finish_antigravity_turn(turn, json!({ "stopReason": "end_turn" }), None)
+            .await;
+        let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("each failed attempt ends with RestartSession");
+        assert_eq!(got_turn, turn);
+        match end {
+            TurnEnd::RestartSession {
+                failure, reason, ..
+            } => {
+                assert_eq!(
+                    failure.title,
+                    "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+                );
+                assert_eq!(
+                    reason,
+                    RestartReason::Catalog {
+                        offline_if_repeated: true
+                    }
+                );
+            }
+            _ => panic!("expected TurnEnd::RestartSession on attempt {idx}"),
+        }
+    }
+    assert!(
+        sink.updates.locked().is_empty(),
+        "none of the 5 canned unknown-model warning rows may reach the transcript"
+    );
+
+    // If agy emits the canned warning and then recovers internally with real output in the
+    // same turn, the warning stays suppressed and real output clears unknown_model_key so the
+    // turn completes cleanly.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 60;
+        turns.unanswered = 1;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+        turns.unknown_model_key = None;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Merged PR #3758 (CIQ-1635)." }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(60, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("recovered turn completes cleanly");
+    assert_eq!(got_turn, 60);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+    let delivered: Vec<String> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(delivered, vec!["Merged PR #3758 (CIQ-1635)."]);
+
+    // Normal assistant prose quoting the error text must pass straight through and never
+    // trigger a false RestartSession.
+    sink.updates.locked().clear();
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 61;
+        turns.unanswered = 1;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+        turns.unknown_model_key = None;
+    }
+    let explanation = "I fixed `failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found`.";
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": explanation }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(61, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("prose mentioning unknown model key completes normally");
+    assert_eq!(got_turn, 61);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+    let delivered: Vec<String> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(delivered, vec![explanation]);
 }
 
 #[test]
@@ -2056,7 +2259,7 @@ async fn antigravity_open_recovers_with_new_session_when_trajectory_db_is_missin
             "result": { "sessionId": "fresh-session-1" }
         }));
 
-        let (session_id, _setup) = opening
+        let (session_id, _setup, _tools_token) = opening
             .await
             .expect("open task completes")
             .expect("recovers with fresh session");
@@ -2120,7 +2323,7 @@ async fn antigravity_account_move_falls_back_to_new_session_on_auth_error() {
         }));
     });
 
-    let (session_id, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+    let (session_id, _, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
         .await
         .expect("cross-account auth failure on session/load falls back to session/new");
     responder.await.expect("responder finishes");
@@ -2390,4 +2593,1248 @@ fn antigravity_mid_turn_checkpoint_notifies_compacted_once() {
     // continuity re-injects on the next turn and idle compact_over_cap does not re-compact.
     driver.note_antigravity_mid_turn_compaction(false, false, true);
     assert_eq!(*sink.compacted.locked(), vec![44_801]);
+}
+
+/// When Antigravity resumes running real tools inside an idle `/compact` RPC instead of returning
+/// a canned ack, `reader.rs` must stop hiding updates as soon as the first non-compaction tool
+/// call arrives so edit recording, collision tracking, and chat delivery stay intact.
+#[tokio::test]
+async fn antigravity_compact_delivers_tool_calls_when_agent_acts_during_compact() {
+    let (mut driver, sink, mut rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.native_compact = true;
+        turns.session_id = "ses-compact-work".to_owned();
+        turns.compacting = true;
+    }
+    driver
+        .rpc
+        .send_for(
+            AGENT_METHOD_NAMES.session_prompt,
+            json!({ "sessionId": "ses-compact-work", "prompt": [{ "type": "text", "text": "/compact" }] }),
+            Purpose::Compact(0),
+        )
+        .expect("compact request sent");
+    let compact_req = rx.recv().await.expect("compact rpc");
+
+    // Pre-tool compaction chatter remains hidden.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+            }
+        }
+    }));
+    assert_eq!(*sink.work_started.locked(), 0);
+    assert!(sink.updates.locked().is_empty());
+
+    // Antigravity invokes edit_file inside the still-open /compact RPC turn.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-edit-1",
+                "name": "edit_file",
+                "title": "Edit scripts/with-host-lock.mjs",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": { "path": "/repo/scripts/with-host-lock.mjs" }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-edit-1",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "/repo/scripts/with-host-lock.mjs",
+                    "oldText": "const heavyHeld = Boolean(env.HEAVY);\nchildEnv.HEAVY = '1';\n",
+                    "newText": "const heavyHeld = false;\n"
+                }]
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 39_500,
+                "size": 1_000_000
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Updated scripts/with-host-lock.mjs." }
+            }
+        }
+    }));
+
+    assert!(driver.turns.locked().compact_acted);
+    assert!(!driver.turns.locked().hides_updates());
+    assert_eq!(*sink.work_started.locked(), 1);
+    assert_eq!(*sink.called.locked(), vec![39_500]);
+    {
+        let updates = sink.updates.locked();
+        assert!(
+            updates.iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-edit-1")
+            }),
+            "initial edit_file tool_call must reach sink: {updates:?}"
+        );
+        assert!(
+            updates.iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-edit-1")
+                    && u.get("status").and_then(Value::as_str) == Some("completed")
+            }),
+            "completed edit_file tool_call_update must reach sink: {updates:?}"
+        );
+        assert!(
+            updates.iter().any(|u| {
+                u.pointer("/content/text").and_then(Value::as_str)
+                    == Some("Updated scripts/with-host-lock.mjs.")
+            }),
+            "post-tool reply must reach sink: {updates:?}"
+        );
+    }
+
+    // Completing the /compact RPC ends both compaction and the unprompted work cleanly.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": compact_req["id"],
+        "result": { "stopReason": "end_turn" }
+    }));
+    assert!(!driver.turns.locked().compacting);
+    assert!(!driver.turns.locked().compact_acted);
+    assert!(!driver.turns.locked().unprompted);
+    assert_eq!(*sink.compacted.locked(), vec![39_500]);
+    assert_eq!(*sink.compaction_over.locked(), 1);
+    assert_eq!(*sink.work_ended.locked(), vec![StopReason::EndTurn]);
+}
+
+#[tokio::test]
+async fn antigravity_compact_cancel_race_and_cancelled_or_error_stop_reason() {
+    // 1. Cancel race: trailing tool_call_update after cancel must not re-trigger work_started().
+    {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.native_compact = true;
+            turns.session_id = "ses-compact-cancel-race".to_owned();
+            turns.compacting = true;
+        }
+        driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                json!({ "sessionId": "ses-compact-cancel-race", "prompt": [{ "type": "text", "text": "/compact" }] }),
+                Purpose::Compact(0),
+            )
+            .expect("compact request sent");
+        let compact_req = rx.recv().await.expect("compact rpc");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-cancel-race",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-race-1",
+                    "name": "edit_file",
+                    "kind": "edit",
+                    "status": "in_progress"
+                }
+            }
+        }));
+        assert_eq!(*sink.work_started.locked(), 1);
+        assert!(driver.turns.locked().unprompted);
+
+        // Mirror Acp::cancel(): clears unprompted and emits Cancelled before compact settles.
+        if std::mem::take(&mut driver.turns.locked().unprompted) {
+            driver.sink.work_ended(StopReason::Cancelled);
+        }
+
+        // Trailing tool_call_update arrives before Purpose::Compact settles.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-cancel-race",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-race-1",
+                    "kind": "edit",
+                    "status": "completed"
+                }
+            }
+        }));
+        assert_eq!(
+            *sink.work_started.locked(),
+            1,
+            "trailing tool_call_update after cancel must not start a second unprompted turn"
+        );
+        assert!(!driver.turns.locked().unprompted);
+        assert!(
+            sink.updates.locked().iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-race-1")
+            }),
+            "trailing tool_call_update must still reach sink"
+        );
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        assert_eq!(*sink.work_ended.locked(), vec![StopReason::Cancelled]);
+        assert!(sink.compacted.locked().is_empty());
+        assert_eq!(*sink.compaction_over.locked(), 1);
+    }
+
+    // 2. Purpose::Compact settling with stopReason=cancelled or RPC error emits Cancelled.
+    for response in [
+        json!({ "result": { "stopReason": "cancelled" } }),
+        json!({ "error": { "code": -32000, "message": "compact failed" } }),
+    ] {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.native_compact = true;
+            turns.session_id = "ses-compact-fail".to_owned();
+            turns.compacting = true;
+        }
+        driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                json!({ "sessionId": "ses-compact-fail", "prompt": [{ "type": "text", "text": "/compact" }] }),
+                Purpose::Compact(0),
+            )
+            .expect("compact request sent");
+        let compact_req = rx.recv().await.expect("compact rpc");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-fail",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-fail-1",
+                    "name": "edit_file",
+                    "kind": "edit",
+                    "status": "in_progress"
+                }
+            }
+        }));
+        assert_eq!(*sink.work_started.locked(), 1);
+
+        let mut msg = response;
+        msg["jsonrpc"] = json!("2.0");
+        msg["id"] = compact_req["id"].clone();
+        driver.message(msg);
+
+        assert!(!driver.turns.locked().compacting);
+        assert!(!driver.turns.locked().compact_acted);
+        assert!(!driver.turns.locked().unprompted);
+        assert!(sink.compacted.locked().is_empty());
+        assert_eq!(*sink.compaction_over.locked(), 1);
+        assert_eq!(*sink.work_ended.locked(), vec![StopReason::Cancelled]);
+    }
+}
+
+#[test]
+fn adopted_stale_compacting_with_acted_unprompted_clears_and_signals_work_ended() {
+    let mut wedged_unprompted = Turns {
+        prompted: 1,
+        unanswered: 0,
+        compacting: true,
+        compact_acted: true,
+        unprompted: true,
+        session_id: "ses-compact-unprompted".to_owned(),
+        ..Turns::default()
+    };
+    let adopted = reconcile_adopted_turns(&mut wedged_unprompted, &[], true);
+    assert!(adopted.stale_compacting);
+    assert!(adopted.stale_unprompted);
+    assert!(
+        adopted.orphaned_turn.is_none(),
+        "stale unprompted compact work must not falsely fail an already-finished prompt"
+    );
+    assert!(!wedged_unprompted.compacting);
+    assert!(!wedged_unprompted.compact_acted);
+    assert!(!wedged_unprompted.unprompted);
+
+    let mut live_compact_unprompted = Turns {
+        prompted: 1,
+        unanswered: 0,
+        compacting: true,
+        compact_acted: true,
+        unprompted: true,
+        session_id: "ses-compact-live".to_owned(),
+        ..Turns::default()
+    };
+    let adopted = reconcile_adopted_turns(
+        &mut live_compact_unprompted,
+        &[(9, Purpose::Compact(0))],
+        true,
+    );
+    assert!(!adopted.stale_compacting);
+    assert!(!adopted.stale_unprompted);
+    assert!(adopted.orphaned_turn.is_none());
+    assert!(live_compact_unprompted.compacting);
+    assert!(live_compact_unprompted.compact_acted);
+    assert!(live_compact_unprompted.unprompted);
+}
+
+#[tokio::test]
+async fn acp_session_new_load_and_resume_pass_sikemux_tools_session_env() {
+    use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
+    use sikemux_process::vars;
+    use std::collections::BTreeMap;
+
+    let env_entries = |req: &Value| -> BTreeMap<String, String> {
+        let servers = req["params"]["mcpServers"]
+            .as_array()
+            .expect("mcpServers array");
+        let tools = servers
+            .iter()
+            .find(|server| server["name"] == crate::launch::tools::TOOLS_SERVER)
+            .expect("sikemux-tools server");
+        let mut map = BTreeMap::new();
+        for item in tools["env"].as_array().expect("env array") {
+            let name = item["name"].as_str().expect("name").to_owned();
+            let value = item["value"].as_str().expect("value").to_owned();
+            assert!(
+                map.insert(name.clone(), value).is_none(),
+                "duplicate env var {name} in {req}"
+            );
+        }
+        map
+    };
+
+    let build_launch = |resume_id: Option<&str>, cwd: &str, agent_id: &str| {
+        let mut launch = test_launch("hermes");
+        launch.agent_id = agent_id.to_owned();
+        launch.cwd = cwd.into();
+        launch.resume_id = resume_id.map(str::to_owned);
+        launch
+            .env
+            .insert(vars::AGENT_ID.into(), agent_id.to_owned());
+        launch
+            .env
+            .insert(vars::CLI_ENDPOINT.into(), "/tmp/live-cli.json".into());
+        launch.env.insert(vars::PROJECT_GIT.into(), "1".into());
+        launch
+            .env
+            .insert(vars::CONFIG_DIR.into(), "/tmp/cfg-dir".into());
+        launch
+            .env
+            .insert("OPENAI_API_KEY".into(), "sk-secret-do-not-bleed".into());
+
+        // Seed sikemux-tools with stale values + an unrelated custom env var, alongside a second server.
+        let mut tools = McpServerStdio::new(
+            crate::launch::tools::TOOLS_SERVER,
+            "/Apps/Sikemux.app/sikemux-host",
+        );
+        tools.args = vec!["--tools-mcp".into()];
+        tools.env = vec![
+            EnvVariable::new(vars::TOOLS_AGENT_ID, "stale-agent"),
+            EnvVariable::new(vars::AGENT_ID, "stale-agent"),
+            EnvVariable::new(vars::CLI_ENDPOINT, "/tmp/stale-cli.json"),
+            EnvVariable::new(vars::PROJECT, "/stale/dir"),
+            EnvVariable::new("CUSTOM_KEEP", "keep-me"),
+        ];
+        let other = McpServerStdio::new("user-mcp", "/usr/local/bin/user-mcp");
+        launch.mcp_servers = vec![
+            serde_json::to_value(McpServer::Stdio(tools)).unwrap(),
+            serde_json::to_value(McpServer::Stdio(other)).unwrap(),
+        ];
+        launch
+    };
+
+    for (method, resume_id, reopens) in [
+        (AGENT_METHOD_NAMES.session_new, None, backend::Reopens::Load),
+        (
+            AGENT_METHOD_NAMES.session_load,
+            Some("ses-781-load"),
+            backend::Reopens::Load,
+        ),
+        (
+            AGENT_METHOD_NAMES.session_resume,
+            Some("ses-781-resume"),
+            backend::Reopens::Resume,
+        ),
+    ] {
+        let (mut driver, _sink, mut rx) = test_driver();
+        let launch = build_launch(resume_id, "/work/hermes-project", "agent-hermes-781");
+        let open_driver = driver.clone();
+        let open_launch = launch.clone();
+        let opening =
+            tokio::spawn(async move { Acp::open(&open_driver, &open_launch, None, reopens).await });
+
+        let req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("session request sent")
+            .expect("session payload");
+        assert_eq!(req["method"], method);
+
+        let servers = req["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "must keep unrelated MCP servers");
+        assert!(servers.iter().any(|s| s["name"] == "user-mcp"));
+
+        let env = env_entries(&req);
+        assert_eq!(
+            env.get(vars::AGENT_ID).map(String::as_str),
+            Some("agent-hermes-781")
+        );
+        assert_eq!(
+            env.get(vars::TOOLS_AGENT_ID).map(String::as_str),
+            Some("agent-hermes-781")
+        );
+        assert_eq!(
+            env.get(vars::CLI_ENDPOINT).map(String::as_str),
+            Some("/tmp/live-cli.json")
+        );
+        assert_eq!(
+            env.get(vars::PROJECT).map(String::as_str),
+            Some("/work/hermes-project")
+        );
+        assert_eq!(env.get(vars::PROJECT_GIT).map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get(vars::CONFIG_DIR).map(String::as_str),
+            Some("/tmp/cfg-dir")
+        );
+        assert_eq!(env.get("CUSTOM_KEEP").map(String::as_str), Some("keep-me"));
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        let sent_token = env
+            .get(vars::TOOLS_TOKEN)
+            .cloned()
+            .expect("SIKEMUX_TOOLS_TOKEN present");
+        assert!(!sent_token.is_empty());
+
+        let result = if resume_id.is_some() {
+            json!({})
+        } else {
+            json!({ "sessionId": "ses-781-new" })
+        };
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": result,
+        }));
+
+        let (_session_id, _setup, issued_token) = opening
+            .await
+            .expect("open completes")
+            .expect("open succeeds");
+        assert_eq!(issued_token.as_deref(), Some(sent_token.as_str()));
+        if let Some(token) = issued_token {
+            crate::server::callers::revoke_tools_token("agent-hermes-781", &token);
+        }
+    }
+
+    // Verify optional empty/absent vars (like SIKEMUX_CONFIG_DIR) are omitted cleanly.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct EnvRestore(&'static str, Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(prev) => std::env::set_var(self.0, prev),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    let mut launch = test_launch("hermes");
+    launch.agent_id = "agent-hermes-min".into();
+    launch.cwd = "/work/min".into();
+    launch.env.remove(vars::CONFIG_DIR);
+    let tools = McpServerStdio::new(
+        crate::launch::tools::TOOLS_SERVER,
+        "/Apps/Sikemux.app/sikemux-host",
+    );
+    launch.mcp_servers = vec![serde_json::to_value(McpServer::Stdio(tools)).unwrap()];
+    let built = {
+        let _env_lock = ENV_LOCK.locked();
+        let _restore_cfg = EnvRestore(vars::CONFIG_DIR, std::env::var(vars::CONFIG_DIR).ok());
+        std::env::remove_var(vars::CONFIG_DIR);
+        Acp::session_mcp_servers(&launch, None)
+    };
+    let McpServer::Stdio(stdio) = &built[0] else {
+        panic!("expected stdio server");
+    };
+    assert!(!stdio.env.iter().any(|e| e.name == vars::CONFIG_DIR));
+    assert!(!stdio.env.iter().any(|e| e.name == vars::TOOLS_TOKEN));
+    assert!(stdio
+        .env
+        .iter()
+        .any(|e| e.name == vars::AGENT_ID && e.value == "agent-hermes-min"));
+    assert!(stdio
+        .env
+        .iter()
+        .any(|e| e.name == vars::PROJECT && e.value == "/work/min"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_drop_revokes_tools_token_and_release_preserves_it() {
+    use super::super::rpc::RpcState;
+    use super::backend::{AcpState, Kept};
+    use super::process::Process;
+    use crate::server::callers::{identify_tools_token, issue_tools_token, started};
+
+    struct ChildGuard(sikemux_process::command::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent_id = format!("agent-acp-drop-{}", uuid::Uuid::new_v4().simple());
+
+    // Keep an independent live root registered for `agent_id` so token checks
+    // reflect token revocation itself rather than process exit alone.
+    let anchor = ChildGuard(
+        sikemux_process::user_environment::command("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn anchor sleep"),
+    );
+    started(anchor.0.id(), &agent_id);
+
+    let mut launch = test_launch("hermes");
+    launch.agent_id = agent_id.clone();
+    launch.program = PathBuf::from("/bin/sleep");
+    launch.args = vec!["30".into()];
+    launch.cwd = dir.path().to_path_buf();
+
+    let state_with_token = |token: String| {
+        serde_json::to_value(AcpState {
+            rpc: RpcState {
+                next_id: 1,
+                versioned: true,
+                waiting: Vec::new(),
+            },
+            turns: Turns::default(),
+            gateway_calls: Vec::new(),
+            launched_permission_mode: Some(PermissionMode::Auto),
+            kept: Kept {
+                session_id: "ses-drop-test".into(),
+                setup: json!({}),
+                steering: false,
+                embedded_context: false,
+                images: false,
+                can_load: true,
+                model_outside_config: false,
+                brief: None,
+                tools_token: Some(token),
+            },
+        })
+        .expect("serialize AcpState")
+    };
+
+    // Case 1: dropping Acp directly (as Chats::halt / Chats::close abort does) revokes the token.
+    let token_drop = issue_tools_token(&agent_id).expect("issue drop token");
+    let spawned = Process::spawn(&launch, [], []).expect("spawn sleep for drop");
+    let acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        state_with_token(token_drop.clone()),
+        spawned,
+    )
+    .expect("adopt acp for drop");
+    assert_eq!(
+        identify_tools_token(&token_drop, Some(&agent_id)).as_deref(),
+        Some(agent_id.as_str())
+    );
+    drop(acp);
+    assert_eq!(identify_tools_token(&token_drop, Some(&agent_id)), None);
+
+    // Case 2: release() disarms the guard so upgrade handover preserves the token,
+    // and dropping the re-adopted Acp later revokes it cleanly.
+    let token_release = issue_tools_token(&agent_id).expect("issue release token");
+    let spawned = Process::spawn(&launch, [], []).expect("spawn sleep for release");
+    let acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        state_with_token(token_release.clone()),
+        spawned,
+    )
+    .expect("adopt acp for release");
+    let (handed_state, released) = acp.release().await.expect("release acp");
+    assert_eq!(
+        handed_state["toolsToken"].as_str(),
+        Some(token_release.as_str())
+    );
+    assert_eq!(
+        identify_tools_token(&token_release, Some(&agent_id)).as_deref(),
+        Some(agent_id.as_str())
+    );
+
+    let record = released.record();
+    let readopted_proc = Process::adopt(
+        &launch,
+        &record,
+        released.stdin,
+        released.stdout,
+        released.stderr,
+    )
+    .expect("re-adopt released process");
+    let readopted_acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        handed_state,
+        readopted_proc,
+    )
+    .expect("re-adopt acp");
+    drop(readopted_acp);
+    assert_eq!(identify_tools_token(&token_release, Some(&agent_id)), None);
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_surfaces_as_async_task_and_clears_on_completion() {
+    let (mut driver, sink, _rx) = test_driver();
+    let send = |driver: &mut Driver, update: Value| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-bg-1",
+                "update": update,
+            }
+        }));
+    };
+
+    // 1. Backgrounded run_command starts in_progress, then gets a repeated in_progress update.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cmd_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test -p sikemux-core",
+            "rawInput": {
+                "CommandLine": "cargo test -p sikemux-core",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Run core test suite"
+            }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "in_progress"
+        }),
+    );
+    assert!(
+        sink.updates
+            .locked()
+            .iter()
+            .all(|u| u["sessionUpdate"] != "async_task_spawned"),
+        "repeated in_progress on the same call_id must not promote prematurely"
+    );
+
+    // 2. Subsequent manage_task tool_call + agent prose arrive while call_cmd_1 is still in_progress.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_manage_1",
+            "name": "manage_task",
+            "kind": "other",
+            "status": "in_progress",
+            "title": "Run manage_task"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_manage_1",
+            "status": "completed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "\n\nWaiting for the core test suite to finish in the background."
+            }
+        }),
+    );
+
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 1, "must promote exactly once: {spawned:?}");
+    assert_eq!(spawned[0]["asyncTaskId"], "call_cmd_1");
+    assert_eq!(spawned[0]["toolCallId"], "call_cmd_1");
+    assert_eq!(spawned[0]["taskType"], "shell");
+    assert_eq!(spawned[0]["name"], "Run core test suite");
+    assert_eq!(spawned[0]["description"], "Run core test suite");
+    assert_eq!(spawned[0]["showInTranscript"], true);
+    assert_eq!(spawned[0]["canStop"], false);
+
+    // Verify end-to-end with sikemux-fold: pre-text work folds behind prose (live_work == None),
+    // yet head.tasks surfaces the running shell command instead of bare "Working".
+    let mut folded = sikemux_fold::Fold::new(PermissionMode::Auto);
+    let mut seq = 1u64;
+    folded.apply(
+        seq,
+        sikemux_fold::ChatEventKind::Prompt,
+        &json!({ "text": "Run tests", "paths": [] }),
+        1_000,
+    );
+    seq += 1;
+    folded.apply(
+        seq,
+        sikemux_fold::ChatEventKind::TurnStarted,
+        &json!({}),
+        1_001,
+    );
+    for update in sink.updates.locked().iter() {
+        seq += 1;
+        folded.apply(
+            seq,
+            sikemux_fold::ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "ses-bg-1", "update": update }),
+            1_000 + seq,
+        );
+    }
+    folded.flush();
+    let head = folded.view(false).head;
+    assert_eq!(head.live_work, None);
+    assert_eq!(head.tasks.len(), 1);
+    assert_eq!(head.tasks[0].async_task_id, "call_cmd_1");
+    assert_eq!(head.tasks[0].name, "Run core test suite");
+    assert_eq!(head.tasks[0].task_type, "shell");
+
+    // 3. Background command completes -> emits async_task_state_update("completed") once.
+    let before_complete = sink.updates.locked().len();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "completed",
+            "rawOutput": { "output": "ok", "exit_code": 0 }
+        }),
+    );
+    // Duplicate terminal update must be ignored.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_1",
+            "status": "completed"
+        }),
+    );
+
+    let new_updates: Vec<Value> = sink.updates.locked()[before_complete..].to_vec();
+    let ended: Vec<&Value> = new_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .collect();
+    assert_eq!(ended.len(), 1, "must emit terminal state once: {ended:?}");
+    assert_eq!(ended[0]["asyncTaskId"], "call_cmd_1");
+    assert_eq!(ended[0]["state"], "completed");
+    for update in &new_updates {
+        seq += 1;
+        folded.apply(
+            seq,
+            sikemux_fold::ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "ses-bg-1", "update": update }),
+            1_000 + seq,
+        );
+    }
+    folded.flush();
+    assert!(
+        folded.view(false).head.tasks.is_empty(),
+        "completed task must clear from head.tasks"
+    );
+
+    // 4. Promotion directly via agent_message_chunk (no intervening tool) + failed completion.
+    let start_idx = sink.updates.locked().len();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cmd_2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo clippy --all-targets"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Clippy is still running." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_cmd_2",
+            "status": "failed"
+        }),
+    );
+    let tail = &sink.updates.locked()[start_idx..];
+    let pos_spawn = tail
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "async_task_spawned" && u["asyncTaskId"] == "call_cmd_2"
+        })
+        .expect("prose must promote in_progress run_command");
+    let pos_prose = tail
+        .iter()
+        .position(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .expect("prose chunk delivered");
+    let pos_fail = tail
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "async_task_state_update"
+                && u["asyncTaskId"] == "call_cmd_2"
+                && u["state"] == "failed"
+        })
+        .expect("failed tool_call_update emits failed state");
+    assert!(pos_spawn < pos_prose, "spawn must precede prose chunk");
+    assert!(pos_prose < pos_fail);
+    assert_eq!(tail[pos_spawn]["name"], "cargo clippy --all-targets");
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_cleans_up_on_turn_end_cancel_error_and_close() {
+    let promote = |driver: &mut Driver, call_id: &str| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cleanup",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "name": "run_command",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "title": format!("cmd {call_id}")
+                }
+            }
+        }));
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cleanup",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Waiting on command." }
+                }
+            }
+        }));
+    };
+
+    // 1. Normal turn end without terminal tool_call_update -> clears as "completed".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 1;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_end_turn");
+    driver
+        .finish_antigravity_turn(1, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_end_turn");
+    assert_eq!(state_updates[0]["state"], "completed");
+
+    // 2. Cancelled turn without terminal tool_call_update -> clears as "stopped".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 2;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_cancelled");
+    driver
+        .finish_antigravity_turn(2, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_cancelled");
+    assert_eq!(state_updates[0]["state"], "stopped");
+
+    // 3. Errored turn without terminal tool_call_update -> clears as "failed".
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 3;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    promote(&mut driver, "cmd_errored");
+    driver.finish_answered(3, Err(json!({ "message": "upstream internal error" })));
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_errored");
+    assert_eq!(state_updates[0]["state"], "failed");
+
+    // 4. Process close/abort without terminal tool_call_update -> clears as "stopped".
+    let (mut driver, sink, _rx) = test_driver();
+    promote(&mut driver, "cmd_closed");
+    driver.closed();
+    let state_updates: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(state_updates.len(), 1);
+    assert_eq!(state_updates[0]["asyncTaskId"], "cmd_closed");
+    assert_eq!(state_updates[0]["state"], "stopped");
+
+    // 5. Unpromoted run_command cleared on turn end emits NO async_task_state_update and does not leak.
+    let (mut driver, sink, _rx) = test_driver();
+    driver.turns.locked().prompted = 5;
+    driver.turns.locked().session_id = "ses-cleanup".to_owned();
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-cleanup",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd_unpromoted",
+                "name": "run_command",
+                "kind": "execute",
+                "status": "in_progress",
+                "title": "quick cmd"
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(5, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    // Next turn prose must not promote the abandoned cmd_unpromoted from turn 5.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-cleanup",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Fresh turn response." }
+            }
+        }
+    }));
+    assert!(
+        sink.updates.locked().iter().all(|u| {
+            u["sessionUpdate"] != "async_task_spawned"
+                && u["sessionUpdate"] != "async_task_state_update"
+        }),
+        "unpromoted command must neither emit state update nor leak into next turn"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_background_run_command_handles_pending_multiple_truncation_and_gating() {
+    let send = |driver: &mut Driver, update: Value| {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-edge",
+                "update": update,
+            }
+        }));
+    };
+
+    // 1. Synchronous run_command completes before prose -> zero async task events.
+    let (mut driver, sink, _rx) = test_driver();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sync_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "git status"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "sync_1",
+            "status": "completed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Working tree is clean." }
+        }),
+    );
+    assert!(sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
+
+    // 2. pending -> in_progress transition, generic title fallback to multiline CommandLine,
+    //    and clean UTF-8 truncation.
+    let long_cmd = format!(
+        "  \n  cargo test --workspace --features {}\nsecond line ignored",
+        "α".repeat(140)
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "pend_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "title": "Run run_command",
+            "rawInput": { "CommandLine": long_cmd }
+        }),
+    );
+    // Prose while still pending must NOT promote yet.
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Waiting for permission." }
+        }),
+    );
+    assert!(sink
+        .updates
+        .locked()
+        .iter()
+        .all(|u| u["sessionUpdate"] != "async_task_spawned"));
+    // Transition pending -> in_progress (update omits name/rawInput).
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "pend_1",
+            "status": "in_progress"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Now running in background." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "pend_1",
+            "status": "cancelled"
+        }),
+    );
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 1);
+    let label = spawned[0]["description"].as_str().expect("description");
+    assert!(label.starts_with("cargo test --workspace --features α"));
+    assert!(label.ends_with('…'));
+    assert!(label.chars().count() <= 120);
+    assert!(!label.contains('\n'));
+    let ended: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["asyncTaskId"], "pend_1");
+    assert_eq!(ended[0]["state"], "stopped");
+
+    // 3. Multiple simultaneous backgrounded run_commands finishing out of order.
+    let (mut driver, sink, _rx) = test_driver();
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "multi_1",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "cargo test -p a", "toolSummary": "Test crate A" }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "multi_2",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Both commands are running." }
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "multi_2",
+            "status": "failed"
+        }),
+    );
+    send(
+        &mut driver,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "multi_1",
+            "status": "completed"
+        }),
+    );
+    let spawned: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_spawned")
+        .cloned()
+        .collect();
+    assert_eq!(spawned.len(), 2);
+    assert_eq!(spawned[0]["asyncTaskId"], "multi_1");
+    assert_eq!(spawned[0]["name"], "Test crate A");
+    assert_eq!(spawned[1]["asyncTaskId"], "multi_2");
+    assert_eq!(spawned[1]["name"], "Shell");
+    let ended: Vec<Value> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "async_task_state_update")
+        .cloned()
+        .collect();
+    assert_eq!(ended.len(), 2);
+    assert_eq!(ended[0]["asyncTaskId"], "multi_2");
+    assert_eq!(ended[0]["state"], "failed");
+    assert_eq!(ended[1]["asyncTaskId"], "multi_1");
+    assert_eq!(ended[1]["state"], "completed");
+
+    // 4. Non-Antigravity ACP adapters must NOT synthesize async_task_spawned.
+    let (mut other_driver, other_sink, _rx) = test_driver();
+    other_driver.antigravity = false;
+    send(
+        &mut other_driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "other_cmd",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test"
+        }),
+    );
+    send(
+        &mut other_driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Running..." }
+        }),
+    );
+    assert!(other_sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
+
+    // 5. History replay (reloading == true) must NOT synthesize async tasks.
+    let (mut reload_driver, reload_sink, _rx) = test_driver();
+    reload_sink
+        .reloading
+        .store(true, std::sync::atomic::Ordering::Release);
+    send(
+        &mut reload_driver,
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "replay_cmd",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "cargo test"
+        }),
+    );
+    send(
+        &mut reload_driver,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Historical prose." }
+        }),
+    );
+    assert!(reload_sink.updates.locked().iter().all(|u| {
+        u["sessionUpdate"] != "async_task_spawned"
+            && u["sessionUpdate"] != "async_task_state_update"
+    }));
 }

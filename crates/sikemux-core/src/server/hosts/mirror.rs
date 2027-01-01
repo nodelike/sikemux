@@ -69,7 +69,7 @@ pub(crate) fn workspaces_root(data_dir: &Path) -> PathBuf {
 
 pub(crate) fn read_meta(dir: &Path) -> Option<MirrorMeta> {
     let bytes = std::fs::read(dir.join(MIRROR_META_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    sikemux_base::json::from_slice(&bytes).ok()
 }
 
 pub(crate) fn record_mirror_use(
@@ -151,7 +151,7 @@ pub(crate) fn scan_mirrors(data_dir: &Path) -> Vec<HeldMirror> {
             last_used_ms: meta.last_used_ms,
         });
     }
-    found.sort_by(|left, right| {
+    sikemux_base::sort::by(&mut found, |left, right| {
         left.identity
             .cmp(&right.identity)
             .then_with(|| left.root_commit.cmp(&right.root_commit))
@@ -345,7 +345,7 @@ pub(crate) fn prune_mirrors_in_with_grace(
         return 0;
     }
 
-    candidates.sort_by_key(|candidate| candidate.last_used_ms);
+    sikemux_base::sort::by_key(&mut candidates, |candidate| candidate.last_used_ms);
     let mut evicted = 0usize;
     for candidate in candidates {
         if total_bytes <= max_mirror_bytes && free_bytes >= min_free_bytes {
@@ -737,6 +737,7 @@ mod tests {
             base_manifest: None,
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         });
 
         prune_mirrors_on_startup(&core);

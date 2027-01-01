@@ -25,7 +25,7 @@ pub(crate) fn follow(core: &Core) {
         publish(&core, texture, None);
         return;
     };
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let id = picture_id(&path);
         if id.is_some() && id == core.workspaces().backdrop_image_id() {
             return;

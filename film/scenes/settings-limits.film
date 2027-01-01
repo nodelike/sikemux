@@ -1,0 +1,14 @@
+# Settings → Notifications & limits: when agents may reach you, and what they may use and send.
+stage 1440 1100
+window 1440 1100
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+project storefront shop
+settle 4
+settings "Notifications & limits"
+settle 3
+snap settings-limits-dark
+prefer themeId aura-day
+settle 3
+snap settings-limits-light

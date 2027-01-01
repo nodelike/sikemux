@@ -15,6 +15,19 @@ use crate::{
     SandboxError, SandboxMode, SandboxPolicy, SandboxedCommand,
 };
 
+/// Whether Linux `bwrap` can enforce `network` at the kernel level.
+/// `bwrap` enforces `DenyAll` (and empty `LoopbackProxyOnly` with no allowed ports) via
+/// `--unshare-net`, but shares the host network namespace for per-port `LoopbackProxyOnly`.
+pub fn linux_enforces_network(network: &NetworkPolicy) -> bool {
+    match network {
+        NetworkPolicy::Unrestricted | NetworkPolicy::DenyAll => true,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports,
+            allow_localhost_except,
+        } => allowed_ports.is_empty() && allow_localhost_except.is_none(),
+    }
+}
+
 /// Linux sandbox backend preferring `bwrap` (bubblewrap) with Landlock/seccomp probing and
 /// fail-closed refusal when `policy.require_enforced` is set.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,7 +82,9 @@ impl SandboxBackend for LinuxSandboxBackend {
                 },
                 available,
                 filesystem_enforced: available,
-                network_enforced: available,
+                // bwrap only enforces full network isolation (`--unshare-net` for DenyAll); it
+                // cannot enforce per-port LoopbackProxyOnly at the kernel level.
+                network_enforced: false,
                 landlock_abi,
                 seccomp_supported,
                 detail,
@@ -107,6 +122,11 @@ impl SandboxBackend for LinuxSandboxBackend {
                 }
                 return Ok(SandboxedCommand::passthrough(cmd));
             };
+            if policy.require_enforced && !linux_enforces_network(&policy.network) {
+                return Err(SandboxError::Unavailable(
+                    "Linux bubblewrap cannot enforce per-port loopback proxy isolation; use DenyAll/Offline or disable strict network enforcement".into(),
+                ));
+            }
 
             let args = build_bwrap_args(policy, &cmd)?;
             let summary = args
@@ -114,7 +134,7 @@ impl SandboxBackend for LinuxSandboxBackend {
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            Ok(SandboxedCommand {
+            let mut wrapped = SandboxedCommand {
                 program: bwrap_path.into_os_string(),
                 args,
                 cwd: cmd.cwd,
@@ -123,7 +143,11 @@ impl SandboxBackend for LinuxSandboxBackend {
                 backend: SandboxBackendKind::LinuxBubblewrap,
                 enforced: true,
                 profile_summary: Some(summary),
-            })
+            };
+            if policy.mode != SandboxMode::Off {
+                crate::inject_git_hooks_deny_env(&mut wrapped);
+            }
+            Ok(wrapped)
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -200,7 +224,17 @@ pub fn build_bwrap_args(
     args.push(OsString::from("--unshare-pid"));
     args.push(OsString::from("--new-session"));
 
-    if matches!(policy.network, NetworkPolicy::DenyAll) {
+    // Isolate the network namespace for DenyAll and empty LoopbackProxyOnly (no allowed ports);
+    // non-empty LoopbackProxyOnly shares the host netns so the child can reach loopback proxies.
+    let unshare_net = match &policy.network {
+        NetworkPolicy::DenyAll => true,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports,
+            allow_localhost_except,
+        } => allowed_ports.is_empty() && allow_localhost_except.is_none(),
+        NetworkPolicy::Unrestricted => false,
+    };
+    if unshare_net {
         args.push(OsString::from("--unshare-net"));
     }
 

@@ -8,6 +8,7 @@ __pycache__/
 /latest.json
 data/
 !film/scenes/acme/data/
+!film/scenes/workspace-switcher-team/data/
 /target/
 packaging/icons/build/
 packaging/binaries/

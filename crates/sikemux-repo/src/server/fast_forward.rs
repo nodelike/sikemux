@@ -38,7 +38,7 @@ pub struct FastForward;
 
 impl super::part::Part for FastForward {
     fn start(&self, core: &Arc<Core>) -> Vec<JoinHandle<()>> {
-        vec![tokio::spawn(serve(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(serve(core.clone()))]
     }
 }
 

@@ -84,11 +84,14 @@ pub struct AgentMenu {
 impl AgentMenu {
     pub fn new(bench: &Workbench, agent_id: &str, cx: &Context<Workbench>) -> Option<Self> {
         let workspace = &bench.shown()?.workspace;
-        let agent = workspace
+        let mut agent = workspace
             .agents
             .iter()
             .find(|agent| agent.id == agent_id)?
             .clone();
+        if let Some(mode) = bench.effective_permission_mode(agent_id) {
+            agent.permission_mode = mode;
+        }
         let catalog = bench.reads.catalog.kind(&agent.provider);
         let row = bench.agent_by_id(agent_id);
         let project = workspace
@@ -474,7 +477,7 @@ impl AgentMenu {
                 .icon(if yolo { Icon::Lock } else { Icon::BoltFill })
                 .on_click(self.on_bench({
                     let id = id.clone();
-                    move |bench, _| bench.switch_mode(&id, mode)
+                    move |bench, cx| bench.switch_mode(&id, mode, cx)
                 })),
             );
         }

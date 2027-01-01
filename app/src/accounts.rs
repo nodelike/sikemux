@@ -46,7 +46,7 @@ use sikemux_view::agent_catalog::AgentKind;
 use crate::core::{typed_call, Asks, Target};
 use crate::hosts::Place;
 use crate::theme;
-use crate::theme::{Tokens, SPACE_2, TEXT_3XS, TEXT_3XS_H};
+use crate::theme::{Tokens, SPACE_2, TEXT_3XS_H};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
 
@@ -252,12 +252,11 @@ const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> Identity {
     let status = status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
     let mut who = profile.identity(status);
-    let signed_out = status.is_some_and(|status| !status.signed_in);
-    let read = (*place == Place::This && !signed_out)
+    let read = (*place == Place::This)
         .then(|| usage(bench, profile))
         .flatten();
     if let Some(read) = read {
-        who.name = who.name.or_else(|| read.name.clone());
+        who.name_or(read.name.as_deref());
         who.email = who.email.or_else(|| read.email.clone());
     }
     who
@@ -283,7 +282,7 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
         .items_baseline()
         .overflow_hidden()
         .text_color(t.text_secondary);
-    let mail = |mail: &String| masked_email(mail, size, cx);
+    let mail = |mail: &String| masked_email(mail, size);
     match (&who.name, &who.email) {
         (Some(name), Some(email)) => line
             .child(named(name.clone()))
@@ -293,29 +292,18 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
                     .mx(px(4.))
                     .text_color(t.icon_quiet),
             )
-            .child(mail(email)),
+            .child(mail(email).flex_shrink(crate::palette::META_GIVES_WAY)),
         (None, Some(email)) => line.child(mail(email).text_color(t.text_primary)),
         _ => line.child(named(who.label())),
     }
 }
 
 /// An email with most of it hidden.
-pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
-    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
-    let (start, end) = sikemux_view::agent_accounts::masked(mail);
-    div()
+pub fn masked_email(mail: &str, size: f32) -> Div {
+    let mail = sikemux_view::agent_accounts::masked_email(mail);
+    crate::ui::text(mail, size, FontWeight::NORMAL)
         .min_w_0()
-        .flex()
-        .items_baseline()
-        .overflow_hidden()
-        .child(part(start).flex_none())
-        .child(
-            crate::ui::text("•••", TEXT_3XS, FontWeight::NORMAL)
-                .flex_none()
-                .mx(px(1.))
-                .text_color(Tokens::get(cx).text_tertiary),
-        )
-        .child(part(end).min_w_0().truncate())
+        .truncate()
 }
 
 /// An account as a row of a menu, as the Mac draws one: its agent's mark, its name with a tick on the
@@ -1709,6 +1697,32 @@ fn sign_in_for_chain(
     }
 }
 
+/// Whether the agent `kind` signs in on a page in the browser, with nothing to answer in a
+/// terminal.
+pub fn signs_in_by_page(kind: &str) -> bool {
+    matches!(
+        AgentKind::from_name(kind),
+        Some(AgentKind::Claude | AgentKind::Codex | AgentKind::Grok | AgentKind::Antigravity)
+    )
+}
+
+/// Signs the agent `kind` in on this host on its browser page, for a screen that draws how it
+/// goes itself. Gives the account it signs in.
+pub fn sign_in_by_page(
+    bench: &mut Workbench,
+    kind: &str,
+    cx: &mut Context<Workbench>,
+) -> Option<String> {
+    let place = Place::This;
+    read_on(bench, &place, cx);
+    let id = (bench.accounts.current(kind))
+        .map_or_else(|| harness_signing_id(kind), |profile| profile.id.clone());
+    dismiss_failure_on(bench, &place, &id);
+    let profile = bench.accounts.profile_or_synthetic(&place, &id)?;
+    begin_sign_in(bench, &place, profile, false, None, cx);
+    Some(id)
+}
+
 /// The install a chain waited on is over: it carries on to the sign-in, straight to the chat
 /// when the harness came up signed in, and ends where the install failed.
 pub fn chain_installed(
@@ -1767,7 +1781,7 @@ pub fn ask_code_on(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let field = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Code from the page")));
+    let field = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Paste code")));
     field.update(cx, |field, cx| field.focus(window, cx));
     if let Some(SignIn::Waiting { code, .. }) = bench.accounts.signing_map_mut(place).get_mut(id) {
         *code = Some(field);
@@ -2145,24 +2159,59 @@ mod tests {
         }
     }
 
+    fn sandbox_loopback_candidate_ports() -> Vec<u16> {
+        if let Ok(raw) = std::env::var("SIKEMUX_SANDBOX_LOOPBACK_PORTS") {
+            let ports: Vec<u16> = raw
+                .split(',')
+                .filter_map(|token| token.trim().parse::<u16>().ok())
+                .filter(|port| *port > 0)
+                .collect();
+            if !ports.is_empty() {
+                return ports;
+            }
+        }
+        if let Ok(first) = std::env::var("SIKEMUX_PORT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .ok_or(())
+        {
+            return (first..first.saturating_add(10)).collect();
+        }
+        vec![0]
+    }
+
     #[test]
     fn loopback_relay_runs_from_non_tokio_thread_and_relays_callback() {
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut bound_run = None;
+        let mut last_error = String::new();
+        for candidate_port in sandbox_loopback_candidate_ports() {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (asks_tx, asks_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let relay = spawn_loopback_relay(LoopbackRelay {
-            port: 0,
-            ttl: Duration::from_secs(5),
-            stop_rx,
-            asks: asks_tx.into(),
-            place: Place::Account("temple".to_owned()),
-            sign_in_id: "sign-in-123".to_owned(),
-            expected_path: "/oauth/callback".to_owned(),
+            let relay = spawn_loopback_relay(LoopbackRelay {
+                port: candidate_port,
+                ttl: Duration::from_secs(5),
+                stop_rx,
+                asks: asks_tx.into(),
+                place: Place::Account("temple".to_owned()),
+                sign_in_id: "sign-in-123".to_owned(),
+                expected_path: "/oauth/callback".to_owned(),
+            });
+
+            match poll_outside_tokio(relay.bound).expect("relay task must report bind status") {
+                Ok(port) => {
+                    bound_run = Some((port, stop_tx, asks_rx, relay.done));
+                    break;
+                }
+                Err(err) => {
+                    last_error = err;
+                }
+            }
+        }
+        let (port, stop_tx, mut asks_rx, done) = bound_run.unwrap_or_else(|| {
+            panic!("loopback listener must bind on Tokio runtime: {last_error}")
         });
-
-        let port = poll_outside_tokio(relay.bound)
-            .expect("relay task must report bind status")
-            .expect("loopback listener must bind on Tokio runtime");
         assert!(port > 0);
 
         let browser = thread::spawn(move || {
@@ -2208,7 +2257,7 @@ mod tests {
         .expect("serialize RelayedCallback");
         reply.send(Ok(response_payload)).expect("send relay reply");
 
-        let outcome = poll_outside_tokio(relay.done).expect("relay task must finish");
+        let outcome = poll_outside_tokio(done).expect("relay task must finish");
         assert_eq!(outcome, Ok(()));
 
         let http_response = browser.join().expect("browser thread must finish");

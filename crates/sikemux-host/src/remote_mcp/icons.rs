@@ -51,11 +51,9 @@ pub async fn fetch_and_cache_icon(
         let plate = svg_needs_dark_plate(&sanitized);
         (sanitized.into_bytes(), "svg", plate)
     } else if bytes.len() <= MAX_RASTER_BYTES {
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = crate::raster::decode(&bytes)?;
         let plate = raster_needs_dark_plate(&img);
-        let mut png = Vec::new();
-        let mut cursor = std::io::Cursor::new(&mut png);
-        img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+        let png = crate::raster::encode_png_rgba(img.width, img.height, &img.rgba)?;
         (png, "png", plate)
     } else {
         return None;
@@ -272,13 +270,12 @@ fn hex_luminance(hex_digits: &str) -> Option<f32> {
     Some(relative_luminance(r, g, b))
 }
 
-fn raster_needs_dark_plate(img: &image::DynamicImage) -> bool {
-    let rgba = img.to_rgba8();
+fn raster_needs_dark_plate(img: &crate::raster::Raster) -> bool {
     let mut sum = 0.0f32;
     let mut count = 0u64;
-    for pixel in rgba.pixels() {
-        if pixel.0[3] > 64 {
-            sum += relative_luminance(pixel.0[0], pixel.0[1], pixel.0[2]);
+    for &[r, g, b, a] in img.rgba.as_chunks::<4>().0 {
+        if a > 64 {
+            sum += relative_luminance(r, g, b);
             count += 1;
         }
     }

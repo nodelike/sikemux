@@ -248,7 +248,7 @@ fn rank(item: &InboxItem) -> (InboxTier, bool, i128, &str) {
 }
 
 pub(super) fn ranked(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
-    items.sort_by(|a, b| rank(a).cmp(&rank(b)));
+    sikemux_base::sort::by(&mut items, |a, b| rank(a).cmp(&rank(b)));
     items
 }
 
@@ -420,11 +420,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         .questions
         .for_person_on(core)
         .into_iter()
-        .filter(|question| {
-            core.person_calls()
-                .question_snoozed_until(&question.id)
-                .is_none()
-        })
+        .filter(|question| core.person_calls().question_waits_on_person(&question.id))
         .collect();
     for question in &questions {
         let case = Case::Question;

@@ -15,6 +15,7 @@ class AccountApi(
     private val config: AccountConfig,
     private val http: OkHttpClient,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onUnauthorized: () -> Unit = {},
     private val token: suspend (fresh: Boolean) -> String?,
 ) {
     suspend fun <T> send(
@@ -23,9 +24,36 @@ class AccountApi(
         answer: KSerializer<T>,
         body: JsonElement? = null,
         signedIn: Boolean = true,
+    ): T = sendInternal(method, path, answer, body, signedIn, notifyUnauthorized = true)
+
+    private suspend fun <T> sendInternal(
+        method: String,
+        path: String,
+        answer: KSerializer<T>,
+        body: JsonElement?,
+        signedIn: Boolean,
+        notifyUnauthorized: Boolean,
     ): T {
-        val bearer = if (signedIn) bearer() else null
-        return withContext(ioDispatcher) {
+        val initial = execute(method, path, body, if (signedIn) bearer(fresh = false) else null)
+        val (status, text) =
+            if (signedIn && initial.first == AccountProblem.UNAUTHORIZED) {
+                execute(method, path, body, bearer(fresh = true))
+            } else {
+                initial
+            }
+        if (signedIn && notifyUnauthorized && status == AccountProblem.UNAUTHORIZED) {
+            onUnauthorized()
+        }
+        return readAnswer(status, text, answer)
+    }
+
+    private suspend fun execute(
+        method: String,
+        path: String,
+        body: JsonElement?,
+        bearer: String?,
+    ): Pair<Int, String> =
+        withContext(ioDispatcher) {
             val request =
                 Request
                     .Builder()
@@ -33,15 +61,12 @@ class AccountApi(
                     .method(method, body?.toString()?.toRequestBody(JSON) ?: EMPTY.takeIf { method != "GET" })
                     .apply { bearer?.let { header("Authorization", "Bearer $it") } }
                     .build()
-            val (status, text) =
-                try {
-                    http.await(request, ioDispatcher) { it.code to it.body?.string().orEmpty() }
-                } catch (error: IOException) {
-                    throw AccountProblem.offline(error)
-                }
-            readAnswer(status, text, answer)
+            try {
+                http.await(request, ioDispatcher) { it.code to it.body?.string().orEmpty() }
+            } catch (error: IOException) {
+                throw AccountProblem.offline(error)
+            }
         }
-    }
 
     suspend fun send(
         method: String,
@@ -51,7 +76,7 @@ class AccountApi(
         send(method, path, JsonElement.serializer(), body)
     }
 
-    private suspend fun bearer(): String = token(false) ?: throw AccountProblem.signInAgain()
+    private suspend fun bearer(fresh: Boolean): String = token(fresh) ?: throw AccountProblem.signInAgain()
 
     private suspend fun deletingSince(): String? =
         try {
@@ -64,15 +89,21 @@ class AccountApi(
 
     suspend fun register(registration: DeviceRegistration): WireDevice =
         try {
-            send("POST", "/v1/devices", WireDevice.serializer(), encode(DeviceRegistration.serializer(), registration))
+            sendInternal(
+                "POST",
+                "/v1/devices",
+                WireDevice.serializer(),
+                encode(DeviceRegistration.serializer(), registration),
+                signedIn = true,
+                notifyUnauthorized = false,
+            )
         } catch (problem: AccountProblem) {
-            val deletesAt =
-                if (problem.status == AccountProblem.UNAUTHORIZED) {
-                    deletingSince()
-                } else {
-                    null
-                }
-            throw if (deletesAt != null) AccountDeleting(deletesAt) else problem
+            if (problem.status == AccountProblem.UNAUTHORIZED) {
+                val deletesAt = deletingSince()
+                if (deletesAt != null) throw AccountDeleting(deletesAt)
+                onUnauthorized()
+            }
+            throw problem
         }
 
     suspend fun removeDevice(key: String) {

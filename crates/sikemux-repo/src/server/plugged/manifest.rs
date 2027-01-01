@@ -122,7 +122,7 @@ pub struct Approve {
 
 impl Manifest {
     pub fn from_json(source: &str) -> Result<Self, PluginError> {
-        let manifest: Manifest = serde_json::from_str(source)
+        let manifest: Manifest = sikemux_base::json::from_str(source)
             .map_err(|error| PluginError::new(FailureCategory::Manifest, error.to_string()))?;
         if !is_valid_id(&manifest.id) {
             return Err(PluginError::new(

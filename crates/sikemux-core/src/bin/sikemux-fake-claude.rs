@@ -36,7 +36,8 @@
 //! with `"call": "browser.navigate"` makes that call to Sikemux's own tools with
 //! its input, as the agent's tools server would, and answers with what they said; a relative
 //! `path` in it, or one of its `paths`, is the project's, and `"$page"` is the id of the page the session last showed, or
-//! found first with `page.list`, `"$worker"` of the agent it last started. `$terminal` anywhere in
+//! found first with `page.list`, `"$worker"` of the agent it last started, `"$ask"` of the ask it
+//! last raised. `$terminal` anywhere in
 //! a step is the id of the terminal the prompt told it about. While
 //! `FAKE_CLAUDE_CLOCK` names a file holding a time in milliseconds, those
 //! pauses follow that time rather than the real one, so a recording that
@@ -112,8 +113,7 @@ struct Claude {
     interrupted: AtomicBool,
     /// What it predicts the person sends next, when a side question asks.
     next: Mutex<Option<String>>,
-    /// The page it last showed or found, and the agent it last started, by id.
-    named: Mutex<(String, String)>,
+    named: Mutex<Named>,
     /// What the session says it has cost so far, in dollars.
     spent: Mutex<f64>,
     /// How many times an app called `add_one`.
@@ -568,7 +568,7 @@ impl Claude {
     /// Plays a reply from `FAKE_CLAUDE_SCRIPT`, each step its own message.
     fn play(&self, uuid: &str, message_id: &str, steps: &[Value]) {
         let mut clock = Clock::start();
-        let (mut shown, mut started) = self.named.locked().clone();
+        let mut named = self.named.locked().clone();
         let priced = steps.iter().any(|step| step.get("cost").is_some());
         for (at, step) in steps.iter().enumerate() {
             let id = format!("{message_id}-{at}");
@@ -590,7 +590,7 @@ impl Claude {
                 let tool_id = step["id"]
                     .as_str()
                     .map_or_else(|| format!("toolu-{uuid}-{at}"), str::to_owned);
-                let input = with_ids(&step["input"], &shown, &started);
+                let input = with_ids(&step["input"], &named);
                 self.send(json!({
                     "type": "assistant", "uuid": uuid::Uuid::new_v4().to_string(), "parent_tool_use_id": null,
                     "message": { "id": id, "model": model(), "role": "assistant",
@@ -607,12 +607,15 @@ impl Claude {
                         .to_owned()
                 };
                 match step["call"].as_str() {
-                    Some("page.show") => shown = made("/page/id"),
-                    Some("page.list") => shown = made("/pages/0/id"),
-                    Some("agent.spawn") => started = made("/agentId"),
+                    Some("page.show") => named.page = made("/page/id"),
+                    Some("page.list") => named.page = made("/pages/0/id"),
+                    Some("agent.spawn") => named.worker = made("/agentId"),
+                    Some("agent.ask") if input.get("edit").is_none() => {
+                        named.ask = made("/questionId");
+                    }
                     _ => {}
                 }
-                *self.named.locked() = (shown.clone(), started.clone());
+                *self.named.locked() = named.clone();
                 clock.wait(step["ms"].as_f64().unwrap_or(600.));
                 self.send(json!({
                     "type": "user", "uuid": uuid::Uuid::new_v4().to_string(), "parent_tool_use_id": null,
@@ -813,12 +816,21 @@ fn sikemux_tool(method: &str, params: &Value) -> String {
     }
 }
 
-/// `input` with every `"$page"` in it made `page`, and every `"$worker"` made `worker`.
-fn with_ids(input: &Value, page: &str, worker: &str) -> Value {
-    let within = |value: &Value| with_ids(value, page, worker);
+/// The page it last showed or found, the agent it last started and the ask it last raised, by id.
+#[derive(Clone, Default)]
+struct Named {
+    page: String,
+    worker: String,
+    ask: String,
+}
+
+/// `input` with every `"$page"`, `"$worker"` and `"$ask"` in it made the id `named` holds.
+fn with_ids(input: &Value, named: &Named) -> Value {
+    let within = |value: &Value| with_ids(value, named);
     match input {
-        Value::String(text) if text == "$page" => json!(page),
-        Value::String(text) if text == "$worker" => json!(worker),
+        Value::String(text) if text == "$page" => json!(named.page),
+        Value::String(text) if text == "$worker" => json!(named.worker),
+        Value::String(text) if text == "$ask" => json!(named.ask),
         Value::Array(items) => items.iter().map(within).collect(),
         Value::Object(fields) => (fields.iter())
             .map(|(key, value)| (key.clone(), within(value)))
@@ -973,7 +985,7 @@ fn main() {
         waiting: Mutex::new(HashMap::new()),
         interrupted: AtomicBool::new(false),
         next: Mutex::new(None),
-        named: Mutex::new((String::new(), String::new())),
+        named: Mutex::default(),
         spent: Mutex::new(0.01),
         added: AtomicUsize::new(0),
         session_id,

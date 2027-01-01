@@ -455,7 +455,7 @@ pub(crate) fn unpack_archive(archive: &Path, dest: &Path) -> Result<Manifest, St
     decoder
         .read_exact(&mut header_bytes)
         .map_err(|error| format!("truncated workspace archive manifest: {error}"))?;
-    let header: ArchiveHeader = serde_json::from_slice(&header_bytes)
+    let header: ArchiveHeader = sikemux_base::json::from_slice(&header_bytes)
         .map_err(|error| format!("unreadable workspace archive manifest: {error}"))?;
 
     if header.manifest.entries.len() > MAX_SNAPSHOT_FILES {
@@ -580,7 +580,7 @@ pub(crate) fn checkout_workspace(
     let manifest = if has_warm_base {
         let bytes = fs::read(&base_manifest_file)
             .map_err(|error| format!("could not read cached workspace manifest: {error}"))?;
-        serde_json::from_slice::<Manifest>(&bytes)
+        sikemux_base::json::from_slice::<Manifest>(&bytes)
             .map_err(|error| format!("corrupt cached workspace manifest: {error}"))?
     } else {
         let Some(archive) = archive else {
@@ -667,6 +667,7 @@ pub(crate) fn checkout_workspace(
             base_manifest: Some(worker_manifest),
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         }),
         cwd,
     ))
@@ -689,7 +690,7 @@ pub(crate) fn build_delta(tree: &Tree, into: &Path) -> Result<Option<BuiltDelta>
         .ok_or("worker workspace has no baseline manifest")?;
     let base_bytes = fs::read(manifest_path)
         .map_err(|error| format!("could not read worker baseline manifest: {error}"))?;
-    let base: Manifest = serde_json::from_slice(&base_bytes)
+    let base: Manifest = sikemux_base::json::from_slice(&base_bytes)
         .map_err(|error| format!("corrupt worker baseline manifest: {error}"))?;
     let current = scan_workspace(&tree.path)?;
 
@@ -1366,6 +1367,7 @@ mod tests {
             base_manifest: Some(base_manifest_path),
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         };
         let delta_archive = scratch.path().join("delta.wszst");
         let built = build_delta(&tree, &delta_archive)

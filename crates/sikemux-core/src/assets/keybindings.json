@@ -636,14 +636,6 @@
         "other": "Ctrl+Shift+KeyH"
     },
     {
-        "id": "window.swarm",
-        "label": "Swarm",
-        "detail": "Open the Swarm page: your agents as a wall or a map, with what they spend and the limits that hold them",
-        "category": "Navigation",
-        "mac": "Meta+Shift+KeyM",
-        "other": "Ctrl+Shift+KeyM"
-    },
-    {
         "id": "window.thoughts",
         "label": "Thoughts",
         "detail": "Open Thoughts: drop a thought and it goes to the right @Chief, with a line saying where it went",

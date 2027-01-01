@@ -13,6 +13,7 @@ sikemux-repo = { path = "../sikemux-repo" }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 url = "2"
 sikemux-agents = { path = "../sikemux-agents" }
+sikemux-base = { path = "../sikemux-base" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-corekit = { path = "../sikemux-corekit" }
 sikemux-fold = { path = "../sikemux-fold" }

@@ -10,7 +10,7 @@ import { ShareCloseCode } from "@sikemux/protocol";
 import { sql } from "kysely";
 import type { WebSocket } from "ws";
 
-import { checkStanding, isSession, type Identity } from "../auth.ts";
+import { checkStanding, isSession, isWeb, type Identity } from "../auth.ts";
 import { shareMessage, shareViewerMessage } from "../devices/signature.ts";
 import { hostAccounts } from "../devices/standing.ts";
 import {
@@ -67,10 +67,10 @@ async function endShare(
  * the connections of hosts no longer on their account.
  */
 export async function recheckShares(
-  context: Pick<ShareContext, "db" | "relay">,
+  context: Pick<ShareContext, "db" | "relay" | "extension">,
   userId?: string,
 ) {
-  const { db, relay } = context;
+  const { db, relay, extension } = context;
   const ours = (owner: string) => userId === undefined || owner === userId;
   const rooms = [...relay.rooms.values()].filter((room) => ours(room.userId));
   const ended = rooms.length
@@ -90,16 +90,50 @@ export async function recheckShares(
     relay.rooms.delete(row.id);
     room?.end(row.ended_reason === "expired" ? "expired" : "stopped");
   }
-  const hosts = [
-    ...relay.hosts.values(),
-    ...[...relay.rooms.values()].flatMap((room) => [...room.viewers.values()]),
-  ].filter((link) => link.key && ours(link.userId));
+  const allViewers = [...relay.rooms.values()].flatMap((room) => [
+    ...room.viewers.values(),
+  ]);
+  const hosts = [...relay.hosts.values(), ...allViewers].filter(
+    (link) => link.key && ours(link.userId),
+  );
   const standing = await hostAccounts(
     db,
     hosts.map((host) => host.key),
   );
   for (const host of hosts)
     if (standing.get(host.key) !== host.userId) host.removed();
+
+  const sessionViewers = allViewers.filter(
+    (viewer) => !viewer.key && viewer.userId && ours(viewer.userId),
+  );
+  if (!sessionViewers.length) return;
+  const viewerUsers = [...new Set(sessionViewers.map((v) => v.userId))];
+  const blockedRows = await db
+    .selectFrom("users")
+    .select("id")
+    .where("id", "in", viewerUsers)
+    .where((eb) =>
+      eb.or([
+        eb("deleted_at", "is not", null),
+        eb("frozen_at", "is not", null),
+      ]),
+    )
+    .execute();
+  const blockedUsers = new Set(blockedRows.map((row) => row.id));
+  for (const viewer of sessionViewers) {
+    if (blockedUsers.has(viewer.userId)) {
+      viewer.removed();
+      continue;
+    }
+    if (viewer.sessionId && extension?.isSessionStanding) {
+      const ok = await extension.isSessionStanding(db, {
+        userId: viewer.userId,
+        sessionId: viewer.sessionId,
+        role: viewer.sessionRole ?? "client",
+      });
+      if (!ok) viewer.removed();
+    }
+  }
 }
 
 /**
@@ -153,6 +187,8 @@ export class ShareSocket
   readonly id = randomBytes(9).toString("base64url");
   key = "";
   userId = "";
+  sessionId: string | undefined;
+  sessionRole: "web" | "client" | undefined;
   private role: ShareHello["role"] = "viewer";
   private room: Room | null = null;
   /** The share a viewer joins or watches, known before its row is read. */
@@ -254,6 +290,13 @@ export class ShareSocket
             message.token,
             this.userId,
             (identity) => !this.key && isSession(identity),
+            {
+              onReauthenticated: (identity) => {
+                who.identity = identity;
+                this.sessionId = identity.sessionId;
+                this.sessionRole = isWeb(identity) ? "web" : "client";
+              },
+            },
           );
           return;
       }
@@ -350,6 +393,17 @@ export class ShareSocket
       if (!isSession(identity))
         throw new HelloRefused("a viewer signs in with a session token");
       await checkStanding(db, identity);
+      if (
+        identity.sessionId &&
+        this.context.extension?.isSessionStanding &&
+        !(await this.context.extension.isSessionStanding(db, {
+          userId: identity.userId,
+          sessionId: identity.sessionId,
+          role: isWeb(identity) ? "web" : "client",
+        }))
+      ) {
+        throw new HelloRefused("the session was revoked");
+      }
       return { userId: identity.userId, key: "", identity };
     }
     if (!hello.key && !hello.signature)
@@ -370,6 +424,12 @@ export class ShareSocket
     const viewer = await this.viewer(hello);
     this.key = viewer.key;
     this.userId = viewer.userId;
+    this.sessionId = viewer.identity?.sessionId;
+    this.sessionRole = viewer.identity
+      ? isWeb(viewer.identity)
+        ? "web"
+        : "client"
+      : undefined;
     this.watches = hello.share;
     const row = await db
       .selectFrom("shares")

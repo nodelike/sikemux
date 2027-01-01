@@ -152,7 +152,7 @@ struct BringItIn: View {
                 .buttonStyle(CardPress())
                 Button {
                     onCode?()
-                    Router.shared.push(.hostSignIn)
+                    Router.shared.push(.hostSignIn())
                 } label: {
                     chip("Have a code?")
                 }

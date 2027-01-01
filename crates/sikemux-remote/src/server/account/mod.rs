@@ -27,11 +27,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::{refresh as refresh_allowance, refresh_on as refresh_allowance_on};
 pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
-    autonomy_policy, autonomy_policy_verified, canonical_policy_payload,
-    fetch_logos_on as fetch_org_logos_on, policy as org_policy, policy_cached as org_policy_cached,
-    read_on as read_orgs_on, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
-    verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys,
-    PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
+    autonomy_policy, autonomy_policy_on, fetch_logos_on as fetch_org_logos_on,
+    policy as org_policy, policy_cached as org_policy_cached, read_on as read_orgs_on,
+    refresh as refresh_orgs, refresh_on as refresh_orgs_on, OrgAutonomyPolicyRecord, OrgPolicy,
 };
 pub use server_config::load_and_apply as load_server_config;
 pub use sikemux_calls::account::AccountPictureParams;
@@ -114,18 +112,11 @@ pub struct Account {
     /// The orgs in what clients are sent are what the account answered, not empty because this
     /// host has not heard.
     orgs_heard: AtomicBool,
-    /// Whether the most recent org policy sync reached the server.
-    orgs_policy_reachable: AtomicBool,
-    /// True when the persisted `orgs-policy.json` file was unreadable or corrupt on disk.
-    orgs_policy_corrupt: AtomicBool,
+    stood_in: AtomicBool,
     /// Cached org collaboration policies indexed by org ID (`None` until first load).
     org_policies: Mutex<Option<HashMap<String, OrgPolicy>>>,
-    /// Cached org autonomy policies indexed by org ID (`None` until first load).
+    /// Cached org guardrail policies indexed by org ID (`None` until first load from `orgs.json`).
     autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
-    /// Highest verified `policy_version` observed per org to prevent rollback attacks.
-    max_policy_versions: Mutex<HashMap<String, u64>>,
-    /// Optional runtime/test Ed25519 signing keys for verifying signed org policy envelopes.
-    policy_signing_keys: Mutex<Option<PolicySigningKeys>>,
     /// Non-empty when the server rejected host registration/requests with `device_pending_approval`.
     pending_approval: Mutex<Option<String>>,
     last_fold_id: Mutex<Option<String>>,
@@ -139,12 +130,9 @@ impl Default for Account {
             saved: Mutex::new(None),
             shown: Mutex::new(None),
             orgs_heard: AtomicBool::new(false),
-            orgs_policy_reachable: AtomicBool::new(true),
-            orgs_policy_corrupt: AtomicBool::new(false),
+            stood_in: AtomicBool::new(false),
             org_policies: Mutex::new(None),
             autonomy_policies: Mutex::new(None),
-            max_policy_versions: Mutex::new(HashMap::new()),
-            policy_signing_keys: Mutex::new(None),
             pending_approval: Mutex::new(None),
             last_fold_id: Mutex::new(None),
             flight: Mutex::new(None),
@@ -156,6 +144,11 @@ impl Default for Account {
 impl Account {
     pub fn shown(&self) -> Option<AccountInfo> {
         self.shown.locked().clone()
+    }
+
+    /// True only when an in-process test injected an account view via `stand_in`.
+    pub fn is_stood_in(&self) -> bool {
+        self.stood_in.load(Ordering::Acquire)
     }
 
     /// The orgs the account holds a seat in, or None while this host has not heard which.
@@ -177,23 +170,6 @@ impl Account {
         *self.pending_approval.locked() = None;
     }
 
-    pub fn orgs_policy_reachable(&self) -> bool {
-        self.orgs_policy_reachable.load(Ordering::Acquire)
-    }
-
-    pub fn set_orgs_policy_reachable(&self, reachable: bool) {
-        self.orgs_policy_reachable
-            .store(reachable, Ordering::Release);
-    }
-
-    pub fn orgs_policy_corrupt(&self) -> bool {
-        self.orgs_policy_corrupt.load(Ordering::Acquire)
-    }
-
-    pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
-        self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
-    }
-
     pub fn set_org_policies(&self, policies: HashMap<String, OrgPolicy>) {
         *self.org_policies.locked() = Some(policies);
     }
@@ -209,27 +185,8 @@ impl Account {
         *self.autonomy_policies.locked() = Some(policies);
     }
 
-    pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
-        *self.policy_signing_keys.locked() = keys;
-    }
-
-    pub fn policy_signing_keys(&self) -> Option<PolicySigningKeys> {
-        self.policy_signing_keys.locked().clone()
-    }
-
-    pub(crate) fn check_and_record_policy_version(
-        &self,
-        org_id: &str,
-        version: u64,
-    ) -> Result<(), u64> {
-        let mut versions = self.max_policy_versions.locked();
-        if let Some(&previous) = versions.get(org_id) {
-            if version < previous {
-                return Err(previous);
-            }
-        }
-        versions.insert(org_id.to_owned(), version);
-        Ok(())
+    pub(crate) fn clear_autonomy_policies(&self) {
+        *self.autonomy_policies.locked() = None;
     }
 
     pub(crate) fn cached_autonomy_policy(
@@ -240,8 +197,22 @@ impl Account {
         guard.as_ref().map(|map| map.get(org_id).cloned())
     }
 
+    /// Installs `policies` only if the cache is still unloaded, returning the winning entry for
+    /// `org_id` under the same mutex critical section so cold-start disk loads never clobber a
+    /// concurrent network refresh.
+    pub(crate) fn install_autonomy_policies_if_unloaded_and_get(
+        &self,
+        org_id: &str,
+        policies: HashMap<String, OrgAutonomyPolicyRecord>,
+    ) -> Option<OrgAutonomyPolicyRecord> {
+        let mut guard = self.autonomy_policies.locked();
+        let map = guard.get_or_insert(policies);
+        map.get(org_id).cloned()
+    }
+
     /// Sets the account view directly for in-process tests without contacting the accounts server.
     pub fn stand_in(&self, info: AccountInfo) {
+        self.stood_in.store(true, Ordering::Release);
         *self.shown.locked() = Some(info);
         self.orgs_heard.store(true, Ordering::Release);
     }
@@ -253,7 +224,7 @@ fn encode_saved(saved: &Saved) -> CoreResult<String> {
 }
 
 fn decode_saved(text: &str) -> Option<Saved> {
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
+    sikemux_base::json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
 }
 
 async fn saved_on(server: &ServerContext) -> Option<Saved> {
@@ -261,12 +232,14 @@ async fn saved_on(server: &ServerContext) -> Option<Saved> {
         return saved;
     }
     let key_acct = server.keychain_account();
-    let read = tokio::task::spawn_blocking(move || sikemux_keychain::read(KEY_SERVICE, &key_acct))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .and_then(|text| decode_saved(&text));
+    let read = sikemux_base::runtime::spawn_blocking(move || {
+        sikemux_keychain::read(KEY_SERVICE, &key_acct)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .and_then(|text| decode_saved(&text));
     *server.account.saved.locked() = Some(read.clone());
     read
 }
@@ -280,7 +253,7 @@ async fn keep_saved_on(server: &ServerContext, saved: Option<Saved>) -> CoreResu
     }
     let text = saved.as_ref().map(encode_saved).transpose()?;
     let key_acct = server.keychain_account();
-    tokio::task::spawn_blocking(move || match text {
+    sikemux_base::runtime::spawn_blocking(move || match text {
         Some(text) => sikemux_keychain::write(KEY_SERVICE, &key_acct, &text),
         None => sikemux_keychain::delete(KEY_SERVICE, &key_acct),
     })
@@ -329,6 +302,9 @@ pub async fn show(core: &Core) {
 /// changed. A sign-in the account let go of while the host was not looking
 /// is forgotten here.
 pub async fn show_on(core: &Core, server: &ServerContext) {
+    if server.account.stood_in.load(Ordering::Acquire) {
+        return;
+    }
     let owner = server.remote.owner();
     let mut saved = saved_on(server).await;
     let has_key = server.remote.host_key().is_some();
@@ -419,13 +395,14 @@ pub async fn show_on(core: &Core, server: &ServerContext) {
 pub fn start(core: &Arc<Core>) {
     let core = Arc::downgrade(core);
     follow_renames(core.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(alive) = core.upgrade() else {
                 return;
             };
             for server in alive.servers().list() {
                 refresh_profile_on(&alive, &server).await;
+                orgs::ensure_logos_on(&alive, &server).await;
                 devices::keep_name_current_on(&alive, &server).await;
             }
             drop(alive);
@@ -437,7 +414,7 @@ pub fn start(core: &Arc<Core>) {
 /// Passes the computer's new name on soon after the person renames it: to every signed-in server,
 /// which tells the other devices and hosts, and to the devices paired here.
 fn follow_renames(core: std::sync::Weak<Core>) {
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut ticker = tokio::time::interval(RENAME_CHECK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -445,7 +422,7 @@ fn follow_renames(core: std::sync::Weak<Core>) {
             let Some(alive) = core.upgrade() else {
                 return;
             };
-            if let Ok(Some(_)) = tokio::task::spawn_blocking(super::host::renamed).await {
+            if let Ok(Some(_)) = sikemux_base::runtime::spawn_blocking(super::host::renamed).await {
                 for server in alive.servers().list() {
                     devices::keep_name_current_on(&alive, &server).await;
                 }
@@ -602,6 +579,192 @@ pub async fn sign_in_on(
     Ok(SignInPage { url })
 }
 
+/// Bounded inline wait for on-demand `Refusal::UnknownKey` `/v1/auth/config` recovery.
+pub const UNKNOWN_KEY_REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+/// Cooldown after a successful `/v1/auth/config` refresh that populated a valid join signing key.
+pub const UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Short negative cooldown after a failed or empty-key `/v1/auth/config` refresh so mid-rollout
+/// servers recover promptly without allowing request amplification.
+pub const UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(5);
+
+struct AuthConfigRefreshFlightGuard {
+    server: Arc<ServerContext>,
+    done_tx: watch::Sender<bool>,
+    outcome: Option<super::registry::AuthConfigRefreshOutcome>,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+}
+
+impl AuthConfigRefreshFlightGuard {
+    fn set_outcome(&mut self, outcome: super::registry::AuthConfigRefreshOutcome) {
+        self.outcome = Some(outcome);
+    }
+}
+
+impl Drop for AuthConfigRefreshFlightGuard {
+    fn drop(&mut self) {
+        let outcome = self
+            .outcome
+            .unwrap_or(super::registry::AuthConfigRefreshOutcome::FailedOrEmpty);
+        self.server.finish_auth_config_refresh(
+            outcome,
+            self.positive_cooldown,
+            self.negative_cooldown,
+        );
+        let _ = self.done_tx.send(true);
+    }
+}
+
+async fn refresh_auth_config_inner(
+    core: &Core,
+    server: &ServerContext,
+    no_cache: bool,
+) -> super::registry::AuthConfigRefreshOutcome {
+    if server.is_cloud() {
+        return super::registry::AuthConfigRefreshOutcome::FailedOrEmpty;
+    }
+    let before_key = server.join_signing_key();
+    let api_base = server.api_origin();
+    let ca_path = server.extra_ca_certs();
+    let fetched = if no_cache {
+        crate::accounts::auth_config::fetch_auth_config_fresh_for(
+            &api_base,
+            ca_path.as_deref().map(Path::new),
+        )
+        .await
+    } else {
+        crate::accounts::auth_config::fetch_auth_config_for(
+            &api_base,
+            ca_path.as_deref().map(Path::new),
+        )
+        .await
+    };
+    match fetched {
+        Ok(config) => {
+            let entry_changed = server.update_from_auth_config(&config);
+            if entry_changed {
+                let _ = core.servers().persist();
+            }
+            if server.is_primary() {
+                server_config::record_discovery(core, &config).await;
+            }
+            let after_key = server.join_signing_key();
+            let key_changed = after_key != before_key;
+            let fetched_valid_key = config.join_public_key().is_some()
+                && config.join_key_id().is_some()
+                && after_key.is_some();
+            if fetched_valid_key {
+                super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed }
+            } else {
+                super::registry::AuthConfigRefreshOutcome::FailedOrEmpty
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "sikemux core: could not refresh auth config for {}: {error}",
+                server.server_id
+            );
+            super::registry::AuthConfigRefreshOutcome::FailedOrEmpty
+        }
+    }
+}
+
+/// Refreshes `GET /v1/auth/config` for a non-Cloud server so existing self-hosted installs
+/// acquire initial or rotated `joinPublicKey`/`joinKeyId` metadata on startup or reconnect.
+/// Returns `true` when the server's validated join signing key changed.
+pub async fn refresh_auth_config_on(core: &Core, server: &ServerContext) -> bool {
+    matches!(
+        refresh_auth_config_inner(core, server, false).await,
+        super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed: true }
+    )
+}
+
+fn start_unknown_key_auth_config_refresh(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+) -> Option<watch::Receiver<bool>> {
+    match server.begin_auth_config_refresh() {
+        super::registry::AuthConfigRefreshFlight::Skipped => None,
+        super::registry::AuthConfigRefreshFlight::Wait(rx) => Some(rx),
+        super::registry::AuthConfigRefreshFlight::Leader { done_tx, done_rx } => {
+            let core = Arc::clone(core);
+            let server = Arc::clone(server);
+            sikemux_base::runtime::spawn_task(async move {
+                let mut guard = AuthConfigRefreshFlightGuard {
+                    server: Arc::clone(&server),
+                    done_tx,
+                    outcome: None,
+                    positive_cooldown,
+                    negative_cooldown,
+                };
+                let outcome = refresh_auth_config_inner(&core, &server, true).await;
+                guard.set_outcome(outcome);
+                drop(guard);
+                if matches!(
+                    outcome,
+                    super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed: true }
+                ) {
+                    (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
+                }
+            });
+            Some(done_rx)
+        }
+    }
+}
+
+/// Bounded single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh triggered inline when
+/// a non-Cloud server refuses a peer ticket with `Refusal::UnknownKey`. Returns `true` when a
+/// refresh flight completed within `timeout` so the caller should re-verify the ticket once inline.
+pub async fn refresh_auth_config_on_unknown_key_with(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    timeout: Duration,
+    positive_cooldown: Duration,
+    negative_cooldown: Duration,
+) -> bool {
+    let Some(mut rx) =
+        start_unknown_key_auth_config_refresh(core, server, positive_cooldown, negative_cooldown)
+    else {
+        return false;
+    };
+    tokio::time::timeout(timeout, async {
+        let _ = rx.wait_for(|done| *done).await;
+    })
+    .await
+    .is_ok()
+}
+
+/// Bounded inline single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh using the
+/// default timeout (3s), positive cooldown (60s), and negative cooldown (5s).
+pub async fn refresh_auth_config_on_unknown_key(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+) -> bool {
+    refresh_auth_config_on_unknown_key_with(
+        core,
+        server,
+        UNKNOWN_KEY_REFRESH_TIMEOUT,
+        UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+    )
+    .await
+}
+
+/// Fire-and-forget single-flight `Cache-Control: no-cache` `/v1/auth/config` refresh triggered
+/// when a non-Cloud server refuses a ticket with `Refusal::UnknownKey` in background paths (such
+/// as dead-drop pulls). Coalesces with any active inline refresh and applies the 60s positive /
+/// 5s negative cooldown. Re-triggers `dead_drop_ready` if the validated join signing key changed.
+pub fn trigger_auth_config_refresh_on_unknown_key(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let _ = start_unknown_key_auth_config_refresh(
+        core,
+        server,
+        UNKNOWN_KEY_REFRESH_POSITIVE_COOLDOWN,
+        UNKNOWN_KEY_REFRESH_NEGATIVE_COOLDOWN,
+    );
+}
+
 /// Runs `signing` as the sign-in under way on `server`, in place of any other, until it ends, is
 /// cancelled or runs out of time.
 fn take_off_on(
@@ -616,7 +779,7 @@ fn take_off_on(
     }) {
         let _ = previous.cancel.send(());
     }
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let result = tokio::select! {
             result = signing => result,
             _ = cancelled => Err("sign-in was cancelled".to_owned()),
@@ -672,16 +835,14 @@ pub async fn sign_out_on(
     peer: &Peer,
 ) -> CoreResult<()> {
     cancel_sign_in_on(server);
+    remote::set_owner_on(core, server, None, peer).await?;
     *server.account.last_fold_id.locked() = None;
     server.account.clear_pending_approval();
-    server.account.set_autonomy_policies(HashMap::new());
-    server.account.set_orgs_policy_reachable(true);
-    server.account.set_orgs_policy_corrupt(false);
-    server.account.max_policy_versions.locked().clear();
-    remote::set_owner_on(core, server, None, peer).await?;
-    forget_on(core, server).await?;
+    server.account.clear_autonomy_policies();
+    server.account.stood_in.store(false, Ordering::Release);
+    let forget_result = forget_on(core, server).await;
     show_on(core, server).await;
-    Ok(())
+    forget_result
 }
 
 pub async fn note_fold_done(core: &Core, fold_id: String) {
@@ -739,10 +900,42 @@ pub async fn join_org(
     server_origin: Option<String>,
 ) -> CoreResult<JoinedOrg> {
     let server = resolve_join_server(core.servers(), server_origin.as_deref())?;
+    join_org_on(core, &server, token).await
+}
+
+/// Joins an organization for `peer`, scoping `Peer::Device` strictly to its owning server so a
+/// remote phone on one server can never mutate or join orgs on Cloud or another server.
+pub async fn join_org_for_peer(
+    core: &Core,
+    peer: &Peer,
+    token: String,
+    server_origin: Option<String>,
+) -> CoreResult<JoinedOrg> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let own = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(super::access::UNPAIRED))?;
+            if let Some(raw) = server_origin.as_deref() {
+                let target = resolve_join_server(core.servers(), Some(raw))?;
+                if target.server_id != own.server_id {
+                    return Err(CoreError::from(
+                        "cannot join an organization on another server from this device",
+                    ));
+                }
+            }
+            join_org_on(core, &own, token).await
+        }
+        _ => join_org(core, token, server_origin).await,
+    }
+}
+
+async fn join_org_on(core: &Core, server: &ServerContext, token: String) -> CoreResult<JoinedOrg> {
     let body = serde_json::to_value(OrgJoin { token })?;
-    let org: Org = as_host_on(core, &server, Method::POST, "/v1/orgs/join", Some(body)).await?;
-    orgs::refresh_on(core, &server).await;
-    allowance::refresh_on(core, &server).await;
+    let org: Org = as_host_on(core, server, Method::POST, "/v1/orgs/join", Some(body)).await?;
+    orgs::refresh_on(core, server).await;
+    allowance::refresh_on(core, server).await;
     Ok(JoinedOrg {
         id: server.canonical_org_id(&org.id),
         name: org.name,

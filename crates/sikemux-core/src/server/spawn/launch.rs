@@ -41,6 +41,10 @@ pub(crate) fn is_read_only_worker(params: &Value, own_checkout: bool) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
         "research"
+            | "leaf"
+            | "sweep"
+            | "shard"
+            | "research-leaf"
             | "verify"
             | "independent-grade"
             | "audit"
@@ -244,8 +248,7 @@ pub(crate) struct ForHost {
 }
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
-    let _one_at_a_time = core.harness().spawning.one_at_a_time();
-    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider)
+    if let Some(reason) = crate::server::exec_policy::refuses_agent(core, &plan.cwd, &plan.provider)
     {
         return Err(reason);
     }
@@ -264,18 +267,36 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         None if !has_local_project => Some(PermissionMode::WorkspaceWrite),
         None => None,
     };
+    let dynamic_tail = plan.dynamic_tail.or_else(|| {
+        super::context::compute_spawn_context_sync(
+            core,
+            &project,
+            &plan.agent_id,
+            plan.title.as_deref().unwrap_or(""),
+            &plan.prompt,
+        )
+        .dynamic_tail
+    });
+    let one_at_a_time = core.harness().spawning.one_at_a_time();
     let lead = Lead {
         provider: String::new(),
         launch: None,
         launcher: plan.launcher.clone(),
         permission_mode: effective_mode,
     };
-    let (mut launch, launcher) = core.workspaces().worker_launch(
+    let resumed_profile = plan
+        .resume
+        .as_ref()
+        .and(plan.launcher.as_deref())
+        .and_then(|id| LauncherId::parse(id).account);
+    let (mut launch, launcher) = worker_launch_with_resumed_profile(
+        core,
         &lead,
         &plan.provider,
         &plan.cwd,
         plan.model.clone(),
         Paid::By(None),
+        resumed_profile,
     )?;
     if let Some(effort) = plan.effort.clone() {
         launch.effort = Some(effort);
@@ -287,24 +308,6 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         launch.resume_id = Some(saved.session_id.clone());
     }
     let project = core.workspaces().project_of(&launch.cwd);
-    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&project),
-        &launch.cwd,
-        launch.permission_mode,
-    );
-    launch.permission_mode = clamped_mode;
-    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
-    let dynamic_tail = plan.dynamic_tail.or_else(|| {
-        super::context::compute_spawn_context_sync(
-            core,
-            &project,
-            &plan.agent_id,
-            plan.title.as_deref().unwrap_or(""),
-            &plan.prompt,
-        )
-        .dynamic_tail
-    });
     let named = core.names().adopt(
         Adopted {
             agent_id: &plan.agent_id,
@@ -319,12 +322,12 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     );
     launch.agent_id = plan.agent_id.clone();
     let model = launch.model.clone();
-    let chat = chat::begin_worker(core, launch, &plan.lead_id, launcher, clamp_notice).map_err(
-        |error| {
+    let chat =
+        chat::begin_worker(core, launch, &plan.lead_id, launcher, None).map_err(|error| {
             core.names().forget(&plan.agent_id);
             error.to_string()
-        },
-    )?;
+        })?;
+    drop(one_at_a_time);
     if let Some(title) = plan.title {
         chat.feed.set_title(&title);
         super::super::workspace::retitle(core, &plan.agent_id, Some(title), false);
@@ -357,7 +360,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     };
     let reports = started.reports;
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, plan.prompt, dynamic_tail).await });
+    sikemux_base::runtime::spawn_task(async move {
+        hand_task(&core, started, plan.prompt, dynamic_tail).await
+    });
     Ok(woken_by_answers(answer, reports))
 }
 
@@ -367,6 +372,8 @@ pub(super) fn start(
     resume: Option<&Saved>,
     hired: Option<&Hired>,
     resolved_role: Option<&super::super::role_routing::ResolvedRole>,
+    group_registered: bool,
+    mut batch_slot: Option<messages::group::PendingBatchSlot>,
 ) -> Result<Opened, String> {
     let lead_id = request
         .agent_id
@@ -417,7 +424,14 @@ pub(super) fn start(
     if repo.is_some() && resume.is_some() {
         return Err("resume reopens a session where it ran; leave repo out".into());
     }
-    let _one_at_a_time = core.harness().spawning.one_at_a_time();
+    let resume_lock = resume.map(|saved| {
+        core.harness()
+            .spawning
+            .resume_lock(&saved.cli, &saved.session_id)
+    });
+    let _resume_guard = resume_lock
+        .as_ref()
+        .map(|lock| sikemux_process::sync::Locked::locked(&**lock));
     if let Some((agent_id, name)) =
         resume.and_then(|saved| saved::open_now(core, &saved.cli, &saved.session_id))
     {
@@ -452,6 +466,12 @@ pub(super) fn start(
     } else {
         (Unclaimed(None), target_repo)
     };
+    let one_at_a_time = core.harness().spawning.one_at_a_time();
+    if let Some((agent_id, name)) =
+        resume.and_then(|saved| saved::open_now(core, &saved.cli, &saved.session_id))
+    {
+        return Ok(Opened::AlreadyOpen(agent_id, name));
+    }
     let helper = core.workspaces().helper().filter(|helper| {
         resume.is_none()
             && resolved_role.is_none()
@@ -465,7 +485,7 @@ pub(super) fn start(
         .or_else(|| helper.as_ref().map(|helper| helper.agent.clone()))
         .or_else(|| lead.cli().map(str::to_owned))
         .ok_or("cli must name the agent to start, such as claude or codex")?;
-    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &cwd, &provider) {
+    if let Some(reason) = crate::server::exec_policy::refuses_agent(core, &cwd, &provider) {
         return Err(reason);
     }
     if let (Some(model), None) = (&model, &named_provider) {
@@ -477,33 +497,51 @@ pub(super) fn start(
         (None, None) => (model, Paid::AsLead),
     };
     let as_lead = matches!(paid, Paid::AsLead);
-    let (mut launch, mut launcher) = core
-        .workspaces()
-        .worker_launch(&lead, &provider, &cwd, model, paid)?;
+    let resumed_profile = resume.and_then(|saved| {
+        was.as_ref()
+            .and_then(|was| was.profile_id.clone())
+            .or_else(|| {
+                let agent_id =
+                    (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
+                core.names().ran_session(&agent_id)?.profile
+            })
+    });
+    let (mut launch, mut launcher) = worker_launch_with_resumed_profile(
+        core,
+        &lead,
+        &provider,
+        &cwd,
+        model,
+        paid,
+        resumed_profile.as_deref(),
+    )?;
     let route = launch.model_provider.as_deref();
     if let Some(why) = super::super::org_routes::refused(core, &cwd, route, launch.model.as_deref())
     {
         if !as_lead {
             return Err(why);
         }
-        (launch, launcher) =
-            (core.workspaces()).worker_launch(&lead, &provider, &cwd, None, Paid::By(None))?;
+        (launch, launcher) = worker_launch_with_resumed_profile(
+            core,
+            &lead,
+            &provider,
+            &cwd,
+            None,
+            Paid::By(None),
+            resumed_profile.as_deref(),
+        )?;
     }
     if resume.is_none() && launch.model_provider.is_none() {
         place_worker(core, &provider, &cwd, &mut launch, &mut launcher);
+    } else if let Some(profile) = resumed_profile
+        .as_deref()
+        .filter(|_| launch.model_provider.is_none())
+    {
+        restore_resumed_account(core, &provider, &cwd, profile, &mut launch, &mut launcher)?;
     }
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
-        launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
-    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&target_project),
-        &launch.cwd,
-        launch.permission_mode,
-    );
-    launch.permission_mode = clamped_mode;
-    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -560,11 +598,12 @@ pub(super) fn start(
     launch.agent_id = agent_id.clone();
     let model = launch.model.clone();
     let paid_by = launch.model_provider.clone();
-    let chat =
-        chat::begin_worker(core, launch, &lead_id, launcher, clamp_notice).map_err(|error| {
-            core.names().forget(&agent_id);
-            error.to_string()
-        })?;
+    let chat = chat::begin_worker(core, launch, &lead_id, launcher, None).map_err(|error| {
+        core.names().forget(&agent_id);
+        error.to_string()
+    })?;
+    drop(one_at_a_time);
+    drop(_resume_guard);
     if let Some(tree) = &checkout.0 {
         let owner_project_id = project_info
             .as_ref()
@@ -593,9 +632,16 @@ pub(super) fn start(
             eprintln!("sikemux core: a worker's metadata was not kept on its record: {error}");
         }
     }
-    if reports {
+    if reports && !group_registered {
         if let Some(spec) = &group {
-            messages::group::register_member(core, &lead_id, &agent_id, &named.name, spec);
+            messages::group::register_member_with_slot(
+                core,
+                &lead_id,
+                &agent_id,
+                &named.name,
+                spec,
+                batch_slot.take(),
+            );
         }
     }
     if let Some(was) = was {
@@ -703,41 +749,6 @@ pub(crate) fn target_project_cwd(
     }
 }
 
-fn clamp_notice(clamped_mode: PermissionMode, reason: Option<&str>) -> Option<Value> {
-    let reason = reason?;
-    let subtitle = match clamped_mode {
-        PermissionMode::Auto => "Running in Auto approval mode.",
-        _ => "Running in standard approval mode.",
-    };
-    Some(sikemux_fold::update::notice(
-        "warning",
-        reason,
-        Some(subtitle),
-    ))
-}
-
-/// Clamps viewer or inactive org-project spawns to `WorkspaceWrite` whether looked up by path or id.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn clamp_org_project_permission(
-    core: &Core,
-    project_key: &str,
-    cwd: &Path,
-    permission_mode: &mut PermissionMode,
-) -> Option<String> {
-    if *permission_mode <= PermissionMode::WorkspaceWrite {
-        return None;
-    }
-    let reason =
-        crate::server::yolo_policy::org_project_clamp_reason(core, Some(project_key), cwd)?;
-    eprintln!(
-        "sikemux core: clamped worker permission mode from {} to {} ({reason})",
-        permission_mode.as_str(),
-        PermissionMode::WorkspaceWrite.as_str()
-    );
-    *permission_mode = PermissionMode::WorkspaceWrite;
-    Some(reason)
-}
-
 /// Moves a new worker off its lead's account when smart accounts place it elsewhere or that
 /// account cannot run in `cwd` or is out of quota.
 fn place_worker(
@@ -803,6 +814,107 @@ fn place_worker(
     rebuilt.permission_mode = launch.permission_mode;
     *launch = rebuilt;
     *launcher = Some(id);
+}
+
+fn current_account_of(core: &Core, provider: &str, launch: &ChatLaunch) -> Option<String> {
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let folder = crate::launch::named_account(provider, &launch.env);
+    (sikemux_agents::agent_accounts::account_in(&book, provider, folder).map(|profile| profile.id))
+        .or_else(|| launch.account.as_ref().map(|account| account.id.clone()))
+        .or_else(|| folder.is_none().then(|| book.chosen(provider)))
+}
+
+/// Resolves the launcher for a resumed worker's original account profile.
+/// Returns `Ok(None)` if that profile was removed from the host (allowing graceful fallback),
+/// or `Err(refusal)` if it still exists on the host but is refused (never silently switching
+/// accounts).
+fn resumed_profile_launcher(
+    core: &Core,
+    provider: &str,
+    profile: &str,
+) -> Result<Option<crate::server::workspace::Launcher>, String> {
+    let id = LauncherId::on(provider, profile).to_string();
+    let Ok(picked) = core.workspaces().launcher(&id) else {
+        return Ok(None);
+    };
+    if picked.id != id {
+        return Ok(None);
+    }
+    if let Some(refusal) = picked.refusal() {
+        return Err(refusal);
+    }
+    Ok(Some(picked))
+}
+
+/// Resolves a resumed worker's original profile before `worker_launch` so manual-mode refusal on
+/// an unrelated selected account does not block resuming on a healthy original profile, and a
+/// refused original profile surfaces its refusal instead of silently falling back.
+fn worker_launch_with_resumed_profile(
+    core: &Core,
+    lead: &Lead,
+    provider: &str,
+    cwd: &Path,
+    model: Option<String>,
+    paid: Paid,
+    resumed_profile: Option<&str>,
+) -> Result<(ChatLaunch, Option<String>), String> {
+    let same = lead.provider == provider;
+    let lead_own = lead.launch.as_ref().filter(|_| same);
+    let lead_route = lead_own.and_then(|own| own.model_provider.clone());
+    let route = match &paid {
+        Paid::AsLead => lead_route.clone(),
+        Paid::By(route) => route.clone(),
+    };
+    if let Some(profile) = resumed_profile.filter(|_| route.is_none()) {
+        if let Some(picked) = resumed_profile_launcher(core, provider, profile)? {
+            let as_lead = route == lead_route;
+            let model = model.or_else(|| {
+                lead_own
+                    .filter(|_| as_lead)
+                    .and_then(|own| own.model.clone())
+            });
+            let program = super::super::workspace::still_there(&picked)?;
+            let mut launch = core
+                .workspaces()
+                .chat_launch(&picked, program, cwd, None, model)?;
+            let mode = lead
+                .permission_mode
+                .or_else(|| lead_own.map(|own| own.permission_mode))
+                .unwrap_or(picked.permission_mode);
+            launch.permission_mode = crate::server::workspace::clamp_for_provider(provider, mode);
+            return Ok((launch, Some(picked.id)));
+        }
+    }
+    core.workspaces()
+        .worker_launch(lead, provider, cwd, model, paid)
+}
+
+/// Keeps a resumed worker on the account profile it originally ran on when that launcher is still
+/// offered, instead of inheriting its lead's current account or the selected default.
+fn restore_resumed_account(
+    core: &Core,
+    provider: &str,
+    cwd: &Path,
+    profile: &str,
+    launch: &mut ChatLaunch,
+    launcher: &mut Option<String>,
+) -> Result<(), String> {
+    let Some(picked) = resumed_profile_launcher(core, provider, profile)? else {
+        return Ok(());
+    };
+    let id = picked.id.clone();
+    let current = current_account_of(core, provider, launch);
+    if current.as_deref() == Some(profile) && launcher.as_deref() == Some(id.as_str()) {
+        return Ok(());
+    }
+    let program = super::super::workspace::still_there(&picked)?;
+    let mut rebuilt =
+        core.workspaces()
+            .chat_launch(&picked, program, cwd, None, launch.model.clone())?;
+    rebuilt.permission_mode = launch.permission_mode;
+    *launch = rebuilt;
+    *launcher = Some(id);
+    Ok(())
 }
 
 fn cwd_matches_repo(cwd: &Path, repo_path: &Path) -> bool {
@@ -996,4 +1108,277 @@ pub(super) async fn hand_task(
         return;
     }
     messages::report_as(core, agent_id, Some(name.clone()), lead_id, detail).await;
+}
+
+#[cfg(test)]
+mod resume_account_tests {
+    use super::*;
+    use crate::agent_accounts::status::AgentStatus;
+    use crate::agent_accounts::{Book, Profile};
+    use crate::launch::AgentSpec;
+    use crate::server::workspace::Launcher;
+    use crate::server::ServerCore;
+    use std::collections::BTreeMap;
+
+    fn two_antigravity_accounts(
+        core: &Core,
+        acct2_dir: &Path,
+        smart: bool,
+        builtin_status: Option<AgentStatus>,
+        acct2_status: Option<AgentStatus>,
+    ) {
+        let mut selected = BTreeMap::new();
+        selected.insert("antigravity".into(), "profile-1a212e8b79d".into());
+        core.workspaces()
+            .set_accounts(Book {
+                profiles: vec![Profile {
+                    id: "profile-1a212e8b79d".into(),
+                    name: "Antigravity".into(),
+                    provider: "antigravity".into(),
+                    accent: "#4285f4".into(),
+                    executable_path: None,
+                    config_path: Some(acct2_dir.to_string_lossy().into_owned()),
+                    environment_keys: Vec::new(),
+                }],
+                selected,
+                smart,
+                projects: BTreeMap::new(),
+            })
+            .unwrap();
+        core.workspaces().set_launchers(vec![
+            Launcher {
+                id: "antigravity:builtin-antigravity".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec::new("antigravity"),
+                permission_mode: PermissionMode::Bypass,
+                status: builtin_status,
+                program: Some("/usr/bin/true".into()),
+            },
+            Launcher {
+                id: "antigravity:profile-1a212e8b79d".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec {
+                    config_path: Some(acct2_dir.to_string_lossy().into_owned()),
+                    ..AgentSpec::new("antigravity")
+                },
+                permission_mode: PermissionMode::Bypass,
+                status: acct2_status,
+                program: Some("/usr/bin/true".into()),
+            },
+        ]);
+    }
+
+    #[test]
+    fn restore_resumed_account_keeps_workers_original_profile() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(&core, &acct2_dir, true, None, None);
+
+        let exhausted = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(
+                &exhausted,
+                PathBuf::from("/usr/bin/true"),
+                &proj,
+                None,
+                Some("gemini-4-neon".into()),
+            )
+            .unwrap();
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        let mut launcher = Some("antigravity:profile-1a212e8b79d".to_owned());
+        assert!(crate::launch::named_account("antigravity", &launch.env).is_some());
+
+        restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        )
+        .unwrap();
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
+        );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn restore_resumed_account_rebuilds_when_launcher_is_stale_after_lead_moved_accounts() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(&core, &acct2_dir, true, None, None);
+
+        let acct2 = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(
+                &acct2,
+                PathBuf::from("/usr/bin/true"),
+                &proj,
+                None,
+                Some("gemini-4-neon".into()),
+            )
+            .unwrap();
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        // Immutable Chat::origin.launcher stayed on builtin-antigravity after lead moved to acct2.
+        let mut launcher = Some("antigravity:builtin-antigravity".to_owned());
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            Some(acct2_dir.to_string_lossy().as_ref())
+        );
+
+        restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        )
+        .unwrap();
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
+        );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn restore_resumed_account_surfaces_refusal_instead_of_falling_back_to_other_account() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(
+            &core,
+            &acct2_dir,
+            true,
+            Some(AgentStatus::SignedOut { reason: None }),
+            None,
+        );
+
+        let acct2 = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(&acct2, PathBuf::from("/usr/bin/true"), &proj, None, None)
+            .unwrap();
+        let mut launcher = Some("antigravity:profile-1a212e8b79d".to_owned());
+
+        let err = restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("signed out"),
+            "expected refusal error, got: {err}"
+        );
+
+        let lead = Lead {
+            provider: String::new(),
+            launch: None,
+            launcher: Some("antigravity:profile-1a212e8b79d".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+        };
+        let err = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            None,
+            Paid::By(None),
+            Some("builtin-antigravity"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("signed out"),
+            "expected refusal error, got: {err}"
+        );
+
+        // If the original profile was deleted/removed from the host, graceful fallback remains ok.
+        let (_, fallback_launcher) = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            None,
+            Paid::By(None),
+            Some("profile-deleted"),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_launcher.as_deref(),
+            Some("antigravity:profile-1a212e8b79d")
+        );
+    }
+
+    #[test]
+    fn worker_launch_with_resumed_profile_ignores_refused_selected_account_in_manual_mode() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        // Manual mode (smart = false) with selected acct2 signed out, original builtin healthy.
+        two_antigravity_accounts(
+            &core,
+            &acct2_dir,
+            false,
+            None,
+            Some(AgentStatus::SignedOut { reason: None }),
+        );
+
+        let lead = Lead {
+            provider: String::new(),
+            launch: None,
+            launcher: Some("antigravity:builtin-antigravity".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+        };
+        let blocked = core
+            .workspaces()
+            .worker_launch(&lead, "antigravity", &proj, None, Paid::By(None))
+            .unwrap_err();
+        assert!(blocked.contains("signed out"));
+
+        let (launch, launcher) = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            Some("gemini-4-neon".into()),
+            Paid::By(None),
+            Some("builtin-antigravity"),
+        )
+        .unwrap();
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
+        );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
 }

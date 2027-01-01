@@ -23,19 +23,20 @@ use sikemux_wire::protocol::{ChatContext, ChatState, FOR_AGENT_URI};
 
 /// Whether `context` names an earlier chat to open again, or an agent to find on a linked host,
 /// before the message goes.
-pub fn wakes(core: &Core, context: &[ChatContext]) -> bool {
+pub fn wakes(core: &Core, caller: &str, context: &[ChatContext]) -> bool {
     context.iter().any(|item| {
         item.text.is_empty()
             && (item.uri.starts_with(EARLIER_URI)
                 || item
                     .uri
                     .strip_prefix(AGENT_URI)
-                    .is_some_and(|id| !known(core, id)))
+                    .is_some_and(|id| !known(core, caller, id)))
     })
 }
 
-fn known(core: &Core, id: &str) -> bool {
-    core.workspaces().agent(id).is_some() || (core.chat_above().note_elsewhere)(core, id).is_some()
+fn known(core: &Core, caller: &str, id: &str) -> bool {
+    core.workspaces().agent(id).is_some()
+        || (core.chat_above().note_elsewhere)(core, caller, id).is_some()
 }
 
 /// Opens again each earlier chat `context` names for the message `caller` is
@@ -50,9 +51,9 @@ pub async fn wake(core: &Arc<Core>, caller: &str, context: &mut [ChatContext]) -
         if let Some(id) = item
             .uri
             .strip_prefix(AGENT_URI)
-            .filter(|id| !known(core, id))
+            .filter(|id| !known(core, caller, id))
         {
-            (core.chat_above().find_elsewhere)(core, id).await;
+            (core.chat_above().find_elsewhere)(core, caller, id).await;
             continue;
         }
         let Some((cli, session)) = item
@@ -123,7 +124,7 @@ async fn woken(
     core.changed(What::View);
     {
         let (core, agent_id) = (core.clone(), agent.id.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = (core.chat_above().start_saved)(&core, &agent_id, false).await {
                 eprintln!(
                     "sikemux core: an earlier chat named in a message did not start: {error}"
@@ -358,7 +359,7 @@ fn how_to_suggest(id: &str) -> String {
 
 fn note(core: &Core, caller: &str, id: &str) -> Option<String> {
     let Some(mate) = core.workspaces().agent(id) else {
-        return (core.chat_above().note_elsewhere)(core, id);
+        return (core.chat_above().note_elsewhere)(core, caller, id);
     };
     let name = core.names().name(id)?;
     let elsewhere = core

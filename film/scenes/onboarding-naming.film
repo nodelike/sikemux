@@ -1,0 +1,40 @@
+# The first project: a name alone, then a folder or code attached to it.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer onboardingComplete false
+settle 8
+key right
+key right
+key enter
+settle 3
+key enter
+settle 3
+type "Quarterly close"
+settle 1
+snap onboarding-named
+prefer themeId aura-day
+settle 1
+snap onboarding-named-light
+prefer themeId aura-noir
+click "Attach a folder or code"
+settle 2
+snap onboarding-attach
+prefer themeId aura-day
+settle 1
+snap onboarding-attach-light
+prefer themeId aura-noir
+click "Existing"
+settle 1
+snap onboarding-attach-existing
+prefer themeId aura-day
+settle 1
+snap onboarding-attach-existing-light
+prefer themeId aura-noir
+click "No code"
+settle 1
+key shift-tab
+settle 1
+key enter
+settle 6
+snap onboarding-opened

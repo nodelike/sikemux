@@ -49,7 +49,9 @@ pub const MAX_REPLAY_EVENTS: usize = 20_000;
 const MAX_PAGE_TURNS: usize = 100;
 /// The most share viewers' messages that wait for the person at once.
 const MAX_GUESTS: usize = 10;
-const PAGE_BYTES: u64 = 1024 * 1024;
+/// Raw JSONL event bytes per history page/reload (tool outputs inflate raw events ~5-10x over
+/// folded `ROW_BYTES`, so 4 MB raw avoids slicing routine tool-heavy turns mid-turn).
+const PAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Where a chat taken up on a session it never ran numbers its first event, leaving the
 /// numbers below it for what it reads further back.
 const EARLIER_ROOM: u64 = 1 << 40;
@@ -416,7 +418,7 @@ impl Feed {
         inner.config_options = config_options;
         inner.status = None;
         inner.fold = None;
-        self.clear_warm();
+        self.clear_warm(&inner);
         self.account(&inner);
     }
 
@@ -507,7 +509,7 @@ impl Feed {
         self.flush_locked(&mut inner);
         inner.closed = true;
         inner.fold = None;
-        self.clear_warm();
+        self.clear_warm(&inner);
         let subscribers = inner
             .subscribers
             .drain()
@@ -1164,7 +1166,7 @@ impl Feed {
         inner.closed = false;
         if inner.subscribers.is_empty() {
             inner.fold = None;
-            self.clear_warm();
+            self.clear_warm(&inner);
         }
         let bytes = inner.replay.rest();
         self.account(&inner);
@@ -1193,6 +1195,7 @@ impl Feed {
         let mut inner = self.inner.locked();
         self.flush_locked(&mut inner);
         inner.holding = true;
+        self.clear_warm(&inner);
     }
 
     /// Sends every client what it was kept from once the history is in: only that when it
@@ -1336,6 +1339,24 @@ impl Feed {
             fold.set_permission_mode(mode);
         }
         self.flush_locked(&mut inner);
+    }
+
+    /// Returns all session-mode config option ids (`category == "mode"`) advertised by this chat.
+    pub fn session_mode_ids(&self) -> Vec<String> {
+        let inner = self.inner.locked();
+        inner
+            .config_options
+            .as_ref()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.get("category")
+                    .and_then(Value::as_str)
+                    .is_some_and(|category| category.trim().eq_ignore_ascii_case("mode"))
+            })
+            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect()
     }
 
     pub fn set_changing_mode(&self, changing: bool) {
@@ -1573,6 +1594,11 @@ impl Feed {
     /// Whether the last turn it holds has not ended.
     pub fn in_turn(&self) -> bool {
         self.inner.locked().replay.in_turn
+    }
+
+    /// Drops a pending prompt expectation when a turn is cut off before `TurnStarted`.
+    pub fn clear_awaiting(&self) {
+        self.inner.locked().replay.awaiting = false;
     }
 
     /// Whether every prompt the agent was sent has had its turn end, and no turn is open.

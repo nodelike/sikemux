@@ -82,6 +82,12 @@ pub struct RepoAbove {
     pub hosts_land_at_lead: fn(&Core, &str, bool) -> Option<Result<String, String>>,
     /// The status of an agent that runs on a linked host, as that host last said it.
     pub foreign_status: fn(&Core, &str) -> Option<AgentStatus>,
+    /// Chain of leads above an agent across local names, closed lineage, and linked-host teams.
+    pub agent_leads: fn(&Core, &str) -> Vec<String>,
+    /// Whether `agent_id` is known from linked-host team records (active, closed, or historical).
+    pub knows_foreign_agent: fn(&Core, &str) -> bool,
+    /// Whether `agent_id` is currently active locally or on a connected linked host.
+    pub agent_is_active: fn(&Core, &str) -> bool,
     /// The watch credited the agent with files it wrote outside an edit tool, which can come to
     /// light after its turn ended.
     pub turn_state_wrote: fn(&Core, &str),
@@ -179,6 +185,8 @@ pub struct RepoAbove {
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
     /// Refreshes linked board card projections when an ask is snoozed, unsnoozed, or resurfaces.
     pub board_ask_snooze_changed: fn(&Core, &str, Option<u64>, &str),
+    /// Notifies phones and boards when stale `Updating` asks recover on core restart.
+    pub person_calls_updating_recovered: fn(&Core, bool),
     /// Records a check or guard override in the Work Graph (work_id, harness, check_kind).
     pub check_override: fn(&Core, Option<u64>, Option<&str>, Option<&str>),
     /// Records a settled ask (answered or withdrawn) with dwell time and scrutiny metadata.

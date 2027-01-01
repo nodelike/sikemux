@@ -13,12 +13,14 @@ use super::layout::{
     Room, BACK_LINE, DOTS_WIDTH, EXTRAS_INLINE_WIDTH, MONO_CHAR, PRIVACY_LINE, SAID_CHAR, STEPS,
 };
 use super::nav::{
-    activate, anyway_offered, go, keep_press, keyed_tile, leave, listed_agents, pill_row, primary,
-    recheck_offered, share, team_recheck_offered, usable_agents,
+    activate, found_agent, go, keep_press, keyed_tile, leave, listed_agents, primary,
+    recheck_offered, share, start_agent, team_recheck_offered, usable_agents,
 };
+use super::running;
 use super::team::{needs_agent, settled, team_projects};
 use super::{Stage, Stop, Welcome};
 use crate::agents::setup::Found;
+use crate::new_project::{Making, Start};
 use crate::theme::{self, Tokens};
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
@@ -145,6 +147,19 @@ fn progress_dots(step: usize, room: Room, t: &Tokens) -> Div {
         }))
 }
 
+/// Whether what is on the page needs git. On Windows the agents themselves do.
+fn needs_git(welcome: &Welcome) -> bool {
+    match welcome.stage {
+        Stage::Start | Stage::Team => false,
+        _ if cfg!(windows) => true,
+        Stage::Agents => false,
+        Stage::Projects if welcome.names() => {
+            (welcome.making.as_ref()).is_some_and(|making| making.start != Start::NoRepo)
+        }
+        Stage::Projects => welcome.ticked().next().is_some(),
+    }
+}
+
 pub(super) fn poster(
     poster: Poster,
     resolved: f32,
@@ -163,9 +178,7 @@ pub(super) fn poster(
         primary,
         step,
     } = poster;
-    let git_missing = welcome.git_missing
-        && !welcome.team
-        && !matches!(welcome.stage, Stage::Start | Stage::Team);
+    let git_missing = welcome.git_missing && !welcome.team && needs_git(welcome);
     if git_missing {
         let warning = if cfg!(target_os = "macos") {
             t!("Git isn't set up. Run xcode-select --install.")
@@ -358,19 +371,19 @@ pub(super) fn team_poster(
     let words = match (empty, welcome.joining) {
         (true, true) => "",
         (true, false) if welcome.join_failed => {
-            t!("Check your connection and try again, or start with your own folders.")
+            t!("Check your connection and try again, or start on your own.")
         }
         (true, false) if !welcome.refused.is_empty() => {
-            t!("Ask an admin of your team for access, or start with your own folders.")
+            t!("Ask an admin of your team for access, or start on your own.")
         }
-        (true, false) => t!("Ask your team to add you to one, or start with your own folders."),
+        (true, false) => t!("Ask your team to add you to one, or start on your own."),
         (false, false) if welcome.join_failed => {
             t!("Some of your team's projects couldn't be read. Choose one of these, or check again.")
         }
         (false, _) => t!("Choose where to begin. The others stay in your project list."),
     };
     let label = match (empty, agent_first) {
-        (true, _) => t!("Start locally"),
+        (true, _) => t!("Start on your own"),
         (false, true) => t!("Continue"),
         (false, false) => t!("Open Sikemux"),
     };
@@ -388,7 +401,7 @@ pub(super) fn team_poster(
     } else {
         extras.push(quiet(
             "welcome-local",
-            format!("{} ›", t!("Start locally instead")),
+            format!("{} ›", t!("Start on your own instead")),
             Stop::Local,
             lit,
             room,
@@ -424,14 +437,23 @@ pub(super) fn projects_poster(
     t: &Tokens,
 ) -> Poster {
     let ticked = welcome.ticked().count();
-    let empty = welcome.rows.is_empty() && !welcome.looking;
     let older = if welcome.partial {
         t!("Older ones may be missing.")
     } else {
         ""
     };
-    let mut lines = vec![match (ticked > MAX_PROJECTS, empty) {
-        (true, _) => said(
+    let mut lines = vec![match (ticked > MAX_PROJECTS, welcome.names()) {
+        (_, true) => said(
+            match welcome.scan_failed && !welcome.fresh {
+                true => {
+                    t!("Couldn't read your agents' history. Name a project, or attach a folder.")
+                }
+                false => t!("Name what you're working on, or go straight in."),
+            },
+            t.text_secondary,
+            room,
+        ),
+        (true, false) => said(
             t!(
                 "{count} selected. At most {most} can come with you.",
                 count = ticked,
@@ -440,7 +462,6 @@ pub(super) fn projects_poster(
             t.warn,
             room,
         ),
-        (false, true) => said(t!("Add a folder to continue."), t.text_secondary, room),
         (false, false) => said(
             match older {
                 "" => comes_with_you(welcome),
@@ -528,7 +549,9 @@ fn primary_button(
         room.fit(18., 13.5),
     )
     .when(!enabled, |button| {
-        button.solid(t.surface_raised, t.surface_raised)
+        button
+            .solid(t.surface_raised, t.surface_raised)
+            .ink(t.text_disabled)
     })
     .when(enabled, |button| button.keys(Some("↩".into())))
     .disabled(!enabled)
@@ -542,18 +565,19 @@ fn agents_say(
     keyboard: bool,
     t: &Tokens,
 ) -> (String, Option<String>) {
-    let progress = &bench.agent_setup;
-    let last = pill_row(bench, welcome).and_then(|row| listed_agents(bench).get(row).copied());
-    let failed = last.is_some_and(|agent| progress.failure(&agent.kind).is_some());
     let keyed = keyed_tile(bench, welcome)
-        .filter(|_| keyboard && !progress.busy())
+        .filter(|_| keyboard && !running::busy(bench))
         .map(|(_, agent)| tile_state(bench, agent, t))
         .filter(|state| state.action.is_some());
-    let sentence = match (progress.busy() || (progress.shown() && !failed), last) {
-        (true, _) => progress.sheet_state().unwrap_or_default(),
-        (false, Some(agent)) if failed => tile_state(bench, agent, t).sentence,
-        _ if usable_agents(bench) > 0 => t!("Choose who does the work.").to_owned(),
-        _ => match &keyed {
+    let told = match running::going(bench) {
+        Some((kind, _)) => found_agent(bench, kind),
+        None => (welcome.agent.as_deref())
+            .and_then(|kind| found_agent(bench, kind))
+            .filter(|agent| running::trouble(bench, agent).is_some()),
+    };
+    let sentence = match told.or_else(|| start_agent(bench)) {
+        Some(agent) => tile_state(bench, agent, t).sentence,
+        None => match &keyed {
             Some(state) => state.sentence.clone(),
             None if !welcome.wsl_agents.is_empty() => {
                 let detected = welcome.wsl_agents.join(", ");
@@ -578,12 +602,8 @@ fn agents_say(
             },
         },
     };
-    let command = keyed.and_then(|state| {
-        Some(t!(
-            "Return runs: {command}",
-            command = state.action?.1.shown_command()
-        ))
-    });
+    let command =
+        keyed.and_then(|state| Some(t!("Return runs: {command}", command = state.action?.1?)));
     (sentence, command)
 }
 
@@ -605,9 +625,9 @@ pub(super) fn agents_poster(
     }
     .to_owned();
     let enabled = usable_agents(bench) > 0;
-    let reason = pill_row(bench, welcome)
-        .and_then(|row| listed_agents(bench).get(row).copied())
-        .filter(|_| !progress.shown())
+    let reason = (welcome.agent.as_deref())
+        .and_then(|kind| found_agent(bench, kind))
+        .filter(|_| running::going(bench).is_none())
         .and_then(|agent| match &agent.status {
             AgentStatus::Broken { reason } => Some(short_reason(reason, agent)),
             _ => None,
@@ -625,19 +645,6 @@ pub(super) fn agents_poster(
             "welcome-check",
             check_words.to_owned(),
             Stop::Recheck,
-            lit,
-            room,
-            this,
-            &t,
-        ));
-    }
-    if anyway_offered(bench) {
-        let anyway = t!("Continue anyway");
-        quiet_lengths.push(anyway.chars().count());
-        extras.push(quiet(
-            "welcome-anyway",
-            anyway.to_owned(),
-            Stop::Anyway,
             lit,
             room,
             this,
@@ -705,5 +712,8 @@ fn comes_with_you(welcome: &Welcome) -> String {
 }
 
 pub(super) fn can_continue_projects(welcome: &Welcome) -> bool {
-    (1..=MAX_PROJECTS).contains(&welcome.ticked().count())
+    match welcome.names() {
+        true => (welcome.making.as_ref()).is_some_and(Making::has_its_code),
+        false => (1..=MAX_PROJECTS).contains(&welcome.ticked().count()),
+    }
 }

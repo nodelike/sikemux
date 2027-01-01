@@ -61,7 +61,7 @@ impl Audits {
             run.card = card(run.card);
             self.runs.push(run);
         }
-        self.runs.sort_by_key(|run| run.at);
+        sikemux_base::sort::by_key(&mut self.runs, |run| run.at);
         if self.runs.len() > KEEP {
             let over = self.runs.len() - KEEP;
             self.runs.drain(..over);
@@ -116,7 +116,7 @@ pub fn due(core: &Arc<Core>) -> Option<u64> {
     }
     for project in starting {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = start(&core, &project).await {
                 eprintln!("sikemux core: the drift audit of {project} did not start: {error}");
             }
@@ -179,7 +179,7 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                             })
                             .map(|card| (card.updated_at, card.id, card.title.clone()))
                             .collect();
-                        done.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        sikemux_base::sort::by_key(&mut done, |a| std::cmp::Reverse(a.0));
                         done.into_iter()
                             .take(20)
                             .map(|(_, id, title)| (id, title))
@@ -198,7 +198,6 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
             let settings = settings.unwrap_or_default();
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
-                Some(&project),
                 settings.launcher.as_deref(),
                 folder,
                 settings.provider.as_deref(),

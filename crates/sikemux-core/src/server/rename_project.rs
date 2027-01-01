@@ -332,7 +332,7 @@ async fn rename_now(
     // Stop idle chats before touching disk so no process holds an open handle or starts mid-turn.
     let mut raced_busy = Vec::new();
     for agent in &agents {
-        if !core.chats().stop_if_idle(&agent.id) {
+        if !core.chats().stop_if_idle_and_wait(&agent.id).await {
             raced_busy.push(agent.id.clone());
         }
     }

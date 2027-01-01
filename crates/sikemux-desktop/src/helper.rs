@@ -47,7 +47,7 @@ impl HelperCallError {
     }
 
     pub fn format_for_agent(&self) -> String {
-        let base = if self.code.is_empty() {
+        if self.code.is_empty() {
             self.message.clone()
         } else if self.code == "preflight_failed" {
             if let Some(check) = self
@@ -62,13 +62,7 @@ impl HelperCallError {
             }
         } else {
             format!("[{}] {}", self.code, self.message)
-        };
-        if self.code == "preflight_failed" {
-            if let Some(details) = &self.details {
-                return format!("{base} | preflight={details}");
-            }
         }
-        base
     }
 }
 
@@ -108,6 +102,7 @@ pub struct HelperClient {
     helper: Arc<Mutex<Option<Helper>>>,
     next_id: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
+    excluded_window_ids: Arc<Mutex<Vec<u64>>>,
 }
 
 impl HelperClient {
@@ -142,12 +137,13 @@ impl HelperClient {
         let client = self.clone();
         let program = executable.into();
         let payload = Value::Object(request);
-        let (waiting, generation) =
-            tokio::task::spawn_blocking(move || client.send(program, id, sender, &payload))
-                .await
-                .map_err(|e| {
-                    HelperCallError::new("helper_stopped", format!("helper dispatch failed: {e}"))
-                })??;
+        let (waiting, generation) = sikemux_base::runtime::spawn_blocking(move || {
+            client.send(program, id, sender, &payload)
+        })
+        .await
+        .map_err(|e| {
+            HelperCallError::new("helper_stopped", format!("helper dispatch failed: {e}"))
+        })??;
 
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => {
@@ -173,7 +169,7 @@ impl HelperClient {
                 waiting.locked().senders.remove(&id);
                 if timeout >= HANG {
                     let client = self.clone();
-                    tokio::task::spawn_blocking(move || client.note_hang(generation));
+                    sikemux_base::runtime::spawn_blocking(move || client.note_hang(generation));
                 }
                 Err(HelperCallError::new(
                     "timeout",
@@ -197,32 +193,122 @@ impl HelperClient {
         let _ = helper.writer.send(line);
     }
 
+    /// Records host-trusted excluded window IDs (replayed on future helper spawns/restarts)
+    /// and sends a non-blocking `set_excluded_windows` frame to an already-running helper.
+    pub fn set_excluded_windows_if_running(&self, window_ids: &[u64]) {
+        *self.excluded_window_ids.locked() = window_ids.to_vec();
+        let slot = self.helper.locked();
+        let Some(helper) = slot.as_ref() else {
+            return;
+        };
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let line = format!(
+            "{}\n",
+            json!({ "id": id, "type": "set_excluded_windows", "windowIds": window_ids })
+        );
+        let _ = helper.writer.send(line);
+    }
+
+    /// Sends a lease release frame to an already-running helper and awaits completion
+    /// (bounded to 2s) so virtual-display unpark & teardown complete before returning.
+    /// If the helper observed stale TCC permissions, retires it AFTER `lease_end` completes so
+    /// parked windows unpark gracefully before SIGKILL.
+    pub async fn release_lease_and_wait(&self, lease_id: u64) {
+        let pending = {
+            let mut slot = self.helper.locked();
+            let Some(helper) = slot.as_mut() else {
+                return;
+            };
+            helper.active_leases.remove(&lease_id);
+            let generation = helper.generation;
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let (sender, receiver) = oneshot::channel();
+            helper.waiting.locked().senders.insert(id, sender);
+            let line = format!(
+                "{}\n",
+                json!({ "id": id, "type": "lease_end", "leaseId": lease_id })
+            );
+            if helper.writer.send(line).is_err() {
+                helper.waiting.locked().senders.remove(&id);
+                None
+            } else {
+                Some((generation, id, Arc::clone(&helper.waiting), receiver))
+            }
+        };
+        if let Some((generation, id, waiting, receiver)) = pending {
+            if tokio::time::timeout(Duration::from_secs(2), receiver)
+                .await
+                .is_err()
+            {
+                waiting.locked().senders.remove(&id);
+            }
+            let stale_helper = {
+                let mut slot = self.helper.locked();
+                let should_retire = slot.as_ref().is_some_and(|helper| {
+                    helper.generation == generation
+                        && helper.stale_permissions
+                        && helper.active_leases.is_empty()
+                        && helper.waiting.locked().senders.is_empty()
+                });
+                if should_retire {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = stale_helper {
+                let _ = sikemux_base::runtime::spawn_blocking(move || {
+                    retire(old, "restarting desktop helper to refresh permissions");
+                })
+                .await;
+            }
+        }
+    }
+
     /// Sends a non-blocking lease release frame to an already-running helper.
-    /// If the helper already observed missing TCC permissions, retires it instead so the
-    /// next turn starts a fresh helper that re-queries macOS TCC without HIServices cache staleness.
+    /// If the helper already observed missing TCC permissions, sends `lease_end` first and retires
+    /// it once cleanup completes (bounded to 500ms) so parked windows restore before SIGKILL.
     pub fn release_lease_if_running(&self, lease_id: u64) {
         let mut slot = self.helper.locked();
         let Some(helper) = slot.as_mut() else {
             return;
         };
         helper.active_leases.remove(&lease_id);
-        if helper.stale_permissions
-            && helper.active_leases.is_empty()
-            && helper.waiting.locked().senders.is_empty()
-        {
-            if let Some(old) = slot.take() {
-                drop(slot);
-                std::thread::spawn(move || {
-                    retire(old, "restarting desktop helper to refresh permissions");
-                });
-            }
-            return;
-        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let line = format!(
             "{}\n",
             json!({ "id": id, "type": "lease_end", "leaseId": lease_id })
         );
+        if helper.stale_permissions
+            && helper.active_leases.is_empty()
+            && helper.waiting.locked().senders.is_empty()
+        {
+            let (sender, receiver) = oneshot::channel();
+            helper.waiting.locked().senders.insert(id, sender);
+            let sent = helper.writer.send(line).is_ok();
+            if !sent {
+                helper.waiting.locked().senders.remove(&id);
+            }
+            if let Some(old) = slot.take() {
+                drop(slot);
+                std::thread::spawn(move || {
+                    if sent {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                        let mut rx = receiver;
+                        while std::time::Instant::now() < deadline {
+                            match rx.try_recv() {
+                                Ok(_) | Err(oneshot::error::TryRecvError::Closed) => break,
+                                Err(oneshot::error::TryRecvError::Empty) => {
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                            }
+                        }
+                    }
+                    retire(old, "restarting desktop helper to refresh permissions");
+                });
+            }
+            return;
+        }
         let _ = helper.writer.send(line);
     }
 
@@ -354,6 +440,16 @@ impl HelperClient {
                 }
             }
         });
+
+        let excluded = self.excluded_window_ids.locked().clone();
+        if !excluded.is_empty() {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            let line = format!(
+                "{}\n",
+                json!({ "id": id, "type": "set_excluded_windows", "windowIds": excluded })
+            );
+            let _ = writer_tx.send(line);
+        }
 
         let waiting: Waiting = Arc::default();
         let answers = Arc::clone(&waiting);

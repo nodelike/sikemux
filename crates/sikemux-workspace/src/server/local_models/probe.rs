@@ -148,7 +148,7 @@ async fn fetch_openai_models(base_url: &str, auth_token: Option<&str>) -> Option
             owned_by: Vec::new(),
         });
     }
-    let parsed: OpenAiModelsResponse = response.json().await.ok()?;
+    let parsed: OpenAiModelsResponse = sikemux_base::json::response_json(response).await.ok()?;
     let mut models = Vec::with_capacity(parsed.data.len());
     let mut owned_by = Vec::new();
     for entry in parsed.data {
@@ -375,7 +375,11 @@ pub async fn probe_loopback_ports(
         .collect();
     let tasks: Vec<_> = unique_ports
         .into_iter()
-        .map(|port| tokio::spawn(async move { (port, probe_loopback_port(port).await) }))
+        .map(|port| {
+            sikemux_base::runtime::spawn_task_value(async move {
+                (port, probe_loopback_port(port).await)
+            })
+        })
         .collect();
     let mut results = Vec::new();
     let mut used_ids = BTreeSet::new();

@@ -95,7 +95,7 @@ impl Spares {
 }
 
 fn take(core: &Core, target: &ShellTarget, cwd: &str) -> Option<SessionId> {
-    if super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
+    if super::exec_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_some() {
         return None;
     }
     let mut held = core.spares().held.locked();
@@ -140,7 +140,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     let pane_id = format!("pane-spare-{}", uuid::Uuid::new_v4().simple());
     held.starting = Some(pane_id.clone());
     drop(held);
-    tokio::spawn(start(core.clone(), target, size, pane_id));
+    sikemux_base::runtime::spawn_task(start(core.clone(), target, size, pane_id));
 }
 
 struct ShellTarget {
@@ -154,7 +154,7 @@ struct ShellTarget {
 fn front_project(core: &Core) -> Option<ShellTarget> {
     let id = super::layout::front_project(core)?;
     project_target(core, &id).filter(|target| {
-        super::yolo_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
+        super::exec_policy::kept_elsewhere(core, Path::new(&target.project_path)).is_none()
     })
 }
 
@@ -531,6 +531,20 @@ pub(crate) async fn run_command(
 /// config, in the strip `at` names, else with the terminals of no project. Answers the tab's id.
 pub(crate) async fn open_ssh_terminal(core: &Arc<Core>, params: SshParams) -> CoreResult<String> {
     let at = params.at.unwrap_or_else(At::terminals);
+    if !at.terminals {
+        if let Some(target) = project_target(core, &at.project) {
+            let project_path = PathBuf::from(&target.project_path);
+            let policy = super::exec_policy::resolve_for_project_or_cwd(
+                core,
+                Some(&at.project),
+                &project_path,
+                None,
+            );
+            if let Some(reason) = policy.evaluate_ssh_execution().denied_reason() {
+                return Err(CoreError::from(reason));
+            }
+        }
+    }
     let host = checked_address(&params.host)?;
     let context = to_host(host, &at, LaunchKind::Ssh);
     let id = terminal(core, opening_size(core), None, context, None).await?;
@@ -758,7 +772,7 @@ pub(crate) fn discard(core: &Arc<Core>) {
 pub(crate) fn stop(core: &Arc<Core>, id: SessionId) {
     if let Some(target) = core.take_session_for_kill(id) {
         let core = core.clone();
-        tokio::task::spawn_blocking(move || session::kill(&core, &target));
+        sikemux_base::runtime::spawn_blocking(move || session::kill(&core, &target));
     }
 }
 

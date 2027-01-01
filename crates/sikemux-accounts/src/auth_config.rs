@@ -133,9 +133,9 @@ struct AuthConfigWire {
     #[serde(default)]
     oidc: Option<OidcAuthConfig>,
     #[serde(default)]
-    policy_public_key: Option<String>,
+    join_public_key: Option<String>,
     #[serde(default)]
-    policy_key_id: Option<String>,
+    join_key_id: Option<String>,
     #[serde(flatten)]
     meta: AuthConfigMeta,
 }
@@ -154,16 +154,12 @@ pub enum AuthConfig {
         clerk: ClerkAuthConfig,
         #[serde(
             default,
-            rename = "policyPublicKey",
+            rename = "joinPublicKey",
             skip_serializing_if = "Option::is_none"
         )]
-        policy_public_key: Option<String>,
-        #[serde(
-            default,
-            rename = "policyKeyId",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_key_id: Option<String>,
+        join_public_key: Option<String>,
+        #[serde(default, rename = "joinKeyId", skip_serializing_if = "Option::is_none")]
+        join_key_id: Option<String>,
         #[serde(flatten)]
         meta: AuthConfigMeta,
     },
@@ -175,16 +171,12 @@ pub enum AuthConfig {
         oidc: OidcAuthConfig,
         #[serde(
             default,
-            rename = "policyPublicKey",
+            rename = "joinPublicKey",
             skip_serializing_if = "Option::is_none"
         )]
-        policy_public_key: Option<String>,
-        #[serde(
-            default,
-            rename = "policyKeyId",
-            skip_serializing_if = "Option::is_none"
-        )]
-        policy_key_id: Option<String>,
+        join_public_key: Option<String>,
+        #[serde(default, rename = "joinKeyId", skip_serializing_if = "Option::is_none")]
+        join_key_id: Option<String>,
         #[serde(flatten)]
         meta: AuthConfigMeta,
     },
@@ -203,8 +195,8 @@ impl<'de> Deserialize<'de> for AuthConfig {
                 api_origin: wire.api_origin,
                 app_origin: wire.app_origin,
                 clerk: wire.clerk.unwrap_or_default(),
-                policy_public_key: wire.policy_public_key,
-                policy_key_id: wire.policy_key_id,
+                join_public_key: wire.join_public_key,
+                join_key_id: wire.join_key_id,
                 meta: wire.meta,
             }),
             Some("oidc") => {
@@ -215,8 +207,8 @@ impl<'de> Deserialize<'de> for AuthConfig {
                     api_origin: wire.api_origin,
                     app_origin: wire.app_origin,
                     oidc,
-                    policy_public_key: wire.policy_public_key,
-                    policy_key_id: wire.policy_key_id,
+                    join_public_key: wire.join_public_key,
+                    join_key_id: wire.join_key_id,
                     meta: wire.meta,
                 })
             }
@@ -304,23 +296,23 @@ impl AuthConfig {
         }
     }
 
-    pub fn policy_public_key(&self) -> Option<&str> {
+    pub fn join_public_key(&self) -> Option<&str> {
         match self {
             Self::Clerk {
-                policy_public_key, ..
+                join_public_key, ..
             }
             | Self::Oidc {
-                policy_public_key, ..
-            } => policy_public_key
+                join_public_key, ..
+            } => join_public_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty()),
         }
     }
 
-    pub fn policy_key_id(&self) -> Option<&str> {
+    pub fn join_key_id(&self) -> Option<&str> {
         match self {
-            Self::Clerk { policy_key_id, .. } | Self::Oidc { policy_key_id, .. } => policy_key_id
+            Self::Clerk { join_key_id, .. } | Self::Oidc { join_key_id, .. } => join_key_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty()),
@@ -383,24 +375,53 @@ pub async fn fetch_auth_config_for(
     fetch_auth_config_with_client(api_base, &client).await
 }
 
+/// Fetches `GET <api_base>/v1/auth/config` with `Cache-Control: no-cache` (and no `If-None-Match`)
+/// so forced key-rotation / `UnknownKey` recovery bypasses proxy/CDN caching of stale metadata.
+pub async fn fetch_auth_config_fresh_for(
+    api_base: &str,
+    extra_ca_certs: Option<&Path>,
+) -> Result<AuthConfig, String> {
+    let client = crate::client_for(extra_ca_certs)?;
+    fetch_auth_config_with_client_fresh(api_base, &client).await
+}
+
 /// Fetches `GET <api_base>/v1/auth/config` using the supplied HTTP client.
 pub async fn fetch_auth_config_with_client(
     api_base: &str,
     client: &reqwest::Client,
 ) -> Result<AuthConfig, String> {
+    fetch_auth_config_with_client_opts(api_base, client, false).await
+}
+
+/// Fetches `GET <api_base>/v1/auth/config` with `Cache-Control: no-cache` using the supplied client.
+pub async fn fetch_auth_config_with_client_fresh(
+    api_base: &str,
+    client: &reqwest::Client,
+) -> Result<AuthConfig, String> {
+    fetch_auth_config_with_client_opts(api_base, client, true).await
+}
+
+async fn fetch_auth_config_with_client_opts(
+    api_base: &str,
+    client: &reqwest::Client,
+    no_cache: bool,
+) -> Result<AuthConfig, String> {
     let url = format!("{}/v1/auth/config", api_base.trim_end_matches('/'));
-    let response = client
+    let mut request = client
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .timeout(DISCOVERY_TIMEOUT)
+        .timeout(DISCOVERY_TIMEOUT);
+    if no_cache {
+        request = request.header(reqwest::header::CACHE_CONTROL, "no-cache");
+    }
+    let response = request
         .send()
         .await
         .map_err(|error| format!("Could not reach {url}: {error}"))?;
     if !response.status().is_success() {
         return Err(crate::refusal(response).await);
     }
-    response
-        .json::<AuthConfig>()
+    sikemux_base::json::response_json::<AuthConfig>(response)
         .await
         .map_err(|error| format!("The server returned an unreadable auth config: {error}"))
 }
@@ -624,5 +645,139 @@ mod tests {
         );
         assert!(device_pending_approval_reason(401, body).is_none());
         assert!(device_pending_approval_reason(403, r#"{"error":{"code":"forbidden"}}"#).is_none());
+    }
+
+    #[test]
+    fn parses_join_public_key_and_key_id_on_clerk_and_oidc() {
+        let pub_hex = "ab".repeat(32);
+        let oidc_json = format!(
+            r#"{{
+                "provider": "oidc",
+                "apiOrigin": "https://sikemux.swishx.example",
+                "appOrigin": "https://sikemux.swishx.example",
+                "joinPublicKey": "{pub_hex}",
+                "joinKeyId": "swishx-1",
+                "oidc": {{
+                    "providerKind": "microsoft",
+                    "label": "Entra ID",
+                    "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+                }}
+            }}"#
+        );
+        let oidc: AuthConfig = serde_json::from_str(&oidc_json).expect("oidc config");
+        assert_eq!(oidc.join_public_key(), Some(pub_hex.as_str()));
+        assert_eq!(oidc.join_key_id(), Some("swishx-1"));
+
+        let clerk_json = format!(
+            r#"{{
+                "provider": "clerk",
+                "apiOrigin": "https://api.sikemux.com",
+                "appOrigin": "https://app.sikemux.com",
+                "joinPublicKey": "  {pub_hex}  ",
+                "joinKeyId": "  prod-1  "
+            }}"#
+        );
+        let clerk: AuthConfig = serde_json::from_str(&clerk_json).expect("clerk config");
+        assert_eq!(clerk.join_public_key(), Some(pub_hex.as_str()));
+        assert_eq!(clerk.join_key_id(), Some("prod-1"));
+    }
+
+    #[test]
+    fn ignores_legacy_policy_signing_key_fields_in_auth_config() {
+        let json = r#"{
+            "provider": "oidc",
+            "apiOrigin": "https://sikemux.swishx.example",
+            "appOrigin": "https://sikemux.swishx.example",
+            "policyPublicKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "policyKeyId": "org-policy-v1",
+            "policyPublicKeys": [
+                {"keyId": "org-policy-v1", "publicKey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            ],
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Entra ID",
+                "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+            }
+        }"#;
+        let parsed: AuthConfig = serde_json::from_str(json).expect("legacy auth config");
+        assert_eq!(parsed.provider_name(), "oidc");
+        assert_eq!(parsed.api_origin(), "https://sikemux.swishx.example");
+    }
+
+    #[tokio::test]
+    async fn fetch_auth_config_fresh_sends_no_cache_while_default_stays_cache_friendly() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_resp = origin.clone();
+        let pub_hex = "cd".repeat(32);
+        let pub_hex_resp = pub_hex.clone();
+        let captured_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_headers);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                captured_clone.lock().unwrap().push(req);
+                let body = serde_json::json!({
+                    "provider": "oidc",
+                    "apiOrigin": origin_resp,
+                    "appOrigin": origin_resp,
+                    "joinPublicKey": pub_hex_resp,
+                    "joinKeyId": "prod-1",
+                    "oidc": {
+                        "providerKind": "microsoft",
+                        "label": "Entra ID",
+                        "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: public, max-age=300\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await.expect("write");
+            }
+        });
+
+        let normal = fetch_auth_config_for(&origin, None)
+            .await
+            .expect("normal fetch");
+        assert_eq!(normal.join_key_id(), Some("prod-1"));
+        assert_eq!(normal.join_public_key(), Some(pub_hex.as_str()));
+
+        let forced = fetch_auth_config_fresh_for(&origin, None)
+            .await
+            .expect("fresh fetch");
+        assert_eq!(forced.join_key_id(), Some("prod-1"));
+        assert_eq!(forced.join_public_key(), Some(pub_hex.as_str()));
+
+        server.await.expect("server join");
+
+        let headers = captured_headers.lock().unwrap();
+        assert_eq!(headers.len(), 2);
+        assert!(
+            !headers[0].contains("cache-control: no-cache"),
+            "normal periodic /v1/auth/config fetch should remain cache-friendly: {}",
+            headers[0]
+        );
+        assert!(
+            headers[1].contains("cache-control: no-cache"),
+            "forced UnknownKey /v1/auth/config fetch must send Cache-Control: no-cache: {}",
+            headers[1]
+        );
+        assert!(
+            !headers[1].contains("if-none-match:"),
+            "forced UnknownKey /v1/auth/config fetch must omit If-None-Match: {}",
+            headers[1]
+        );
     }
 }

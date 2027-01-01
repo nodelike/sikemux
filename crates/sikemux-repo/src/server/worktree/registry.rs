@@ -35,7 +35,7 @@ fn read_entries(file: &Path) -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<PathBuf>>(&text).unwrap_or_default()
+    sikemux_base::json::from_str::<Vec<PathBuf>>(&text).unwrap_or_default()
 }
 
 fn write_entries(file: &Path, roots: &BTreeSet<PathBuf>) {
@@ -46,7 +46,7 @@ fn write_entries(file: &Path, roots: &BTreeSet<PathBuf>) {
         return;
     }
     let list: Vec<&PathBuf> = roots.iter().collect();
-    let Ok(json) = serde_json::to_vec_pretty(&list) else {
+    let Ok(json) = sikemux_base::json::to_vec_pretty(&list) else {
         return;
     };
     let tmp = parent.join(format!(

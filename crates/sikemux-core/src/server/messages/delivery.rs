@@ -12,8 +12,8 @@ use super::mailbox::{
     awaited, by_person, put_back, settle_ms, Admitted, Held, Mailbox, Origin, Pasted, Queued, State,
 };
 use super::{
-    at_name, carry, log, ENTER_AFTER_PASTE, MAX_MISSED_PASTES, MESSAGING_TOOLS, PAIR_WINDOW_MS,
-    SETTLE_MS, TURN_OUTPUT_MS, WAKE_RETRY_MS,
+    at_name, carry, log, ENTER_AFTER_PASTE, MAX_MISSED_PASTES, MESSAGING_TOOLS, MID_TURN_RETRY_MS,
+    PAIR_WINDOW_MS, SETTLE_MS, TURN_OUTPUT_MS, WAKE_RETRY_MS,
 };
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat::{self, Delivery};
@@ -44,7 +44,7 @@ pub(super) async fn deliver_as(
     text: String,
 ) -> Result<Value, String> {
     if target.reach == Reach::Remote {
-        return carry(core, target, letter, None, None).await;
+        return carry(core, "", target, letter, None, None).await;
     }
     letter.awaited |= agent_stop::may_start(core, &letter.from_id, &target.agent_id);
     let mut queued = Queued {
@@ -53,6 +53,7 @@ pub(super) async fn deliver_as(
             from: letter.from_id.clone(),
             kind: letter.kind,
             awaited: letter.awaited,
+            prompt_wake: letter.prompt_wake,
             calm: letter.calm,
             group: letter.group.clone(),
         }),
@@ -322,16 +323,24 @@ async fn handed(
             }),
             _ => {
                 let one = std::slice::from_ref(queued);
+                let turn_seq = core
+                    .chats()
+                    .get(&target.agent_id)
+                    .filter(|chat| chat.turn_running())
+                    .map(|chat| chat.turn_seq());
                 let handed = hand(core, &target.agent_id, one).await;
                 if !matches!(handed, Ok(Delivery::Steered)) {
                     let mut state = mailbox.state.locked();
                     state.take_offered(&target.agent_id, &joined(one));
                 }
+                record_hand_outcome(core, mailbox, &target.agent_id, turn_seq, &handed, false);
                 drop(delivering_guard);
-                handed.map(|delivered| match delivered {
-                    Delivery::Steered => MessageOutcome::Steered,
-                    _ => MessageOutcome::NewTurn,
-                })
+                handed
+                    .map(|delivered| match delivered {
+                        Delivery::Steered => MessageOutcome::Steered,
+                        _ => MessageOutcome::NewTurn,
+                    })
+                    .map_err(HandError::reason)
             }
         };
         match delivered {
@@ -423,22 +432,100 @@ fn record_chief_wake(core: &Core, agent_id: &str) {
     core.activity_log().record_chief_wake(&harness);
 }
 
+const REFUSED_MID_TURN: &str = "is working and cannot read messages mid-turn";
+
+enum HandError {
+    Transient(&'static str),
+    Backoff(&'static str),
+    Unsteerable(&'static str),
+}
+
+impl HandError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Transient(reason) | Self::Backoff(reason) | Self::Unsteerable(reason) => reason,
+        }
+    }
+}
+
+fn record_hand_outcome(
+    core: &Core,
+    mailbox: &Mailbox,
+    agent_id: &str,
+    turn_seq: Option<u64>,
+    handed: &Result<Delivery, HandError>,
+    backoff_transient_mid_turn: bool,
+) {
+    match handed {
+        Ok(_) => {
+            mailbox.state.locked().refused_until.remove(agent_id);
+        }
+        Err(HandError::Unsteerable(_)) => {
+            if let Some(seq) = turn_seq {
+                if core
+                    .chats()
+                    .get(agent_id)
+                    .is_some_and(|chat| chat.turn_running() && chat.turn_seq() == seq)
+                {
+                    mailbox
+                        .state
+                        .locked()
+                        .unsteered
+                        .insert(agent_id.to_owned(), seq);
+                }
+            }
+        }
+        Err(HandError::Backoff(_)) => {
+            let backoff = if core
+                .chats()
+                .get(agent_id)
+                .is_some_and(|chat| chat.turn_running())
+            {
+                MID_TURN_RETRY_MS
+            } else {
+                SETTLE_MS
+            };
+            mailbox
+                .state
+                .locked()
+                .refused_until
+                .insert(agent_id.to_owned(), epoch_ms().saturating_add(backoff));
+        }
+        Err(HandError::Transient(_)) => {
+            if backoff_transient_mid_turn
+                && core
+                    .chats()
+                    .get(agent_id)
+                    .is_some_and(|chat| chat.turn_running())
+            {
+                mailbox.state.locked().refused_until.insert(
+                    agent_id.to_owned(),
+                    epoch_ms().saturating_add(MID_TURN_RETRY_MS),
+                );
+            }
+        }
+    }
+}
+
 /// Hands `queued` to the chat as one message, or says why it cannot take it
 /// now.
-async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery, &'static str> {
-    let chat = core.chats().get(agent_id).ok_or("is not running")?;
+async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery, HandError> {
+    let chat = core
+        .chats()
+        .get(agent_id)
+        .ok_or(HandError::Transient("is not running"))?;
     if !chat.is_ready() {
         chat.start_agent();
-        return Err("is still starting");
+        return Err(HandError::Transient("is still starting"));
     }
     if chat.message_waiting() {
-        return Err("has a prompt waiting");
+        return Err(HandError::Transient("has a prompt waiting"));
     }
     if chat.turn_running() && !queued.iter().any(Queued::is_urgent) {
-        return Err("is working");
+        return Err(HandError::Transient("is working"));
     }
     if !chat.turn_running() && !rested(core, agent_id, settle_ms(core, agent_id, queued)) {
-        return Err("has just finished a turn");
+        return Err(HandError::Transient("has just finished a turn"));
     }
     let paths: Vec<String> = queued
         .iter()
@@ -453,8 +540,22 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
             Ok(Delivery::NewTurn)
         }
         Ok(Delivery::Steered) => Ok(Delivery::Steered),
-        Ok(Delivery::TurnEnded) => Err("has just finished a turn"),
-        Ok(Delivery::Refused) | Err(_) => Err("is working and cannot read messages mid-turn"),
+        Ok(Delivery::TurnEnded) => {
+            if chat.turn_running() {
+                Err(HandError::Backoff("has just finished a turn"))
+            } else {
+                Err(HandError::Transient("has just finished a turn"))
+            }
+        }
+        Ok(Delivery::Busy) => Err(HandError::Backoff("is busy right now")),
+        Ok(Delivery::Refused) => {
+            if chat.turn_running() {
+                Err(HandError::Unsteerable(REFUSED_MID_TURN))
+            } else {
+                Err(HandError::Backoff(REFUSED_MID_TURN))
+            }
+        }
+        Err(_) => Err(HandError::Backoff("is not running")),
     }
 }
 
@@ -504,7 +605,7 @@ fn paste(core: &Arc<Core>, agent_id: &str, terminal: Arc<Session>, texts: Vec<Qu
     agent::note_input(core, &terminal, b"\r");
     session::queue_input(&terminal, typed, session::Typist::Other, Box::new(drop));
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(ENTER_AFTER_PASTE).await;
         let pending = core
             .harness()
@@ -729,12 +830,16 @@ pub(crate) fn prompt_settled(core: &Core, agent_id: &str, last_output_ms: u64) {
     }
 }
 
-/// Whether `agent_id` is gone from this host (neither saved in the workspace nor still running
-/// as an untracked chat or terminal, such as a remote worker in a managed host mirror).
+/// Whether `agent_id` is gone from this host (neither saved in the workspace, running as an
+/// untracked chat/terminal, tracked as a live remote worker, waiting in the spawn queue, nor
+/// currently booting under an admitted spawn permit).
 fn agent_closed(core: &Core, agent_id: &str) -> bool {
     core.workspaces().closed(agent_id)
         && core.chats().get(agent_id).is_none()
         && core.agent_session(agent_id).is_none()
+        && core.hosts().team.get(agent_id).is_none()
+        && !super::super::swarm_safety::is_queued_agent(core, agent_id)
+        && !super::super::swarm_safety::is_starting_agent(core, agent_id)
 }
 
 /// Gives each agent that has rested since its turn ended the messages
@@ -777,10 +882,12 @@ pub(crate) fn settle(core: &Arc<Core>) {
             delivering,
             unsteered,
             prompt_until,
+            refused_until,
             ..
         } = &mut *state;
-        unsteered.retain(|agent_id| waiting.contains_key(agent_id));
+        unsteered.retain(|agent_id, _| waiting.contains_key(agent_id));
         prompt_until.retain(|agent_id, until| waiting.contains_key(agent_id) && *until > now);
+        refused_until.retain(|agent_id, until| waiting.contains_key(agent_id) && *until > now);
         wake_failed.retain(|agent_id, _| waiting.contains_key(agent_id));
         missed_pastes
             .retain(|agent_id, _| waiting.contains_key(agent_id) || pasted.contains_key(agent_id));
@@ -826,7 +933,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     next = sooner(next, barrier_next);
     for (barrier, kind) in ready_barriers {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             super::group::deliver_group_digest(&core, &barrier, kind, None).await;
         });
     }
@@ -869,14 +976,53 @@ pub(crate) fn settle(core: &Arc<Core>) {
             if chat.turn_running() {
                 // A turn someone else started reads what waits at its next step, as it
                 // would a message sent now, rather than only once it has ended and rested.
-                let offer = mailbox.has_urgent_waiting(&agent_id)
-                    && !mailbox.state.locked().unsteered.contains(&agent_id);
-                if offer {
-                    deliver_later(core, agent_id, Pending::Turn);
+                let seq = chat.turn_seq();
+                let (unsteered_this_turn, retry_at) = {
+                    let state = mailbox.state.locked();
+                    (
+                        state.unsteered.get(&agent_id).copied() == Some(seq),
+                        state
+                            .refused_until
+                            .get(&agent_id)
+                            .copied()
+                            .filter(|until| *until > epoch_ms()),
+                    )
+                };
+                if mailbox.has_urgent_waiting(&agent_id) && !unsteered_this_turn {
+                    if let Some(until) = retry_at {
+                        next = sooner(next, Some(until));
+                    } else {
+                        deliver_later(core, agent_id, Pending::Turn);
+                    }
                 }
                 continue;
             }
-            mailbox.state.locked().unsteered.remove(&agent_id);
+            {
+                let mut state = mailbox.state.locked();
+                state.unsteered.remove(&agent_id);
+                if state
+                    .prompt_until
+                    .get(&agent_id)
+                    .is_none_or(|until| *until <= epoch_ms())
+                {
+                    if let Some(waiting) = state.waiting.get_mut(&agent_id) {
+                        for queued in waiting.iter_mut() {
+                            queued.after_turn = false;
+                        }
+                    }
+                }
+            }
+            if let Some(until) = mailbox
+                .state
+                .locked()
+                .refused_until
+                .get(&agent_id)
+                .copied()
+                .filter(|until| *until > epoch_ms())
+            {
+                next = sooner(next, Some(until));
+                continue;
+            }
             match rests_until(core, &agent_id, rest) {
                 Some(until) => next = sooner(next, Some(until)),
                 None => deliver_later(core, agent_id, Pending::Chat),
@@ -938,6 +1084,8 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
         state.offered.remove(agent_id);
         state.offered_last.remove(agent_id);
         state.prompt_until.remove(agent_id);
+        state.refused_until.remove(agent_id);
+        state.unsteered.remove(agent_id);
         let pasted = state.pasted.remove(agent_id).map(|pasted| pasted.texts);
         if pasted.is_some() {
             state.delivering.remove(agent_id);
@@ -1014,7 +1162,7 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mailbox = &core.harness().mailbox;
         let _delivering = DeliveringGuard {
             mailbox,
@@ -1037,25 +1185,41 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
                         state.take_offered(&agent_id, &joined(&texts));
                     }
                     match handed {
-                        Ok(_) => log(&core, &agent_id, &texts, MessageOutcome::Delivered),
-                        Err(_) => mailbox.put_back(&agent_id, texts),
+                        Ok(_) => {
+                            mailbox.state.locked().refused_until.remove(&agent_id);
+                            log(&core, &agent_id, &texts, MessageOutcome::Delivered);
+                        }
+                        Err(HandError::Backoff(_) | HandError::Unsteerable(_)) => {
+                            mailbox
+                                .state
+                                .locked()
+                                .refused_until
+                                .insert(agent_id.clone(), epoch_ms().saturating_add(SETTLE_MS));
+                            mailbox.put_back(&agent_id, texts);
+                        }
+                        Err(HandError::Transient(_)) => {
+                            mailbox.put_back(&agent_id, texts);
+                        }
                     }
                 }
             }
             Pending::Turn => {
                 let texts = mailbox.take_for_turn(&agent_id);
                 if !texts.is_empty() {
+                    let seq = core
+                        .chats()
+                        .get(&agent_id)
+                        .filter(|chat| chat.turn_running())
+                        .map(|chat| chat.turn_seq());
                     let handed = hand(&core, &agent_id, &texts).await;
                     if !matches!(handed, Ok(Delivery::Steered)) {
                         let mut state = mailbox.state.locked();
                         state.take_offered(&agent_id, &joined(&texts));
                     }
+                    record_hand_outcome(&core, mailbox, &agent_id, seq, &handed, true);
                     match handed {
                         Ok(_) => log(&core, &agent_id, &texts, MessageOutcome::Delivered),
-                        Err(_) => {
-                            mailbox.state.locked().unsteered.insert(agent_id.clone());
-                            mailbox.put_back(&agent_id, texts);
-                        }
+                        Err(_) => mailbox.put_back(&agent_id, texts),
                     }
                 }
             }
@@ -1152,7 +1316,7 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
             let core = core.clone();
             let worker = agent_id.to_owned();
             let reason = reason.to_owned();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let text = format!("Could not wake to read your message: {reason}");
                 if !super::group::fail_member(
                     &core,

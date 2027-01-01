@@ -71,8 +71,9 @@ final class AccountAPIClient {
 
     /// Brings a file's bytes down to a temporary file, which the caller moves where it keeps it.
     func download(_ path: String) async throws -> URL {
+        let request = try await signedIn("GET", path)
         let (file, response) = try await reach {
-            try await URLSession.shared.download(for: try await signedIn("GET", path))
+            try await URLSession.shared.download(for: request)
         }
         try check(response, Data())
         return file
@@ -165,12 +166,19 @@ final class AccountAPIClient {
                 return answer.body
             }
         #endif
-        var request = signedOut ? try plain(method, path) : try await signedIn(method, path)
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONEncoder().encode(body)
+        let encodedBody = try body.map { try JSONEncoder().encode($0) }
+        func sendOnce(fresh: Bool) async throws -> (Data, URLResponse) {
+            var request = signedOut ? try plain(method, path) : try await signedIn(method, path, fresh: fresh)
+            if let encodedBody {
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = encodedBody
+            }
+            return try await reach { try await URLSession.shared.data(for: request) }
         }
-        let (data, response) = try await reach { try await URLSession.shared.data(for: request) }
+        var (data, response) = try await sendOnce(fresh: false)
+        if !signedOut, (response as? HTTPURLResponse)?.statusCode == 401 {
+            (data, response) = try await sendOnce(fresh: true)
+        }
         try check(response, data)
         return (response as? HTTPURLResponse)?.statusCode == 204 ? Data("{}".utf8) : data
     }
@@ -189,12 +197,19 @@ final class AccountAPIClient {
         return request
     }
 
-    private func signedIn(_ method: String, _ path: String) async throws -> URLRequest {
+    private func signedIn(_ method: String, _ path: String, fresh: Bool = false) async throws -> URLRequest {
         var request = try plain(method, path)
         do {
-            request.setValue("Bearer \(try await tokenProvider(false))", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(try await tokenProvider(fresh))", forHTTPHeaderField: "Authorization")
+        } catch let problem as ApiProblem {
+            throw problem
         } catch {
-            throw ApiProblem(status: 401, code: .unauthorized, message: String(localized: "Sign in again."))
+            switch try TokenErrorMapper.classify(error, offlineMessage: AccountAPI.offline) {
+            case .unauthorized(let message):
+                throw ApiProblem(status: 401, code: .unauthorized, message: message)
+            case .preserve(let status, let message):
+                throw ApiProblem(status: status, code: nil, message: message)
+            }
         }
         return request
     }

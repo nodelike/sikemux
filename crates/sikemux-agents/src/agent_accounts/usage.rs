@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_process::command::AsyncCommand;
 use sikemux_process::sync::Locked;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 pub use sikemux_view::agent_accounts::{
     ResetKind, ResetOutcome, Resets, Usage, UsageResetAt, UsageWindow, ACCOUNT_NEEDS_VERIFICATION,
     LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
@@ -123,7 +123,7 @@ fn readings() -> &'static Mutex<Readings> {
 pub fn keep_readings_in(file: PathBuf) {
     let kept = std::fs::read(&file)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
         .unwrap_or_default();
     *readings().locked() = Readings {
         file: Some(file),
@@ -1029,7 +1029,7 @@ fn parse_codex_usage_result(result: &Value) -> Usage {
                 .iter()
                 .map(|(key, value)| (key.as_str(), value))
                 .collect::<Vec<_>>();
-            rows.sort_by(|(left, _), (right, _)| {
+            sikemux_base::sort::by(&mut rows, |(left, _), (right, _)| {
                 (left != &"codex", *left).cmp(&(right != &"codex", *right))
             });
             rows

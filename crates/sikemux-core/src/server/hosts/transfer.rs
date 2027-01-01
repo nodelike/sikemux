@@ -33,6 +33,7 @@ use crate::agent_catalog::{self, AgentKind};
 use crate::sessions::{carry, delete, SavedRef};
 use sikemux_view::layout::Tab;
 use sikemux_view::workspace::{AgentBuddy, WorkspaceAgent};
+use sikemux_wire::protocol::PermissionMode;
 
 /// Long enough to send a project's chats over a slow link.
 const TAKE_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -50,6 +51,8 @@ struct Carried {
     resume_id: String,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<PermissionMode>,
     buddy: Option<AgentBuddy>,
     /// Its files, in the order the body holds them, with their sizes.
     files: Vec<(String, u64)>,
@@ -355,6 +358,7 @@ fn gather(
                     resume_id: resume,
                     model: agent.model,
                     effort: agent.effort,
+                    permission_mode: Some(agent.permission_mode),
                     buddy: agent.buddy,
                     files,
                 })
@@ -422,7 +426,7 @@ async fn close_here(core: &Arc<Core>, chat: &Sent) -> Result<(), String> {
     if core.workspaces().agent(&chat.id).is_none() {
         return Ok(());
     }
-    if !core.chats().stop_if_idle(&chat.id) {
+    if !core.chats().stop_if_idle_and_wait(&chat.id).await {
         return Err("it began a turn".into());
     }
     workspace::close_agent(core, chat.id.clone()).map_err(|error| error.to_string())?;
@@ -480,7 +484,9 @@ pub(super) async fn untake_here(core: &Arc<Core>, untake: Untake) -> Answer {
                 remove_files(&taken.made);
                 continue;
             };
-            if !core.chats().stop_if_idle(&id) || workspace::close_agent(core, id).is_err() {
+            if !core.chats().stop_if_idle_and_wait(&id).await
+                || workspace::close_agent(core, id).is_err()
+            {
                 kept.push(agent.title);
                 continue;
             }
@@ -505,7 +511,7 @@ pub(super) async fn take_here(core: &Arc<Core>, params: Take, body: Option<Recei
         Some(work) => work,
         None => project.path.to_string_lossy().into_owned(),
     };
-    let mode = core.workspace_view().permission_mode;
+    let default_mode = core.workspace_view().permission_mode;
     let mut reader = match &body {
         Some(body) => Some(std::fs::File::open(body.path()).map_err(|error| error.to_string())?),
         None => None,
@@ -542,6 +548,10 @@ pub(super) async fn take_here(core: &Arc<Core>, params: Take, body: Option<Recei
             agents.insert(chat.id, held.id);
             continue;
         }
+        let mode = workspace::clamp_for_provider(
+            &chat.provider,
+            chat.permission_mode.unwrap_or(default_mode),
+        );
         let mut draft = Map::new();
         draft.insert("provider".into(), chat.provider.into());
         draft.insert("project".into(), project.id.clone().into());
@@ -575,4 +585,65 @@ pub(super) async fn take_here(core: &Arc<Core>, params: Take, body: Option<Recei
         .await
         .map_err(|error| error.to_string())?;
     Ok(json!({ "agents": agents, "tabs": laid }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workspace::AddProjectParamsExt;
+    use crate::server::ServerCore;
+    use sikemux_calls::workspace::{AddProjectParams, DefaultsParams};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn take_here_preserves_carried_bypass_mode_when_receiver_default_is_safe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let proj_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&proj_dir).expect("proj");
+        let core = Core::new(Default::default(), Some(&data)).expect("core");
+        let project = workspace::add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .expect("project");
+        workspace::set_defaults(
+            &core,
+            DefaultsParams {
+                permission_mode: PermissionMode::WorkspaceWrite,
+            },
+        )
+        .await
+        .expect("set safe default");
+        assert_eq!(
+            core.workspace_view().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+
+        let take = Take {
+            project: project.id.clone(),
+            from: "/from/proj".into(),
+            work: None,
+            chats: vec![Carried {
+                id: "ag-src".into(),
+                provider: "claude".into(),
+                title: "YOLO chat".into(),
+                renamed: true,
+                cwd: "/from/proj".into(),
+                resume_id: "00000000-0000-4000-8000-000000000001".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some(PermissionMode::Bypass),
+                buddy: None,
+                files: Vec::new(),
+            }],
+            tabs: Vec::new(),
+        };
+        let answer = take_here(&core, take, None).await.expect("take_here");
+        let new_id = answer["agents"]["ag-src"].as_str().expect("new agent id");
+        let agent = core.workspaces().agent(new_id).expect("draft agent");
+        assert_eq!(
+            agent.permission_mode,
+            PermissionMode::Bypass,
+            "session transfer must preserve carried Bypass mode instead of downgrading to receiver default Safe"
+        );
+    }
 }

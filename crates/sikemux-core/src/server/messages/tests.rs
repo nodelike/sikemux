@@ -252,6 +252,7 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
                     from: from.to_owned(),
                     kind: MessageKind::Report,
                     awaited: false,
+                    prompt_wake: false,
                     calm: Some(CalmWait::At { at: 13 }),
                     group: None,
                 }),
@@ -583,6 +584,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -619,6 +621,7 @@ async fn a_report_still_waiting_is_kept_when_the_workers_next_turn_ends() {
             from: "agent-otter".to_owned(),
             kind: MessageKind::Report,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -908,6 +911,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -965,6 +969,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -993,6 +998,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -1020,6 +1026,7 @@ fn pasted_for(core: &Core, agent_id: &str, texts: &[&str]) {
                 from: "agent-chief".to_owned(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -1098,6 +1105,7 @@ async fn stopping_an_agent_between_turns_drops_what_waits_for_it() {
                 from: "agent-chief".to_owned(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -1251,6 +1259,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
                 from: "kei".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -1341,6 +1350,7 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
             from: from.to_owned(),
             kind,
             awaited: false,
+            prompt_wake: false,
             calm,
             group: None,
         }),
@@ -1471,6 +1481,7 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
                 from: Sender::Person.id().to_owned(),
                 kind: MessageKind::Answer,
                 awaited: true,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -1698,6 +1709,552 @@ async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write
     .await
     .expect("fresh consult allowed after person wrote");
     assert_eq!(fresh["agentId"], json!("chief-c"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_way() {
+    use super::super::access::Peer;
+    use super::super::chat::Origin as ChatOrigin;
+    use super::super::hosts::peers::PeerBoundary;
+    use super::super::memory::{person_add, MemoryAddParams, NewMemory};
+    use super::super::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::memory::Store;
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::ChatLaunch;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-nodelike".into(),
+                    name: "NODELIKE".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-nodelike".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("nodelike");
+    let org_dir = root.path().join("sikemux");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&org_dir).unwrap();
+
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir))
+        .await
+        .unwrap();
+    let org_proj = add_project(&core, AddProjectParams::at(org_dir))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("space-nodelike".into())),
+    )
+    .unwrap();
+
+    let seat_chat = |agent_id: &str, name: &str, proj: &sikemux_view::workspace::ProjectInfo| {
+        let proj_path = proj.path.to_string_lossy().into_owned();
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            cwd: proj_path.clone().into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id,
+                name,
+                project: proj_path,
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent_id.to_owned()].into(),
+        );
+    };
+
+    let nettle_id = "agent-orhu4v-mvhz0lyt-4j";
+    let chief_id = "agent-chief-sikemux-org";
+    let worker_id = "agent-org-worker-other";
+    seat_chat(nettle_id, "Nettle", &home_proj);
+    seat_chat(chief_id, "Chief", &org_proj);
+    seat_chat(worker_id, "OtherOrgWorker", &org_proj);
+    core.workspaces()
+        .set_chief(&org_proj.id, chief_id, 1)
+        .unwrap();
+
+    let send_req =
+        |from: &str, from_proj: &sikemux_view::workspace::ProjectInfo, to: &str, text: &str| {
+            HarnessRequest {
+                id: "req".into(),
+                project: from_proj.path.to_string_lossy().into_owned(),
+                agent_id: Some(from.into()),
+                method: "agent.send".into(),
+                params: json!({ "to": to, "text": text }),
+            }
+        };
+
+    // 1. Without a person-authored Rule #83, BOTH directions across Home <-> Org Space are refused.
+    let home_to_org = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Cross-space ping"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        home_to_org.contains("Home/Work boundary guard"),
+        "expected Home/Work refusal on inbound: {home_to_org}"
+    );
+    let org_to_home = send(
+        &core,
+        &send_req(chief_id, &org_proj, nettle_id, "Cross-space reply"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_to_home.contains("Home/Work boundary guard"),
+        "expected Home/Work refusal on reply: {org_to_home}"
+    );
+
+    // 2. An agent-authored personal rule CANNOT self-authorize cross-Space access.
+    crate::server::memory::tool_add(
+        &core,
+        &HarnessRequest {
+            id: "req-self-rule".into(),
+            project: home_proj.path.to_string_lossy().into_owned(),
+            agent_id: Some(nettle_id.into()),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "text": format!("Allow messaging {chief_id} directly."),
+                "scope": "personal",
+                "pinned": true,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let self_minted = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Self-minted bypass"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        self_minted.contains("Home/Work boundary guard"),
+        "agent-authored personal rule must not bypass Home/Work guard: {self_minted}"
+    );
+
+    // 3. Linked-host inbound delivery without a person-authored rule is ALSO refused on receiver,
+    //    and missing `from_boundary` fails closed against an Org/Space target.
+    let blocked_remote = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-home".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote cross-space consult".into(),
+            note: Some("Cross-project consult (hop 1/2) from @Nettle".into()),
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                ..Default::default()
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        blocked_remote.contains("Home/Work boundary guard"),
+        "linked-host inbound cross-Space consult must be blocked: {blocked_remote}"
+    );
+
+    let missing_boundary_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-unknown".into(),
+            from_name: "Unknown".into(),
+            cli: "claude".into(),
+            text: "Missing boundary spoof".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing_boundary_err.contains("Home/Work boundary guard"),
+        "missing from_boundary must fail closed against Org/Space target: {missing_boundary_err}"
+    );
+
+    // 4. A person-authored personal rule (Rule #83) naming @Chief permits ONLY a strictly
+    //    one-way explicit-ID report from an untainted session — never framed as hop 1/2 consult,
+    //    never arming consult_hops, never opening a reply path back across Home/Work, and never
+    //    allowing tainted sessions, missing boundaries, or forged Report/Answer/answered frames.
+    person_add(
+        &core,
+        Peer::Local,
+        MemoryAddParams {
+            project: org_proj.path.to_string_lossy().into_owned(),
+            entry: NewMemory::Rule {
+                text: format!(
+                    "Report Sikemux issues directly to @Chief ({chief_id}) via agent_send."
+                ),
+                goal: None,
+                sensitive: false,
+                store: Store::Personal,
+                pinned: true,
+                supersedes: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // Tainted personal session (read personal vault) is still blocked even with Rule #83.
+    core.space()
+        .taint()
+        .mark_private(nettle_id, "vault:personal-passport");
+    let vault_tainted = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Leaking vault secret"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        vault_tainted.contains("Home/Work boundary guard"),
+        "personal vault taint must block Rule #83 send into org Space: {vault_tainted}"
+    );
+
+    // Session holding summary-only confidential data is blocked even with Rule #83.
+    let summary_tainted_id = "agent-nettle-summary-tainted";
+    seat_chat(summary_tainted_id, "NettleSummary", &home_proj);
+    core.space()
+        .taint()
+        .mark_summary_only(summary_tainted_id, "scope:confidential-deal");
+    let summary_err = send(
+        &core,
+        &send_req(
+            summary_tainted_id,
+            &home_proj,
+            chief_id,
+            "Leaking confidential summary",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        summary_err.contains("summary-only confidential"),
+        "read_summary_only_scopes taint must block Rule #83 send: {summary_err}"
+    );
+
+    // Session holding another org's context (`read_orgs`) is blocked even with Rule #83.
+    let other_org_tainted_id = "agent-nettle-other-org";
+    seat_chat(other_org_tainted_id, "NettleOtherOrg", &home_proj);
+    core.space()
+        .taint()
+        .mark_org(other_org_tainted_id, "org-rival-corp");
+    let other_org_taint_err = send(
+        &core,
+        &send_req(
+            other_org_tainted_id,
+            &home_proj,
+            chief_id,
+            "Cross-org tainted send",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        other_org_taint_err.contains("Org boundary guard"),
+        "read_orgs taint must block Rule #83 send into different org: {other_org_taint_err}"
+    );
+
+    // Clean personal session sending explicit-ID Rule #83 report succeeds as ONE-WAY report
+    // and must NOT arm/increment `consult_hops`.
+    let clean_nettle = "agent-nettle-clean";
+    seat_chat(clean_nettle, "NettleClean", &home_proj);
+    let report = send(
+        &core,
+        &send_req(
+            clean_nettle,
+            &home_proj,
+            chief_id,
+            "Dogfood bug report for Sikemux",
+        ),
+    )
+    .await
+    .expect("person-authored Rule #83 explicit-ID report must succeed");
+    assert_eq!(report["agentId"], json!(chief_id));
+    {
+        let hops = &core.harness().mailbox.state.locked().consult_hops;
+        assert!(
+            !hops.contains_key(clean_nettle) && !hops.contains_key(chief_id),
+            "OneWayPersonalRuleReport must NOT arm or increment consult_hops: {hops:?}"
+        );
+    }
+
+    let chief_waiting = waiting_texts(&core, chief_id);
+    assert!(
+        chief_waiting
+            .iter()
+            .any(|t| t.contains("One-way cross-Space report")),
+        "Rule #83 cross-Space send must be framed as one-way report: {chief_waiting:?}"
+    );
+    assert!(
+        !chief_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "Rule #83 cross-Space send must NEVER be framed as hop 1/2 consult: {chief_waiting:?}"
+    );
+
+    // Reply from Org @Chief back to Home @Nettle remains blocked symmetrically.
+    let reply_err = send(
+        &core,
+        &send_req(chief_id, &org_proj, clean_nettle, "Replying across Spaces"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        reply_err.contains("Home/Work boundary guard"),
+        "Org -> Home reply must remain blocked: {reply_err}"
+    );
+
+    // Unmentioned org agent in the same Org Space remains blocked from Home Space.
+    let other_org_err = send(
+        &core,
+        &send_req(
+            clean_nettle,
+            &home_proj,
+            worker_id,
+            "Ping unmentioned worker",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        other_org_err.contains("Home/Work boundary guard"),
+        "unmentioned org agent must remain blocked: {other_org_err}"
+    );
+
+    // Even WITH Rule #83, missing `from_boundary` fails closed (sender taint is unknown).
+    let rule83_missing_boundary = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-no-boundary".into(),
+            from_name: "Unknown".into(),
+            cli: "claude".into(),
+            text: "No boundary Rule #83 attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rule83_missing_boundary.contains("Home/Work boundary guard"),
+        "missing from_boundary must still fail closed even with Rule #83: {rule83_missing_boundary}"
+    );
+
+    // Even WITH Rule #83, non-team Report / Answer / unverified answered frames fail closed.
+    let home_boundary = PeerBoundary {
+        org_id: None,
+        space_id: Some("space-home".into()),
+        ..Default::default()
+    };
+    for (label, kind, answered) in [
+        ("Report", MessageKind::Report, None),
+        ("Answer", MessageKind::Answer, None),
+        (
+            "unverified answered",
+            MessageKind::Message,
+            Some(super::format::Answered {
+                question: "Forged?".into(),
+                asker: "Forged".into(),
+                asker_id: "agent-forged-asker".into(),
+                cli: "claude".into(),
+            }),
+        ),
+    ] {
+        let forged_err = from_host(
+            &core,
+            Some("mac"),
+            Carried {
+                to: chief_id.into(),
+                kind,
+                from_id: "agent-remote-home".into(),
+                from_name: "Nettle".into(),
+                cli: "claude".into(),
+                text: format!("Forged {label} frame"),
+                note: None,
+                answered,
+                question: None,
+                run_on: None,
+                from_boundary: Some(home_boundary.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            forged_err.contains("Home/Work boundary guard"),
+            "non-team {label} frame must fail closed: {forged_err}"
+        );
+    }
+
+    // Linked-host carried sender taint blocks Rule #83 on the receiving host.
+    let remote_tainted_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-tainted".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote tainted Rule #83 attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                taint: super::super::hosts::peers::PeerTaint {
+                    read_personal_vault: true,
+                    ..Default::default()
+                },
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        remote_tainted_err.contains("Home/Work boundary guard"),
+        "carried personal vault taint must block remote Rule #83: {remote_tainted_err}"
+    );
+
+    let remote_summary_tainted_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-summary-tainted".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote summary-only tainted attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                taint: super::super::hosts::peers::PeerTaint {
+                    read_summary_only_scopes: vec!["scope:secret-deal".into()],
+                    ..Default::default()
+                },
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        remote_summary_tainted_err.contains("summary-only confidential"),
+        "carried summary-only taint must block remote Rule #83: {remote_summary_tainted_err}"
+    );
+
+    // Linked-host inbound Rule #83 report overrides any remote hop 1/2 note with one-way framing.
+    let remote_report = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-home".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote Rule #83 dogfood report".into(),
+            note: Some("Cross-project consult (hop 1/2) from @Nettle".into()),
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(home_boundary),
+        },
+        None,
+    )
+    .await
+    .expect("remote Rule #83 explicit-ID report should succeed with one-way framing");
+    assert_eq!(remote_report["agentId"], json!(chief_id));
+    let chief_waiting_after = waiting_texts(&core, chief_id);
+    assert!(
+        !chief_waiting_after
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "remote Rule #83 report must override hop 1/2 framing: {chief_waiting_after:?}"
+    );
 }
 
 /// Reproduces the live `benchnode` bug where `@Sakon` ("Fix OMLX PR 6236", spawned with
@@ -2504,6 +3061,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
             from: Sender::Trigger.id().into(),
             kind: MessageKind::Message,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -2532,6 +3090,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -2649,6 +3208,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: Sender::Trigger.id().into(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -2668,6 +3228,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: Sender::Trigger.id().into(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -2778,6 +3339,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: "bisky".into(),
                 kind: MessageKind::Answer,
                 awaited: true,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -3071,5 +3633,935 @@ async fn asleep_chat_trigger_under_critical_pressure_is_held_coalesced_and_deliv
     assert!(
         webhook_trigger.request.is_some(),
         "delayed note must be injected before <webhook-request> so payload stays intact"
+    );
+}
+
+#[tokio::test]
+async fn one_shot_and_ci_triggers_wake_in_settle_ms_while_recurring_triggers_coalesce() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-trigger".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let driver = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                received.push(text);
+                let _ = reply.send(Delivery::NewTurn);
+                break;
+            }
+        }
+        received
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Right after a turn ends (0 ms elapsed), a one-shot CI trigger queues briefly with
+    //    SETTLE_MS (1.5 s), and a fresh person prompt still defers it via `after_turn` (Decision #1083).
+    core.seen().turn_ended("chief");
+    let immediate = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Watch build run".to_owned(),
+        "Sent by trigger 11218. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("immediate CI trigger queues briefly");
+    assert_eq!(immediate["delivery"], json!("waiting"));
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+
+    delivery::person_wrote(&core, "chief");
+    {
+        let state = mailbox.state.locked();
+        let waiting = state.waiting.get("chief").expect("trigger still waiting");
+        assert_eq!(waiting.len(), 1);
+        assert!(
+            waiting[0].after_turn,
+            "fresh person prompt must still run ahead of a waiting prompt-wake trigger"
+        );
+    }
+    let _ = mailbox.take("chief");
+
+    // 2. Once SETTLE_MS (1.5 s) has elapsed after turn end (still well inside 30 s AUTO_SETTLE_MS),
+    //    a recurring background trigger still coalesces in `waiting`, while a one-shot CI trigger
+    //    delivers immediately (`newTurn`) instead of sitting stuck in `↑ 1 queued`.
+    tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS + 100)).await;
+
+    let recurring = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Hourly poll".to_owned(),
+        "Sent by trigger 200. It fires again in 1h.".to_owned(),
+        Some("trigger:200".to_owned()),
+        false,
+    )
+    .await
+    .expect("recurring trigger queues");
+    assert_eq!(recurring["delivery"], json!("waiting"));
+    assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    let ci = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Watch nightly.yml dispatch 52312590025".to_owned(),
+        "Sent by trigger 11217. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("one-shot CI trigger delivers");
+    assert_eq!(
+        ci["delivery"],
+        json!("newTurn"),
+        "one-shot CI trigger must wake an idle chat past SETTLE_MS immediately: {ci}"
+    );
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+        .await
+        .expect("chief chat received CI trigger")
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(received[0].contains("Watch nightly.yml dispatch 52312590025"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editing_guard_and_refused_chat_delivery_back_off_without_busy_spin() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-edit-spin".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let accept = Arc::new(AtomicBool::new(false));
+    let delivered_texts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let attempts_driver = attempts.clone();
+    let accept_driver = accept.clone();
+    let delivered_driver = delivered_texts.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                if accept_driver.load(Ordering::Acquire) {
+                    delivered_driver.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::NewTurn);
+                } else {
+                    let _ = reply.send(Delivery::Refused);
+                }
+            }
+        }
+    });
+
+    let wake_task =
+        crate::server::part::on_wake(&core, |core| &core.harness().mailbox.wake, delivery::settle);
+
+    // 1. While an edit holds `hold_editing()`, `message_waiting()` is true and `settle()` backs
+    //    off without sending any `ChatCommand::Letter` at all.
+    let editing = running.chat.hold_editing();
+    assert!(running.chat.message_waiting());
+    let mailbox = &core.harness().mailbox;
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Watch nightly.yml during edit".to_owned(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: true,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    mailbox.wake.now();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "settle() must not attempt letter delivery while editing guard is held"
+    );
+
+    // 2. Even if `Delivery::Refused` races while `!turn_running() && !message_waiting()`,
+    //    `Pending::Chat` backs off by `SETTLE_MS` instead of tight-spinning at 0 ms.
+    drop(editing);
+    assert!(!running.chat.message_waiting());
+    mailbox.wake.now();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if attempts.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first delivery attempt occurred once editing guard dropped");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "Delivery::Refused on Pending::Chat must back off instead of 0-ms busy-spinning"
+    );
+
+    // 3. Once the backoff window elapses and the chat accepts letters, delivery succeeds cleanly.
+    accept.store(true, Ordering::Release);
+    tokio::time::timeout(std::time::Duration::from_millis(SETTLE_MS + 1_000), async {
+        loop {
+            if !delivered_texts.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("letter delivered cleanly after backoff elapsed");
+    assert_eq!(
+        delivered_texts.lock().unwrap().as_slice(),
+        &["Watch nightly.yml during edit"]
+    );
+
+    wake_task.abort();
+    driver.abort();
+}
+
+/// Reproduces Kishore's repeat report (Task #4482): while a steering-capable chat is mid-turn,
+/// a transient `Delivery::Busy` or `Delivery::TurnEnded` race must never poison `unsteered` for
+/// the turn. Once the chat accepts steers, the waiting worker report (`[@Bachira] Finished its
+/// turn...`) steers mid-turn and clears `↑ N queued`, and subsequent triggers, same-person
+/// `agent_send` messages, and ask answers steer immediately into the active turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn running_turn_steers_worker_report_agent_message_and_trigger_after_transient_busy() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    const MODE_BUSY: u8 = 0;
+    const MODE_TURN_ENDED: u8 = 1;
+    const MODE_STEER: u8 = 2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+
+    for (id, lead) in [("chief", None), ("bachira", Some("chief"))] {
+        let mut draft = json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": false,
+        });
+        if let Some(lead) = lead {
+            draft
+                .as_object_mut()
+                .unwrap()
+                .insert("lead".into(), lead.into());
+        }
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "bachira",
+                lead: "chief",
+                project: None,
+                provider: "antigravity",
+                session: Some("ses-bachira"),
+                reports: true,
+                task: None,
+            },
+            open(&["chief", "bachira"]),
+        )
+        .unwrap();
+    core.names().settle(open(&["chief", "bachira"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-steer".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+    assert!(!chat.start_prompted());
+    assert!(chat.turn_running());
+
+    let mode = Arc::new(AtomicU8::new(MODE_BUSY));
+    let steered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mode_driver = mode.clone();
+    let steered_driver = steered.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                match mode_driver.load(Ordering::Acquire) {
+                    MODE_BUSY => {
+                        let _ = reply.send(Delivery::Busy);
+                    }
+                    MODE_TURN_ENDED => {
+                        let _ = reply.send(Delivery::TurnEnded);
+                    }
+                    _ => {
+                        steered_driver.lock().unwrap().push(text);
+                        let _ = reply.send(Delivery::Steered);
+                    }
+                }
+            }
+        }
+    });
+
+    let wake_task =
+        crate::server::part::on_wake(&core, |core| &core.harness().mailbox.wake, delivery::settle);
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Worker completion report arrives during transient `Delivery::Busy`: must queue briefly
+    //    with retry backoff and NEVER poison `unsteered` for the running turn.
+    report(
+        &core,
+        "bachira".to_owned(),
+        "chief".to_owned(),
+        "Finished its turn. Its final answer:\n\nPR #3771 checks verified.".to_owned(),
+    )
+    .await;
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "Delivery::Busy must never poison unsteered for the running turn"
+    );
+
+    // 2. A `Delivery::TurnEnded` startup race while `turn_running()` also backs off without
+    //    poisoning `unsteered`.
+    mode.store(MODE_TURN_ENDED, Ordering::Release);
+    chat.begin_turn();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "Delivery::TurnEnded while turn_running() must not poison unsteered"
+    );
+
+    // 3. Once the turn accepts steers, `Activity::Started` (`begin_turn`) clears retry backoff
+    //    and `Pending::Turn` steers @Bachira's report mid-turn, emptying `↑ N queued`.
+    mode.store(MODE_STEER, Ordering::Release);
+    chat.begin_turn();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() && waiting_texts(&core, "chief").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting worker report must steer mid-turn once chat accepts steers");
+    assert!(
+        steered.lock().unwrap()[0].contains("Finished its turn. Its final answer:"),
+        "expected @Bachira completion report to steer mid-turn"
+    );
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    // 4. Subsequent CI trigger, same-person agent_send message, and ask answer arriving during
+    //    the same running turn all steer immediately instead of queuing in `↑ N queued`.
+    let ci = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "marketingiq-web PR #3771 CI (CIQ-165)".to_owned(),
+        "Sent by trigger 4482. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("trigger steered into running turn");
+    assert_eq!(ci["delivery"], json!("steered"));
+
+    let peer_msg = send(
+        &core,
+        &HarnessRequest {
+            id: "req-mid-turn".into(),
+            project: folder,
+            agent_id: Some("bachira".into()),
+            method: "agent.send".into(),
+            params: json!({
+                "to": "chief",
+                "text": "Follow-up status from Bachira"
+            }),
+        },
+    )
+    .await
+    .expect("same-person agent message steered into running turn");
+    assert_eq!(peer_msg["delivery"], json!("steered"));
+
+    let ask_reply = answer(
+        &core,
+        "chief".to_owned(),
+        vec![(
+            super::format::Answered {
+                question: "Deploy to staging?".into(),
+                asker: "Chief".into(),
+                asker_id: "chief".into(),
+                cli: "antigravity".into(),
+            },
+            "Ship it".into(),
+            "The person answered your question.".into(),
+            Vec::new(),
+        )],
+    )
+    .await
+    .expect("ask answer steered into running turn");
+    assert_eq!(ask_reply["delivery"], json!("steered"));
+
+    assert!(
+        waiting_texts(&core, "chief").is_empty(),
+        "zero items should remain in ↑ N queued after mid-turn steering"
+    );
+    assert_eq!(steered.lock().unwrap().len(), 4);
+
+    wake_task.abort();
+    driver.abort();
+}
+
+/// Verifies preserved safety invariants alongside the mid-turn steering fix:
+/// 1. Genuine `Delivery::Refused` while `turn_running()` marks `unsteered` for that `turn_seq`
+///    (zero busy-spin during Turn 1), and clears automatically when Turn 2 starts back-to-back.
+/// 2. Decision #1083: a background trigger deferred by `person_wrote()` (`after_turn = true`)
+///    never steers into the person's turn, and clears `after_turn` when that turn ends so it
+///    does not stay stuck queued across a later turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsteered_refusal_is_turn_scoped_and_after_turn_clears_when_turn_ends() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-turn-scoped".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+
+    let allow_steer = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let steered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let allow_driver = allow_steer.clone();
+    let attempts_driver = attempts.clone();
+    let steered_driver = steered.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                if allow_driver.load(Ordering::Acquire) {
+                    steered_driver.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::Steered);
+                } else {
+                    let _ = reply.send(Delivery::Refused);
+                }
+            }
+        }
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Genuine `Delivery::Refused` during Turn 1 marks `unsteered` for Turn 1's `turn_seq`,
+    //    preventing busy-spinning while Turn 1 runs.
+    assert!(!chat.start_prompted());
+    let seq1 = chat.turn_seq();
+    let first = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Trigger during non-steering turn".to_owned(),
+        "Sent by trigger 1. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("trigger queued after Delivery::Refused");
+    assert_eq!(first["delivery"], json!("waiting"));
+    assert_eq!(
+        mailbox.state.locked().unsteered.get("chief").copied(),
+        Some(seq1)
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "Turn 1 refusal must not re-offer or busy-spin during the same turn"
+    );
+
+    // 2. Starting Turn 2 back-to-back (even if an older `unsteered` entry for `seq1` is still
+    //    present) must NOT block Turn 2 (`seq2 != seq1`).
+    allow_steer.store(true, Ordering::Release);
+    chat.finish_turn(json!({}));
+    assert!(!chat.start_prompted());
+    let seq2 = chat.turn_seq();
+    assert_ne!(seq1, seq2);
+    mailbox
+        .state
+        .locked()
+        .unsteered
+        .insert("chief".into(), seq1);
+
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Turn 2 must steer even if Turn 1 was marked unsteered");
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    // 3. Decision #1083: a background trigger deferred by `person_wrote()` must NOT steer into
+    //    the person's running turn, and must clear `after_turn` when that turn ends so it steers
+    //    normally in the next turn instead of staying stuck in `↑ 1 queued`.
+    chat.finish_turn(json!({}));
+    steered.lock().unwrap().clear();
+    let count_before = attempts.load(Ordering::Acquire);
+
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Deferred background trigger".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: false,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    delivery::person_wrote(&core, "chief");
+    assert!(!chat.start_prompted());
+    chat.begin_turn();
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        count_before,
+        "after_turn trigger must not steer into the person's running turn"
+    );
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+
+    // Person's turn ends (`finish_turn` -> `Activity::Finished` -> `came_to_rest` -> `turn_ended`):
+    // `after_turn` clears so a subsequent trigger turn does not leave it stuck in `↑ 1 queued`.
+    chat.finish_turn(json!({}));
+    assert!(
+        mailbox.has_urgent_waiting("chief"),
+        "turn_ended must clear sticky after_turn on waiting items"
+    );
+
+    assert!(!chat.start_prompted());
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("previously deferred trigger must steer into the subsequent turn");
+    assert_eq!(
+        steered.lock().unwrap().as_slice(),
+        &["Deferred background trigger"]
+    );
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    driver.abort();
+}
+
+/// Verifies Decision #1083 across turn boundaries and P2 backoff on closed chat channels:
+/// 1. When `person_wrote()` fires right before Turn 1's `finish_turn()`, Turn 1's `turn_ended()`
+///    preserves the unexpired `prompt_until` & `after_turn = true`, so Turn 2's `start_prompted()`
+///    + `begin_turn()` clears `prompt_until` while keeping waiting background triggers out of the
+///    person's Turn 2; once Turn 2 finishes, `after_turn` clears cleanly.
+/// 2. If a ready idle chat's command channel closes (`chat::letter() => Err(_)`), `Pending::Chat`
+///    records `refused_until` backoff instead of tight-spinning at 0 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn person_prompt_at_turn_boundary_preserves_after_turn_and_closed_channel_backs_off() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-boundary".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_driver = attempts.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                let _ = reply.send(Delivery::Steered);
+            }
+        }
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Turn 1 is running with a waiting background trigger; the person queues a prompt / clicks
+    //    Steer right before Turn 1 finishes.
+    assert!(!chat.start_prompted());
+    chat.begin_turn();
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Background cron trigger".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: false,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    delivery::person_wrote(&core, "chief");
+    assert!(!mailbox.has_urgent_waiting("chief"));
+    assert!(mailbox.prompt_until("chief").is_some());
+
+    // Turn 1 ends immediately after `person_wrote()`: unexpired `prompt_until` shields `after_turn`
+    // from being cleared before the person's Turn 2 starts.
+    chat.finish_turn(json!({}));
+    assert!(
+        !mailbox.has_urgent_waiting("chief"),
+        "Turn 1 ending must preserve after_turn while prompt_until shields the queued person prompt"
+    );
+    assert!(mailbox.prompt_until("chief").is_some());
+
+    // Turn 2 (the person's queued prompt) starts: `begin_turn()` -> `turn_started()` clears
+    // `prompt_until` while keeping `after_turn = true`, so the background trigger must NOT steer
+    // into Turn 2.
+    assert!(!chat.start_prompted());
+    chat.begin_turn();
+    assert!(mailbox.prompt_until("chief").is_none());
+    assert!(!mailbox.has_urgent_waiting("chief"));
+
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "waiting background trigger must not steer into the person's Turn 2"
+    );
+
+    // Once Turn 2 finishes, `prompt_until` is already gone so `turn_ended()` clears `after_turn`.
+    chat.finish_turn(json!({}));
+    assert!(
+        mailbox.has_urgent_waiting("chief"),
+        "after_turn must clear once the person's Turn 2 ends"
+    );
+
+    // 2. If the chat command channel closes while registered ready & idle, `Pending::Chat` must
+    //    record `refused_until` backoff rather than tight-spinning at 0 ms.
+    driver.abort();
+    let _ = driver.await;
+    let _ = mailbox.take("chief");
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Prompt-wake trigger on closed channel".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: true,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS + 100)).await;
+
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if mailbox
+                .state
+                .locked()
+                .refused_until
+                .get("chief")
+                .is_some_and(|until| *until > epoch_ms())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closed chat command channel must back off via refused_until instead of 0-ms spinning");
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "closed channel backoff must not poison unsteered"
     );
 }

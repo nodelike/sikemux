@@ -362,7 +362,7 @@ impl RepoStream {
     /// Orders the sections and lays their rows out again where they moved, holding what is at
     /// the top of the view in place.
     fn lay_out(&mut self, cx: &App) {
-        self.sections.sort_by_key(|section| section.rank(cx));
+        sikemux_base::sort::by_key(&mut self.sections, |section| section.rank(cx));
         let laid: Vec<Laid> = (self.sections.iter())
             .map(|section| {
                 let pane = section.pane.read(cx);

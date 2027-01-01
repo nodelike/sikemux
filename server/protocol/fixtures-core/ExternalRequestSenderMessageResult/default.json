@@ -1,0 +1,18 @@
+{
+  "requestId": "AAAAAAAAAAAAAAAAAAAAAA",
+  "rootRequestId": "AAAAAAAAAAAAAAAAAAAAAA",
+  "entry": {
+    "id": "BBBBBBBBBBBBBBBBBBBBBB",
+    "requestId": "AAAAAAAAAAAAAAAAAAAAAA",
+    "action": "revise",
+    "authorRole": "sender",
+    "isAgent": true,
+    "actorName": "Chief",
+    "comment": "Updated clause 4 as requested.",
+    "pageId": "CCCCCCCCCCCCCCCCCCCCCC",
+    "pageRevision": "v2",
+    "respondedAt": "2026-12-28T00:00:00.000Z"
+  },
+  "pageId": "CCCCCCCCCCCCCCCCCCCCCC",
+  "pageRevision": "v2"
+}

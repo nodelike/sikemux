@@ -14,7 +14,10 @@ enum Handover {
         try? FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
         let path = lockPath(stateDir: stateDir, dev: dev)
         let descriptor = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { return false }
+        guard descriptor >= 0 else {
+            NotchLog.write("exiting: handover claim failed to open \(path) (errno \(errno))")
+            return false
+        }
         if flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
             let holder = (try? String(contentsOfFile: path, encoding: .utf8))
                 .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
@@ -25,6 +28,8 @@ enum Handover {
                 if wait(for: descriptor, seconds: 1.5) { break }
             }
             guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                let err = errno
+                NotchLog.write("exiting: handover claim failed for \(path) (lock still held by pid \(holder.map(String.init) ?? "unknown"), errno \(err))")
                 close(descriptor)
                 return false
             }

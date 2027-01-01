@@ -193,17 +193,33 @@ impl Tools {
         agent_program: &str,
         instructions: Option<&str>,
     ) -> Result<TerminalTools, String> {
+        self.terminal_for_workspace(agent_id, agent_type, agent_program, instructions, true)
+            .await
+    }
+
+    /// What `agent_type` running `agent_program` in a terminal needs to reach
+    /// the tools, tagged with whether its project is Git-backed.
+    pub async fn terminal_for_workspace(
+        &self,
+        agent_id: &str,
+        agent_type: &str,
+        agent_program: &str,
+        instructions: Option<&str>,
+        git: bool,
+    ) -> Result<TerminalTools, String> {
         let Some(kind) = AgentKind::from_name(agent_type) else {
             return Ok(TerminalTools::default());
         };
         valid_agent_id(agent_id)?;
         let data_dir = self.skills_dir();
+        let mut environment = self.base_environment(agent_id);
+        environment.push((vars::PROJECT_GIT.into(), if git { "1" } else { "0" }.into()));
         let mut setup = TerminalSetup {
             tools: self,
             agent_id,
             program: agent_program,
             launch: self.mcp(),
-            environment: self.base_environment(agent_id),
+            environment,
             data_dir,
             library: data_dir.map(crate::skills::library),
             instructions,
@@ -222,6 +238,19 @@ impl Tools {
         gateway: bool,
         omit_instructions: bool,
     ) -> Result<Value, String> {
+        self.chat_server_for_workspace(agent_id, gateway, omit_instructions, true, None)
+    }
+
+    /// The tools as a chat is handed them, tagged with whether its project is Git-backed
+    /// and its workspace folder when known.
+    pub fn chat_server_for_workspace(
+        &self,
+        agent_id: &str,
+        gateway: bool,
+        omit_instructions: bool,
+        git: bool,
+        cwd: Option<&Path>,
+    ) -> Result<Value, String> {
         valid_agent_id(agent_id)?;
         let mut server = McpServerStdio::new(TOOLS_SERVER, absolute_command(&self.executable)?);
         let mut args = vec![TOOLS_MCP_FLAG.into()];
@@ -232,8 +261,16 @@ impl Tools {
             args.push(TOOLS_MCP_NO_INSTRUCTIONS_FLAG.into());
         }
         server.args = args;
-        server.env = self
-            .base_environment(agent_id)
+        let mut env = self.base_environment(agent_id);
+        push_env(&mut env, vars::AGENT_ID, agent_id);
+        push_env(&mut env, vars::PROJECT_GIT, if git { "1" } else { "0" });
+        if let Some(cwd) = cwd {
+            push_env(&mut env, vars::PROJECT, &cwd.to_string_lossy());
+        }
+        if let Ok(config_dir) = std::env::var(vars::CONFIG_DIR) {
+            push_env(&mut env, vars::CONFIG_DIR, &config_dir);
+        }
+        server.env = env
             .into_iter()
             .map(|(name, value)| EnvVariable::new(name, value))
             .collect();
@@ -285,7 +322,8 @@ impl Tools {
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let path = directory.join("claude-mcp.json");
         let document = json!({ "mcpServers": { TOOLS_SERVER: mcp_server_document(launch) } });
-        let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+        let bytes =
+            sikemux_base::json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
         sikemux_process::files::write_atomic(&path, &bytes, false)
             .map_err(|error| error.to_string())?;
         Ok(vec![format!("--mcp-config={}", path.to_string_lossy())])
@@ -402,6 +440,17 @@ impl Tools {
         let destination = self.state_dir()?.join(host).join(agent_id);
         let login = homes::private_home(kind, &destination, None)?;
         Ok((home.variable, destination, login))
+    }
+}
+
+fn push_env(env: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = env.iter_mut().find(|(key, _)| key == name) {
+        *existing = value.to_owned();
+    } else {
+        env.push((name.to_owned(), value.to_owned()));
     }
 }
 
@@ -594,7 +643,8 @@ fn yaml_platform_append(text: &str, platform: &str) -> (bool, Option<String>) {
 
 fn unquote_yaml_scalar(value: &str) -> String {
     if value.starts_with('"') && value.ends_with('"') {
-        serde_json::from_str::<String>(value).unwrap_or_else(|_| value.trim_matches('"').to_owned())
+        sikemux_base::json::from_str::<String>(value)
+            .unwrap_or_else(|_| value.trim_matches('"').to_owned())
     } else {
         value.trim_matches('\'').to_owned()
     }

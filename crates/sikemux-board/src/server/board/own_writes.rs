@@ -87,7 +87,7 @@ pub fn write_here(core: &Arc<Core>, at_home: AtHome) -> Result<(), String> {
                 &details,
                 subject,
             )?;
-            tokio::spawn(super::hand_off::carry(core.clone(), project, went));
+            sikemux_base::runtime::spawn_task(super::hand_off::carry(core.clone(), project, went));
         }
         OwnWrite::CheckPassed { agents, sha } => super::check_passed(core, &project, &agents, &sha),
         OwnWrite::Committed {

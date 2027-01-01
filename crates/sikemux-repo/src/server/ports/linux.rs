@@ -47,22 +47,45 @@ fn parse_table(table: &str, into: &mut HashMap<u64, (u16, IpAddr)>) {
     }
 }
 
+fn socket_inodes_checked(pid: u32) -> Option<Vec<u64>> {
+    let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let target = std::fs::read_link(entry.path()).ok()?;
+                target
+                    .to_str()?
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')?
+                    .parse()
+                    .ok()
+            })
+            .collect(),
+    )
+}
+
 fn socket_inodes(pid: u32) -> Vec<u64> {
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let target = std::fs::read_link(entry.path()).ok()?;
-            target
-                .to_str()?
-                .strip_prefix("socket:[")?
-                .strip_suffix(']')?
-                .parse()
-                .ok()
-        })
-        .collect()
+    socket_inodes_checked(pid).unwrap_or_default()
+}
+
+pub fn try_listeners_of(pid: u32) -> Option<Vec<Listener>> {
+    let mut listening = HashMap::new();
+    let tcp = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    parse_table(&tcp, &mut listening);
+    match std::fs::read_to_string("/proc/net/tcp6") {
+        Ok(tcp6) => parse_table(&tcp6, &mut listening),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let inodes = socket_inodes_checked(pid)?;
+    Some(
+        inodes
+            .into_iter()
+            .filter_map(|inode| listening.get(&inode).copied())
+            .map(|(port, address)| Listener { pid, port, address })
+            .collect(),
+    )
 }
 
 pub fn listeners(pids: &[u32]) -> Vec<Listener> {

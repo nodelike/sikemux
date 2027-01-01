@@ -273,7 +273,7 @@ async fn forward(
     let core = core.clone();
     let outbox = outbox.to_path_buf();
     let handle = tokio::runtime::Handle::current();
-    let went = tokio::task::spawn_blocking(move || {
+    let went = sikemux_base::runtime::spawn_blocking(move || {
         let mut objects = vec![checkout_objects.as_path()];
         objects.extend(quarantine.as_deref());
         if let Err(why) = write_alternates(&outbox, &objects) {
@@ -410,7 +410,7 @@ fn output(command: &mut Command) -> Result<String, String> {
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
+    sikemux_base::runtime::spawn_blocking(work)
         .await
         .unwrap_or_else(|_| Err("Sikemux stopped this push".to_owned()))
 }

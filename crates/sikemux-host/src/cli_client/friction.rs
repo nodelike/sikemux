@@ -117,7 +117,7 @@ fn digest(args: &[String]) -> Result<i32, String> {
     let data_dir = resolve_data_dir(options.data_dir)?;
     let report = digest_for_data_dir(&data_dir, options.window_days)?;
     if options.json {
-        let json = serde_json::to_string_pretty(&report)
+        let json = sikemux_base::json::to_string_pretty(&report)
             .map_err(|error| format!("serialize friction digest: {error}"))?;
         sikemux_hostkit::outln!("{json}");
     } else {

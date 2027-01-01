@@ -8,7 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
-    gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
+    gateway_instructions_for_workspace, git_only_properties, is_tool_offered, GATEWAY_CALL, GUIDE,
+    TOOLS,
 };
 use sikemux_core::cli::protocol::{
     ADVISOR_OFFER, GIT_OFFER, ORG_PROJECT_CHIEF_OFFER, ORG_SPACE_CHIEF_OFFER, RESOURCES_OFFER,
@@ -67,6 +68,7 @@ pub struct Manifest {
     guide_text: String,
     tools: Vec<Tool>,
     families: Vec<Family>,
+    git: bool,
 }
 
 impl Manifest {
@@ -84,12 +86,13 @@ impl Manifest {
             reason = "tools.json is built into the binary and checked before every release"
         )]
         let built: Built =
-            serde_json::from_str(TOOLS).expect("tools/tools.json is a valid tool manifest");
+            sikemux_base::json::from_str(TOOLS).expect("tools/tools.json is a valid tool manifest");
         Self {
             guide: built.guide,
             guide_text: GUIDE.to_owned(),
             tools: built.tools,
             families: built.families,
+            git: true,
         }
     }
 
@@ -131,6 +134,7 @@ impl Manifest {
                 .get("families")
                 .and_then(|families| Vec::<Family>::deserialize(families).ok())
                 .unwrap_or_default(),
+            git: true,
         })
     }
 
@@ -156,9 +160,11 @@ impl Manifest {
         self
     }
 
-    /// Offers Git-specific tools (`git_commit`, `who_wrote`, `why`) only inside a Git repository
-    /// so non-Git org workspaces never pay for Git tool schemas (Rule #134).
+    /// Offers Git-specific tools (`git_commit`, `who_wrote`, `why`) and Git-specific parameters
+    /// (`checkout`, `branch`, `repo`, `uncommitted`, `ci`, `commit`) only inside a Git-backed
+    /// workspace so repo-free workspaces never pay for Git tool schemas or wording (Rule #134).
     pub fn with_git(mut self, git: bool) -> Self {
+        self.git = git;
         self.tools.retain_mut(|tool| match tool.offered.as_deref() {
             Some(GIT_OFFER) if git => {
                 tool.offered = None;
@@ -167,6 +173,19 @@ impl Manifest {
             Some(GIT_OFFER) => false,
             _ => true,
         });
+        if !git {
+            for tool in &mut self.tools {
+                for key in git_only_properties(&tool.name) {
+                    tool.properties.remove(*key);
+                    tool.required.retain(|req| req != key);
+                }
+            }
+            for family in &mut self.families {
+                if family.name == "trigger" {
+                    family.description = family.description.replace("CI, ", "");
+                }
+            }
+        }
         self
     }
 
@@ -298,13 +317,18 @@ impl Manifest {
     }
 
     pub fn instructions(&self) -> String {
-        sikemux_core::cli::manifest::instructions_for(&self.guide.name, self.offers_simulator())
+        sikemux_core::cli::manifest::instructions_for_workspace(
+            &self.guide.name,
+            self.offers_simulator(),
+            self.git,
+        )
     }
 
     pub fn gateway_instructions(&self, plugins: &[Tool], setup: bool) -> String {
-        gateway_instructions_with_list(
+        gateway_instructions_for_workspace(
             &self.guide.name,
             self.offers_simulator(),
+            self.git,
             &self.offered_summary(plugins, setup),
         )
     }
@@ -716,7 +740,10 @@ impl Manifest {
             if decl
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| ANTIGRAVITY_ALWAYS_LOAD.contains(&name))
+                .is_some_and(|name| {
+                    ANTIGRAVITY_ALWAYS_LOAD.contains(&name)
+                        || ANTIGRAVITY_SCOPED_ALWAYS_LOAD.contains(&name)
+                })
             {
                 merge_always_load_antigravity(decl);
             }
@@ -943,7 +970,16 @@ impl Tool {
         } else {
             format!("; {}", hints.join(", "))
         };
+        let has_batch_tasks = self.name == "agent_spawn"
+            && object
+                .get("tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|tasks| !tasks.is_empty());
         for name in &self.required {
+            // Batch spawns supply per-worker title/prompt inside `tasks`; top-level ones are optional.
+            if has_batch_tasks && matches!(name.as_str(), "title" | "prompt") {
+                continue;
+            }
             if !object.contains_key(name) {
                 return Err(format!("'{name}' is a required property{hint}"));
             }
@@ -1284,6 +1320,10 @@ pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
     "call",
     "guide",
 ];
+
+/// Scoped Space/Org `@Chief`-only families stamped with `antigravity/alwaysLoad` when offered,
+/// so Antigravity loads their native schemas directly (0 B for non-Chief agents).
+pub const ANTIGRAVITY_SCOPED_ALWAYS_LOAD: &[&str] = &["project", "org"];
 
 pub fn strip_mcp_prefix(name: &str) -> &str {
     name.strip_prefix("mcp__sikemux-tools__")
@@ -1656,6 +1696,7 @@ fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
         ("memory_add", "goal") => Some("only with kind: \"rule\""),
         ("agent_spawn", "checkout") => Some("omit with resume"),
         ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
+        ("process_start", "uncontained") => Some("one-time unsandboxed launch; prompts person"),
         ("ask", "withdraw") => Some("only with edit"),
         ("vault_request", "fields") => Some(
             "omit for category defaults; kind: text|email|phone|address|secret|password|totp|cardNumber|expiry|cvc|taxId|accountNumber|document|url",
@@ -1772,10 +1813,69 @@ fn enum_values(choices: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn tool_extra_guide_doc(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "org_plan" => Some(
+            "\nSupported `ops` items (* = required; `$ref` chaining: set `ref` on `group_create`, then pass `\"$<ref>\"` as `groupId` in later ops):\n\
+- group_create: name* (<=80), ref (optional handle, e.g. \"team_a\" -> \"$team_a\")\n\
+- group_rename: groupId* (or $ref), name* (<=80)\n\
+- group_delete: groupId* (or $ref)\n\
+- group_add_members / group_remove_members: groupId* (or $ref), memberId or memberIds (string[])\n\
+- grant_set: projectId*, role* (viewer|contributor|lead), subjectType (member|team|group; inferred if omitted), memberId or groupId (or $ref), canApproveProduction (bool)\n\
+- grant_revoke: projectId*, grantId or (subjectType + memberId|groupId)\n\
+- project_request_create: kind* (create_project|attach_repo|access_project), targetProjectId (required for attach_repo/access_project), slug, name, description, defaultAccess, discoverable, repos, requestedRole, reason\n\
+- project_request_cancel: requestId*, reason\n\
+- project_request_approve: requestId*, decisionNote, roleOverride, addRepoRules, resolutionKind\n\
+- project_request_reject: requestId*, decisionNote\n\
+- repo_request_create: target*, reason\n\
+- repo_request_approve / repo_request_deny: requestId*, decisionNote\n\
+- invite_create: role (owner|admin|member|guest; default member), email\n\
+- invite_revoke: inviteId*\n\
+- member_role_set: memberId*, role* (owner|admin|member|guest)\n\
+- member_remove: memberId*\n\
+- project_break_glass: projectId*, reason* (>=5 chars)\n\
+- shed_enroll_token_create: label (<=120), ttlSecs (60..3600)\n\
+- shed_revoke: shedId*, reason\n\
+- shed_revoke_member: memberId (omit to revoke all org shed tickets)\n\
+- lease_takeover: projectIdentity*, holderHost*, holderName, ttlMs (5000..300000), activeRuns\n\
+- device_approve / device_reject / device_revoke: deviceId*\n\
+- repo_rule_add: target* (e.g. github.com/org or github.com/org/repo)\n\
+- repo_rule_remove: ruleId*\n\
+- git_connection_delete: connectionId*\n\
+- federation_create: label* (<=128), projectBinding* ({kind, value}), allowedCaps, maxDailyWakes (1..500), ttlSecs (60..2592000)\n\
+- federation_accept: inviteToken*, label* (<=128), projectBinding* ({kind, value})\n\
+- federation_revoke: federationId*",
+        ),
+        "org_project_access" => Some(
+            "\nSupported `ops` items when `op: \"plan\"` (strictly scoped to this project):\n\
+- grant_set: role* (viewer|contributor|lead), subjectType (member|team|group), memberId or groupId, canApproveProduction (bool)\n\
+- grant_revoke: grantId or (subjectType + memberId|groupId)",
+        ),
+        "project_plan" => Some(
+            "\nOperation fields by `op` (* = required; `create` supports `ref`, referenced as `\"$<ref>\"` in downstream `projectId`/`targetProjectId`/`sourceProjectIds`/`orgProjectId`):\n\
+- create (scope: local|org): name*, ref, folder, initGit (local); slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable, repos (org)\n\
+- rename (scope: local|org): projectId* (or orgProjectId for org), name*\n\
+- attach_repo / detach_repo / set_primary_repo: projectId*, repoPath/repoId, alias, primary\n\
+- merge: targetProjectId*, sourceProjectIds*, stopChief\n\
+- connect_org: projectId*, orgProjectId*\n\
+- keep_local: projectId*\n\
+- publish_org: projectId*, name, slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable, repos\n\
+- org_update: orgProjectId (or projectId), name, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable\n\
+- org_attach_repo: orgProjectId (or projectId), provider*, remoteUrl*, repoSlug*, alias, defaultBranch, isPrimary\n\
+- org_detach_repo: orgProjectId (or projectId), orgRepoId*\n\
+- org_archive / org_restore: orgProjectId (or projectId)",
+        ),
+        _ => None,
+    }
+}
+
 fn format_tool_schema(tool: &Tool) -> String {
     let mut out = format!("{}: {}", tool.name, tool.description);
     if tool.properties.is_empty() {
         out.push_str("\nParameters: none");
+        if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+            out.push_str(extra);
+        }
         return out;
     }
     if tool.required.is_empty() {
@@ -1803,6 +1903,9 @@ fn format_tool_schema(tool: &Tool) -> String {
         } else {
             out.push_str(&format!("\n- {prop}{meta}: {desc}"));
         }
+    }
+    if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+        out.push_str(extra);
     }
     out
 }
@@ -1833,6 +1936,9 @@ fn format_action_schema(family: &str, action: &str, tool: &Tool) -> String {
         } else {
             out.push_str(&format!("\n- {prop}{meta}: {desc}"));
         }
+    }
+    if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+        out.push_str(extra);
     }
     out
 }

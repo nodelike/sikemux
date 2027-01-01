@@ -1,0 +1,40 @@
+# One count under the composer for a chat that both watches and has runs scheduled, with the
+# split in its tooltip and in the popover it opens.
+stage 1440 900
+window 1440 900
+replies composer-triggers.json
+prefer themeId aura-noir
+prefer paneBackdrop theme
+prefer starAsked true
+prefer keptRunningNoticeShown true
+host temple
+project storefront shop
+account "edon Studio" 46 2
+git checkout -q -b feat/spare-laptop-models
+chat Juniper
+title "Set up the mods"
+say composer-triggers-mod.txt
+settle 4
+chat Wren
+title "Plan the local model work"
+trigger "Check the nightly build" 3600
+trigger "Sum up yesterday's orders" 86400
+core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+core addTrigger "{\"prompt\":\"Tidy the stale branches\",\"when\":{\"kind\":\"every\",\"seconds\":604800},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
+say "Watch the Posts mod for new drafts."
+settle 6
+front Wren
+settle 3
+snap composer-triggers-dark
+move "1 watching · 4 scheduled" 1
+settle 2
+snap composer-triggers-hover-dark
+click "1 watching · 4 scheduled"
+settle 2
+snap composer-triggers-open-dark
+key escape
+move 720,400 1
+settle 1
+prefer themeId aura-day
+settle 3
+snap composer-triggers-light

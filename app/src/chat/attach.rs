@@ -15,8 +15,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnimationExt, AnyElement, App, AppContext, Axis, ClipboardEntry, ClipboardItem,
     Context, Div, DragMoveEvent, ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString, Styled,
-    StyledImage, WeakEntity, Window,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
@@ -55,6 +55,203 @@ pub fn is_image(path: &Path) -> bool {
 fn is_screenshot_thumbnail(path: &Path) -> bool {
     path.to_string_lossy()
         .contains("/TemporaryItems/NSIRD_screencaptureui_")
+}
+
+/// Folders macOS protects per app bundle under Privacy & Security, so `Sikemux Core` can be
+/// refused with `EPERM` even when `Sikemux.app` just received the file from a drop or picker.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_HOME_PRIVACY_DIRS: [&str; 6] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => parts.push(component),
+            Component::RootDir => {
+                rooted = true;
+                parts.push(component);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ if !rooted => parts.push(component),
+                _ => {}
+            },
+            Component::Normal(_) => parts.push(component),
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for part in parts {
+        normalized.push(part.as_os_str());
+    }
+    normalized
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn components_equal_macos(left: std::path::Component<'_>, right: std::path::Component<'_>) -> bool {
+    use std::path::Component;
+
+    match (left, right) {
+        (Component::Normal(a), Component::Normal(b)) => match (a.to_str(), b.to_str()) {
+            (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(b),
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => a == b,
+        },
+        _ => left == right,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn strip_prefix_macos<'a>(
+    path: &'a [std::path::Component<'a>],
+    prefix: &[std::path::Component<'_>],
+) -> Option<&'a [std::path::Component<'a>]> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let rest = path.get(prefix.len()..)?;
+    path.iter()
+        .zip(prefix.iter())
+        .all(|(left, right)| components_equal_macos(*left, *right))
+        .then_some(rest)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn path_in_any_workspace(path: &Path, workspaces: &[&Path]) -> bool {
+    let norm_path = normalize_lexical(path);
+    let path_comps: Vec<_> = norm_path.components().collect();
+    if path_comps.is_empty() {
+        return false;
+    }
+    workspaces.iter().any(|root| {
+        if root.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_root = normalize_lexical(root);
+        let root_comps: Vec<_> = norm_root.components().collect();
+        strip_prefix_macos(&path_comps, &root_comps).is_some()
+    })
+}
+
+/// Whether `path` sits in a macOS privacy-protected folder outside `workspaces`, where
+/// `Sikemux Core` (a separate signed bundle from `Sikemux.app`) may lack TCC read access.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_privacy_path(path: &Path, home: Option<&Path>, workspaces: &[&Path]) -> bool {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let norm_path = normalize_lexical(path);
+    let path_comps: Vec<_> = norm_path.components().collect();
+    if path_comps.is_empty() {
+        return false;
+    }
+    if workspaces.iter().any(|root| {
+        if root.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_root = normalize_lexical(root);
+        let root_comps: Vec<_> = norm_root.components().collect();
+        strip_prefix_macos(&path_comps, &root_comps).is_some()
+    }) {
+        return false;
+    }
+    let volumes = [Component::RootDir, Component::Normal(OsStr::new("Volumes"))];
+    if strip_prefix_macos(&path_comps, &volumes).is_some() {
+        return true;
+    }
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return false;
+    };
+    let norm_home = normalize_lexical(home);
+    let home_comps: Vec<_> = norm_home.components().collect();
+    let Some(rel) = strip_prefix_macos(&path_comps, &home_comps) else {
+        return false;
+    };
+    let Some(Component::Normal(first)) = rel.first() else {
+        return false;
+    };
+    let Some(first) = first.to_str() else {
+        return false;
+    };
+    if MACOS_HOME_PRIVACY_DIRS
+        .iter()
+        .any(|dir| first.eq_ignore_ascii_case(dir))
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("Library") {
+        return matches!(
+            rel.get(1),
+            Some(Component::Normal(second))
+                if second.to_str().is_some_and(|second| {
+                    second.eq_ignore_ascii_case("Mobile Documents")
+                        || second.eq_ignore_ascii_case("Containers")
+                        || second.eq_ignore_ascii_case("Group Containers")
+                })
+        );
+    }
+    false
+}
+
+/// Resolves symlinks off the UI thread so links into macOS privacy folders are staged and
+/// symlinked workspaces under `~/Desktop` or `~/Documents` keep their real paths.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MacosPrivacyScope {
+    raw_home: Option<PathBuf>,
+    resolved_home: Option<PathBuf>,
+    raw_workspaces: Vec<PathBuf>,
+    resolved_workspaces: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacosPrivacyScope {
+    fn resolve(home: Option<PathBuf>, workspaces: Vec<PathBuf>) -> Self {
+        let resolved_home = home.as_deref().map(|home| {
+            sikemux_process::files::real_path(home).unwrap_or_else(|_| home.to_owned())
+        });
+        let resolved_workspaces = workspaces
+            .iter()
+            .map(|root| sikemux_process::files::real_path(root).unwrap_or_else(|_| root.clone()))
+            .collect();
+        Self {
+            raw_home: home,
+            resolved_home,
+            raw_workspaces: workspaces,
+            resolved_workspaces,
+        }
+    }
+
+    fn should_stage(&self, path: &Path) -> bool {
+        let raw_roots: Vec<&Path> = self.raw_workspaces.iter().map(PathBuf::as_path).collect();
+        let resolved_roots: Vec<&Path> = self
+            .resolved_workspaces
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        match sikemux_process::files::real_path(path) {
+            Ok(resolved) => {
+                if path_in_any_workspace(&resolved, &resolved_roots) {
+                    return false;
+                }
+                is_macos_privacy_path(&resolved, self.resolved_home.as_deref(), &resolved_roots)
+                    || is_macos_privacy_path(path, self.raw_home.as_deref(), &raw_roots)
+            }
+            Err(_) => is_macos_privacy_path(path, self.raw_home.as_deref(), &raw_roots),
+        }
+    }
 }
 
 /// `path`, or for a screenshot's thumbnail a copy of it in the temporary folder that stays
@@ -287,7 +484,8 @@ impl Composing {
 impl Workbench {
     /// Hands the next message of `agent`'s chat files the person chose on this host. A chat
     /// on another host cannot read them where they are, so they go to its core to keep, as a
-    /// screenshot's thumbnail does, which is gone once the drop is over.
+    /// screenshot's thumbnail or a macOS privacy-protected file outside the agent's workspace
+    /// does, since `Sikemux Core` runs as a separate macOS bundle with its own TCC permissions.
     pub fn attach(
         &mut self,
         agent: &str,
@@ -298,6 +496,8 @@ impl Workbench {
         let elsewhere = *self.chat_target(agent).place() != Place::This;
         let composing = self.composing(agent);
         let (mut keep, mut there): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+        #[cfg(target_os = "macos")]
+        let mut stage_local: Vec<PathBuf> = Vec::new();
         for path in paths {
             let going = composing.and_then(|composing| {
                 (composing.kept_from.get(&path))
@@ -306,13 +506,50 @@ impl Workbench {
             match going {
                 Some(kept) => there.push(kept.clone()),
                 None if elsewhere || is_screenshot_thumbnail(&path) => keep.push(path),
+                #[cfg(target_os = "macos")]
+                None => stage_local.push(path),
+                #[cfg(not(target_os = "macos"))]
                 None => there.push(path),
             }
         }
         if !keep.is_empty() {
             self.keep_files(agent, keep, window, cx);
         }
+        #[cfg(target_os = "macos")]
+        if !stage_local.is_empty() {
+            let home = self.home_at(&Place::This).map(PathBuf::from);
+            let workspaces = self.agent_workspaces(agent);
+            self.attach_local_macos(agent, stage_local, home, workspaces, window, cx);
+        }
         self.attach_there(agent, there, Vec::new(), window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn agent_workspaces(&self, agent: &str) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let Some(view) = self.this_view() else {
+            return roots;
+        };
+        let agent_id = self.written_to(agent);
+        if let Some(saved) = view
+            .workspace
+            .agents
+            .iter()
+            .find(|saved| saved.id == agent_id)
+        {
+            roots.push(saved.cwd.clone());
+            if let Some(project) = view
+                .workspace
+                .projects
+                .iter()
+                .find(|project| project.id == saved.project)
+            {
+                if project.path != saved.cwd {
+                    roots.push(project.path.clone());
+                }
+            }
+        }
+        roots
     }
 
     /// Hands the next message of `agent`'s chat files that are already where the agent runs,
@@ -471,8 +708,91 @@ impl Workbench {
         Some(choice.label)
     }
 
+    /// Checks local macOS paths off the UI thread (resolving symlinks) and stages files in
+    /// TCC-protected folders through the core's cache, falling back to the original path for
+    /// directories, non-regular files, oversized files, read errors, or `AttachFile` RPC failures.
+    #[cfg(target_os = "macos")]
+    fn attach_local_macos(
+        &self,
+        agent: &str,
+        paths: Vec<PathBuf>,
+        home: Option<PathBuf>,
+        workspaces: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum LocalOutcome {
+            Direct,
+            Stage(Vec<u8>),
+        }
+        let agent = agent.to_owned();
+        let read = cx.background_spawn(async move {
+            let scope = MacosPrivacyScope::resolve(home, workspaces);
+            paths
+                .into_iter()
+                .map(|path| {
+                    let outcome = if !scope.should_stage(&path) {
+                        LocalOutcome::Direct
+                    } else {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() && meta.len() <= MAX_KEPT => {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) if bytes.len() as u64 <= MAX_KEPT => {
+                                        LocalOutcome::Stage(bytes)
+                                    }
+                                    _ => LocalOutcome::Direct,
+                                }
+                            }
+                            _ => LocalOutcome::Direct,
+                        }
+                    };
+                    (path, outcome)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            for (path, outcome) in read.await {
+                match outcome {
+                    LocalOutcome::Direct => {
+                        this.update_in(cx, |bench, window, cx| {
+                            bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                        })
+                        .ok();
+                    }
+                    LocalOutcome::Stage(bytes) => {
+                        let name = path.file_name().map_or_else(
+                            || "screenshot.png".to_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        let mime = mime_of(&path);
+                        let stored = this
+                            .read_with(cx, |bench, _| bench.store(&agent, name, mime, bytes))
+                            .ok();
+                        let kept = match stored {
+                            Some(answer) => answer.await.ok().and_then(Result::ok),
+                            None => None,
+                        };
+                        this.update_in(cx, |bench, window, cx| match kept {
+                            Some(kept) => {
+                                if let Some(composing) = bench.composing_mut(&agent) {
+                                    composing.kept_from.insert(path, kept.clone());
+                                }
+                                bench.attach_there(&agent, vec![kept], Vec::new(), window, cx);
+                            }
+                            None => {
+                                bench.attach_there(&agent, vec![path], Vec::new(), window, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Reads files off the window's thread and has the chat's core keep each, attaching it
-    /// once the core says where it went; one too large to send is said so.
+    /// once the core says where it went.
     fn keep_files(
         &self,
         agent: &str,
@@ -480,25 +800,43 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        enum ReadOutcome {
+            Bytes(Vec<u8>),
+            TooLarge,
+            IsDir,
+            Error(std::io::Error),
+        }
         let agent = agent.to_owned();
         let read = cx.background_spawn(async move {
             paths
                 .into_iter()
                 .map(|path| {
-                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    let bytes = (size <= MAX_KEPT).then(|| std::fs::read(&path));
-                    (path, bytes)
+                    let outcome = match std::fs::metadata(&path) {
+                        Ok(meta) if meta.is_dir() => ReadOutcome::IsDir,
+                        Ok(meta) if !meta.is_file() => ReadOutcome::Error(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        )),
+                        Ok(meta) if meta.len() > MAX_KEPT => ReadOutcome::TooLarge,
+                        Ok(_) => match std::fs::read(&path) {
+                            Ok(bytes) if bytes.len() as u64 > MAX_KEPT => ReadOutcome::TooLarge,
+                            Ok(bytes) => ReadOutcome::Bytes(bytes),
+                            Err(error) => ReadOutcome::Error(error),
+                        },
+                        Err(error) => ReadOutcome::Error(error),
+                    };
+                    (path, outcome)
                 })
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
-            for (path, bytes) in read.await {
+            for (path, outcome) in read.await {
                 let name = path.file_name().map_or_else(
                     || "screenshot.png".to_owned(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                match bytes {
-                    Some(Ok(bytes)) => {
+                match outcome {
+                    ReadOutcome::Bytes(bytes) => {
                         let mime = mime_of(&path);
                         let (owner, from) = (agent.clone(), path.clone());
                         let kept =
@@ -516,22 +854,24 @@ impl Workbench {
                         })
                         .ok();
                     }
-                    Some(Err(error)) => {
-                        let note = match path.is_dir() {
-                            true => t!(
-                                "{name} is a folder, which can't go to another host",
-                                name = name
-                            ),
-                            false => {
-                                t!("{name} does not read: {error}", name = name, error = error)
-                            }
-                        };
+                    ReadOutcome::IsDir => {
+                        let note = t!(
+                            "{name} is a folder, which can't go to another host",
+                            name = name
+                        );
                         this.update(cx, |bench, cx| {
                             bench.notify(crate::toast::error(note), cx);
                         })
                         .ok();
                     }
-                    None => {
+                    ReadOutcome::Error(error) => {
+                        let note = t!("{name} does not read: {error}", name = name, error = error);
+                        this.update(cx, |bench, cx| {
+                            bench.notify(crate::toast::error(note), cx);
+                        })
+                        .ok();
+                    }
+                    ReadOutcome::TooLarge => {
                         let note = t!(
                             "{name} is over {megabytes} MB, too large to send to the chat",
                             name = name,
@@ -632,6 +972,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.pasted_with_dir(agent, item, local_pasted_dir(), window, cx)
+    }
+
+    fn pasted_with_dir(
+        &mut self,
+        agent: &str,
+        item: &ClipboardItem,
+        local_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.paste_clip(&Field::Composer(agent.to_owned()), item, window, cx) {
             return true;
         }
@@ -642,19 +993,54 @@ impl Workbench {
                     let stamp = chrono::Local::now().format("pasted-%Y%m%d-%H%M%S%3f");
                     let (stamp, agent, image) =
                         (stamp.to_string(), agent.to_owned(), image.clone());
-                    let readable =
-                        cx.background_spawn(async move { crate::pasted::readable(image) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        let image = readable.await;
-                        let name = format!("{stamp}.{}", image.format.extension());
-                        this.update_in(cx, |bench, window, cx| {
+                    if *self.chat_target(&agent).place() == Place::This {
+                        let dir = local_dir.clone();
+                        let saved = cx.background_spawn(async move {
+                            let image = crate::pasted::readable(image);
+                            let name = format!("{stamp}.{}", image.format.extension());
                             let mime = image.format.mime_type();
-                            let kept = attach_kept(&agent);
-                            bench.keep(&agent, name, mime, image.bytes, kept, window, cx)
+                            let dir = dir
+                                .ok_or_else(|| "this host has nowhere to keep files".to_owned())?;
+                            sikemux_process::pasted::save_bytes(
+                                &dir,
+                                &name,
+                                mime,
+                                &image.bytes,
+                                MAX_ATTACHMENT_BYTES,
+                            )
+                        });
+                        cx.spawn_in(window, async move |this, cx| match saved.await {
+                            Ok(path) => {
+                                this.update_in(cx, |bench, window, cx| {
+                                    bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                                })
+                                .ok();
+                            }
+                            Err(error) => {
+                                let note = t!(
+                                    "The picture or file could not be attached: {error}",
+                                    error = error
+                                );
+                                cx.update(|window, cx| window.push_notification(note, cx))
+                                    .ok();
+                            }
                         })
-                        .ok();
-                    })
-                    .detach();
+                        .detach();
+                    } else {
+                        let readable =
+                            cx.background_spawn(async move { crate::pasted::readable(image) });
+                        cx.spawn_in(window, async move |this, cx| {
+                            let image = readable.await;
+                            let name = format!("{stamp}.{}", image.format.extension());
+                            this.update_in(cx, |bench, window, cx| {
+                                let mime = image.format.mime_type();
+                                let kept = attach_kept(&agent);
+                                bench.keep(&agent, name, mime, image.bytes, kept, window, cx)
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
                     taken = true;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
@@ -692,6 +1078,15 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+/// Where local clipboard pastes go, matching the core's `attachment_dir` so cache sweeps
+/// and paired-device thumbnail fetches share the same folder.
+fn local_pasted_dir() -> Option<PathBuf> {
+    crate::core::data_dir()
+        .as_deref()
+        .and_then(sikemux_process::pasted::pasted_dir)
+        .or_else(|| sikemux_process::paths::cache_dir().map(|dir| dir.join("pasted")))
 }
 
 /// Attaches a file the core kept to `agent`'s next message.
@@ -956,29 +1351,73 @@ pub(crate) fn pill(
     chip_face(key, title, false, mark, cx)
 }
 
+/// How big a chip's text is, and whether it lies on a raised surface and so takes a step over it.
+#[derive(Clone, Copy)]
+pub(crate) struct PillFace {
+    size: f32,
+    on_raised: bool,
+}
+
+impl From<f32> for PillFace {
+    fn from(size: f32) -> Self {
+        PillFace {
+            size,
+            on_raised: false,
+        }
+    }
+}
+
+impl PillFace {
+    pub(crate) fn on_raised(size: f32) -> Self {
+        PillFace {
+            size,
+            on_raised: true,
+        }
+    }
+
+    /// The chip's ground, and its ground under the pointer.
+    fn grounds(self, cx: &App) -> (Hsla, Hsla) {
+        let raised = Tokens::get(cx).surface_raised;
+        let rest = match self.on_raised {
+            true => lifted(raised, cx),
+            false => raised,
+        };
+        (rest, lifted(rest, cx))
+    }
+}
+
 /// An agent's chip as the transcript draws it in prose, set in a line of `size` text, which
 /// opens the agent's chat.
 pub(crate) fn agent_pill(
     agent: &AgentRow,
-    size: f32,
+    face: impl Into<PillFace>,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::Stateful<Div> {
+    let face = face.into();
+    agent_pill_wearing(agent.mark(face.size + 1., cx), agent, face, bench, cx)
+}
+
+/// [`agent_pill`] with `mark` in place of the agent's own.
+pub(crate) fn agent_pill_wearing(
+    mark: gpui_kit::AnyElement,
+    agent: &AgentRow,
+    face: impl Into<PillFace>,
+    bench: &WeakEntity<Workbench>,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
     let label = match (agent.chief, agent.name.as_ref()) {
         (false, Some(name)) => format!("@{name}"),
         _ => agent.title.clone(),
     };
     let (key, title) = chip_words(&format!("{AGENT}{}", agent.id), &label.into());
-    let face = chip_face(key, title, false, agent.mark(size + 1., cx), cx)
+    let face = chip_face(key, title, false, mark, cx)
         .flex_none()
-        .text_size(theme::ui_text(size));
-    opens_agent(
-        face,
-        &agent.id,
-        None,
-        lifted(Tokens::get(cx).surface_raised, cx),
-        bench,
-    )
+        .bg(rest)
+        .text_size(theme::ui_text(look.size));
+    opens_agent(face, &agent.id, None, hover, bench)
 }
 
 /// The chip of the agent `id` named `name`: [`agent_pill`] while the window knows the agent,
@@ -987,16 +1426,16 @@ pub(crate) fn agent_pill_of(
     id: &str,
     name: &str,
     mark: gpui_kit::AnyElement,
-    size: f32,
+    face: impl Into<PillFace>,
     from: crate::core::Target,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let known = (bench.upgrade()).and_then(|strong| strong.read(cx).agent_by_id(id));
     if let Some(agent) = known {
-        return agent_pill(&agent, size, bench, cx).into_any_element();
+        return agent_pill(&agent, face, bench, cx).into_any_element();
     }
-    unknown_agent_pill(id, name, mark, size, from, bench, cx)
+    unknown_agent_pill(id, name, mark, face, from, bench, cx)
 }
 
 /// The chip of an agent this window doesn't know, wearing `mark`, which opens its chat through `from`.
@@ -1004,27 +1443,53 @@ pub(crate) fn unknown_agent_pill(
     id: &str,
     name: &str,
     mark: gpui_kit::AnyElement,
-    size: f32,
+    face: impl Into<PillFace>,
     from: crate::core::Target,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
     let face = chip_face(format!("@{name}").into(), None, false, mark, cx)
         .flex_none()
-        .text_size(theme::ui_text(size));
+        .bg(rest)
+        .text_size(theme::ui_text(look.size));
     // A teammate's agent lives on their host, and a team thread's session only on the desk, so
     // there is no chat here to open.
     if id.is_empty() || id.starts_with("a2a-") {
         return face.into_any_element();
     }
-    opens_agent(
-        face,
-        id,
-        Some(from),
-        lifted(Tokens::get(cx).surface_raised, cx),
-        bench,
-    )
-    .into_any_element()
+    opens_agent(face, id, Some(from), hover, bench).into_any_element()
+}
+
+/// The chip of the artifact `id`: its name shortens to the room it has, whole on hover, and a
+/// click runs `open`.
+pub(crate) fn artifact_pill(
+    id: &str,
+    title: SharedString,
+    face: impl Into<PillFace>,
+    open: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let t = Tokens::get(cx);
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
+    let mark = ui::icon(Icon::Presentation, look.size + 1.)
+        .text_color(t.text_tertiary)
+        .into_any_element();
+    chip_face(title.clone(), None, false, mark, cx)
+        .bg(rest)
+        .text_size(theme::ui_text(look.size))
+        .id(SharedString::from(format!("artifact-pill:{id}")))
+        .hover(move |chip| chip.bg(hover))
+        .tooltip(ui::tooltip(title))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .clicks(move |_, window, cx| {
+            cx.stop_propagation();
+            open(window, cx);
+        })
 }
 
 /// A step over `ground`.

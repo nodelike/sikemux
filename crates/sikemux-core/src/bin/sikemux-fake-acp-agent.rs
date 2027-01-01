@@ -428,6 +428,7 @@ fn tool_answer(session: &Session, method: &str, params: &str) -> Result<String, 
         let command = CliClientCommand::Harness {
             protocol: CLI_PROTOCOL_VERSION,
             token: descriptor.token,
+            tools_token: None,
             request: HarnessRequest {
                 id: format!("fake-{}", std::process::id()),
                 project: session

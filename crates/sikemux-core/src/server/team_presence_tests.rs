@@ -35,6 +35,7 @@ fn members(org: &str, teammate: &str) -> OrgShareList {
                 image_url: None,
                 you: true,
                 online: None,
+                hosts: None,
             },
             ShareMember {
                 id: format!("member-{teammate}"),
@@ -42,6 +43,7 @@ fn members(org: &str, teammate: &str) -> OrgShareList {
                 image_url: None,
                 you: false,
                 online: None,
+                hosts: None,
             },
         ],
         shares: vec![],
@@ -94,6 +96,7 @@ async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -
                         last_synced_at: Some(1),
                         paused: false,
                         discoverable: false,
+                        pending_server_move: None,
                     });
                 }
                 Ok(())
@@ -117,7 +120,7 @@ async fn the_bar_shows_only_the_front_projects_org() {
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Me".into()),
         email: None,
         picture_hash: None,
@@ -171,7 +174,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Me".into()),
         email: None,
         picture_hash: None,
@@ -203,6 +206,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
         serde_json::from_str(r#"{"id":"member-Sam","name":"Sam","imageUrl":null,"you":false}"#)
             .unwrap();
     assert_eq!(legacy_member.online, None);
+    assert_eq!(legacy_member.hosts, None);
 
     let params = TeamPresenceParams {
         project: None,
@@ -219,6 +223,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
                     image_url: None,
                     you: true,
                     online: Some(true),
+                    hosts: None,
                 },
                 legacy_member,
             ],
@@ -278,7 +283,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(parent.join("northstar-web")).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Sam".into()),
         email: None,
         picture_hash: None,
@@ -338,6 +343,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
                     image_url: None,
                     you: true,
                     online: Some(true),
+                    hosts: None,
                 },
                 ShareMember {
                     id: "member-kishore".into(),
@@ -345,6 +351,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
                     image_url: None,
                     you: false,
                     online: Some(true),
+                    hosts: None,
                 },
             ],
             shares: vec![SharedProject {
@@ -394,6 +401,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())

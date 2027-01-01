@@ -248,7 +248,7 @@ fn spawn_and_prepare(install: &ParakeetInstall) -> Result<WarmHelper, String> {
             let _ = child.wait();
             return Err("local Parakeet helper exited while loading speech models".to_owned());
         }
-        let Ok(event) = serde_json::from_str::<HelperEvent>(line.trim()) else {
+        let Ok(event) = sikemux_base::json::from_str::<HelperEvent>(line.trim()) else {
             continue;
         };
         match event {
@@ -292,7 +292,7 @@ fn request_transcribe_file(
                 "local Parakeet helper closed stdout before returning a transcript".to_owned(),
             ));
         }
-        let Ok(event) = serde_json::from_str::<HelperEvent>(line.trim()) else {
+        let Ok(event) = sikemux_base::json::from_str::<HelperEvent>(line.trim()) else {
             continue;
         };
         match event {
@@ -324,7 +324,7 @@ fn transcribe_oneshot(install: &ParakeetInstall, audio_path: &Path) -> Result<St
     let mut transcript: Option<String> = None;
     let mut helper_error: Option<String> = None;
     for line in stdout.lines() {
-        let Ok(event) = serde_json::from_str::<HelperEvent>(line.trim()) else {
+        let Ok(event) = sikemux_base::json::from_str::<HelperEvent>(line.trim()) else {
             continue;
         };
         match event {

@@ -2152,3 +2152,145 @@ fn mixed_multi_repo_uncloned_target_routes_to_warm_peer_or_shed_autoclone() {
     assert_eq!(to_shed.key, "shed-cold");
     assert!(to_shed.placed_because.contains("org shed auto-clone"));
 }
+
+#[test]
+fn read_only_worker_is_exempt_from_disk_pressure_rejection() {
+    let mut low_disk = host_status("darwin", 12, 32, 0, &[("claude", 100)], &[]);
+    low_disk.disk_free = 2 * GIB;
+    low_disk.pressure.disk = PressureLevel::Severe;
+
+    let build_req = Requirements::default();
+    assert!(
+        host_constraint_reason(&low_disk, &build_req)
+            .is_some_and(|why| why.contains("disk pressure severe")),
+        "write/build workers must still respect severe disk pressure"
+    );
+
+    let ro_req = Requirements {
+        read_only: true,
+        ..Requirements::default()
+    };
+    assert_eq!(
+        host_constraint_reason(&low_disk, &ro_req),
+        None,
+        "read-only shared workers must be exempt from disk pressure gates"
+    );
+
+    // Severe memory pressure still blocks read-only workers too.
+    low_disk.pressure.memory = PressureLevel::Severe;
+    assert!(host_constraint_reason(&low_disk, &ro_req).is_some());
+}
+
+#[test]
+fn read_only_git_repo_sweep_requires_warm_repo_on_remote_peers() {
+    let local_status = host_status("darwin", 8, 16, 2, &[("claude", 100)], &[]);
+    let cold_peer_status = host_status("linux", 16, 64, 0, &[("claude", 100)], &[]);
+    let warm_peer_status = host_status("linux", 16, 64, 0, &[("claude", 100)], &[]);
+
+    let req = Requirements {
+        read_only: true,
+        require_warm_repo: true,
+        ..Requirements::default()
+    };
+    let plan = role_plan("leaf", false, &[("claude", None, None)]);
+
+    // When only a cold remote peer is available alongside local, the cold peer is rejected and
+    // placement keeps the read-only git repo sweep local instead of sending to a cold peer.
+    let kept_local = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.into(),
+                name: "this".into(),
+                link: None,
+                status: local_status.clone(),
+                warm_repo: true,
+                active_load: 2,
+                pending: 0,
+            },
+            HostInput {
+                key: "peer-cold".into(),
+                name: "Cold Peer".into(),
+                link: Some(link("peer-cold", "Cold Peer")),
+                status: cold_peer_status.clone(),
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "darwin",
+            local_active_load: 2,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .expect("cold peer rejected, local selected");
+    assert_eq!(kept_local.key, LOCAL_KEY);
+
+    // When a warm remote peer IS available, placement can burst to the warm peer.
+    let bursted_warm = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.into(),
+                name: "this".into(),
+                link: None,
+                status: local_status,
+                warm_repo: true,
+                active_load: 2,
+                pending: 0,
+            },
+            HostInput {
+                key: "peer-cold".into(),
+                name: "Cold Peer".into(),
+                link: Some(link("peer-cold", "Cold Peer")),
+                status: cold_peer_status,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "peer-warm".into(),
+                name: "Warm Peer".into(),
+                link: Some(link("peer-warm", "Warm Peer")),
+                status: warm_peer_status,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Explicit,
+            plan: &plan,
+            req: &req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "darwin",
+            local_active_load: 2,
+            execution_policy: None,
+            org_id: None,
+            target_repo_uncloned: false,
+            target_repo_has_remote_url: false,
+            repo_alias: None,
+        },
+    )
+    .expect("warm peer selected");
+    assert_eq!(bursted_warm.key, "peer-warm");
+}

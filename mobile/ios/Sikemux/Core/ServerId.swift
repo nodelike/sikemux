@@ -7,6 +7,12 @@ struct ServerId: Hashable, Codable, Sendable, RawRepresentable, CustomStringConv
     static let cloudValue = "cloud"
     static let cloudOrigin = "https://api.sikemux.com"
     static let cloud = ServerId(rawValue: cloudValue)
+    static let cloudWebOrigins: Set<String> = [
+        "https://app.sikemux.com",
+        "https://sikemux.com",
+        "https://www.sikemux.com",
+        cloudOrigin,
+    ]
 
     private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]", "10.0.2.2"]
 
@@ -30,11 +36,14 @@ struct ServerId: Hashable, Codable, Sendable, RawRepresentable, CustomStringConv
     }
 
     /// Canonicalizes a Sikemux server origin to lowercase `scheme://host[:port]` with default ports
-    /// and trailing slashes removed. Rejects non-HTTPS (except loopback), credentials, paths, queries,
-    /// and fragments.
+    /// and trailing slashes removed. Rejects non-HTTPS (except loopback), port 0, credentials, paths,
+    /// queries, fragments, and control characters.
     static func canonicalOrigin(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let components = URLComponents(string: trimmed) else { return nil }
+        guard !trimmed.isEmpty,
+            !DeepLinkValidation.hasControlChars(trimmed),
+            let components = URLComponents(string: trimmed)
+        else { return nil }
         guard let scheme = components.scheme?.lowercased(),
             let rawHost = components.host?.lowercased(),
             !rawHost.isEmpty
@@ -46,6 +55,7 @@ struct ServerId: Hashable, Codable, Sendable, RawRepresentable, CustomStringConv
 
         let host = rawHost.contains(":") && !rawHost.hasPrefix("[") ? "[\(rawHost)]" : rawHost
         if let port = components.port {
+            guard port > 0 else { return nil }
             let isDefault = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             if !isDefault {
                 return "\(scheme)://\(host):\(port)"
@@ -87,31 +97,66 @@ struct ServerInvite: Equatable, Sendable {
 }
 
 enum ServerInviteLink {
-    private static let allowedSchemes: Set<String> = ["sikemux", "sikemux-dev"]
+    private static let allowedSchemes: Set<String> = DeepLinkValidation.allowedCustomSchemes
 
-    /// Parses `sikemux://server?url=<encoded-https-url>[&name=<label>]`, validating the target origin
-    /// and rejecting unsafe schemes (`javascript:`, `file:`, non-loopback `http:`, embedded credentials).
+    /// Parses `sikemux://server?url=<encoded-https-url>[&name=<label>]` and `https://<origin>/server[?url=...&name=...]`,
+    /// validating the target origin and rejecting unsafe schemes, credentials, and malformed paths.
     static func parse(_ raw: String, defaultCloudOrigin: String = ServerId.cloudOrigin) -> ServerInvite? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
+        guard !trimmed.isEmpty,
+            !DeepLinkValidation.hasControlChars(trimmed),
+            let url = URL(string: trimmed)
+        else { return nil }
         return parse(url, defaultCloudOrigin: defaultCloudOrigin)
     }
 
     static func parse(_ url: URL, defaultCloudOrigin: String = ServerId.cloudOrigin) -> ServerInvite? {
-        guard let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) else { return nil }
-        guard url.host?.lowercased() == "server" else { return nil }
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        let items = components.queryItems ?? []
-        guard
-            let rawTarget = items.first(where: { $0.name == "url" })?.value?.trimmingCharacters(
-                in: .whitespacesAndNewlines),
-            !rawTarget.isEmpty,
-            let canonical = ServerId.canonicalOrigin(rawTarget),
-            let serverId = ServerId.fromOrigin(canonical, defaultCloudOrigin: defaultCloudOrigin)
+        guard !DeepLinkValidation.hasControlChars(url.absoluteString),
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+            components.user == nil,
+            components.password == nil,
+            let scheme = components.scheme?.lowercased()
         else { return nil }
-        let name = items.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = components.queryItems ?? []
+
+        let targetOrigin: String
+        if scheme == "https" {
+            guard let pageOrigin = DeepLinkValidation.extractHttpsOrigin(components),
+                let segments = DeepLinkValidation.safePathSegments(components),
+                segments.count == 1,
+                segments[0].lowercased() == "server"
+            else { return nil }
+            if let explicitItem = items.first(where: { $0.name == "url" }) {
+                guard let rawTarget = explicitItem.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !rawTarget.isEmpty,
+                    !DeepLinkValidation.hasControlChars(rawTarget),
+                    let canonical = ServerId.canonicalOrigin(rawTarget)
+                else { return nil }
+                targetOrigin = canonical
+            } else {
+                guard !ServerId.cloudWebOrigins.contains(pageOrigin) else { return nil }
+                targetOrigin = pageOrigin
+            }
+        } else {
+            guard allowedSchemes.contains(scheme),
+                components.host?.lowercased() == "server",
+                let rawTarget = items.first(where: { $0.name == "url" })?.value?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                !rawTarget.isEmpty,
+                !DeepLinkValidation.hasControlChars(rawTarget),
+                let canonical = ServerId.canonicalOrigin(rawTarget)
+            else { return nil }
+            targetOrigin = canonical
+        }
+
+        guard let serverId = ServerId.fromOrigin(targetOrigin, defaultCloudOrigin: defaultCloudOrigin) else {
+            return nil
+        }
+        let rawName = items.first(where: { $0.name == "name" })?.value
+        if let rawName, DeepLinkValidation.hasControlChars(rawName) { return nil }
+        let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines)
         return ServerInvite(
-            origin: canonical,
+            origin: targetOrigin,
             serverId: serverId,
             suggestedName: name?.isEmpty == false ? name : nil
         )
@@ -149,34 +194,48 @@ enum OrgJoinLinkResult: Equatable, Sendable {
 }
 
 enum OrgJoinLink {
-    private static let allowedSchemes: Set<String> = ["sikemux", "sikemux-dev"]
+    private static let allowedSchemes: Set<String> = DeepLinkValidation.allowedCustomSchemes
     private static let tokenLength = 43
 
-    /// Parses `sikemux://join[?server=<encoded-origin>]#<token>` (or `?token=<token>`).
+    /// Parses `sikemux://join[?server=<encoded-origin>]#<token>` and `https://<origin>/join[#<token>|?token=<token>]`.
     /// Returns `nil` when `url` is not a join link; returns `.invalidServer` whenever `?server=` is
     /// present but malformed/insecure/conflicting so a self-hosted invite never silently falls back to Cloud.
     static func parse(_ raw: String, defaultCloudOrigin: String = ServerId.cloudOrigin) -> OrgJoinLinkResult? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let url = URL(string: trimmed) else { return nil }
+        guard !trimmed.isEmpty,
+            !DeepLinkValidation.hasControlChars(trimmed),
+            let url = URL(string: trimmed)
+        else { return nil }
         return parse(url, defaultCloudOrigin: defaultCloudOrigin)
     }
 
     static func parse(_ url: URL, defaultCloudOrigin: String = ServerId.cloudOrigin) -> OrgJoinLinkResult? {
-        guard let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) else { return nil }
-        guard url.host?.lowercased() == "join" else { return nil }
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return .invalidToken }
+        guard !DeepLinkValidation.hasControlChars(url.absoluteString),
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+            components.user == nil,
+            components.password == nil,
+            let scheme = components.scheme?.lowercased()
+        else { return nil }
+
+        let implicitOrigin: String?
+        if scheme == "https" {
+            guard let pageOrigin = DeepLinkValidation.extractHttpsOrigin(components),
+                let segments = DeepLinkValidation.safePathSegments(components),
+                segments.count == 1,
+                segments[0].lowercased() == "join"
+            else { return nil }
+            implicitOrigin = pageOrigin
+        } else {
+            guard allowedSchemes.contains(scheme), components.host?.lowercased() == "join" else { return nil }
+            implicitOrigin = nil
+        }
 
         let items = components.queryItems ?? []
-        var canonicalServer: String?
-        for item in items where item.name == "server" {
-            guard let raw = item.value?.trimmingCharacters(in: .whitespacesAndNewlines),
-                !raw.isEmpty,
-                let canonical = ServerId.canonicalOrigin(raw)
-            else { return .invalidServer }
-            if let existing = canonicalServer, existing != canonical {
-                return .invalidServer
-            }
-            canonicalServer = canonical
+        let effectiveOrigin: String?
+        switch DeepLinkValidation.parseOptionalServerOrigin(items) {
+        case .invalid: return .invalidServer
+        case .valid(let explicit): effectiveOrigin = explicit
+        case .absent: effectiveOrigin = implicitOrigin
         }
 
         let fragmentToken = components.fragment
@@ -186,12 +245,12 @@ enum OrgJoinLink {
 
         let serverId: ServerId
         let serverOrigin: String?
-        if let canonicalServer {
-            guard let resolved = ServerId.fromOrigin(canonicalServer, defaultCloudOrigin: defaultCloudOrigin) else {
+        if let effectiveOrigin, !ServerId.cloudWebOrigins.contains(effectiveOrigin) {
+            guard let resolved = ServerId.fromOrigin(effectiveOrigin, defaultCloudOrigin: defaultCloudOrigin) else {
                 return .invalidServer
             }
             serverId = resolved
-            serverOrigin = resolved.isCloud ? nil : canonicalServer
+            serverOrigin = resolved.isCloud ? nil : effectiveOrigin
         } else {
             serverId = .cloud
             serverOrigin = nil

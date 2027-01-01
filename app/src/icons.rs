@@ -131,7 +131,6 @@ icons!(
     Home => "home",
     HomeButton => "home-button",
     Hourglass => "hourglass",
-    Flame => "flame",
     Snowflake => "snowflake",
     Bell => "bell",
     Gauge => "gauge",

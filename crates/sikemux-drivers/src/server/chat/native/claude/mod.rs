@@ -1225,6 +1225,10 @@ impl Backend for Claude {
         self.running.process.pid()
     }
 
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.running.process.exit_watch())
+    }
+
     async fn stop(self) {
         let Self {
             running,

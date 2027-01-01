@@ -71,6 +71,14 @@ pub struct AgentRow {
 }
 
 impl AgentRow {
+    /// [`Self::mark`], held still whatever the agent is doing.
+    pub fn still_mark(&self, size: f32, cx: &App) -> AnyElement {
+        if self.chief {
+            return crate::ui::chief_mark(size);
+        }
+        crate::ui::still_mark(&self.provider, self.face.as_ref(), self.group, size, cx)
+    }
+
     /// Its face, or its agent's mark while it wears none, `size` across; the chief wears
     /// Sikemux's own mark.
     pub fn mark(&self, size: f32, cx: &App) -> AnyElement {
@@ -275,14 +283,20 @@ impl Workbench {
                     })
             })
         };
-        let mut folded = self.folded();
-        folded.sort_by_key(|folded| !holds_own(folded));
+        let mut folded = self.folded_all();
+        sikemux_base::sort::by_key(&mut folded, |folded| !holds_own(folded));
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         for folded in folded {
+            let label = match folded.own.as_ref() {
+                Some(own) if own.space_home => {
+                    crate::rail::chief_of(self, &Place::This, own).0.to_string()
+                }
+                _ => folded.name.clone(),
+            };
             for row in self.agents_of_folded(&folded) {
                 if seen.insert(row.id.clone()) {
-                    rows.push((folded.name.clone(), row));
+                    rows.push((label.clone(), row));
                 }
             }
             for copy in &folded.copies {
@@ -293,8 +307,29 @@ impl Workbench {
                     self.remote_worker_row(remote)
                 }) {
                     if seen.insert(row.id.clone()) {
-                        rows.push((folded.name.clone(), row));
+                        rows.push((label.clone(), row));
                     }
+                }
+            }
+        }
+        rows
+    }
+
+    pub(crate) fn all_project_agents(&self) -> Vec<AgentRow> {
+        let mut seen = HashSet::new();
+        let mut rows = Vec::new();
+        for folded in self.folded_all() {
+            for row in self.agents_of_folded(&folded) {
+                if seen.insert(row.id.clone()) {
+                    rows.push(row);
+                }
+            }
+        }
+        let place = self.place();
+        for project in self.projects() {
+            for row in self.agents_at(&place, &project.id) {
+                if seen.insert(row.id.clone()) {
+                    rows.push(row);
                 }
             }
         }
@@ -304,19 +339,26 @@ impl Workbench {
     /// The rows the agent rail lists: this project's, or every project's.
     pub fn listed_agents(&self) -> Vec<AgentRow> {
         let rows: Vec<AgentRow> = if self.rails.all_projects {
-            self.folded()
-                .iter()
-                .flat_map(|folded| self.agents_of_folded(folded))
-                .collect()
+            self.all_project_agents()
         } else {
-            self.folded_in_front()
-                .map(|folded| self.agents_of_folded(&folded))
-                .unwrap_or_default()
+            let mut rows = match self.folded_all_in_front() {
+                Some(folded) => self.agents_of_folded(&folded),
+                None => self
+                    .project()
+                    .map(|project| self.agents_at(&self.place(), &project.id))
+                    .unwrap_or_default(),
+            };
+            if let Some(project) = self.project().filter(|project| project.space_home) {
+                let chief = super::chief_id(project);
+                let roots: Vec<&str> = chief.into_iter().collect();
+                collect_led_descendants(&mut rows, &roots, self.all_project_agents());
+            }
+            rows
         };
         let mut rows: Vec<(usize, AgentRow)> = (rows.into_iter())
             .filter_map(|row| Some((self.filter_place(Some(&row.id), None, &row.title)?, row)))
             .collect();
-        rows.sort_by_key(|(place, _)| *place);
+        sikemux_base::sort::by_key(&mut rows, |(place, _)| *place);
         let mut rows: Vec<AgentRow> = rows.into_iter().map(|(_, row)| row).collect();
         if let Some(tag) = &self.rails.tag {
             rows.retain(|row| row.tags.contains(tag));
@@ -360,7 +402,7 @@ impl Workbench {
             .into_iter()
             .filter(|recent| recent.pinned)
             .collect();
-        pins.sort_by_key(|pin| order.iter().position(|id| *id == pin.id));
+        sikemux_base::sort::by_key(&mut pins, |pin| order.iter().position(|id| *id == pin.id));
         pins
     }
 
@@ -429,7 +471,7 @@ impl Workbench {
                 Some((place, recent))
             })
             .collect();
-        chats.sort_by_key(|(place, _)| *place);
+        sikemux_base::sort::by_key(&mut chats, |(place, _)| *place);
         chats.into_iter().map(|(_, chat)| chat).collect()
     }
 }
@@ -437,6 +479,34 @@ impl Workbench {
 /// Every agent the view lists, running or kept.
 pub(crate) fn rows_of(view: &DeviceView) -> impl Iterator<Item = &AgentShown> {
     view.inbox.agents.iter().chain(&view.inbox.kept)
+}
+
+/// Appends agents from `pool` whose lead chain reaches an agent in `seed` or `extra_roots`.
+pub(crate) fn collect_led_descendants(
+    seed: &mut Vec<AgentRow>,
+    extra_roots: &[&str],
+    pool: Vec<AgentRow>,
+) {
+    let mut seen: HashSet<String> = seed
+        .iter()
+        .map(|row| row.id.clone())
+        .chain(extra_roots.iter().map(|id| (*id).to_owned()))
+        .collect();
+    loop {
+        let mut added = false;
+        for row in &pool {
+            if !seen.contains(&row.id)
+                && row.lead.as_deref().is_some_and(|lead| seen.contains(lead))
+            {
+                seen.insert(row.id.clone());
+                seed.push(row.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
 }
 
 fn clean_handle(raw: &str, id: &str) -> Option<String> {
@@ -827,6 +897,9 @@ mod tests {
                 work_id: None,
                 org_project_request: None,
                 approval_preview: None,
+                updating: None,
+                replied_version: None,
+                updated_at: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -878,6 +951,9 @@ mod tests {
                 work_id: None,
                 org_project_request: None,
                 approval_preview: None,
+                updating: None,
+                replied_version: None,
+                updated_at: None,
             },
         ];
 

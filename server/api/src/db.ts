@@ -7,6 +7,8 @@ import {
 } from "kysely";
 import type {
   AccountEventType,
+  AskInboxCloseReason,
+  AskInboxStatus,
   BillingInterval,
   BillingProductId,
   InvoiceLine,
@@ -18,7 +20,10 @@ import type {
   FollowedChannel,
   DeviceRole,
   ExternalRequestAction,
+  ExternalRequestAgentState,
+  ExternalRequestAuthorRole,
   ExternalRequestDelegationHop,
+  ExternalRequestEntryAction,
   ExternalRequestPolicy,
   ExternalRequestStatus,
   HookHeader,
@@ -105,6 +110,11 @@ export interface Tables {
     subject: string | null;
     subject_role: DeviceRole | null;
     reason: RevokeReason | null;
+    meta: ColumnType<
+      Record<string, unknown> | null,
+      string | null | undefined,
+      string | null
+    >;
     at: CreatedAt;
   };
   work_address_sittings: {
@@ -513,6 +523,17 @@ export interface Tables {
     size: ColumnType<string, number, number>;
     viewer_check: string;
     anyone: boolean;
+    access_level: ColumnType<
+      "public" | "org" | "project",
+      "public" | "org" | "project" | undefined,
+      "public" | "org" | "project"
+    >;
+    org_id: ColumnType<string | null, string | null | undefined, string | null>;
+    project_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     title: string | null;
     shared_by: string | null;
     kind: string | null;
@@ -530,6 +551,13 @@ export interface Tables {
     stored_by: string;
     viewer_check: string;
     anyone: boolean;
+    access_level: ColumnType<
+      "public" | "org" | "project",
+      "public" | "org" | "project" | undefined,
+      never
+    >;
+    org_id: ColumnType<string | null, string | null | undefined, never>;
+    project_id: ColumnType<string | null, string | null | undefined, never>;
     title: string | null;
     shared_by: string | null;
     kind: string | null;
@@ -920,6 +948,7 @@ export interface Tables {
     owner_user_id: string;
     tier: "brain" | "archive" | "media";
     epoch: number;
+    version: ColumnType<number, number | undefined, number>;
     wrapped_dek: string | null;
     r2_key: string;
     size_bytes: ColumnType<string, number, number>;
@@ -1043,6 +1072,31 @@ export interface Tables {
     required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
     updated_at: ColumnType<Date, Date | undefined, Date>;
   };
+  push_reminders: {
+    id: Generated<string>;
+    user_id: string;
+    host_id: string;
+    trigger_id: string;
+    title: string;
+    body: string;
+    fire_at: Date;
+    cron_expr: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    timezone: ColumnType<string, string | undefined, string>;
+    status: ColumnType<
+      "pending" | "fired" | "cancelled" | "acked_by_host",
+      "pending" | "fired" | "cancelled" | "acked_by_host" | undefined,
+      "pending" | "fired" | "cancelled" | "acked_by_host"
+    >;
+    dedup_key: string;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    attempts: ColumnType<number, number | undefined, number>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
   external_requests: {
     id: string;
     token_sha256: Buffer;
@@ -1051,9 +1105,15 @@ export interface Tables {
     scope_id: string | null;
     hook_id: string | null;
     page_id: string | null;
+    e2ee: ColumnType<boolean, boolean | undefined, boolean>;
     title: string;
     summary: string | null;
     question: string | null;
+    preview_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     payload_sealed: string | null;
     sender_label: string | null;
     recipient_label: string | null;
@@ -1102,6 +1162,36 @@ export interface Tables {
       ExternalRequestStatus | undefined,
       ExternalRequestStatus
     >;
+    agent_status: ColumnType<
+      ExternalRequestAgentState,
+      ExternalRequestAgentState | undefined,
+      ExternalRequestAgentState
+    >;
+    agent_status_label: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    agent_status_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    agent_status_updated_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    page_revision: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_updated_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
     views: ColumnType<number, number | undefined, number>;
     expires_at: Date;
     responded_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
@@ -1113,9 +1203,30 @@ export interface Tables {
     id: string;
     request_id: string;
     root_request_id: string;
-    action: ExternalRequestAction;
+    action: ExternalRequestEntryAction;
+    author_role: ColumnType<
+      ExternalRequestAuthorRole,
+      ExternalRequestAuthorRole | undefined,
+      ExternalRequestAuthorRole
+    >;
+    is_agent: ColumnType<boolean, boolean | undefined, boolean>;
     actor_name: string | null;
     comment: string | null;
+    payload_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_revision: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     metadata: ColumnType<Record<string, unknown>, string | undefined, string>;
     created_at: CreatedAt;
   };
@@ -1124,10 +1235,21 @@ export interface Tables {
     request_id: string;
     root_request_id: string;
     response_id: string | null;
+    author_role: ColumnType<
+      ExternalRequestAuthorRole,
+      ExternalRequestAuthorRole | undefined,
+      ExternalRequestAuthorRole
+    >;
     filename: string;
     content_type: string;
     size: number;
     sha256: string;
+    encrypted: ColumnType<boolean, boolean | undefined, boolean>;
+    meta_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     stored_as: string | null;
     created_at: CreatedAt;
   };
@@ -1144,6 +1266,66 @@ export interface Tables {
     error_description: string | null;
     expires_at: Date;
     created_at: CreatedAt;
+  };
+  ask_inbox: {
+    user_id: string;
+    ask_id: string;
+    origin_host_id: string;
+    origin_agent_id: string;
+    org_id: ColumnType<string | null, string | null | undefined, string | null>;
+    version: ColumnType<number, number | undefined, number>;
+    status: ColumnType<
+      AskInboxStatus,
+      AskInboxStatus | undefined,
+      AskInboxStatus
+    >;
+    close_reason: ColumnType<
+      AskInboxCloseReason | null,
+      AskInboxCloseReason | null | undefined,
+      AskInboxCloseReason | null
+    >;
+    snoozed_until: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    expires_at: Date;
+    ciphertext: string;
+    nonce: string;
+    aad: string;
+    answer_ciphertext: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answer_nonce: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answer_aad: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answered_by_device_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answered_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  ask_inbox_keys: {
+    user_id: string;
+    ask_id: string;
+    recipient_device_id: string;
+    recipient_role: DeviceRole;
+    envelope_version: ColumnType<number, number | undefined, number>;
+    wrapped_dek: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
   };
 }
 

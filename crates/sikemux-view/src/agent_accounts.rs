@@ -102,19 +102,21 @@ impl Profile {
     }
 }
 
-/// Who an account is, in its agent's own words. Its email is whole here, so draw only
-/// what `label`, `short` or [`masked`] make of it.
+/// Who an account is, or was when it was last signed in, in its agent's own words. Its email is
+/// whole here, so draw only what `label`, `short` or [`masked`] make of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Identity {
     agent: String,
     /// The person, team or plan the agent names the account by; never an email or the agent itself.
     pub name: Option<String>,
     pub email: Option<String>,
+    /// The name is a team's or a plan's, so its first word alone would not say which.
+    whole: bool,
 }
 
 impl Identity {
     pub fn new(agent: String, status: Option<&AccountStatus>) -> Self {
-        let Some(status) = status.filter(|status| status.signed_in) else {
+        let Some(status) = status else {
             return Self {
                 agent,
                 ..Self::default()
@@ -136,7 +138,7 @@ impl Identity {
         };
         let plan = || {
             given(&status.plan)
-                .filter(|plan| plan != "unknown")
+                .filter(|plan| status.signed_in && plan != "unknown")
                 .map(|plan| plan_words(&plan))
                 .and_then(names)
         };
@@ -148,20 +150,41 @@ impl Identity {
                 .find(|text| text.contains('@') && !text.contains(char::is_whitespace))
         };
         let email = given(&status.email).or_else(named_by_email);
+        let whole = name.is_none() || name == organization();
         // A plan tells no two accounts apart, so it stands in only when there is no email either.
         let plan = || email.is_none().then(plan).flatten();
         Self {
             name: name.or_else(organization).or_else(plan),
             email,
             agent,
+            whole,
         }
+    }
+
+    /// Takes `name` as the person's when the sign-in gave none.
+    pub fn name_or(&mut self, name: Option<&str>) {
+        if let (None, Some(name)) = (&self.name, name) {
+            self.name = Some(name.to_owned());
+            self.whole = false;
+        }
+    }
+
+    /// The same account by its person's first name, for where a surname would crowd out the email.
+    #[must_use]
+    pub fn by_first_name(mut self) -> Self {
+        if !self.whole {
+            self.name = (self.name.as_deref())
+                .and_then(|name| name.split_whitespace().next())
+                .map(str::to_owned);
+        }
+        self
     }
 
     pub fn masked_email(&self) -> Option<String> {
         self.email.as_deref().map(masked_email)
     }
 
-    /// `Vikas · vik•••s@gmail.com`, or the half the agent gives, else the agent's own name.
+    /// `Vikas · vik…s@gmail.com`, or the half the agent gives, else the agent's own name.
     pub fn label(&self) -> String {
         match (&self.name, self.masked_email()) {
             (Some(name), Some(email)) => format!("{name} · {email}"),
@@ -171,12 +194,10 @@ impl Identity {
         }
     }
 
-    /// The least that tells the account from `others` of its agent: its name, else its email.
-    pub fn short<'a>(&self, others: impl IntoIterator<Item = &'a Identity>) -> String {
-        match &self.name {
-            Some(name) if others.into_iter().all(|other| other.name != self.name) => name.clone(),
-            _ => self.masked_email().unwrap_or_else(|| self.label()),
-        }
+    /// The account's name, else its email, else the agent's own name. Accounts can share a name,
+    /// so tell them apart with `label`.
+    pub fn short(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.label())
     }
 }
 
@@ -211,7 +232,21 @@ pub fn masked(mail: &str) -> (String, String) {
 /// `masked` as one text.
 pub fn masked_email(mail: &str) -> String {
     let (start, end) = masked(mail);
-    format!("{start}•••{end}")
+    format!("{start}…{end}")
+}
+
+/// An email in at most `letters`: hidden as `masked` does, and when still too long cut once in the
+/// middle, as `mar…traders.com`.
+pub fn masked_within(mail: &str, letters: usize) -> String {
+    let whole = masked_email(mail);
+    if whole.chars().count() <= letters {
+        return whole;
+    }
+    let (start, end) = masked(mail);
+    let room = letters.saturating_sub(start.chars().count() + 1);
+    let over = end.chars().count().saturating_sub(room);
+    let tail: String = end.chars().skip(over).collect();
+    format!("{start}…{}", tail.trim_start_matches(['.', '-', '@']))
 }
 
 /// Every profile, and which one each agent starts on, by provider.
@@ -769,24 +804,24 @@ mod identity_tests {
                 "claude",
                 Some("Sam"),
                 Some("max"),
-                "Sam · som•••e@example.com",
+                "Sam · som…e@example.com",
             ),
             (
                 "codex",
                 Some("Acme"),
                 Some("team"),
-                "Acme · som•••e@example.com",
+                "Acme · som…e@example.com",
             ),
-            ("codex", None, Some("pro"), "som•••e@example.com"),
-            ("grok", Some("Sam"), None, "Sam · som•••e@example.com"),
-            ("antigravity", None, None, "som•••e@example.com"),
+            ("codex", None, Some("pro"), "som…e@example.com"),
+            ("grok", Some("Sam"), None, "Sam · som…e@example.com"),
+            ("antigravity", None, None, "som…e@example.com"),
             (
                 "antigravity",
                 Some("Antigravity"),
                 None,
-                "som•••e@example.com",
+                "som…e@example.com",
             ),
-            ("opencode", None, None, "som•••e@example.com"),
+            ("opencode", None, None, "som…e@example.com"),
         ] {
             assert_eq!(label(provider, account(name, mail, plan)), shown);
         }
@@ -799,7 +834,7 @@ mod identity_tests {
     fn an_email_given_as_a_name_is_never_shown_whole() {
         for provider in ["claude", "codex", "antigravity", "opencode", "grok"] {
             let given = label(provider, account(Some("someone@example.com"), None, None));
-            assert_eq!(given, "som•••e@example.com");
+            assert_eq!(given, "som…e@example.com");
         }
         let status = AccountStatus {
             organization: Some("someone@example.com's Organization".into()),
@@ -810,16 +845,13 @@ mod identity_tests {
     }
 
     #[test]
-    fn a_short_name_still_tells_two_accounts_apart() {
+    fn a_short_name_is_the_name_else_the_email() {
         let who = |name, email| profile("claude").identity(Some(&account(name, email, None)));
         let one = who(Some("Sam"), Some("someone@example.com"));
-        let two = who(Some("Sam"), Some("another@example.com"));
-        let other = who(Some("Kim"), Some("kimberly@example.com"));
-        assert_eq!(one.short([&other]), "Sam");
-        assert_eq!(one.short([&two, &other]), "som•••e@example.com");
+        assert_eq!(one.short(), "Sam");
         let hidden =
             profile("antigravity").identity(Some(&account(None, one.email.as_deref(), None)));
-        assert_eq!(hidden.short([]), "som•••e@example.com");
+        assert_eq!(hidden.short(), "som…e@example.com");
     }
 
     #[test]

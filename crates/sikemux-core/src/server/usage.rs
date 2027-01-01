@@ -148,7 +148,7 @@ async fn report_activity(
         }
         return Ok(());
     }
-    let days = tokio::task::spawn_blocking(move || days(first, today))
+    let days = sikemux_base::runtime::spawn_blocking(move || days(first, today))
         .await
         .map_err(|error| error.to_string())?;
     let platform = platform();
@@ -201,7 +201,7 @@ pub(crate) fn reach(core: &Arc<Core>, step: Step) {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         match note_step(&data_dir, step).await {
             Ok(true) => core.usage_wake().notify_one(),
             Ok(false) => {}
@@ -354,8 +354,9 @@ pub(crate) async fn serve(core: Arc<Core>, data_dir: PathBuf) {
             core.preferences().get().update_channel,
             host.channel,
         );
-        let account = core.remote().owner();
-        let staff = core.account().shown().is_some_and(|shown| shown.staff);
+        let primary = core.servers().primary_for_cloud_only("usage_telemetry");
+        let account = primary.remote.owner();
+        let staff = primary.account.shown().is_some_and(|shown| shown.staff);
         sentry_core::Hub::main().configure_scope(|scope| {
             scope.set_user(account.as_deref().map(|account| sentry_core::User {
                 id: Some(account_hash_in(&data_dir, account)),
@@ -390,13 +391,13 @@ fn sharing(core: &Core, install: Install) -> Sharing {
         Install::Host => core.preferences().explicit_share_usage_data(),
     };
     let org_shed = core.host_mode().is_org_shed();
-    let org_allows_outbound = super::yolo_policy::host_org_insight_sharing(core)
+    let org_allows_outbound = super::exec_policy::host_org_insight_sharing(core)
         .map(|level| level.allows_outbound_telemetry());
     Sharing::of_with_policy(
         install,
         explicit_shares,
         preferences.onboarding_complete,
-        core.remote().owner().is_some(),
+        core.servers().any_signed_in(),
         org_shed,
         org_allows_outbound,
     )
@@ -417,7 +418,7 @@ fn reported_channel(
 
 fn load_record(path: &Path) -> Result<UsageRecord, String> {
     if let Some(record) =
-        sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+        sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
     {
         return Ok(record);
     }

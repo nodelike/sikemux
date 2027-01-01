@@ -1,5 +1,7 @@
-use std::path::Path;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use super::{default_remote, git_ok, open_repo, run_blocking};
 
@@ -129,11 +131,48 @@ fn ssh_target(alias: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-/// The address of the remote a repository is known by.
+/// The address of the remote a repository is known by: `upstream`, else `origin`, else the first
+/// remote by name.
 pub fn identity_url(path: &str) -> Option<String> {
-    identity_remote(path)
+    if !Path::new(path).exists() {
+        return None;
+    }
+    match git2::Repository::discover(path) {
+        Ok(repo) => identity_url_in(&repo),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+        Err(_) => identity_url_via_git(path),
+    }
+}
+
+fn identity_url_in(repo: &git2::Repository) -> Option<String> {
+    for preferred in ["upstream", "origin"] {
+        if let Ok(remote) = repo.find_remote(preferred) {
+            if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    let remotes = repo.remotes().ok()?;
+    let mut names: Vec<&str> = remotes.iter().flatten().collect();
+    names.sort_unstable();
+    for name in names {
+        if matches!(name, "upstream" | "origin") {
+            continue;
+        }
+        if let Ok(remote) = repo.find_remote(name) {
+            if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn identity_url_via_git(path: &str) -> Option<String> {
+    identity_remote_via_git(path)
         .and_then(|remote| git_ok(path, &["remote", "get-url", &remote]).ok())
-        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
 }
 
 /// Whether any remote of the repository at `path` is `wanted`, as [`normalized_remote`] reads
@@ -149,7 +188,7 @@ pub fn has_remote(path: &str, wanted: &str) -> bool {
 }
 
 /// The remote a repository is known by: `upstream`, else `origin`, else the first by name.
-fn identity_remote(path: &str) -> Option<String> {
+fn identity_remote_via_git(path: &str) -> Option<String> {
     let mut names: Vec<String> = git_ok(path, &["remote"])
         .ok()?
         .lines()
@@ -234,9 +273,19 @@ pub fn fast_repo_default_branch(repo_path: &Path) -> Option<String> {
     None
 }
 
-/// The earliest root commit of the repository at `path`, shared across clones regardless of
-/// remote URL spelling.
-pub fn root_commit(path: &str) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootCommitCache {
+    head: git2::Oid,
+    shallow: Option<(u64, Option<SystemTime>)>,
+    root: String,
+}
+
+fn shallow_signature(common_dir: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(common_dir.join("shallow")).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn root_commit_via_git(path: &str) -> Option<String> {
     git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
         .ok()?
         .lines()
@@ -246,7 +295,105 @@ pub fn root_commit(path: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub const MAX_CHILD_REPOS: usize = 20;
+/// The earliest root commit of the repository at `path`, shared across clones regardless of
+/// remote URL spelling.
+pub fn root_commit(path: &str) -> Option<String> {
+    if !Path::new(path).exists() {
+        return None;
+    }
+    let repo = match git2::Repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
+        Err(_) => return root_commit_via_git(path),
+    };
+    root_commit_in(path, &repo)
+}
+
+fn root_commit_in(path: &str, repo: &git2::Repository) -> Option<String> {
+    let head_ref = match repo.head() {
+        Ok(head) => head,
+        Err(error)
+            if matches!(
+                error.code(),
+                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+            ) =>
+        {
+            return None;
+        }
+        Err(_) => return root_commit_via_git(path),
+    };
+    let head_commit = match head_ref.peel_to_commit() {
+        Ok(commit) => commit,
+        Err(_) => return root_commit_via_git(path),
+    };
+    let git_dir = repo.path().to_path_buf();
+    let head_oid = head_commit.id();
+    let shallow = shallow_signature(repo.commondir());
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, RootCommitCache>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if head_commit.parent_count() == 0 {
+        let root = head_oid.to_string();
+        if let Ok(mut known) = cache.lock() {
+            if known.len() >= 1024 {
+                known.clear();
+            }
+            known.insert(
+                git_dir,
+                RootCommitCache {
+                    head: head_oid,
+                    shallow,
+                    root: root.clone(),
+                },
+            );
+        }
+        return Some(root);
+    }
+
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|known| known.get(&git_dir).cloned());
+    if let Some(entry) = cached {
+        if entry.shallow == shallow {
+            if entry.head == head_oid {
+                return Some(entry.root);
+            }
+            // A linear single-parent commit on top of the cached HEAD keeps the exact same root set.
+            if head_commit.parent_count() == 1 && head_commit.parent_id(0) == Ok(entry.head) {
+                if let Ok(mut known) = cache.lock() {
+                    known.insert(
+                        git_dir,
+                        RootCommitCache {
+                            head: head_oid,
+                            shallow,
+                            root: entry.root.clone(),
+                        },
+                    );
+                }
+                return Some(entry.root);
+            }
+        }
+    }
+
+    let root = root_commit_via_git(path)?;
+    if let Ok(mut known) = cache.lock() {
+        if known.len() >= 1024 {
+            known.clear();
+        }
+        known.insert(
+            git_dir,
+            RootCommitCache {
+                head: head_oid,
+                shallow,
+                root: root.clone(),
+            },
+        );
+    }
+    Some(root)
+}
+
+pub const MAX_CHILD_REPOS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ChildRepo {
@@ -261,21 +408,59 @@ pub enum ProjectIdentities {
     Children(Vec<ChildRepo>),
 }
 
+fn repo_subdir_prefix(repo: &git2::Repository, path: &str) -> Option<String> {
+    let workdir = repo.workdir()?;
+    let root = sikemux_process::files::real_path(workdir).ok()?;
+    let target = sikemux_process::files::real_path(path).ok()?;
+    if let Ok(git_dir) = sikemux_process::files::real_path(repo.path()) {
+        if target.starts_with(&git_dir) {
+            return None;
+        }
+    }
+    let rel = target.strip_prefix(&root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn project_identity_via_git(path: &str) -> Option<String> {
+    let repository = match identity_url_via_git(path) {
+        Some(url) => normalized_remote(&url),
+        None => root_commit_via_git(path)?,
+    };
+    let within = git_ok(path, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    match within.trim().trim_end_matches('/') {
+        "" => Some(repository),
+        within => Some(format!("{repository}//{within}")),
+    }
+}
+
 /// What a project is known by on every host (ADR 0023): its `upstream`, else
 /// `origin`, else first remote, normalised, else its repository's first commit, which every copy shares,
 /// then its folder within the repository when it is not the top, so one
 /// package of a monorepo stays a project of its own. A folder outside git has
 /// none.
 pub fn project_identity(path: &str) -> Option<String> {
-    let remote = identity_url(path);
-    let repository = match remote {
-        Some(url) => normalized_remote(&url),
-        None => root_commit(path)?,
+    if !Path::new(path).exists() {
+        return None;
+    }
+    let repo = match git2::Repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
+        Err(_) => return project_identity_via_git(path),
     };
-    let within = git_ok(path, &["rev-parse", "--show-prefix"]).unwrap_or_default();
-    match within.trim().trim_end_matches('/') {
-        "" => Some(repository),
-        within => Some(format!("{repository}//{within}")),
+    let repository = match identity_url_in(&repo) {
+        Some(url) => normalized_remote(&url),
+        None => root_commit_in(path, &repo)?,
+    };
+    match repo_subdir_prefix(&repo, path) {
+        Some(within) => Some(format!("{repository}//{within}")),
+        None => Some(repository),
     }
 }
 
@@ -462,5 +647,351 @@ mod tests {
             super::normalized_remote("git@ssh.bitbucket.org:team/repo.git"),
             super::normalized_remote("git@bitbucket.org:team/repo.git"),
         );
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = sikemux_process::user_environment::command("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn root_commit_handles_non_git_single_multi_and_replaced_repos() {
+        let root = std::env::temp_dir().join(format!(
+            "sikemux-root-commit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path_str = root.to_string_lossy().into_owned();
+
+        assert_eq!(super::root_commit(&path_str), None);
+
+        git(&root, &["init", "-q"]);
+        assert_eq!(super::root_commit(&path_str), None);
+
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        let first = super::root_commit(&path_str).expect("single commit root");
+
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        git(&root, &["add", "b.txt"]);
+        git(&root, &["commit", "-q", "-m", "second"]);
+        assert_eq!(
+            super::root_commit(&path_str).as_deref(),
+            Some(first.as_str())
+        );
+        // Second call hits the validated cache.
+        assert_eq!(
+            super::root_commit(&path_str).as_deref(),
+            Some(first.as_str())
+        );
+
+        // Replacing the directory with a brand-new repo invalidates the cached OID.
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("c.txt"), "brand new\n").unwrap();
+        git(&root, &["add", "c.txt"]);
+        git(&root, &["commit", "-q", "-m", "fresh root"]);
+        std::fs::write(root.join("d.txt"), "second\n").unwrap();
+        git(&root, &["add", "d.txt"]);
+        git(&root, &["commit", "-q", "-m", "fresh second"]);
+        let fresh = super::root_commit(&path_str).expect("fresh repo root");
+        assert_ne!(fresh, first);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_commit_distinguishes_orphan_worktrees_and_unrelated_merges() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-root-commit-orphan-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_dir = base.join("repo");
+        let orphan_wt = base.join("orphan-wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let main_str = main_dir.to_string_lossy().into_owned();
+        let orphan_str = orphan_wt.to_string_lossy().into_owned();
+
+        git(&main_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(main_dir.join("main1.txt"), "m1\n").unwrap();
+        git(&main_dir, &["add", "main1.txt"]);
+        git(&main_dir, &["commit", "-q", "-m", "main root"]);
+        std::fs::write(main_dir.join("main2.txt"), "m2\n").unwrap();
+        git(&main_dir, &["add", "main2.txt"]);
+        git(&main_dir, &["commit", "-q", "-m", "main second"]);
+        let main_root = super::root_commit(&main_str).expect("main root");
+
+        // Create a multi-commit orphan branch in a linked worktree sharing the same common_dir.
+        git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "--orphan",
+                "-b",
+                "pr-assets",
+                &orphan_str,
+            ],
+        );
+        std::fs::write(orphan_wt.join("asset1.txt"), "a1\n").unwrap();
+        git(&orphan_wt, &["add", "asset1.txt"]);
+        git(&orphan_wt, &["commit", "-q", "-m", "orphan root"]);
+        let orphan_root_1 = super::root_commit(&orphan_str).expect("orphan single commit root");
+        std::fs::write(orphan_wt.join("asset2.txt"), "a2\n").unwrap();
+        git(&orphan_wt, &["add", "asset2.txt"]);
+        git(&orphan_wt, &["commit", "-q", "-m", "orphan second"]);
+        let orphan_root = super::root_commit(&orphan_str).expect("orphan multi commit root");
+
+        assert_eq!(orphan_root, orphan_root_1);
+        assert_ne!(
+            orphan_root, main_root,
+            "orphan worktree must not return main's cached root"
+        );
+        assert_eq!(
+            super::root_commit(&main_str).as_deref(),
+            Some(main_root.as_str())
+        );
+
+        // Merging unrelated histories changes the root set and must invalidate the cache.
+        git(
+            &orphan_wt,
+            &[
+                "merge",
+                "--allow-unrelated-histories",
+                "-q",
+                "-m",
+                "merge main into orphan",
+                "main",
+            ],
+        );
+        let expected_min = main_root.min(orphan_root.clone());
+        assert_eq!(
+            super::root_commit(&orphan_str).as_deref(),
+            Some(expected_min.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_identity_resolves_remotes_subdirs_worktrees_and_non_git_in_process() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-project-identity-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plain = base.join("plain");
+        let repo = base.join("mono");
+        let pkg = repo.join("packages/web");
+        let worktree = base.join("mono-wt");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+
+        let plain_str = plain.to_string_lossy().into_owned();
+        let missing_str = base.join("does-not-exist").to_string_lossy().into_owned();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let pkg_str = pkg.to_string_lossy().into_owned();
+        let git_dir_str = repo.join(".git").to_string_lossy().into_owned();
+
+        assert_eq!(super::identity_url(&plain_str), None);
+        assert_eq!(super::project_identity(&plain_str), None);
+        assert_eq!(super::identity_url(&missing_str), None);
+        assert_eq!(super::project_identity(&missing_str), None);
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // Unborn repo with no remotes has no identity.
+        assert_eq!(super::project_identity(&repo_str), None);
+
+        std::fs::write(pkg.join("index.ts"), "export const x = 1;\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        // Without remotes, falls back to root commit + subdir prefix.
+        let root = super::root_commit(&repo_str).expect("root commit");
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some(root.as_str())
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str),
+            Some(format!("{root}//packages/web"))
+        );
+
+        // Alphabetically first remote when neither `upstream` nor `origin` exists.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "zebra",
+                "https://github.com/acme/zebra.git",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "alpha",
+                "https://github.com/acme/alpha.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/acme/alpha.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/acme/alpha")
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str).as_deref(),
+            Some("github.com/acme/alpha//packages/web")
+        );
+
+        // `origin` beats alphabetical remotes.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/mono.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/acme/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/acme/mono")
+        );
+
+        // `upstream` beats `origin`.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/upstream-org/mono.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/upstream-org/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str).as_deref(),
+            Some("github.com/upstream-org/mono//packages/web")
+        );
+        // Inside `.git/` returns repository identity without a `//.git` prefix.
+        assert_eq!(
+            super::project_identity(&git_dir_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+
+        // Linked worktree and subdir inside linked worktree match main checkout identity.
+        let wt_str = worktree.to_string_lossy().into_owned();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt-branch", &wt_str],
+        );
+        let wt_pkg_str = worktree.join("packages/web").to_string_lossy().into_owned();
+        assert_eq!(
+            super::identity_url(&wt_str).as_deref(),
+            Some("https://github.com/upstream-org/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&wt_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+        assert_eq!(
+            super::project_identity(&wt_pkg_str).as_deref(),
+            Some("github.com/upstream-org/mono//packages/web")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_identities_discovers_more_than_twenty_child_repos_without_truncation() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-child-repos-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut expected_names: Vec<String> = (0..23).map(|i| format!("svc-{i:02}")).collect();
+        expected_names.push("user-service".into());
+        expected_names.push("wallet-service".into());
+
+        for name in &expected_names {
+            let child = base.join(name);
+            std::fs::create_dir_all(&child).unwrap();
+            git(&child, &["init", "-q", "-b", "main"]);
+            git(
+                &child,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("https://github.com/swishx/{name}.git"),
+                ],
+            );
+        }
+
+        let found = super::project_identities(&base.to_string_lossy());
+        let Some(super::ProjectIdentities::Children(children)) = found else {
+            panic!("expected ProjectIdentities::Children, got {found:?}");
+        };
+        assert_eq!(children.len(), expected_names.len());
+        let found_names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        assert!(found_names.contains(&"user-service"));
+        assert!(found_names.contains(&"wallet-service"));
+        assert_eq!(
+            children
+                .iter()
+                .find(|c| c.name == "wallet-service")
+                .map(|c| (c.rel_path.as_str(), c.identity.as_str())),
+            Some(("wallet-service", "github.com/swishx/wallet-service"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

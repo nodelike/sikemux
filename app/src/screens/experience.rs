@@ -13,7 +13,7 @@ use crate::screens::{diagnostics, welcome, whats_new};
 use crate::workbench::Workbench;
 
 pub enum Experience {
-    Welcome(welcome::Welcome),
+    Welcome(Box<welcome::Welcome>),
     WhatsNew(whats_new::WhatsNew),
     Diagnostics(diagnostics::Diagnostics),
 }
@@ -80,9 +80,9 @@ pub fn open_welcome(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     if required {
         Target::here(&bench.asks).call_quietly::<call::FirstRunStep>(Step::SetupStarted);
     }
-    bench.overlays.experience = Some(Experience::Welcome(welcome::Welcome::new(
+    bench.overlays.experience = Some(Experience::Welcome(Box::new(welcome::Welcome::new(
         required, signed_in, cx,
-    )));
+    ))));
     welcome::opened(bench, cx);
     crate::ui::grain::sky_shown(true, cx);
     redraw(bench, cx);
@@ -115,7 +115,12 @@ pub fn close(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         }
         Experience::WhatsNew(news) => {
             if let Some(version) = news.running() {
-                crate::settings::set(bench, PreferenceChange::LastSeenVersion(version));
+                if !sikemux_corekit::releases::is_same_or_newer_version(
+                    &bench.preferences().last_seen_version,
+                    &version,
+                ) {
+                    crate::settings::set(bench, PreferenceChange::LastSeenVersion(version));
+                }
             }
         }
         Experience::Diagnostics(_) => {}

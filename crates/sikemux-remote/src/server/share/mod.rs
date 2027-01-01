@@ -155,7 +155,7 @@ fn save_on(core: &Core, server: &ServerContext, inner: &Inner) {
         agent_id: String::new(),
         ..stored.clone()
     }));
-    shares.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut shares, |a, b| a.id.cmp(&b.id));
     if let Err(error) = server.remote.keep_shares(shares) {
         eprintln!("sikemux core: could not save the shared chats: {error}");
     }
@@ -189,7 +189,7 @@ fn tell_on(core: &Arc<Core>, server: &Arc<ServerContext>, inner: &mut Inner, mes
     let (sender, receiver) = mpsc::unbounded_channel();
     let _ = sender.send(message);
     inner.link = Some(sender);
-    tokio::spawn(link::run(
+    sikemux_base::runtime::spawn_task(link::run(
         Arc::downgrade(core),
         server.clone(),
         base,
@@ -214,7 +214,7 @@ fn begin_on(
     let reader = client.clone();
     let weak = Arc::downgrade(core);
     let server_weak = Arc::downgrade(server);
-    let pump = tokio::spawn(async move {
+    let pump = sikemux_base::runtime::spawn_task(async move {
         while let Some(frame) = frames.recv().await {
             let taken = Taken {
                 client: reader.clone(),
@@ -392,7 +392,7 @@ pub fn list(core: &Core) -> Vec<ShareView> {
                 .map(|running| view_of_on(&server, running)),
         );
     }
-    views.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut views, |a, b| a.id.cmp(&b.id));
     views
 }
 
@@ -533,7 +533,7 @@ fn published_on<'a>(
     if payload.starts_with(CHAT_EVENT) {
         return Some((unshown(payload), false));
     }
-    match serde_json::from_slice::<ServerMessage>(payload).ok()? {
+    match sikemux_base::json::from_slice::<ServerMessage>(payload).ok()? {
         ServerMessage::Response {
             response: Response::ChatAttached { attachment },
             ..
@@ -581,7 +581,7 @@ fn take_snapshot_on(core: &Arc<Core>, server: &ServerContext, id: &str) {
     };
     let request_id = server.shares.next_request.fetch_add(1, Ordering::Relaxed);
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         chat::attach(&core, &client, request_id, &agent_id, None).await;
     });
 }
@@ -601,7 +601,7 @@ async fn answer_on(
         let running = inner.running.get(&id)?;
         (running.seal.clone(), running.stored.agent_id.clone())
     };
-    let ask: ShareAsk = serde_json::from_slice(&seal.open(&sealed)?).ok()?;
+    let ask: ShareAsk = sikemux_base::json::from_slice(&seal.open(&sealed)?).ok()?;
     let mut reply = ShareReply {
         id: ask.id(),
         ..ShareReply::default()

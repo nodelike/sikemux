@@ -8,6 +8,12 @@ use super::{validate_agent_id, validate_url, ArtifactOpen, ArtifactOutcome, Brow
 use crate::host::{BrowserResult, Error};
 use crate::{address, local_files, ProfileStore, Tab, TabProfile};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SameDocRefresh {
+    Navigate,
+    ReloadFromOrigin,
+}
+
 impl BrowserManager {
     /// A loopback address a tab can load `path` from.
     pub fn local_file_url(&self, path: &Path) -> Result<String, String> {
@@ -47,11 +53,57 @@ impl BrowserManager {
         self.local_files.path_of(url)
     }
 
+    /// Reloads tab `tab_id` from origin when loaded, or navigates when `url` differs from the
+    /// tab's recorded URL or the live view drifted. Updates `TabPage::url` even for unloaded tabs.
+    pub fn reload_tab_at(&self, agent_id: &str, tab_id: &str, url: Option<&str>) {
+        let valid_url = url.filter(|candidate| Url::parse(candidate).is_ok());
+        let update = {
+            let mut agents = self.agents.locked();
+            let Some(agent) = agents.get_mut(agent_id) else {
+                return;
+            };
+            let Some(page) = agent.strip.pages.get_mut(tab_id) else {
+                return;
+            };
+            let url_changed = match valid_url {
+                Some(next_url) if page.url != next_url => {
+                    page.url = next_url.to_owned();
+                    if let Some(file) = self.local_files.path_of(next_url) {
+                        page.artifact_file = Some(file);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let target_url = page.url.clone();
+            let view = agent.views.get(tab_id).cloned();
+            (view, url_changed, target_url)
+        };
+        let (view, url_changed, target_url) = update;
+        let refresh = if url_changed {
+            SameDocRefresh::Navigate
+        } else {
+            SameDocRefresh::ReloadFromOrigin
+        };
+        #[cfg(test)]
+        self.recorded_refreshes
+            .locked()
+            .push((tab_id.to_owned(), refresh, target_url.clone()));
+        if let Some(view) = view {
+            match refresh {
+                SameDocRefresh::Navigate => view.navigate(&target_url),
+                SameDocRefresh::ReloadFromOrigin => view.reload_from_origin_at(&target_url),
+            }
+        }
+        if url_changed {
+            self.release_unused_files();
+            self.announce();
+        }
+    }
+
     /// Loads tab `tab_id`'s page again, when it is loaded; an unloaded one loads afresh anyway.
     pub fn reload_tab(&self, agent_id: &str, tab_id: &str) {
-        if let Some(view) = self.loaded_view(agent_id, tab_id) {
-            view.reload();
-        }
+        self.reload_tab_at(agent_id, tab_id, None);
     }
 
     /// Whether `url` is a page an agent showed the person with page_show, which other tools leave be.
@@ -157,6 +209,7 @@ impl BrowserManager {
                 tab_id: String,
                 view: Option<Tab>,
                 same_doc: bool,
+                url_changed: bool,
                 user_agent: String,
                 store: ProfileStore,
             },
@@ -219,8 +272,10 @@ impl BrowserManager {
                         None => Action::CreateNew,
                         Some((tab_id, same_doc)) => {
                             let mut store = ProfileStore::Default;
+                            let mut url_changed = false;
                             if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
                                 store = page.profile_store;
+                                url_changed = page.url != req.url;
                                 page.url = req.url.to_owned();
                                 if file.is_some() {
                                     page.artifact_file = file.clone();
@@ -266,6 +321,7 @@ impl BrowserManager {
                                 tab_id,
                                 view,
                                 same_doc,
+                                url_changed,
                                 user_agent,
                                 store,
                             }
@@ -281,28 +337,43 @@ impl BrowserManager {
                 tab_id,
                 view,
                 same_doc,
+                url_changed,
                 user_agent,
                 store,
             } => {
-                if let Some(view) = view {
-                    if same_doc {
-                        view.reload();
+                if same_doc {
+                    let refresh = if url_changed {
+                        SameDocRefresh::Navigate
                     } else {
-                        view.close();
-                        let parsed = Url::parse(req.url)
-                            .map_err(|_| Error::BadArg("invalid browser url"))?;
-                        let fresh =
-                            self.create_view(agent_id, &tab_id, parsed, &user_agent, None, store)?;
-                        let mut agents = self.agents.locked();
-                        if let Some(agent) = agents
-                            .get_mut(agent_id)
-                            .filter(|agent| agent.strip.pages.contains_key(&tab_id))
-                        {
-                            agent.strip.unloaded.remove(&tab_id);
-                            agent.views.insert(tab_id.clone(), fresh);
-                        } else {
-                            fresh.close();
+                        SameDocRefresh::ReloadFromOrigin
+                    };
+                    #[cfg(test)]
+                    self.recorded_refreshes.locked().push((
+                        tab_id.clone(),
+                        refresh,
+                        req.url.to_owned(),
+                    ));
+                    if let Some(view) = view {
+                        match refresh {
+                            SameDocRefresh::Navigate => view.navigate(req.url),
+                            SameDocRefresh::ReloadFromOrigin => view.reload_from_origin_at(req.url),
                         }
+                    }
+                } else if let Some(view) = view {
+                    view.close();
+                    let parsed =
+                        Url::parse(req.url).map_err(|_| Error::BadArg("invalid browser url"))?;
+                    let fresh =
+                        self.create_view(agent_id, &tab_id, parsed, &user_agent, None, store)?;
+                    let mut agents = self.agents.locked();
+                    if let Some(agent) = agents
+                        .get_mut(agent_id)
+                        .filter(|agent| agent.strip.pages.contains_key(&tab_id))
+                    {
+                        agent.strip.unloaded.remove(&tab_id);
+                        agent.views.insert(tab_id.clone(), fresh);
+                    } else {
+                        fresh.close();
                     }
                 }
                 self.release_unused_files();

@@ -11,7 +11,7 @@ use sikemux_accounts::peer::{
     PeerTicketV2, PeerWorkMeta, ProjectBinding, WorkRequestStatus,
 };
 use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
-use sikemux_calls::send_teammate::{SendArtifactParams, SendDeliveryResult};
+use sikemux_calls::send_teammate::SendArtifactParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::{CallPage, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::{Teammate, WorkIntakeMode};
@@ -20,6 +20,7 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chief;
 use crate::server::connection::blocking;
+use crate::server::exec_policy;
 use crate::server::harness::page_index;
 use crate::server::mail::sanitize::wrap_untrusted_teammate_request;
 use crate::server::messages;
@@ -28,9 +29,9 @@ use crate::server::peer::{self, TeammateStatus};
 use crate::server::peer_a2a::{self, SAME_ORG_WAKES_PER_HOUR};
 use crate::server::peer_send::{
     self, clean_note, first_name, is_pending_trust, project_key_and_name,
-    require_connected_teammate, sender_teammate_v2, A2ADeliveryMethod, A2ATarget,
-    ActiveWorkRequest, OutboundWorkRequest, OutboxEntry, PendingWorkRequest, QueuedKind,
-    SendOutcome,
+    require_connected_teammate, sender_teammate_v2, work_request_fingerprint, A2ADeliveryMethod,
+    A2ASendResult, A2ATarget, ActiveWorkRequest, OutboundWorkRequest, OutboxEntry,
+    PendingWorkRequest, QueuedKind, SendOutcome,
 };
 use crate::server::person_calls::{self, TeammateShare, TeammateWorkRequest};
 use crate::server::remote_state::RemoteParts;
@@ -38,7 +39,6 @@ use crate::server::shares;
 use crate::server::swarm_safety;
 use crate::server::teammate_asks::{self, Asker};
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::yolo_policy;
 use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions::asked::may_hold_secret;
 
@@ -47,6 +47,13 @@ const MAX_DETAILS_BYTES: usize = 12 * 1024;
 const MAX_WORK_PAGES: usize = 4;
 const MAX_WORK_FILES: usize = 16;
 const MAX_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
+const WORK_REQUEST_RETRY_DEDUP_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// Strips whitespace and any leading `@` prefixes so agent names are stored canonically bare.
+pub(crate) fn normalize_agent_name(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_start_matches('@').trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
 
 fn clean_title(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
@@ -151,19 +158,231 @@ struct SendWorkRequestParams {
     files: Vec<String>,
 }
 
+fn org_sender_identity(core: &Core, org: &str) -> (Option<String>, String) {
+    match core.servers().for_org_str(org) {
+        Some((server, _)) => (
+            server.remote.core_id(),
+            server
+                .account
+                .shown()
+                .and_then(|a| a.name)
+                .unwrap_or_default(),
+        ),
+        None => (None, String::new()),
+    }
+}
+
+struct WorkRequestSendResult {
+    delivery: A2ADeliveryMethod,
+    recipient_online: bool,
+    teammate_name: String,
+    request_id: String,
+    reused_existing: bool,
+    note: Option<String>,
+}
+
+pub(crate) fn format_work_request_tool_result(
+    teammate_name: &str,
+    org_name: &str,
+    request_id: &str,
+    delivery: A2ADeliveryMethod,
+    recipient_online: bool,
+    reused_existing: bool,
+    detail_note: Option<&str>,
+) -> Value {
+    let (delivered, queued, status, awaiting_approval, relayed, note) = match delivery {
+        A2ADeliveryMethod::Direct => (
+            true,
+            false,
+            "delivered",
+            false,
+            false,
+            format!("Delivered to {teammate_name}'s online host; waiting on {teammate_name} to triage it."),
+        ),
+        A2ADeliveryMethod::QueuedPullOnly => (
+            true,
+            false,
+            "delivered_pull_only",
+            false,
+            false,
+            format!("Delivered to {teammate_name}'s online host; queued locally for their @Chief's next turn (pull-only mode)."),
+        ),
+        A2ADeliveryMethod::PendingTrust => (
+            true,
+            false,
+            "awaiting_pairing",
+            true,
+            false,
+            format!(
+                "Reached {teammate_name}'s online host; waiting for {teammate_name} to approve first-contact pairing (prompt already shown on their Sikemux). The work request will appear automatically once approved -- do not resend."
+            ),
+        ),
+        A2ADeliveryMethod::DeadDrop if recipient_online => (
+            true,
+            false,
+            "relayed_to_online_host",
+            false,
+            true,
+            format!(
+                "Sent via encrypted relay to {teammate_name}'s online host (direct P2P did not complete; relay notifies their Sikemux immediately, or holds it if awaiting first-contact pairing approval). Do not resend."
+            ),
+        ),
+        A2ADeliveryMethod::DeadDrop => (
+            false,
+            true,
+            "queued_offline",
+            false,
+            false,
+            format!(
+                "Queued in encrypted relay for {teammate_name} (no online host right now); will deliver automatically when their Sikemux comes online."
+            ),
+        ),
+        A2ADeliveryMethod::Outbox if recipient_online => (
+            false,
+            true,
+            "queued_outbox",
+            false,
+            false,
+            detail_note.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "Could not reach {teammate_name}'s host or relay right now; queued in local outbox for automatic retry."
+                )
+            }),
+        ),
+        A2ADeliveryMethod::Outbox => (
+            false,
+            true,
+            "queued_offline",
+            false,
+            false,
+            format!(
+                "Queued in local outbox for {teammate_name} (no online host right now); will deliver automatically when their Sikemux comes online."
+            ),
+        ),
+    };
+    let mut out = json!({
+        "kind": "work_request",
+        "to": teammate_name,
+        "org": org_name,
+        "delivery": delivery.as_str(),
+        "status": status,
+        "delivered": delivered,
+        "queued": queued,
+        "recipientOnline": recipient_online,
+        "requestId": request_id,
+        "note": note,
+    });
+    if let Some(fields) = out.as_object_mut() {
+        if awaiting_approval {
+            fields.insert("awaitingApproval".into(), true.into());
+        }
+        if relayed {
+            fields.insert("relayed".into(), true.into());
+        }
+        if reused_existing {
+            fields.insert("deduped".into(), true.into());
+        }
+    }
+    out
+}
+
+pub(crate) fn format_work_status_tool_result(
+    stage_tag: &str,
+    teammate_name: &str,
+    org_name: &str,
+    request_id: &str,
+    delivery: A2ADeliveryMethod,
+    recipient_online: bool,
+    detail_note: Option<&str>,
+) -> Value {
+    let (delivered, queued, awaiting_approval, note) = match delivery {
+        A2ADeliveryMethod::Direct => (
+            true,
+            false,
+            false,
+            format!("Delivered status update to {teammate_name}'s online host."),
+        ),
+        A2ADeliveryMethod::QueuedPullOnly => (
+            true,
+            false,
+            false,
+            format!("Delivered status update to {teammate_name}'s online host (pull-only mode)."),
+        ),
+        A2ADeliveryMethod::PendingTrust => (
+            true,
+            false,
+            true,
+            format!(
+                "Reached {teammate_name}'s online host; waiting for {teammate_name} to approve first-contact pairing before delivering the status update."
+            ),
+        ),
+        A2ADeliveryMethod::DeadDrop if recipient_online => (
+            true,
+            false,
+            false,
+            format!(
+                "Sent status update via encrypted relay to {teammate_name}'s online host (direct P2P did not complete)."
+            ),
+        ),
+        A2ADeliveryMethod::DeadDrop => (
+            false,
+            true,
+            false,
+            format!(
+                "Queued status update in encrypted relay for {teammate_name} (no online host right now); will deliver when they come online."
+            ),
+        ),
+        A2ADeliveryMethod::Outbox if recipient_online => (
+            false,
+            true,
+            false,
+            detail_note.map(str::to_owned).unwrap_or_else(|| {
+                format!(
+                    "Could not reach {teammate_name}'s host or relay right now; queued status update in local outbox for automatic retry."
+                )
+            }),
+        ),
+        A2ADeliveryMethod::Outbox => (
+            false,
+            true,
+            false,
+            format!(
+                "Queued status update in local outbox for {teammate_name} (no online host right now); will deliver when they come online."
+            ),
+        ),
+    };
+    let mut out = json!({
+        "kind": "status",
+        "status": stage_tag,
+        "to": teammate_name,
+        "org": org_name,
+        "delivery": delivery.as_str(),
+        "delivered": delivered,
+        "queued": queued,
+        "recipientOnline": recipient_online,
+        "requestId": request_id,
+        "note": note,
+    });
+    if awaiting_approval {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("awaitingApproval".into(), true.into());
+        }
+    }
+    out
+}
+
 async fn send_work_request_inner(
     core: &Arc<Core>,
     params: SendWorkRequestParams,
     from_agent: Option<(String, String)>,
-) -> CoreResult<SendDeliveryResult> {
+) -> CoreResult<WorkRequestSendResult> {
     let title = clean_title(&params.title)?;
     let details = clean_details(&params.details)?;
     let files = clean_files(params.files)?;
     let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
-    let sender_host = core
-        .remote()
-        .core_id()
-        .ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
+    let (sender_host, from_member_name) = org_sender_identity(core, &params.org);
+    let sender_host =
+        sender_host.ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
 
     let project_folder = params
         .project
@@ -186,16 +405,42 @@ async fn send_work_request_inner(
         blocking(move || Ok(collect_page_blobs(&core_clone, &ids))).await?
     };
 
-    let request_id = uuid::Uuid::new_v4().simple().to_string();
+    let page_ids_for_fp: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+    let fingerprint =
+        work_request_fingerprint(&title, &details, &project_key, &files, &page_ids_for_fp);
     let now = epoch_ms();
+    let (request_id, reused_existing) = match core.peer().outbox.find_reusable_pending_work_request(
+        core,
+        &params.org,
+        &params.member,
+        fingerprint,
+        now,
+        WORK_REQUEST_RETRY_DEDUP_WINDOW_MS,
+    ) {
+        Some(existing_id) => (existing_id, true),
+        None => (uuid::Uuid::new_v4().simple().to_string(), false),
+    };
     let (from_agent_id, from_agent_name) = match from_agent {
-        Some((id, name)) => (Some(id), Some(name)),
+        Some((id, name)) => (Some(id), normalize_agent_name(&name)),
         None => (None, None),
     };
-    let project_binding = if !project_key.is_empty() {
-        ProjectBinding::RepoHash(project_key.clone())
+    let org_project_link = (!project_folder.is_empty())
+        .then(|| shares::project_org_link(core, &project_folder))
+        .flatten()
+        .filter(|link| peer_a2a::orgs_match(core, &link.org_id, &params.org));
+    let is_space_home = !project_folder.is_empty()
+        && shares::space_home_org(core, &project_folder)
+            .as_deref()
+            .is_some_and(|space_org| peer_a2a::orgs_match(core, space_org, &params.org));
+    let org_project_id = org_project_link
+        .as_ref()
+        .map(|link| link.org_project_id.clone());
+    let project_binding = if let Some(pid) = org_project_id.as_ref() {
+        ProjectBinding::ProjectUid(pid.clone())
+    } else if is_space_home || project_key.is_empty() {
+        ProjectBinding::ProjectUid(shares::org_space_key_str(&params.org))
     } else {
-        ProjectBinding::ProjectUid(shares::org_space_key(&params.org))
+        ProjectBinding::RepoHash(project_key.clone())
     };
     let body = if details.is_empty() {
         title.clone()
@@ -210,11 +455,7 @@ async fn send_work_request_inner(
         from_org: params.org.clone(),
         from_org_slug: None,
         from_member: String::new(),
-        from_member_name: core
-            .account()
-            .shown()
-            .and_then(|a| a.name)
-            .unwrap_or_default(),
+        from_member_name,
         from_agent: from_agent_name.clone().unwrap_or_default(),
         from_agent_cli: None,
         to_agent: None,
@@ -231,6 +472,7 @@ async fn send_work_request_inner(
             status: None,
             note: None,
             sender_host: Some(sender_host),
+            org_project_id: org_project_id.clone(),
         }),
         hop: 0,
         turn: 1,
@@ -246,20 +488,16 @@ async fn send_work_request_inner(
         member: params.member.clone(),
         title,
         project: project_folder.clone(),
+        org_project_id: org_project_id.clone(),
         from_agent: from_agent_id,
+        content_fingerprint: Some(fingerprint),
+        pending_delivery: true,
         created_at: now,
     });
 
     let target = A2ATarget {
         org: params.org,
-        local_project_id: (!project_folder.is_empty()).then(|| {
-            core.workspaces()
-                .projects()
-                .into_iter()
-                .find(|p| p.path.to_string_lossy() == project_folder)
-                .map(|p| p.id)
-                .unwrap_or_default()
-        }),
+        local_project_id: org_project_id,
         member: params.member,
         hosts,
         server_id: None,
@@ -275,18 +513,25 @@ async fn send_work_request_inner(
     )
     .await
     {
-        Ok(res) if res.delivery == A2ADeliveryMethod::Direct => Ok(SendDeliveryResult {
-            delivered: true,
-            queued: false,
-            teammate_name: teammate.name,
-            item_id: Some(request_id),
-        }),
-        Ok(_) => Ok(SendDeliveryResult {
-            delivered: false,
-            queued: true,
-            teammate_name: teammate.name,
-            item_id: Some(request_id),
-        }),
+        Ok(res) => {
+            let pending = matches!(
+                res.delivery,
+                A2ADeliveryMethod::PendingTrust
+                    | A2ADeliveryMethod::DeadDrop
+                    | A2ADeliveryMethod::Outbox
+            );
+            core.peer()
+                .outbox
+                .set_outbound_work_pending(&request_id, pending);
+            Ok(WorkRequestSendResult {
+                delivery: res.delivery,
+                recipient_online: res.recipient_online,
+                teammate_name: teammate.name,
+                request_id,
+                reused_existing,
+                note: res.note,
+            })
+        }
         Err(reason) => Err(reason.into()),
     }
 }
@@ -301,6 +546,7 @@ pub(crate) struct WorkStatusOutbound {
     pub(crate) note: Option<String>,
     pub(crate) project_name: String,
     pub(crate) project: Option<String>,
+    pub(crate) org_project_id: Option<String>,
     pub(crate) caller_agent_id: Option<String>,
 }
 
@@ -314,6 +560,7 @@ fn build_work_status_message(
     status: WorkRequestStatus,
     note: Option<String>,
     project_name: String,
+    org_project_id: Option<String>,
     now: u64,
 ) -> PeerAgentMessage {
     let stage = status_stage_tag(&status);
@@ -323,6 +570,16 @@ fn build_work_status_message(
         Some(n) => format!("{headline}: {title} — {n}"),
         None => format!("{headline}: {title}"),
     };
+    let clean_org_project_id = org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let project_binding = ProjectBinding::ProjectUid(
+        clean_org_project_id
+            .clone()
+            .unwrap_or_else(|| shares::org_space_key_str(org)),
+    );
     PeerAgentMessage {
         message_id: format!("work-status:{request_id}:{stage}"),
         thread_id: format!("work:{request_id}"),
@@ -335,7 +592,7 @@ fn build_work_status_message(
         from_agent: String::new(),
         from_agent_cli: None,
         to_agent: None,
-        project: ProjectBinding::ProjectUid(shares::org_space_key(org)),
+        project: project_binding,
         project_name: (!project_name.is_empty()).then_some(project_name),
         body,
         work: Some(PeerWorkMeta {
@@ -348,6 +605,7 @@ fn build_work_status_message(
             status: Some(status),
             note: cleaned_note,
             sender_host: (!sender_host.is_empty()).then_some(sender_host),
+            org_project_id: clean_org_project_id,
         }),
         hop: 0,
         turn: 1,
@@ -359,24 +617,38 @@ fn build_work_status_message(
 
 /// Sends a compact typed `PeerAgentMessage` (`kind: work_status`) back to the requester via
 /// direct `PEER_ALPN` -> E2EE 72h dead-drop -> in-memory outbox fallback.
-pub(crate) async fn send_work_status(
+async fn send_work_status_a2a(
     core: &Arc<Core>,
     outbound: WorkStatusOutbound,
-) -> SendOutcome {
-    let sender_host = core.remote().core_id().unwrap_or_default();
+) -> Result<A2ASendResult, String> {
+    let (sender_host, member_name) = org_sender_identity(core, &outbound.org);
+    let sender_host = sender_host.unwrap_or_default();
     let now = epoch_ms();
+    let org_project_id = outbound
+        .org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            outbound
+                .project
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .and_then(|p| shares::project_org_link(core, p))
+                .filter(|link| peer_a2a::orgs_match(core, &link.org_id, &outbound.org))
+                .map(|link| link.org_project_id)
+        });
     let message = build_work_status_message(
         &outbound.org,
-        core.account()
-            .shown()
-            .and_then(|a| a.name)
-            .unwrap_or_default(),
+        member_name,
         sender_host.clone(),
         &outbound.request_id,
         outbound.title,
         outbound.status,
         outbound.note,
         outbound.project_name,
+        org_project_id.clone(),
         now,
     );
     let fallback_hosts = if outbound.fallback_host.is_empty() {
@@ -385,21 +657,28 @@ pub(crate) async fn send_work_status(
         vec![outbound.fallback_host]
     };
     if sender_host.is_empty() {
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: message.message_id.clone(),
-            org: outbound.org,
-            member: outbound.member,
-            hosts: fallback_hosts,
-            created_at: now,
-            payload: QueuedKind::AgentMessage {
+        let recipient_online = peer::is_member_online(core, &outbound.org, &outbound.member);
+        core.peer().outbox.enqueue(OutboxEntry::new(
+            message.message_id.clone(),
+            outbound.org,
+            outbound.member,
+            fallback_hosts,
+            now,
+            QueuedKind::AgentMessage {
                 message: Box::new(message),
             },
+        ));
+        return Ok(A2ASendResult {
+            delivery: A2ADeliveryMethod::Outbox,
+            note: Some(
+                "This host's peer identity is not ready yet; queued in local outbox.".into(),
+            ),
+            recipient_online,
         });
-        return SendOutcome::Unreachable;
     }
     let target = A2ATarget {
         org: outbound.org,
-        local_project_id: None,
+        local_project_id: org_project_id,
         member: outbound.member,
         hosts: fallback_hosts,
         server_id: None,
@@ -409,7 +688,7 @@ pub(crate) async fn send_work_status(
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         .map(std::path::Path::new);
-    match peer_send::send_a2a_message(
+    peer_send::send_a2a_message(
         core,
         &target,
         message,
@@ -418,17 +697,21 @@ pub(crate) async fn send_work_status(
         true,
     )
     .await
-    {
+}
+
+pub(crate) async fn send_work_status(
+    core: &Arc<Core>,
+    outbound: WorkStatusOutbound,
+) -> SendOutcome {
+    match send_work_status_a2a(core, outbound).await {
         Ok(res) => match res.delivery {
-            A2ADeliveryMethod::Direct => SendOutcome::Delivered,
-            A2ADeliveryMethod::PendingTrust => SendOutcome::Refused(format!(
-                "Waiting for {}",
-                res.note
-                    .unwrap_or_else(|| "teammate A2A trust approval".into())
-            )),
-            A2ADeliveryMethod::DeadDrop
-            | A2ADeliveryMethod::QueuedPullOnly
-            | A2ADeliveryMethod::Outbox => SendOutcome::Unreachable,
+            A2ADeliveryMethod::Direct | A2ADeliveryMethod::QueuedPullOnly => SendOutcome::Delivered,
+            A2ADeliveryMethod::PendingTrust => SendOutcome::Refused(match res.note {
+                Some(note) if is_pending_trust(&note) => note,
+                Some(note) => format!("Waiting for {note}"),
+                None => "Waiting for teammate A2A trust approval".into(),
+            }),
+            A2ADeliveryMethod::DeadDrop | A2ADeliveryMethod::Outbox => SendOutcome::Unreachable,
         },
         Err(reason) => SendOutcome::Refused(reason),
     }
@@ -515,7 +798,7 @@ fn try_reserve_auto_triage_slot(
     if !core.peer().a2a.try_reserve_external_turn(&slot_key, now) {
         return None;
     }
-    let hourly_limit = yolo_policy::resolve_for_org(core, org)
+    let hourly_limit = exec_policy::resolve_org_policy(core, org)
         .map_or(SAME_ORG_WAKES_PER_HOUR, |policy| {
             policy.effective_a2a_max_wakes_per_hour(SAME_ORG_WAKES_PER_HOUR)
         });
@@ -614,7 +897,7 @@ pub(crate) async fn handle_a2a_work_request(
         }
     };
     let sender = sender_teammate_v2(core, ticket);
-    let from_agent = (!msg.from_agent.trim().is_empty()).then(|| msg.from_agent.clone());
+    let from_agent = normalize_agent_name(&msg.from_agent);
     let asker = Asker {
         org: org.clone(),
         member: ticket.member.clone(),
@@ -669,6 +952,8 @@ pub(crate) async fn handle_a2a_work_request(
                         out.push(CallPage {
                             id: blob.id,
                             title: blob.title,
+                            version: None,
+                            updated_at: None,
                         });
                     }
                 }
@@ -693,6 +978,19 @@ pub(crate) async fn handle_a2a_work_request(
         .filter(|f| !f.is_empty())
         .collect();
 
+    let org_project_id = req
+        .org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| match &msg.project {
+            ProjectBinding::ProjectUid(uid) if uuid::Uuid::parse_str(uid.trim()).is_ok() => {
+                Some(uid.trim().to_owned())
+            }
+            _ => None,
+        });
+
     let now = epoch_ms();
     let pending = PendingWorkRequest {
         request_id: req.request_id.clone(),
@@ -706,6 +1004,7 @@ pub(crate) async fn handle_a2a_work_request(
         from_agent: from_agent.clone(),
         page_ids: saved_page_ids.clone(),
         files: files.clone(),
+        org_project_id: org_project_id.clone(),
         created_at: now,
     };
 
@@ -725,6 +1024,7 @@ pub(crate) async fn handle_a2a_work_request(
             member_name: pending.member_name.clone(),
             sender_host: pending.sender_host.clone(),
             title: pending.title.clone(),
+            org_project_id: pending.org_project_id.clone(),
             bound_project: None,
             bound_task_id: None,
             last_status_sent: None,
@@ -734,7 +1034,7 @@ pub(crate) async fn handle_a2a_work_request(
             core.changed(What::Read(Topic::Pages));
         }
         let wake_core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             wake_chief_for_work_request(
                 &wake_core,
                 &auto_folder,
@@ -754,7 +1054,7 @@ pub(crate) async fn handle_a2a_work_request(
     let who = first_name(&sender.name);
     let question = match &from_agent {
         Some(agent) if !agent.trim().is_empty() => {
-            format!("{who} (via {agent}) requested: {title}")
+            format!("{who} (via @{agent}) requested: {title}")
         }
         _ => format!("{who} requested: {title}"),
     };
@@ -817,6 +1117,7 @@ pub(crate) async fn work_request_call_answered(
                 note,
                 project_name: String::new(),
                 project: None,
+                org_project_id: pending.org_project_id,
                 caller_agent_id: None,
             },
         )
@@ -838,6 +1139,7 @@ pub(crate) async fn work_request_call_answered(
         member_name: pending.member_name.clone(),
         sender_host: pending.sender_host.clone(),
         title: pending.title.clone(),
+        org_project_id: pending.org_project_id.clone(),
         bound_project: None,
         bound_task_id: None,
         last_status_sent: Some("accepted".to_owned()),
@@ -856,13 +1158,14 @@ pub(crate) async fn work_request_call_answered(
             note: note.clone(),
             project_name,
             project: (!target_folder.is_empty()).then_some(target_folder.clone()),
+            org_project_id: pending.org_project_id.clone(),
             caller_agent_id: None,
         },
     )
     .await;
 
     let wake_core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         wake_chief_for_work_request(
             &wake_core,
             &target_folder,
@@ -882,12 +1185,8 @@ pub(crate) fn build_work_request_prompt(
     auto_triaged: bool,
 ) -> String {
     let mut peer_lines = vec![format!("Title: {}", pending.title)];
-    if let Some(agent) = pending
-        .from_agent
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        peer_lines.push(format!("From agent: {agent}"));
+    if let Some(agent) = pending.from_agent.as_deref().and_then(normalize_agent_name) {
+        peer_lines.push(format!("From agent: @{agent}"));
     }
     if !pending.details.is_empty() {
         peer_lines.push(format!("Details:\n{}", pending.details));
@@ -1043,7 +1342,7 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
     let note = result.map(str::to_owned);
     if let Some(core) = core.arc() {
         let project = project.to_owned();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let (_, project_name) = project_key_and_name(&core, &project);
             let _ = send_work_status(
                 &core,
@@ -1059,45 +1358,54 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
                     note,
                     project_name,
                     project: (!project.is_empty()).then_some(project.clone()),
+                    org_project_id: tracked.org_project_id,
                     caller_agent_id: None,
                 },
             )
             .await;
         });
     } else {
-        let now = epoch_ms();
-        let status = WorkRequestStatus::Done {
-            task_id: Some(done_task_id),
-        };
-        let message = build_work_status_message(
-            &tracked.org,
-            core.account()
-                .shown()
-                .and_then(|a| a.name)
-                .unwrap_or_default(),
-            core.remote().core_id().unwrap_or_default(),
-            &tracked.request_id,
-            tracked.title,
-            status,
-            note,
-            String::new(),
-            now,
-        );
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: message.message_id.clone(),
-            org: tracked.org,
-            member: tracked.member,
-            hosts: if tracked.sender_host.is_empty() {
-                Vec::new()
-            } else {
-                vec![tracked.sender_host]
-            },
-            created_at: now,
-            payload: QueuedKind::AgentMessage {
-                message: Box::new(message),
-            },
-        });
+        enqueue_task_done_fallback(core, tracked, done_task_id, note);
     }
+}
+
+pub(crate) fn enqueue_task_done_fallback(
+    core: &Core,
+    tracked: ActiveWorkRequest,
+    done_task_id: u64,
+    note: Option<String>,
+) {
+    let now = epoch_ms();
+    let status = WorkRequestStatus::Done {
+        task_id: Some(done_task_id),
+    };
+    let (sender_host, member_name) = org_sender_identity(core, &tracked.org);
+    let message = build_work_status_message(
+        &tracked.org,
+        member_name,
+        sender_host.unwrap_or_default(),
+        &tracked.request_id,
+        tracked.title,
+        status,
+        note,
+        String::new(),
+        tracked.org_project_id,
+        now,
+    );
+    core.peer().outbox.enqueue(OutboxEntry::new(
+        message.message_id.clone(),
+        tracked.org,
+        tracked.member,
+        if tracked.sender_host.is_empty() {
+            Vec::new()
+        } else {
+            vec![tracked.sender_host]
+        },
+        now,
+        QueuedKind::AgentMessage {
+            message: Box::new(message),
+        },
+    ));
 }
 
 pub(crate) async fn handle_a2a_work_status(
@@ -1179,6 +1487,13 @@ pub(crate) async fn handle_a2a_work_status(
             if !outbound.project.is_empty() {
                 match peer_a2a::authorize_bound_folder(core, &org, &outbound.project, false) {
                     Ok(folder) => folder,
+                    Err(_)
+                        if !shares::paused(core, &outbound.project)
+                            && !teammate_asks::is_project_paused(core, &outbound.project) =>
+                    {
+                        org_space_home_folder(core, &org)
+                            .unwrap_or_else(|| outbound.project.clone())
+                    }
                     Err(auth_err) => {
                         return work_ack(
                             id,
@@ -1188,23 +1503,18 @@ pub(crate) async fn handle_a2a_work_status(
                         );
                     }
                 }
+            } else if let Some(home) = org_space_home_folder(core, &org) {
+                home
             } else {
                 return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
             }
         }
     };
     let sender = sender_teammate_v2(core, ticket);
-    let asker = Asker {
-        org: org.clone(),
-        member: ticket.member.clone(),
-        name: ticket.member_name.clone(),
-        picture: sender.picture.clone(),
-        agent: first_name(&ticket.member_name).to_owned(),
-        agent_cli: None,
-    };
-    if let Err(reason) = teammate_asks::check_peer_send_trust(core, &asker, &project, &work.title) {
-        let status = if is_pending_trust(&reason) {
-            AgentDeliveryStatus::PendingTrust
+    // Reply already matched our own OutboundWorkRequest: bypass PendingTrust while honoring Revoked/Paused.
+    if let Err(reason) = teammate_asks::check_work_status_trust(core, &org, &ticket.member) {
+        let status = if reason.to_ascii_lowercase().contains("revoked") {
+            AgentDeliveryStatus::Revoked
         } else {
             AgentDeliveryStatus::Rejected
         };
@@ -1268,6 +1578,9 @@ pub(crate) async fn handle_a2a_work_status(
         );
     }
 
+    core.peer()
+        .outbox
+        .set_outbound_work_pending(&work.request_id, false);
     core.peer().a2a.record_work_message_seen(&dedup_key);
     work_ack(id, message_id, AgentDeliveryStatus::Delivered, None)
 }
@@ -1348,7 +1661,7 @@ pub(crate) fn resolve_agent_teammate(
         if let Some(pref) = preferred_org.as_deref() {
             let in_pref: Vec<_> = matched
                 .iter()
-                .filter(|(org, _, _, _)| org == pref)
+                .filter(|(org, _, _, _)| shares::orgs_equal(core, org, pref))
                 .cloned()
                 .collect();
             if in_pref.len() == 1 {
@@ -1363,7 +1676,7 @@ pub(crate) fn resolve_agent_teammate(
         )),
         1 => {
             let (org, org_name, person, has_host) = matched.remove(0);
-            if !shares::active(core, &org) {
+            if shares::hidden(core, &org) || !shares::active(core, &org) {
                 return Err("This org's Team plan is not active".into());
             }
             if core
@@ -1477,6 +1790,23 @@ pub(crate) async fn agent_teammate_tool(
             pages.insert(0, single.clone());
         }
     }
+    let files: Vec<String> = match params.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(path) = item.as_str() else {
+                    return Err("files must be an array of file path strings".into());
+                };
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    parsed.push(trimmed.to_owned());
+                }
+            }
+            parsed
+        }
+        Some(_) => return Err("files must be an array of file path strings".into()),
+    };
     let request_id = params
         .get("requestId")
         .and_then(Value::as_str)
@@ -1507,13 +1837,16 @@ pub(crate) async fn agent_teammate_tool(
     if let Some(t) = text.as_deref() {
         scan_texts.push(t);
     }
+    for file in &files {
+        scan_texts.push(file.as_str());
+    }
     check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
 
     let agent_name = core
         .names()
         .name(&agent_id)
-        .map(|name| format!("@{name}"))
-        .unwrap_or_else(|| "@Agent".to_owned());
+        .and_then(|name| normalize_agent_name(&name))
+        .unwrap_or_else(|| "Agent".to_owned());
 
     let taint_state = core.space().taint().state(&agent_id);
     match kind {
@@ -1565,9 +1898,10 @@ pub(crate) async fn agent_teammate_tool(
             let explicit_task_id = params.get("taskId").and_then(Value::as_u64);
             let active = core.peer().outbox.find_active_work(&rid);
             if taint_state.read_untrusted {
-                let matches_origin = active
-                    .as_ref()
-                    .is_some_and(|req| req.org == target.org && req.member == target.person.member);
+                let matches_origin = active.as_ref().is_some_and(|req| {
+                    shares::orgs_equal(core, &req.org, &target.org)
+                        && req.member == target.person.member
+                });
                 if !matches_origin {
                     return Err(
                         "Refused: while holding untrusted taint, status updates may only reply to the originating teammate of an active requestId."
@@ -1597,12 +1931,9 @@ pub(crate) async fn agent_teammate_tool(
                 }
             };
             let stage_tag = status_stage_tag(&work_status);
-            if active.is_some()
-                && core
-                    .peer()
-                    .outbox
-                    .record_active_work_status(&rid, stage_tag)
-                    .is_none()
+            if active
+                .as_ref()
+                .is_some_and(|req| req.last_status_sent.as_deref() == Some(stage_tag))
             {
                 return Ok(json!({
                     "kind": "status",
@@ -1622,8 +1953,9 @@ pub(crate) async fn agent_teammate_tool(
                 .as_ref()
                 .map(|req| req.sender_host.clone())
                 .unwrap_or_default();
+            let org_project_id = active.as_ref().and_then(|req| req.org_project_id.clone());
             let (_, project_name) = project_key_and_name(core, &project);
-            let outcome = send_work_status(
+            let res = send_work_status_a2a(
                 core,
                 WorkStatusOutbound {
                     org: target.org,
@@ -1635,25 +1967,26 @@ pub(crate) async fn agent_teammate_tool(
                     note: text,
                     project_name,
                     project: (!project.is_empty()).then_some(project.clone()),
+                    org_project_id,
                     caller_agent_id: Some(agent_id.clone()),
                 },
             )
-            .await;
-            let (delivered, queued) = match outcome {
-                SendOutcome::Delivered => (true, false),
-                SendOutcome::Unreachable => (false, true),
-                SendOutcome::Refused(reason) if is_pending_trust(&reason) => (false, true),
-                SendOutcome::Refused(reason) => return Err(reason),
-            };
-            Ok(json!({
-                "kind": "status",
-                "status": stage_tag,
-                "to": target.person.name,
-                "org": target.org_name,
-                "delivered": delivered,
-                "queued": queued,
-                "requestId": rid,
-            }))
+            .await?;
+            if active.is_some() {
+                let _ = core
+                    .peer()
+                    .outbox
+                    .record_active_work_status(&rid, stage_tag);
+            }
+            Ok(format_work_status_tool_result(
+                stage_tag,
+                &target.person.name,
+                &target.org_name,
+                &rid,
+                res.delivery,
+                res.recipient_online,
+                res.note.as_deref(),
+            ))
         }
         "work_request" => {
             if taint_state.read_untrusted {
@@ -1678,21 +2011,21 @@ pub(crate) async fn agent_teammate_tool(
                     details: text.unwrap_or_default(),
                     project: (!project.is_empty()).then_some(project),
                     page_ids: pages,
-                    files: Vec::new(),
+                    files,
                 },
                 Some((agent_id, agent_name)),
             )
             .await
             .map_err(|e| e.message)?;
-            Ok(json!({
-                "kind": "work_request",
-                "to": result.teammate_name,
-                "org": target.org_name,
-                "delivered": result.delivered,
-                "queued": result.queued,
-                "requestId": result.item_id,
-                "note": "Sent to teammate for triage.",
-            }))
+            Ok(format_work_request_tool_result(
+                &result.teammate_name,
+                &target.org_name,
+                &result.request_id,
+                result.delivery,
+                result.recipient_online,
+                result.reused_existing,
+                result.note.as_deref(),
+            ))
         }
         other => Err(format!(
             "kind must be \"work_request\", \"artifact\", or \"status\" (got \"{other}\")"

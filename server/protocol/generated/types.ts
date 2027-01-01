@@ -50,6 +50,12 @@ export interface AccountEvent {
   stashId?: StashItemId;
   /** The fold that finished, on orgs.changed. */
   foldId?: string;
+  /** The person-scoped ask that changed, on ask_inbox.changed. */
+  askId?: string;
+  /** Monotonic version of the person-scoped ask after the change, on ask_inbox.changed. */
+  askVersion?: number;
+  /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
+  askStatus?: string;
 }
 
 export type AccountEventType =
@@ -68,7 +74,8 @@ export type AccountEventType =
   | "shares.changed"
   | "catalog.changed"
   | "federation.changed"
-  | "dead_drop.ready";
+  | "dead_drop.ready"
+  | "ask_inbox.changed";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -86,6 +93,7 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "catalog.changed",
   "federation.changed",
   "dead_drop.ready",
+  "ask_inbox.changed",
 ];
 
 /** The account's E2EE keybag and active/revoked Account Root Key slots. */
@@ -187,6 +195,177 @@ export interface ApprovedHost {
 /** A semantic version, such as 0.5.0 or 0.6.0-nightly.3. */
 export type AppVersion = string;
 
+/** Non-PII reason a person-scoped ask transitioned to a terminal state. */
+export type AskInboxCloseReason =
+  | "user_answered"
+  | "user_withdrawn"
+  | "host_revoked"
+  | "host_stale"
+  | "ttl_expired";
+export const askInboxCloseReasonValues: readonly AskInboxCloseReason[] = [
+  "user_answered",
+  "user_withdrawn",
+  "host_revoked",
+  "host_stale",
+  "ttl_expired",
+];
+
+/** Authoritative server state returned on HTTP 409 CAS mismatch so losing devices converge immediately. */
+export interface AskInboxConflictDetail {
+  askId: AskInboxId;
+  expectedVersion: number;
+  currentVersion: number;
+  currentStatus: AskInboxStatus;
+  closeReason: AskInboxCloseReason | null;
+  answeredByDeviceId: DeviceKey | null;
+  answeredAt: string | null;
+  updatedAt: string;
+}
+
+/** HTTP 409 Conflict body for atomic CAS races on person-scoped asks. */
+export interface AskInboxConflictError {
+  error: ErrorDetail;
+  conflict: AskInboxConflictDetail;
+}
+
+/** Create or CAS-upsert an E2EE person-scoped ask envelope from an owning host. */
+export interface AskInboxCreateRequest {
+  askId: AskInboxId;
+  originHostId: DeviceKey;
+  originAgentId: string;
+  orgId?: AskInboxOrgId;
+  /** When updating an existing ask via upsert, the expected current version for CAS. */
+  expectedVersion?: number;
+  status?: AskInboxStatus;
+  snoozedUntil?: string;
+  expiresAt?: string;
+  ciphertext: string;
+  nonce: string;
+  aad: string;
+  keySlots: AskInboxKeySlotInput[];
+}
+
+/** Opaque base64url keyset cursor for paginating GET /v1/ask-inbox. */
+export type AskInboxCursor = string;
+
+/** Stable identifier for a person-scoped ask. */
+export type AskInboxId = string;
+
+/** E2EE person-scoped ask envelope stored by the server with zero plaintext ask body, choices, or answer. */
+export interface AskInboxItem {
+  askId: AskInboxId;
+  userId: string;
+  originHostId: DeviceKey;
+  originAgentId: string;
+  /** Optional organization identifier when the ask originates in an org workspace. */
+  orgId: string | null;
+  /** Monotonic positive integer used for optimistic CAS state transitions. */
+  version: number;
+  status: AskInboxStatus;
+  closeReason: AskInboxCloseReason | null;
+  snoozedUntil: string | null;
+  expiresAt: string;
+  /** Single AES-256-GCM ciphertext (unpadded base64url) holding the encrypted ask body and choices. */
+  ciphertext: string;
+  /** 12-byte AES-256-GCM nonce encoded as unpadded base64url. */
+  nonce: string;
+  /** Canonical metadata binding string authenticated with ciphertext. */
+  aad: string;
+  /** Encrypted answer or settlement payload sealed under the ask DEK. */
+  answerCiphertext: string | null;
+  /** 12-byte AES-256-GCM nonce for answerCiphertext. */
+  answerNonce: string | null;
+  /** Canonical metadata binding string authenticated with answerCiphertext. */
+  answerAad: string | null;
+  /** Wrapped DEK slots visible to the caller: caller's own slot on non-origin devices, or all slots for originHostId. */
+  keySlots: AskInboxKeySlot[];
+  answeredByDeviceId: DeviceKey | null;
+  answeredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Stored wrapped DEK slot for a single device or host on the account. */
+export interface AskInboxKeySlot {
+  recipientDeviceId: DeviceKey;
+  recipientRole: DeviceRole;
+  envelopeVersion: number;
+  wrappedDek: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Per-device wrapped 32-byte AES-256-GCM DEK slot sealed with sikemux-crypto envelope format. */
+export interface AskInboxKeySlotInput {
+  recipientDeviceId: DeviceKey;
+  /** sikemux-crypto wrap envelope version: 1 or 2 for X25519, 3 for hybrid X25519 + ML-KEM-768. */
+  envelopeVersion: number;
+  /** Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId (exact decoded size: 92 B v1, 124 B v2, or 1213 B v3). */
+  wrappedDek: string;
+}
+
+/** Add or rotate wrapped DEK slots for newly paired or online devices on an existing ask. */
+export interface AskInboxKeysUpsertRequest {
+  keySlots: AskInboxKeySlotInput[];
+}
+
+/** Result of adding or rotating wrapped DEK slots on an ask. */
+export interface AskInboxKeysUpsertResponse {
+  askId: AskInboxId;
+  version: number;
+  addedDeviceIds: DeviceKey[];
+  updatedDeviceIds: DeviceKey[];
+  keySlots: AskInboxKeySlot[];
+}
+
+/** Page size (1 to 100) for GET /v1/ask-inbox. */
+export type AskInboxLimit = string;
+
+/** Paginated list of E2EE person-scoped asks for the authenticated account. */
+export interface AskInboxListResponse {
+  items: AskInboxItem[];
+  nextCursor: string | null;
+  serverTime: string;
+}
+
+/** Optional organization identifier filter for GET /v1/ask-inbox. */
+export type AskInboxOrgId = string;
+
+/** Lifecycle state of a person-scoped E2EE ask. */
+export type AskInboxStatus =
+  "open" | "answered" | "withdrawn" | "snoozed" | "expired";
+export const askInboxStatusValues: readonly AskInboxStatus[] = [
+  "open",
+  "answered",
+  "withdrawn",
+  "snoozed",
+  "expired",
+];
+
+/** Comma-separated status filter or 'active' for GET /v1/ask-inbox. */
+export type AskInboxStatusFilter = string;
+
+/** ISO-8601 timestamp query parameter for incremental GET /v1/ask-inbox sync. */
+export type AskInboxTimestamp = string;
+
+/** Atomic CAS state transition (answer, snooze, unsnooze, withdraw, expire, or edit) for a person-scoped ask. */
+export interface AskInboxTransitionRequest {
+  /** Required current ask version for Postgres CAS guard. */
+  expectedVersion: number;
+  status?: AskInboxStatus;
+  closeReason?: AskInboxCloseReason;
+  snoozedUntil?: string;
+  expiresAt?: string;
+  ciphertext?: string;
+  nonce?: string;
+  aad?: string;
+  answerCiphertext?: string;
+  answerNonce?: string;
+  answerAad?: string;
+  answeredByDeviceId?: DeviceKey;
+  keySlots?: AskInboxKeySlotInput[];
+}
+
 /** Public authentication discovery payload returned by GET /v1/auth/config before sign-in. */
 export interface AuthConfig {
   /** Version of the unified multi-server auth discovery contract. */
@@ -205,6 +384,10 @@ export interface AuthConfig {
   allowedDomains?: string[];
   clerk?: ClerkAuthConfig;
   oidc?: OidcAuthConfig;
+  /** Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server. */
+  joinPublicKey?: string;
+  /** Identifier of the Ed25519 join/peer ticket signing key. */
+  joinKeyId?: string;
   network?: Network;
   push?: PushConfig;
   /** Capabilities enabled on this server. */
@@ -436,6 +619,8 @@ export interface CloudStateCompactRequest {
   wrappedDek: string;
   contentHmac: string;
   upToSeq: number;
+  /** Optional optimistic CAS guard requiring the current server object version to match atomically in Postgres. May also be sent via the If-Match header. */
+  expectedVersion?: number;
 }
 
 /** Updated object metadata and count of PG deltas cleared by compaction. */
@@ -481,6 +666,24 @@ export interface CloudStateKdfParams {
   prfCredentialId?: string;
 }
 
+/** Authoritative server state returned on HTTP 409 CAS mismatch so losing hosts can immediately download, merge, re-encrypt, and retry without an extra round-trip. */
+export interface CloudStateObjectConflictDetail {
+  objectId: string;
+  scopeId: string;
+  expectedVersion: number;
+  currentVersion: number;
+  object: CloudStateObjectMeta | null;
+  downloadUrl: string | null;
+  downloadExpiresAt: string | null;
+  uncompactedDeltaCount: number;
+}
+
+/** HTTP 409 Conflict body for Cloud State objects. Present `conflict` carries authoritative CAS state for merge-and-retry; absent `conflict` indicates a terminal conflict such as a crypto-shredded object. */
+export interface CloudStateObjectConflictError {
+  error: ErrorDetail;
+  conflict?: CloudStateObjectConflictDetail;
+}
+
 /** Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep. */
 export interface CloudStateObjectDeleteResult {
   objectId: string;
@@ -508,6 +711,8 @@ export interface CloudStateObjectMeta {
   scopeId: string;
   tier: CloudStateTier;
   epoch: number;
+  /** Monotonic positive integer incremented on every object commit or compaction for optimistic CAS. */
+  version: number;
   wrappedDek: string;
   r2Key: string;
   sizeBytes: number;
@@ -525,6 +730,8 @@ export interface CloudStateObjectUploadCommit {
   ttlSeconds?: number;
   /** Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null). */
   noExpiry?: boolean;
+  /** Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current server version to match atomically in Postgres. May also be sent via the If-Match header. */
+  expectedVersion?: number;
 }
 
 /** Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object. */
@@ -535,6 +742,8 @@ export interface CloudStateObjectUploadStart {
   epoch: number;
   sizeBytes: number;
   ttlSeconds?: number;
+  /** Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current object version to match before issuing an upload ticket. */
+  expectedVersion?: number;
 }
 
 /** Presigned R2 PUT ticket for uploading a sealed object directly to object storage. */
@@ -639,7 +848,14 @@ export type ErrorCode =
   | "reverify_required"
   | "address_proven"
   | "same_account"
-  | "device_pending_approval";
+  | "device_pending_approval"
+  | "org_sign_in_required"
+  | "org_access_denied"
+  | "public_links_disabled"
+  | "attached_page_not_public"
+  | "request_expired"
+  | "request_withdrawn"
+  | "request_forwarded";
 export const errorCodeValues: readonly ErrorCode[] = [
   "bad_request",
   "unauthorized",
@@ -654,6 +870,13 @@ export const errorCodeValues: readonly ErrorCode[] = [
   "address_proven",
   "same_account",
   "device_pending_approval",
+  "org_sign_in_required",
+  "org_access_denied",
+  "public_links_disabled",
+  "attached_page_not_public",
+  "request_expired",
+  "request_withdrawn",
+  "request_forwarded",
 ];
 
 export interface ErrorDetail {
@@ -664,6 +887,20 @@ export interface ErrorDetail {
   requestId: string;
   /** Only with reverify_required: how recently the person must have proved their first factor. */
   reverifyWithinMinutes?: number;
+  /** Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate. */
+  org?: ErrorOrg;
+  /** Only with rate_limited: seconds until the caller may try again. */
+  retryAfterSeconds?: number;
+  /** Only with rate_limited: ISO-8601 instant when the lockout expires. */
+  lockedUntil?: string;
+  /** Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling. */
+  lockoutReason?: LockoutReason;
+}
+
+/** Safe org branding returned on org-gated page auth errors after proof succeeds. */
+export interface ErrorOrg {
+  id: string;
+  name: string;
 }
 
 /** An account event's place in the log. Later events have larger ids. */
@@ -671,23 +908,64 @@ export type EventId = number;
 
 /** Actions an external recipient may perform on a magic approval link. */
 export type ExternalRequestAction =
-  "approve" | "request_changes" | "upload" | "forward";
+  "approve" | "request_changes" | "upload" | "forward" | "reply";
 export const externalRequestActionValues: readonly ExternalRequestAction[] = [
   "approve",
   "request_changes",
   "upload",
   "forward",
+  "reply",
 ];
+
+/** Whether the sender's agent is currently working on requested changes. */
+export type ExternalRequestAgentState = "idle" | "working";
+export const externalRequestAgentStateValues: readonly ExternalRequestAgentState[] =
+  ["idle", "working"];
+
+/** Current agent status surfaced in the approval thread payload. */
+export interface ExternalRequestAgentStatus {
+  state: ExternalRequestAgentState;
+  label?: string;
+  payloadSealed?: string;
+  updatedAt: string;
+}
+
+/** Updated agent status returned by PATCH /v1/requests/:id/status. */
+export interface ExternalRequestAgentStatusResult {
+  requestId: ExternalRequestId;
+  rootRequestId: ExternalRequestId;
+  agentStatus: ExternalRequestAgentStatus;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+}
+
+/** Updates the current agent status (and optional page revision) on an active approval thread. */
+export interface ExternalRequestAgentStatusUpdate {
+  state: ExternalRequestAgentState;
+  label?: string;
+  payloadSealed?: string;
+  pageRevision?: string;
+}
+
+/** Whether a thread entry or upload was authored by a recipient or the owning sender/agent. */
+export type ExternalRequestAuthorRole = "recipient" | "sender";
+export const externalRequestAuthorRoleValues: readonly ExternalRequestAuthorRole[] =
+  ["recipient", "sender"];
 
 /** Creates a scoped external magic approval link without requiring recipient login. */
 export interface ExternalRequestCreate {
-  title: string;
+  id?: ExternalRequestId;
+  e2ee?: boolean;
+  title?: string;
   summary?: string;
   question?: string;
+  previewSealed?: string;
   payloadSealed?: string;
   pageId?: PageId;
+  pageRevision?: string;
   senderLabel?: string;
   recipientLabel?: string;
+  uploads?: ExternalRequestUploadInput[];
   allowedActions?: ExternalRequestAction[];
   responsePolicy?: ExternalRequestPolicy;
   /** Optional expiry TTL in seconds (60s to 90 days; defaults to 7 days). */
@@ -707,6 +985,7 @@ export interface ExternalRequestCreated {
   id: ExternalRequestId;
   token: string;
   url: string;
+  e2ee?: boolean;
   status: ExternalRequestStatus;
   title: string;
   responsePolicy: ExternalRequestPolicy;
@@ -716,7 +995,9 @@ export interface ExternalRequestCreated {
   maxUploads: number;
   maxForwardDepth: number;
   pageId?: PageId;
+  pageRevision?: string;
   hookId?: string;
+  uploads?: ExternalRequestUploadInfo[];
   expiresAt: string;
   createdAt: string;
 }
@@ -724,17 +1005,27 @@ export interface ExternalRequestCreated {
 /** One recorded forward hop in a request's delegation chain. */
 export interface ExternalRequestDelegationHop {
   requestId: ExternalRequestId;
+  responseId?: ExternalRequestId;
   fromLabel?: string;
   toLabel: string;
   note?: string;
+  payloadSealed?: string;
   forwardedAt: string;
 }
 
+/** Action recorded on a thread entry (recipient actions, forwards, or sender follow-ups/revisions). */
+export type ExternalRequestEntryAction =
+  "approve" | "request_changes" | "upload" | "forward" | "reply" | "revise";
+export const externalRequestEntryActionValues: readonly ExternalRequestEntryAction[] =
+  ["approve", "request_changes", "upload", "forward", "reply", "revise"];
+
 /** Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token. */
 export interface ExternalRequestForward {
-  recipientLabel: string;
+  responseId?: ExternalRequestId;
+  recipientLabel?: string;
   actorName?: string;
   note?: string;
+  payloadSealed?: string;
   passcode?: string;
   newPasscode?: string;
 }
@@ -743,6 +1034,7 @@ export interface ExternalRequestForward {
 export interface ExternalRequestForwardResult {
   parentRequestId: ExternalRequestId;
   childRequestId: ExternalRequestId;
+  responseId?: ExternalRequestId;
   token: string;
   url: string;
   expiresAt: string;
@@ -761,13 +1053,16 @@ export const externalRequestPolicyValues: readonly ExternalRequestPolicy[] = [
   "multi_response",
 ];
 
-/** Submits an approve, request_changes, or upload action on an external magic approval link. */
+/** Submits an approve, request_changes, reply, or upload action (optionally with multiple files atomically) on an external magic approval link. */
 export interface ExternalRequestRespond {
+  id?: ExternalRequestId;
   action: ExternalRequestResponseAction;
   actorName?: string;
   comment?: string;
+  payloadSealed?: string;
   passcode?: string;
   upload?: ExternalRequestUploadInput;
+  uploads?: ExternalRequestUploadInput[];
 }
 
 /** Acknowledgement returned to the external recipient after submitting a response. */
@@ -778,22 +1073,30 @@ export interface ExternalRequestRespondResult {
   action: ExternalRequestResponseAction;
   respondedAt: string;
   upload?: ExternalRequestUploadInfo;
+  uploads?: ExternalRequestUploadInfo[];
 }
 
 /** Response actions accepted by POST /v1/requests/:token/respond. */
 export type ExternalRequestResponseAction =
-  "approve" | "request_changes" | "upload";
+  "approve" | "request_changes" | "upload" | "reply";
 export const externalRequestResponseActionValues: readonly ExternalRequestResponseAction[] =
-  ["approve", "request_changes", "upload"];
+  ["approve", "request_changes", "upload", "reply"];
 
-/** One recorded response or delegation event on an external magic approval request. */
+/** One recorded response, sender post, file update, or delegation event in an external request thread. */
 export interface ExternalRequestResponseEntry {
   id: ExternalRequestId;
-  action: ExternalRequestAction;
+  requestId?: ExternalRequestId;
+  action: ExternalRequestEntryAction;
+  authorRole?: ExternalRequestAuthorRole;
+  isAgent?: boolean;
   actorName?: string;
   comment?: string;
+  payloadSealed?: string;
   upload?: ExternalRequestUploadInfo;
+  uploads?: ExternalRequestUploadInfo[];
   forwardedToLabel?: string;
+  pageId?: PageId;
+  pageRevision?: string;
   respondedAt: string;
 }
 
@@ -812,14 +1115,46 @@ export interface ExternalRequestRevokeResult {
   revokedAt: string;
 }
 
+/** Follow-up message or file update posted into an external request thread by the owning sender or agent. */
+export interface ExternalRequestSenderMessage {
+  id?: ExternalRequestId;
+  kind?: ExternalRequestSenderMessageKind;
+  actorName?: string;
+  isAgent?: boolean;
+  comment?: string;
+  payloadSealed?: string;
+  pageId?: PageId;
+  pageRevision?: string;
+  uploads?: ExternalRequestUploadInput[];
+  agentStatus?: ExternalRequestAgentStatusUpdate;
+}
+
+/** Kind of thread entry posted by the sender or agent. */
+export type ExternalRequestSenderMessageKind = "reply" | "revise";
+export const externalRequestSenderMessageKindValues: readonly ExternalRequestSenderMessageKind[] =
+  ["reply", "revise"];
+
+/** Recorded sender message or file revision returned by POST /v1/requests/:id/messages. */
+export interface ExternalRequestSenderMessageResult {
+  requestId: ExternalRequestId;
+  rootRequestId: ExternalRequestId;
+  entry: ExternalRequestResponseEntry;
+  pageId?: PageId;
+  pageRevision?: string;
+  agentStatus?: ExternalRequestAgentStatus;
+}
+
 /** Host/owner view of an external magic approval link, including responses, uploads, and delegation chain. */
 export interface ExternalRequestState {
   id: ExternalRequestId;
   rootRequestId: ExternalRequestId;
   parentRequestId?: ExternalRequestId;
   forwardedToRequestId?: ExternalRequestId;
+  e2ee?: boolean;
   status: ExternalRequestStatus;
   title: string;
+  previewSealed?: string;
+  payloadSealed?: string;
   senderLabel?: string;
   recipientLabel?: string;
   responsePolicy: ExternalRequestPolicy;
@@ -832,6 +1167,9 @@ export interface ExternalRequestState {
   forwardDepth: number;
   maxForwardDepth: number;
   pageId?: PageId;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+  agentStatus?: ExternalRequestAgentStatus;
   hookId?: string;
   delegationChain: ExternalRequestDelegationHop[];
   responses: ExternalRequestResponseEntry[];
@@ -862,25 +1200,34 @@ export const externalRequestStatusValues: readonly ExternalRequestStatus[] = [
 /** Metadata for a file uploaded on an external magic approval request. */
 export interface ExternalRequestUploadInfo {
   id: ExternalRequestId;
+  responseId?: ExternalRequestId;
+  authorRole?: ExternalRequestAuthorRole;
   filename: string;
   contentType: string;
   size: number;
   sha256: string;
+  encrypted?: boolean;
+  metaSealed?: string;
   uploadedAt: string;
 }
 
-/** Scoped file attachment submitted by an external recipient via action=upload. */
+/** Scoped file attachment submitted on an external request thread (plaintext or client-encrypted with #key). */
 export interface ExternalRequestUploadInput {
-  filename: string;
-  contentType: string;
+  id?: ExternalRequestId;
+  filename?: string;
+  contentType?: string;
   contentBase64?: string;
   size?: number;
   sha256?: string;
+  encrypted?: boolean;
+  metaSealed?: string;
 }
 
 /** Strictly scoped external view of a magic approval link. Contains zero org, host, user, or internal transcript fields. */
 export interface ExternalRequestView {
   id: ExternalRequestId;
+  rootRequestId?: ExternalRequestId;
+  e2ee?: boolean;
   /** True when a passcode is required and has not been supplied yet; payload fields are omitted while locked. */
   locked: boolean;
   status: ExternalRequestStatus;
@@ -888,11 +1235,18 @@ export interface ExternalRequestView {
   senderLabel?: string;
   recipientLabel?: string;
   passcodeRequired: boolean;
+  lockedUntil?: string;
+  retryAfterSeconds?: number;
   expiresAt: string;
+  createdAt?: string;
+  previewSealed?: string;
   summary?: string;
   question?: string;
   payloadSealed?: string;
   pageId?: PageId;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+  agentStatus?: ExternalRequestAgentStatus;
   allowedActions?: ExternalRequestAction[];
   responsePolicy?: ExternalRequestPolicy;
   canRespond?: boolean;
@@ -905,6 +1259,14 @@ export interface ExternalRequestView {
   delegationChain?: ExternalRequestDelegationHop[];
   responses?: ExternalRequestResponseEntry[];
   uploads?: ExternalRequestUploadInfo[];
+  viewer?: ExternalRequestViewer;
+}
+
+/** Minimal signed-in viewer profile metadata returned only when the caller presents a valid session JWT. */
+export interface ExternalRequestViewer {
+  signedIn: boolean;
+  name?: string;
+  imageUrl?: string;
 }
 
 /** An FCM token. */
@@ -1400,6 +1762,8 @@ export const LiveCloseCode = {
   helloTimeout: 4408,
   /** A newer connection for the same device took over. Reconnecting at once would push that one off. */
   replaced: 4409,
+  /** The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff. */
+  pendingApproval: 4423,
   /** Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute. */
   overLimit: 4429,
   /** Something failed on the server. Reconnect with backoff. */
@@ -1518,6 +1882,13 @@ export type LiveServerMessage =
   | LiveBye
   | LivePushed
   | LivePresence;
+
+/** Why a rate_limited lockout was applied. */
+export type LockoutReason = "passcode_attempts" | "rate_limit";
+export const lockoutReasonValues: readonly LockoutReason[] = [
+  "passcode_attempts",
+  "rate_limit",
+];
 
 /** What the Mac's browser sign-in handed back to it. The API trades the code at Clerk itself and keeps none of the tokens, so the Mac never holds one. */
 export interface MacSignIn {
@@ -2043,12 +2414,20 @@ export interface OrgInvite {
   invitedBy: string | null;
   createdAt: string;
   expiresAt: string;
+  /** The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them. */
+  teamIds?: OrgTeamId[];
+  /** The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them. */
+  projectGrants?: OrgInviteProjectGrant[];
 }
 
 export interface OrgInviteCreate {
   role: OrgRole;
   /** Email the invite to this address. Omit to make a shareable link without sending mail. */
   email?: string;
+  /** Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider. */
+  teamIds?: OrgTeamId[];
+  /** Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give. */
+  projectGrants?: OrgInviteProjectGrant[];
 }
 
 /** A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days. */
@@ -2069,6 +2448,12 @@ export interface OrgInviteList {
 /** What an invite link says before anyone signs in. Only a live invite names its org; a used, revoked, expired or unknown link answers null, so the answer tells nothing more. */
 export interface OrgInvitePreview {
   orgName: string | null;
+}
+
+/** A project an invite opens on its own, and what whoever accepts it may do there. */
+export interface OrgInviteProjectGrant {
+  projectId: OrgProjectId;
+  role: OrgProjectRole;
 }
 
 /** The secret an invite link carries: 32 random bytes in unpadded base64url. The server keeps only its hash. */
@@ -2172,6 +2557,17 @@ export interface OrgPolicy {
   asking: boolean;
   dailyQuestions: OrgDailyQuestions;
 }
+
+/** An org project's id, a UUID in lowercase. */
+export type OrgProjectId = string;
+
+/** What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only. */
+export type OrgProjectRole = "lead" | "contributor" | "viewer";
+export const orgProjectRoleValues: readonly OrgProjectRole[] = [
+  "lead",
+  "contributor",
+  "viewer",
+];
 
 export interface OrgRename {
   name: OrgName;
@@ -2525,6 +2921,21 @@ export const paddleEnvironmentValues: readonly PaddleEnvironment[] = [
   "production",
 ];
 
+/** Who may view a shared page holding its /p/<id>#<key> link. */
+export type PageAccessLevel = "public" | "org" | "project";
+export const pageAccessLevelValues: readonly PageAccessLevel[] = [
+  "public",
+  "org",
+  "project",
+];
+
+/** Changes who may open an existing shared page without changing its URL. */
+export interface PageAccessUpdate {
+  accessLevel: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
+}
+
 /** An opaque asset identifier inside a chunked shared page. */
 export type PageAssetId = string;
 
@@ -2545,6 +2956,9 @@ export interface PageShare {
   expiresAt: number;
   /** How many times a viewer has opened the page. */
   views: number;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
 }
 
 /** A shared page as it stands, and whether the host stopped it. */
@@ -2555,6 +2969,9 @@ export interface PageShareState {
   views: number;
   /** The host stopped sharing it. An expired page is not ended; its expiresAt is past. */
   ended: boolean;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
 }
 
 /** A chunked-AEAD asset to upload directly to R2 for a shared page. */
@@ -2590,6 +3007,9 @@ export interface PageUploadStartRequest {
   title?: string;
   sharedBy?: string;
   kind?: string;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
   /** Byte length of the sealed manifest text to upload directly to R2. */
   manifestSize: number;
   assets?: PageUploadAssetInput[];
@@ -2799,6 +3219,70 @@ export const pushPlatformValues: readonly PushPlatform[] = ["apns", "fcm"];
 
 /** A number the host picks for each push, so it can match the server's answer to it. */
 export type PushRef = number;
+
+/** A server-mirrored push reminder fired to the user's mobile devices when their host is asleep or unreachable. */
+export interface PushReminder {
+  id: string;
+  hostId: DeviceKey;
+  triggerId: TriggerId;
+  title: string;
+  body: string;
+  fireAt: string;
+  cronExpr: string | null;
+  timezone: string;
+  status: PushReminderStatus;
+  dedupKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Host acknowledgement that a mirrored trigger fired locally, suppressing server push fallback and optionally arming the next recurring slot. */
+export interface PushReminderAck {
+  hostId?: DeviceKey;
+  dedupKey?: string;
+  nextFireAt?: string;
+  nextDedupKey?: string;
+}
+
+/** Outcome of a host push reminder acknowledgement. */
+export interface PushReminderAckResult {
+  acked: boolean;
+  reminder?: PushReminder;
+  nextReminder?: PushReminder;
+}
+
+/** Cancel one or all pending server-side push reminders for a trigger. */
+export interface PushReminderCancel {
+  hostId?: DeviceKey;
+  dedupKey?: string;
+}
+
+/** Number of pending push reminders cancelled. */
+export interface PushReminderCancelResult {
+  cancelled: number;
+}
+
+/** Lifecycle status of a server-mirrored push reminder. */
+export type PushReminderStatus =
+  "pending" | "fired" | "cancelled" | "acked_by_host";
+export const pushReminderStatusValues: readonly PushReminderStatus[] = [
+  "pending",
+  "fired",
+  "cancelled",
+  "acked_by_host",
+];
+
+/** Mirror or update a user-facing timed trigger as a server-side push reminder. */
+export interface PushReminderUpsert {
+  hostId?: DeviceKey;
+  triggerId: TriggerId;
+  title: string;
+  body: string;
+  fireAt: string;
+  cronExpr?: string;
+  timezone?: string;
+  dedupKey?: string;
+}
 
 /** What became of a push. sent: the platform accepted it. no_token: the phone has notifications off. not_allowed: the target is not a phone on the sender's account. throttled: over a limit, dropped. expired: its expiresAt had passed. not_set_up: this server cannot reach the phone's platform. failed: the platform refused it or could not be reached. */
 export type PushResult =
@@ -3181,6 +3665,8 @@ export interface ShareMember {
   you: boolean;
   /** Whether this member currently has a live host connected. */
   online?: boolean;
+  /** Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository. */
+  hosts?: DeviceKey[];
 }
 
 /** Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended. */
@@ -3970,6 +4456,24 @@ export interface Definitions {
   ApnsTokenRegistration: ApnsTokenRegistration;
   ApprovedHost: ApprovedHost;
   AppVersion: AppVersion;
+  AskInboxCloseReason: AskInboxCloseReason;
+  AskInboxConflictDetail: AskInboxConflictDetail;
+  AskInboxConflictError: AskInboxConflictError;
+  AskInboxCreateRequest: AskInboxCreateRequest;
+  AskInboxCursor: AskInboxCursor;
+  AskInboxId: AskInboxId;
+  AskInboxItem: AskInboxItem;
+  AskInboxKeySlot: AskInboxKeySlot;
+  AskInboxKeySlotInput: AskInboxKeySlotInput;
+  AskInboxKeysUpsertRequest: AskInboxKeysUpsertRequest;
+  AskInboxKeysUpsertResponse: AskInboxKeysUpsertResponse;
+  AskInboxLimit: AskInboxLimit;
+  AskInboxListResponse: AskInboxListResponse;
+  AskInboxOrgId: AskInboxOrgId;
+  AskInboxStatus: AskInboxStatus;
+  AskInboxStatusFilter: AskInboxStatusFilter;
+  AskInboxTimestamp: AskInboxTimestamp;
+  AskInboxTransitionRequest: AskInboxTransitionRequest;
   AuthConfig: AuthConfig;
   AuthProviderKind: AuthProviderKind;
   BillingCatalog: BillingCatalog;
@@ -4003,6 +4507,8 @@ export interface Definitions {
   CloudStateDeltaAppend: CloudStateDeltaAppend;
   CloudStateDeltaList: CloudStateDeltaList;
   CloudStateKdfParams: CloudStateKdfParams;
+  CloudStateObjectConflictDetail: CloudStateObjectConflictDetail;
+  CloudStateObjectConflictError: CloudStateObjectConflictError;
   CloudStateObjectDeleteResult: CloudStateObjectDeleteResult;
   CloudStateObjectGet: CloudStateObjectGet;
   CloudStateObjectList: CloudStateObjectList;
@@ -4022,11 +4528,18 @@ export interface Definitions {
   DeviceRole: DeviceRole;
   ErrorCode: ErrorCode;
   ErrorDetail: ErrorDetail;
+  ErrorOrg: ErrorOrg;
   EventId: EventId;
   ExternalRequestAction: ExternalRequestAction;
+  ExternalRequestAgentState: ExternalRequestAgentState;
+  ExternalRequestAgentStatus: ExternalRequestAgentStatus;
+  ExternalRequestAgentStatusResult: ExternalRequestAgentStatusResult;
+  ExternalRequestAgentStatusUpdate: ExternalRequestAgentStatusUpdate;
+  ExternalRequestAuthorRole: ExternalRequestAuthorRole;
   ExternalRequestCreate: ExternalRequestCreate;
   ExternalRequestCreated: ExternalRequestCreated;
   ExternalRequestDelegationHop: ExternalRequestDelegationHop;
+  ExternalRequestEntryAction: ExternalRequestEntryAction;
   ExternalRequestForward: ExternalRequestForward;
   ExternalRequestForwardResult: ExternalRequestForwardResult;
   ExternalRequestId: ExternalRequestId;
@@ -4037,11 +4550,15 @@ export interface Definitions {
   ExternalRequestResponseEntry: ExternalRequestResponseEntry;
   ExternalRequestRevoke: ExternalRequestRevoke;
   ExternalRequestRevokeResult: ExternalRequestRevokeResult;
+  ExternalRequestSenderMessage: ExternalRequestSenderMessage;
+  ExternalRequestSenderMessageKind: ExternalRequestSenderMessageKind;
+  ExternalRequestSenderMessageResult: ExternalRequestSenderMessageResult;
   ExternalRequestState: ExternalRequestState;
   ExternalRequestStatus: ExternalRequestStatus;
   ExternalRequestUploadInfo: ExternalRequestUploadInfo;
   ExternalRequestUploadInput: ExternalRequestUploadInput;
   ExternalRequestView: ExternalRequestView;
+  ExternalRequestViewer: ExternalRequestViewer;
   FcmTokenRegistration: FcmTokenRegistration;
   Flags: Flags;
   FoldCatch: FoldCatch;
@@ -4118,6 +4635,7 @@ export interface Definitions {
   LiveRevoked: LiveRevoked;
   LiveRole: LiveRole;
   LiveServerMessage: LiveServerMessage;
+  LockoutReason: LockoutReason;
   MacSignIn: MacSignIn;
   MacSignInFinish: MacSignInFinish;
   MacSignInState: MacSignInState;
@@ -4179,6 +4697,7 @@ export interface Definitions {
   OrgInviteId: OrgInviteId;
   OrgInviteList: OrgInviteList;
   OrgInvitePreview: OrgInvitePreview;
+  OrgInviteProjectGrant: OrgInviteProjectGrant;
   OrgInviteToken: OrgInviteToken;
   OrgJoin: OrgJoin;
   OrgJoinedVia: OrgJoinedVia;
@@ -4194,6 +4713,8 @@ export interface Definitions {
   OrgOfferList: OrgOfferList;
   OrgPlan: OrgPlan;
   OrgPolicy: OrgPolicy;
+  OrgProjectId: OrgProjectId;
+  OrgProjectRole: OrgProjectRole;
   OrgRename: OrgRename;
   OrgRepoRequest: OrgRepoRequest;
   OrgRepoRequestCreate: OrgRepoRequestCreate;
@@ -4241,6 +4762,8 @@ export interface Definitions {
   OrgWrappedKey: OrgWrappedKey;
   PaddleCheckout: PaddleCheckout;
   PaddleEnvironment: PaddleEnvironment;
+  PageAccessLevel: PageAccessLevel;
+  PageAccessUpdate: PageAccessUpdate;
   PageAssetId: PageAssetId;
   PageAssetUrl: PageAssetUrl;
   PageId: PageId;
@@ -4275,6 +4798,13 @@ export interface Definitions {
   PushMode: PushMode;
   PushPlatform: PushPlatform;
   PushRef: PushRef;
+  PushReminder: PushReminder;
+  PushReminderAck: PushReminderAck;
+  PushReminderAckResult: PushReminderAckResult;
+  PushReminderCancel: PushReminderCancel;
+  PushReminderCancelResult: PushReminderCancelResult;
+  PushReminderStatus: PushReminderStatus;
+  PushReminderUpsert: PushReminderUpsert;
   PushResult: PushResult;
   PushTokenRegistration: PushTokenRegistration;
   PushTokenState: PushTokenState;

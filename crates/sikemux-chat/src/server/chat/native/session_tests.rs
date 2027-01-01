@@ -2958,3 +2958,1250 @@ async fn rebind_awaits_backend_stop_before_resuming_same_thread() {
     let _ = task.await;
     ACTIVE_WRITER_HELD.store(false, Ordering::Release);
 }
+
+#[tokio::test]
+async fn rapid_permission_mode_switches_coalesce_and_sync_before_prompt() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    static LOG: std::sync::OnceLock<Arc<StdMutex<Vec<String>>>> = std::sync::OnceLock::new();
+    let log = LOG
+        .get_or_init(|| Arc::new(StdMutex::new(Vec::new())))
+        .clone();
+    log.lock().unwrap().clear();
+
+    struct DeferredModeBackend {
+        sink: Sink,
+        launched: PermissionMode,
+        requested: PermissionMode,
+    }
+
+    impl Backend for DeferredModeBackend {
+        type Reply = Value;
+
+        async fn start(
+            launch: &ChatLaunch,
+            _brief: Option<&str>,
+            sink: Sink,
+        ) -> Result<(Self, Opened), String> {
+            Ok((
+                Self {
+                    sink,
+                    launched: launch.permission_mode,
+                    requested: launch.permission_mode,
+                },
+                Opened {
+                    session_id: "ses-mode".to_owned(),
+                    capabilities: json!({}),
+                    setup: json!({}),
+                },
+            ))
+        }
+
+        async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+            let log = LOG.get().unwrap();
+            log.lock()
+                .unwrap()
+                .push(format!("prompt:{:?}:{:?}", self.launched, self.requested));
+            self.sink.end_turn(
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+            );
+            Ok(())
+        }
+
+        fn steer(
+            &mut self,
+            _prompt: Prompt,
+        ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+            std::future::ready(Ok(Steered::PromptRequired))
+        }
+
+        async fn cancel(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+            self.requested = mode;
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("set:{mode:?}"));
+            Ok(())
+        }
+
+        fn needs_permission_sync(&self) -> bool {
+            self.launched != self.requested
+        }
+
+        async fn sync_permission_mode(&mut self) -> Result<(), String> {
+            self.launched = self.requested;
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("sync:{:?}", self.launched));
+            Ok(())
+        }
+
+        fn supports_compact(&self) -> bool {
+            true
+        }
+
+        async fn compact(&mut self) -> Result<(), String> {
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("compact:{:?}:{:?}", self.launched, self.requested));
+            Ok(())
+        }
+
+        async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        async fn closed(&self) -> String {
+            std::future::pending().await
+        }
+
+        fn pid(&self) -> u32 {
+            42
+        }
+
+        async fn release(self) -> Result<(Value, Released), String> {
+            Err("unused".into())
+        }
+
+        fn adopt(
+            _launch: &ChatLaunch,
+            _sink: Sink,
+            _state: Value,
+            _agent: (Process, Writer, Lines),
+        ) -> Result<Self, String> {
+            Err("unused".into())
+        }
+
+        fn responder(&self, _reply: Self::Reply) -> Respond {
+            Box::new(|_| {})
+        }
+    }
+
+    let mut launch = antigravity_launch();
+    launch.permission_mode = PermissionMode::WorkspaceWrite;
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    // Enqueue 3 rapid toggles BEFORE the session consumes commands: they must coalesce to
+    // a single backend.set_permission_mode(Bypass) call and reply to all 3 callers.
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    let (tx3, rx3) = tokio::sync::oneshot::channel();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::Bypass,
+        reply: tx1,
+    })
+    .unwrap();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::WorkspaceWrite,
+        reply: tx2,
+    })
+    .unwrap();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::Bypass,
+        reply: tx3,
+    })
+    .unwrap();
+
+    let runner = tokio::spawn({
+        let chat = chat.clone();
+        async move {
+            run::<DeferredModeBackend>(
+                chat,
+                launch,
+                &mut rx,
+                Begin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        }
+    });
+
+    rx1.await.unwrap().expect("r1");
+    rx2.await.unwrap().expect("r2");
+    rx3.await.unwrap().expect("r3");
+    assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["set:Bypass".to_owned()],
+        "rapid queued toggles must coalesce into one backend call without inline sync"
+    );
+
+    // Sending a prompt immediately (before the 350ms idle sync debounce) must flush
+    // sync_permission_mode BEFORE backend.prompt executes.
+    chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".into()),
+        text: "go".into(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(true),
+    })
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if log.lock().unwrap().iter().any(|e| e.starts_with("prompt:")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("prompt ran");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "set:Bypass".to_owned(),
+            "sync:Bypass".to_owned(),
+            "prompt:Bypass:Bypass".to_owned(),
+        ]
+    );
+
+    // Wait for the turn to settle, switch back to WorkspaceWrite, and immediately trigger
+    // Compact: sync_permission_mode must flush BEFORE backend.compact() runs.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.prompted() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("turn settled");
+
+    let (tx4, rx4) = tokio::sync::oneshot::channel();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::WorkspaceWrite,
+        reply: tx4,
+    })
+    .unwrap();
+    chat.send(ChatCommand::Compact).unwrap();
+    rx4.await.unwrap().expect("r4");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("compact:"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("compact ran");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "set:Bypass".to_owned(),
+            "sync:Bypass".to_owned(),
+            "prompt:Bypass:Bypass".to_owned(),
+            "set:WorkspaceWrite".to_owned(),
+            "sync:WorkspaceWrite".to_owned(),
+            "compact:WorkspaceWrite:WorkspaceWrite".to_owned(),
+        ]
+    );
+
+    runner.abort();
+    let _ = runner.await;
+}
+
+struct CompactingSteerBackend {
+    sink: Sink,
+    dispatched: Arc<std::sync::Mutex<Vec<Prompt>>>,
+    compact_started: Arc<tokio::sync::Notify>,
+    compact_release: Arc<tokio::sync::Notify>,
+    compacting: Arc<AtomicBool>,
+}
+
+type CompactingSteerHarness = (
+    Arc<std::sync::Mutex<Vec<Prompt>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
+static COMPACTING_STEER_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CompactingSteerHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for CompactingSteerBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _instructions: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (dispatched, compact_started, compact_release) = COMPACTING_STEER_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("compacting steer harness installed");
+        Ok((
+            Self {
+                sink,
+                dispatched,
+                compact_started,
+                compact_release,
+                compacting: Arc::new(AtomicBool::new(false)),
+            },
+            Opened {
+                session_id: "ses-compact-steer".to_owned(),
+                capabilities: json!({ "steering": true }),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        assert!(
+            !self.compacting.load(Ordering::Acquire),
+            "backend.prompt() must wait until in-flight compaction completes"
+        );
+        self.dispatched.lock().unwrap().push(prompt);
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        self.compacting.store(true, Ordering::Release);
+        self.compact_started.notify_waiters();
+        let sink = self.sink.clone();
+        let release = self.compact_release.clone();
+        let compacting = self.compacting.clone();
+        tokio::spawn(async move {
+            release.notified().await;
+            compacting.store(false, Ordering::Release);
+            sink.compacted(25_000);
+            sink.compaction_over();
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::Injected))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.compacting.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-steer-order".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // 1. Background over-cap compaction starts while the chat is idle.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("background compaction started");
+
+    let person_prompts = |chat: &Chat| -> Vec<String> { chat.feed.persons_words(10_000, 1_000) };
+    let all_prompts = |chat: &Chat| -> Vec<String> {
+        chat.feed
+            .all_exchanges(10, 1_000)
+            .into_iter()
+            .map(|exchange| exchange.asked)
+            .collect()
+    };
+
+    // 2. Trigger arrives and starts a turn, then waits in `wait_for_compaction`.
+    let trigger_text = "Watch nightly.yml dispatch 52312590025";
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: trigger_text.to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+        .await
+        .expect("trigger letter replied")
+        .expect("letter oneshot ok");
+    assert_eq!(delivered, Delivery::NewTurn);
+    assert!(chat.prompted());
+    assert!(chat.meter.compacting());
+    assert_eq!(all_prompts(&chat), vec![trigger_text]);
+
+    // 3. While compaction is STILL running, person steers two messages with screenshots.
+    //    Both must resolve immediately and render in the transcript right away (never swallowed).
+    let msg1 = "why is this showing up as queued even though your turn ended";
+    let msg2 = "and the message i sent just now also got swallowed";
+    let (steer1_tx, steer1_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Steer {
+        text: msg1.to_owned(),
+        paths: vec!["/tmp/pasted-1.png".to_owned()],
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+        reply: steer1_tx,
+    });
+    let steer1 = tokio::time::timeout(std::time::Duration::from_secs(2), steer1_rx)
+        .await
+        .expect("first steer replied while still compacting")
+        .expect("steer1 oneshot ok")
+        .expect("steer1 ok");
+    assert_eq!(steer1, Steered::Injected);
+    assert_eq!(person_prompts(&chat), vec![msg1]);
+    assert_eq!(all_prompts(&chat), vec![trigger_text, msg1]);
+
+    let (steer2_tx, steer2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Steer {
+        text: msg2.to_owned(),
+        paths: vec!["/tmp/pasted-2.png".to_owned()],
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+        reply: steer2_tx,
+    });
+    let steer2 = tokio::time::timeout(std::time::Duration::from_secs(2), steer2_rx)
+        .await
+        .expect("second steer replied while still compacting")
+        .expect("steer2 oneshot ok")
+        .expect("steer2 ok");
+    assert_eq!(steer2, Steered::Injected);
+    assert_eq!(person_prompts(&chat), vec![msg1, msg2]);
+    assert_eq!(all_prompts(&chat), vec![trigger_text, msg1, msg2]);
+
+    // 4. Queued prompts and subsequent mailbox letters must also be serviced without stalling.
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-queued".to_owned()),
+        text: "queued behind compaction".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+    let (letter2_tx, letter2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "another trigger".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter2_tx,
+    });
+    let delivered2 = tokio::time::timeout(std::time::Duration::from_secs(2), letter2_rx)
+        .await
+        .expect("second letter replied while compacting")
+        .expect("letter2 oneshot ok");
+    assert_eq!(delivered2, Delivery::Steered);
+    let queued = chat.feed.take_queued(None);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, "queued behind compaction");
+
+    // Backend must still NOT have received the turn while compaction is running.
+    assert!(
+        dispatched.lock().unwrap().is_empty(),
+        "backend.prompt() must still wait for compaction to finish"
+    );
+
+    // 5. Compaction finishes: backend receives trigger + steer1 + steer2 + letter2 in exact send
+    //    order, and the transcript keeps all 4 rows with zero duplicates.
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !dispatched.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn dispatched after compaction finished");
+
+    let sent = dispatched.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].text,
+        format!("{trigger_text}\n\n{msg1}\n\n{msg2}\n\nanother trigger")
+    );
+    assert_eq!(
+        sent[0].paths,
+        vec![
+            "/tmp/pasted-1.png".to_owned(),
+            "/tmp/pasted-2.png".to_owned()
+        ]
+    );
+    assert_eq!(
+        all_prompts(&chat),
+        vec![trigger_text, msg1, msg2, "another trigger"],
+        "steered messages and letters must appear once in exact send order with zero duplicates"
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn edit_waiting_on_compaction_holds_message_waiting_and_releases_cleanly() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-edit-guard".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // 1. Compaction starts while idle; an edit enters `wait_for_compaction` and holds
+    //    `message_waiting` so mailbox delivery backs off instead of busy-spinning.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("compaction started");
+
+    let (edit_tx, edit_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Edit {
+        message_id: "m1".to_owned(),
+        text: "edited while compacting".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        reply: edit_tx,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.message_waiting() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Running::edit must hold message_waiting while waiting on compaction");
+    assert!(!chat.prompted());
+
+    // A letter arriving while Running::edit waits on compaction receives Delivery::Busy (never
+    // permanent Delivery::Refused).
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "letter during edit wait".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: busy_tx,
+    });
+    let busy_res = tokio::time::timeout(std::time::Duration::from_secs(2), busy_rx)
+        .await
+        .expect("letter replied while edit waited on compaction")
+        .expect("busy letter oneshot ok");
+    assert_eq!(busy_res, Delivery::Busy);
+
+    // Cancelling compaction aborts the edit and drops the RAII guard cleanly.
+    let _ = chat.send(ChatCommand::Cancel);
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(2), edit_rx)
+        .await
+        .expect("edit replied on cancel")
+        .expect("edit oneshot ok");
+    assert!(cancelled.is_err());
+    assert!(
+        !chat.message_waiting(),
+        "RAII guard must clear message_waiting when edit exits early"
+    );
+
+    // 2. Start a second compaction, edit again, let compaction finish, and verify the edit
+    //    starts its turn, drops message_waiting, and a subsequent letter delivers cleanly.
+    let started2 = compact_started.notified();
+    tokio::pin!(started2);
+    started2.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started2)
+        .await
+        .expect("second compaction started");
+
+    let (edit2_tx, edit2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Edit {
+        message_id: "m2".to_owned(),
+        text: "edited after compaction".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        reply: edit2_tx,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.message_waiting() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second edit holds message_waiting");
+
+    compact_release.notify_one();
+    let edited = tokio::time::timeout(std::time::Duration::from_secs(2), edit2_rx)
+        .await
+        .expect("second edit replied")
+        .expect("second edit oneshot ok");
+    assert_eq!(edited, Ok(()));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !dispatched.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("edit turn finished");
+    assert!(!chat.message_waiting());
+
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "waiting mailbox trigger".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+        .await
+        .expect("mailbox letter replied after edit finished")
+        .expect("letter oneshot ok");
+    assert_eq!(delivered, Delivery::NewTurn);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 2 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mailbox letter turn dispatched");
+
+    let texts: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt.text.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["edited after compaction", "waiting mailbox trigger"]
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn steered_slash_command_and_multiple_steers_behind_command_preserve_fifo_order() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-slash-fifo".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // Part A: Steering a slash command behind a normal pending prompt queues it as its own turn
+    // (never concatenating "\n\n/clear"), and any follow-up steer stays behind it in FIFO order.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("compaction 1 started");
+
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "Watch nightly.yml dispatch".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+            .await
+            .expect("trigger letter replied")
+            .unwrap(),
+        Delivery::NewTurn
+    );
+
+    for text in ["/clear", "start fresh on X"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: text.to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+            reply: tx,
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .expect("steer replied")
+                .unwrap()
+                .unwrap(),
+            Steered::Injected
+        );
+    }
+
+    // A letter arriving after a steered slash command armed `after_turn` must receive
+    // Delivery::Busy rather than merging ahead of `/clear` or permanently poisoning steering.
+    let (behind_cmd_tx, behind_cmd_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "letter behind slash command".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: behind_cmd_tx,
+    });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), behind_cmd_rx)
+            .await
+            .expect("letter behind slash command replied")
+            .unwrap(),
+        Delivery::Busy
+    );
+
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 3 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("part A turns completed");
+
+    let part_a: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|prompt| prompt.text)
+        .collect();
+    assert_eq!(
+        part_a,
+        vec!["Watch nightly.yml dispatch", "/clear", "start fresh on X"]
+    );
+
+    // Part B: Multiple steers behind a pending slash command execute in strict FIFO order.
+    let started2 = compact_started.notified();
+    tokio::pin!(started2);
+    started2.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started2)
+        .await
+        .expect("compaction 2 started");
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-review".to_owned()),
+        text: "/review".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("/review entered wait_for_compaction");
+
+    for text in ["first", "second", "third"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: text.to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+            reply: tx,
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .expect("steer replied behind /review")
+                .unwrap()
+                .unwrap(),
+            Steered::Injected
+        );
+    }
+
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 4 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("part B turns completed");
+
+    let part_b: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|prompt| prompt.text)
+        .collect();
+    assert_eq!(part_b, vec!["/review", "first", "second", "third"]);
+
+    handle.abort();
+}
+
+struct OfflineCatalogBurstState {
+    /// Number of startups that return mode-only empty-catalog configOptions before DNS recovers.
+    empty_starts_left: std::sync::atomic::AtomicUsize,
+    start_count: std::sync::atomic::AtomicUsize,
+    prompt_count: std::sync::atomic::AtomicUsize,
+    prompts: std::sync::Mutex<Vec<Prompt>>,
+}
+
+static OFFLINE_BURST: std::sync::Mutex<Option<Arc<OfflineCatalogBurstState>>> =
+    std::sync::Mutex::new(None);
+static OFFLINE_BURST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct OfflineCatalogBurstBackend {
+    sink: Sink,
+    state: Arc<OfflineCatalogBurstState>,
+}
+
+impl Backend for OfflineCatalogBurstBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let state = OFFLINE_BURST
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("OfflineCatalogBurstState installed");
+        state.start_count.fetch_add(1, Ordering::AcqRel);
+        let remaining = state.empty_starts_left.load(Ordering::Acquire);
+        let offline = if remaining > 0 {
+            state.empty_starts_left.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        };
+        let setup = if offline {
+            json!({
+                "configOptions": [{
+                    "id": "mode",
+                    "currentValue": "default",
+                    "options": [{ "value": "default", "name": "Default" }]
+                }]
+            })
+        } else {
+            json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{ "value": "gemini-4-neon", "name": "Gemini Neon" }]
+                    },
+                    {
+                        "id": "thought_level",
+                        "currentValue": "high",
+                        "options": [{ "value": "high", "name": "High" }]
+                    },
+                    {
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": [{ "value": "default", "name": "Default" }]
+                    }
+                ]
+            })
+        };
+        Ok((
+            Self { sink, state },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "64009b89-07aa-47cc-9036-540e3679c65b".to_owned()),
+                capabilities: json!({}),
+                setup,
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.state.prompt_count.fetch_add(1, Ordering::AcqRel);
+        self.state.prompts.lock().unwrap().push(prompt);
+        self.sink.update(
+            "64009b89-07aa-47cc-9036-540e3679c65b",
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Merged PR #3758 (CIQ-1635)." }
+            }),
+        );
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn antigravity_offline_catalog_retry_burst_skips_empty_prompt_and_recovers_cleanly() {
+    let _guard = OFFLINE_BURST_LOCK.lock().await;
+    // Reproduce Studio @Chief 01:08 IST: initial start + 5 backoff rebinds while DNS is down
+    // all return an empty model catalog; the 6th rebind sees DNS back with a hydrated catalog.
+    let state = Arc::new(OfflineCatalogBurstState {
+        empty_starts_left: std::sync::atomic::AtomicUsize::new(6),
+        start_count: std::sync::atomic::AtomicUsize::new(0),
+        prompt_count: std::sync::atomic::AtomicUsize::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    *OFFLINE_BURST.lock().unwrap() = Some(state.clone());
+
+    let mut launch = antigravity_launch();
+    launch.resume_id = Some("64009b89-07aa-47cc-9036-540e3679c65b".to_owned());
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+
+    let trigger_text = "marketingiq-web PR #3758 CI #3 (CIQ-1635)";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("trg-12070".to_owned()),
+        text: trigger_text.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(false),
+    });
+
+    let mut current_launch = launch.clone();
+    let mut current_rebind: Option<Box<Rebind>> = None;
+    let chat_loop = chat.clone();
+    let runner = tokio::spawn(async move {
+        loop {
+            match run::<OfflineCatalogBurstBackend>(
+                chat_loop.clone(),
+                current_launch.clone(),
+                &mut rx,
+                Begin::Start {
+                    rebind: current_rebind.take(),
+                    notice: None,
+                },
+            )
+            .await
+            {
+                Ok(Outcome::Rebind(rebind)) => {
+                    current_launch = rebind.launch.clone();
+                    current_rebind = Some(rebind);
+                }
+                other => break other,
+            }
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("Merged PR #3758 (CIQ-1635).")
+                && !chat.prompted()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Studio @Chief 01:08 offline catalog burst must recover cleanly once online");
+
+    runner.abort();
+    assert_eq!(
+        state.start_count.load(Ordering::Acquire),
+        7,
+        "1 initial degraded start + 5 offline retry rebinds + 1 hydrated online start"
+    );
+    assert_eq!(
+        state.prompt_count.load(Ordering::Acquire),
+        1,
+        "must never dispatch session/prompt into an empty-catalog Antigravity process across offline retries"
+    );
+    assert_eq!(state.prompts.lock().unwrap()[0].text, trigger_text);
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    // Also verify bounded exhaustion: if the retry policy expires while Antigravity remains
+    // stuck with an empty catalog, the permanent offline failure surfaces cleanly.
+    let exhausted_state = Arc::new(OfflineCatalogBurstState {
+        empty_starts_left: std::sync::atomic::AtomicUsize::new(10),
+        start_count: std::sync::atomic::AtomicUsize::new(0),
+        prompt_count: std::sync::atomic::AtomicUsize::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    *OFFLINE_BURST.lock().unwrap() = Some(exhausted_state.clone());
+
+    let (chat_ex, mut rx_ex) = Chat::for_test(launch.clone(), true);
+    chat_ex.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: Some(2),
+    });
+    let _ = chat_ex.send(ChatCommand::Prompt {
+        message_id: Some("trg-exhaust".to_owned()),
+        text: "still offline".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(false),
+    });
+    let mut ex_launch = launch;
+    let mut ex_rebind: Option<Box<Rebind>> = None;
+    let chat_ex_loop = chat_ex.clone();
+    let ex_runner = tokio::spawn(async move {
+        loop {
+            match run::<OfflineCatalogBurstBackend>(
+                chat_ex_loop.clone(),
+                ex_launch.clone(),
+                &mut rx_ex,
+                Begin::Start {
+                    rebind: ex_rebind.take(),
+                    notice: None,
+                },
+            )
+            .await
+            {
+                Ok(Outcome::Rebind(rebind)) => {
+                    ex_launch = rebind.launch.clone();
+                    ex_rebind = Some(rebind);
+                }
+                other => break other,
+            }
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if chat_ex.retry_waits.load(Ordering::Acquire) && !chat_ex.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exhausted offline catalog retries must surface failure with Retry available");
+
+    ex_runner.abort();
+    assert!(chat_ex.offline_failed.load(Ordering::Acquire));
+    assert_eq!(exhausted_state.prompt_count.load(Ordering::Acquire), 0);
+}

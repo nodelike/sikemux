@@ -27,6 +27,21 @@ pub(super) struct Absorbed {
     rule: MemoryRule,
 }
 
+#[cfg(test)]
+impl Absorbed {
+    pub(super) fn for_test(into: u64, key: &str, rule: MemoryRule) -> Self {
+        Self {
+            into,
+            key: key.to_owned(),
+            rule,
+        }
+    }
+
+    pub(super) fn target_id(&self) -> u64 {
+        self.into
+    }
+}
+
 /// A rule or knowledge on its way to the other store, as it goes between hosts.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -147,7 +162,7 @@ fn written(saves: Vec<Result<(), String>>) -> Result<(), String> {
 
 /// The signed-in person's first name, as their account gives it.
 pub(crate) fn first_name(core: &Core) -> Option<String> {
-    let name = core.account().shown()?.name?;
+    let name = core.servers().personal_default().account.shown()?.name?;
     name.split_whitespace().next().map(str::to_owned)
 }
 
@@ -282,23 +297,57 @@ pub(super) fn absorbed_to(held: &mut Held, ids: &BTreeSet<u64>, key: &str) {
 /// Points what `held` keeps about entry `old` at its new number, and remembers the change for
 /// whoever still names it by the old one.
 pub(super) fn renumbered(held: &mut Held, old: u64, new: u64) {
-    for taken in held.absorbed.iter_mut().filter(|taken| taken.into == old) {
-        taken.into = new;
+    renumbered_batch(held, &[(old, new)]);
+}
+
+/// Applies a batch of `(old, new)` ID remappings simultaneously across `held`'s metadata tables so
+/// chained shifts (e.g. `[(2, 3), (3, 4)]`) and cycles never collide or collapse metadata.
+pub(super) fn renumbered_batch(held: &mut Held, moves: &[(u64, u64)]) {
+    let map: HashMap<u64, u64> = moves
+        .iter()
+        .copied()
+        .filter(|(old, new)| old != new)
+        .collect();
+    if map.is_empty() {
+        return;
     }
-    for now in held.renumbered.values_mut().filter(|now| **now == old) {
-        *now = new;
+    for taken in &mut held.absorbed {
+        if let Some(&new) = map.get(&taken.into) {
+            taken.into = new;
+        }
     }
-    held.renumbered.insert(old, new);
-    if held.not_now.remove(&old) {
-        held.not_now.insert(new);
+    for now in held.renumbered.values_mut() {
+        if let Some(&new) = map.get(now) {
+            *now = new;
+        }
     }
-    if held.waiting.remove(&old) {
-        held.waiting.insert(new);
+    for (&old, &new) in &map {
+        held.renumbered.insert(old, new);
     }
-    if let Some(by) = held.dropped.remove(&old) {
+    held.not_now = held
+        .not_now
+        .iter()
+        .copied()
+        .map(|id| map.get(&id).copied().unwrap_or(id))
+        .collect();
+    held.waiting = held
+        .waiting
+        .iter()
+        .copied()
+        .map(|id| map.get(&id).copied().unwrap_or(id))
+        .collect();
+    let moved_dropped: Vec<(u64, String)> = map
+        .iter()
+        .filter_map(|(&old, &new)| held.dropped.remove(&old).map(|by| (new, by)))
+        .collect();
+    for (new, by) in moved_dropped {
         held.dropped.insert(new, by);
     }
-    if let Some(why) = held.refused.remove(&old) {
+    let moved_refused: Vec<(u64, String)> = map
+        .iter()
+        .filter_map(|(&old, &new)| held.refused.remove(&old).map(|why| (new, why)))
+        .collect();
+    for (new, why) in moved_refused {
         held.refused.insert(new, why);
     }
 }

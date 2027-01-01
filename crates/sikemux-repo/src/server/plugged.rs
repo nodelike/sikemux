@@ -68,6 +68,29 @@ pub trait HostApiSigner: Send + Sync {
     fn api_origin(&self) -> Option<String>;
     /// Signs `(method, path_and_query, body)` and returns `(authorization_header, body_sha256_hex)`.
     fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<(String, String), String>;
+    /// Signs `(method, path_and_query, body)` specifically for `origin`, using the connected
+    /// server matching `origin`. Never silently falls back to a different server's credentials.
+    fn sign_for_origin(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(String, String), String> {
+        let Some(signed_origin) = self.api_origin() else {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        };
+        let requested = origin.trim_end_matches('/');
+        let signed = signed_origin.trim_end_matches('/');
+        if requested != signed {
+            return Err(format!(
+                "Refusing to send Sikemux host credentials to OAuth broker origin {requested} (signed in to {signed})"
+            ));
+        }
+        self.sign(method, path, body)
+    }
 }
 
 pub trait Plugins: Send + Sync {
@@ -133,6 +156,11 @@ pub trait Plugins: Send + Sync {
     }
     /// Display names of known Remote MCP connectors.
     fn remote_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Configured Remote MCP connectors as `(plugin_id, display_name)` pairs
+    /// (excludes unconfigured curated presets).
+    fn configured_remotes(&self) -> Vec<(String, String)> {
         Vec::new()
     }
     /// Whether `plugin` is handled by the Remote MCP connector engine.
@@ -270,14 +298,19 @@ pub fn manifest(core: &Core, plugin: &str) -> Option<&'static Manifest> {
         .find(|manifest| manifest.id == plugin)
 }
 
+/// Whether `failure` means the connector is signed out or its credentials expired
+/// (strictly excluding 403 Forbidden / ACL errors).
+pub fn is_signed_out(failure: &PluginFailure) -> bool {
+    matches!(
+        failure.category,
+        FailureCategory::Unconfigured | FailureCategory::Auth
+    ) || matches!(failure.status, Some(401))
+}
+
 /// An agent cannot sign in on the person's behalf, so a signed-out plugin says
 /// who can fix it and where.
 pub fn explain(failure: &PluginFailure) -> String {
-    let signed_out = matches!(
-        failure.category,
-        FailureCategory::Unconfigured | FailureCategory::Auth
-    ) || matches!(failure.status, Some(401));
-    if signed_out {
+    if is_signed_out(failure) {
         format!(
             "{} is not signed in ({}). Call sign_in with it and why you need it, then end your turn: Sikemux tells you once the person signed in. Do not switch to another tool or MCP server for it.",
             failure.plugin, failure.message

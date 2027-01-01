@@ -235,7 +235,8 @@ pub(crate) fn seed_claude_account(home: &Path, directory: &Path) -> Result<(), S
         serde_json::from_slice::<Value>(bytes)
     })?
     .unwrap_or(Value::Null);
-    let seed = serde_json::to_vec_pretty(&claude_seed(&default)).map_err(|e| e.to_string())?;
+    let seed =
+        sikemux_base::json::to_vec_pretty(&claude_seed(&default)).map_err(|e| e.to_string())?;
     write_private(&directory.join(".claude.json"), &seed)
 }
 

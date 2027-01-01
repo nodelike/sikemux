@@ -19,8 +19,9 @@ use sikemux_git::remote::ProjectIdentities;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::command::Stdio;
 use sikemux_process::sync::Locked;
+use sikemux_view::device::ServerReach;
 use sikemux_view::org_catalog::{
-    OrgAffinity, OrgMatchHint, OrgProjectLink, OrgSyncState, OrgVcsBoundary,
+    OrgAffinity, OrgMatchHint, OrgProjectLink, OrgSyncState, OrgVcsBoundary, PendingOrgServerMove,
 };
 use sikemux_view::workspace::{
     org_kept_away, org_project_identity, space_home_project_id, AttachedRepo, ProjectInfo,
@@ -41,6 +42,7 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{board, chief, memory, now, pins, shares, Core, CoreError, CoreResult};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+const PENDING_MOVE_RETRY: Duration = Duration::from_secs(60);
 
 /// Cached catalog snapshot + ETag for a canonical org so conditional `304 Not Modified`
 /// checks retain org-level RBAC capabilities and unlinked catalog entries.
@@ -266,13 +268,58 @@ impl CatalogSync {
     }
 
     pub(crate) fn remove_cached_project(&self, canonical_org: &str, org_project_id: &str) {
+        let mut invalidated = false;
+        {
+            let mut catalogs = self.catalogs.locked();
+            for (org, cached) in catalogs.iter_mut() {
+                if org_ids_match(org, canonical_org) {
+                    let before = cached.catalog.projects.len();
+                    cached
+                        .catalog
+                        .projects
+                        .retain(|project| project.id != org_project_id);
+                    if cached.catalog.projects.len() != before {
+                        cached.etag = None;
+                        invalidated = true;
+                    }
+                }
+            }
+        }
+        if invalidated {
+            self.etags
+                .locked()
+                .retain(|org, _| !org_ids_match(org, canonical_org));
+        }
+    }
+
+    pub(crate) fn remove_cached_org(&self, canonical_org: &str) {
+        self.etags
+            .locked()
+            .retain(|org, _| !org_ids_match(org, canonical_org));
+        self.catalogs
+            .locked()
+            .retain(|org, _| !org_ids_match(org, canonical_org));
+    }
+
+    pub(crate) fn clear_server(&self, server_id: &sikemux_accounts::ServerId) {
+        let matches = |org: &str| {
+            sikemux_accounts::OrgRef::parse(org)
+                .is_some_and(|parsed| parsed.server_id == *server_id)
+        };
+        self.etags.locked().retain(|org, _| !matches(org));
+        self.catalogs.locked().retain(|org, _| !matches(org));
+    }
+
+    pub(crate) fn clear_etags_for_server(&self, server_id: &sikemux_accounts::ServerId) {
+        let matches = |org: &str| {
+            sikemux_accounts::OrgRef::parse(org)
+                .is_some_and(|parsed| parsed.server_id == *server_id)
+        };
+        self.etags.locked().retain(|org, _| !matches(org));
         let mut catalogs = self.catalogs.locked();
         for (org, cached) in catalogs.iter_mut() {
-            if org_ids_match(org, canonical_org) {
-                cached
-                    .catalog
-                    .projects
-                    .retain(|project| project.id != org_project_id);
+            if matches(org) {
+                cached.etag = None;
             }
         }
     }
@@ -342,10 +389,15 @@ impl CatalogSync {
         etag: Option<String>,
         synced_at: u64,
     ) {
-        if let Some(tag) = etag.as_ref() {
-            self.etags
-                .locked()
-                .insert(canonical_org.clone(), tag.clone());
+        match etag.as_ref() {
+            Some(tag) => {
+                self.etags
+                    .locked()
+                    .insert(canonical_org.clone(), tag.clone());
+            }
+            None => {
+                self.etags.locked().remove(&canonical_org);
+            }
         }
         self.catalogs.locked().insert(
             canonical_org,
@@ -369,9 +421,21 @@ impl Part for CatalogSync {
         let wake = Arc::clone(&self.wake);
         let local_wake = Arc::clone(&self.local_wake);
         let core = Arc::clone(core);
-        vec![tokio::spawn(async move {
-            // Trigger one initial sync shortly after boot if already signed into an org.
-            if !core.servers().shown_orgs().is_empty() {
+        vec![sikemux_base::runtime::spawn_task(async move {
+            // Trigger one initial sync shortly after boot if already signed into an org
+            // or signed into a dedicated server awaiting delayed org membership.
+            let has_empty_dedicated_server = core.servers().list().into_iter().any(|server| {
+                !server.is_cloud()
+                    && server.remote.owner().is_some()
+                    && server
+                        .account
+                        .shown()
+                        .is_none_or(|account| account.orgs.is_empty())
+            });
+            if !core.servers().shown_orgs().is_empty()
+                || has_empty_dedicated_server
+                || has_pending_server_move(&core)
+            {
                 wake.notify_one();
             }
             loop {
@@ -379,10 +443,18 @@ impl Part for CatalogSync {
                     Remote,
                     Local,
                 }
+                let pending_move = has_pending_server_move(&core);
                 let kind = tokio::select! {
                     biased;
                     _ = wake.notified() => TriggerKind::Remote,
                     _ = local_wake.notified() => TriggerKind::Local,
+                    _ = async {
+                        if pending_move {
+                            tokio::time::sleep(PENDING_MOVE_RETRY).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => TriggerKind::Remote,
                 };
                 tokio::time::sleep(SYNC_DEBOUNCE).await;
                 match kind {
@@ -400,6 +472,148 @@ impl Part for CatalogSync {
             }
         })]
     }
+}
+
+/// Lists signed-in dedicated (non-Cloud) servers different from `link_org_id`'s server whose org
+/// list is currently empty, indicating an org server move where an admin has not added this member
+/// on the destination server yet.
+pub(crate) fn pending_server_moves_for_org(
+    core: &Core,
+    link_org_id: &str,
+) -> Vec<PendingOrgServerMove> {
+    let link_server_id = core
+        .servers()
+        .for_org_str(link_org_id)
+        .map(|(server, _)| server.server_id.clone())
+        .or_else(|| sikemux_accounts::OrgRef::parse(link_org_id).map(|parsed| parsed.server_id));
+    let mut by_name: BTreeMap<String, bool> = BTreeMap::new();
+    for server in core.servers().list() {
+        if server.is_cloud() || link_server_id.as_ref() == Some(&server.server_id) {
+            continue;
+        }
+        let shown = server.account.shown();
+        if server.remote.owner().is_none() && shown.is_none() {
+            continue;
+        }
+        let (reach, _) = server.effective_reach();
+        if matches!(reach, ServerReach::Removed | ServerReach::AuthExpired) {
+            continue;
+        }
+        if shown
+            .as_ref()
+            .is_some_and(|account| !account.orgs.is_empty())
+        {
+            continue;
+        }
+        let server_name = server.server_name().trim().to_owned();
+        if server_name.is_empty() {
+            continue;
+        }
+        let pending_approval = server.account.pending_approval_reason().is_some()
+            || shown
+                .as_ref()
+                .is_some_and(|account| account.pending_approval);
+        by_name
+            .entry(server_name)
+            .and_modify(|existing| *existing &= pending_approval)
+            .or_insert(pending_approval);
+    }
+    by_name
+        .into_iter()
+        .map(|(server_name, pending_approval)| PendingOrgServerMove {
+            server_name,
+            pending_approval,
+        })
+        .collect()
+}
+
+/// Collapses a slice of pending dedicated-server moves into a single view summary.
+pub(crate) fn summarize_pending_server_moves(
+    moves: &[PendingOrgServerMove],
+) -> Option<PendingOrgServerMove> {
+    if moves.is_empty() {
+        return None;
+    }
+    let server_name = moves
+        .iter()
+        .map(|entry| entry.server_name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pending_approval = moves.iter().all(|entry| entry.pending_approval);
+    Some(PendingOrgServerMove {
+        server_name,
+        pending_approval,
+    })
+}
+
+/// View-only pending server-move hint for a single `OrgProjectLink`, set only while `Revoked`.
+pub(crate) fn pending_server_move_for_link(
+    core: &Core,
+    link: &OrgProjectLink,
+) -> Option<PendingOrgServerMove> {
+    if link.org_sync_state != OrgSyncState::Revoked {
+        return None;
+    }
+    let moves = pending_server_moves_for_org(core, &link.org_id);
+    summarize_pending_server_moves(&moves)
+}
+
+/// Populates transient `pending_server_move` hints on `Revoked` org project links for view
+/// snapshots without mutating persisted workspace state.
+pub(crate) fn apply_pending_server_moves(core: &Core, projects: &mut [ProjectInfo]) {
+    for project in projects.iter_mut() {
+        if let Some(link) = project.org_project.as_mut() {
+            link.pending_server_move = pending_server_move_for_link(core, link);
+        }
+    }
+}
+
+/// Returns a Space's display name only when it is a dedicated org Space (`space-org-*`) and not
+/// the generic default `"Work"` Space that `org_spaces::link` binds for single-org users.
+fn usable_org_space_name(space: &sikemux_view::workspace::SpaceInfo) -> Option<&str> {
+    if !space.id.starts_with("space-org-") {
+        return None;
+    }
+    let name = space.name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("Work") {
+        return None;
+    }
+    Some(name)
+}
+
+/// Decides whether `sync_all` should refresh org membership on `server` before taking `run_lock`.
+/// Skips unsigned or disconnected (`Removed` / `AuthExpired`) servers, and on background wakes
+/// (`use_etag == true`) skips personal empty-org Sikemux Cloud accounts so unrelated background
+/// wakes do not repeatedly poll Cloud.
+fn should_refresh_server_orgs_on_sync(
+    server: &crate::server::registry::ServerContext,
+    use_etag: bool,
+) -> bool {
+    if server.remote.owner().is_none() {
+        return false;
+    }
+    let (reach, _) = server.effective_reach();
+    if matches!(reach, ServerReach::Removed | ServerReach::AuthExpired) {
+        return false;
+    }
+    if use_etag && server.is_cloud() {
+        return false;
+    }
+    server
+        .account
+        .shown()
+        .is_none_or(|account| account.orgs.is_empty())
+}
+
+/// True while at least one workspace project is `Revoked` and waiting on delayed org membership on
+/// another signed-in dedicated server.
+pub(crate) fn has_pending_server_move(core: &Core) -> bool {
+    core.workspaces().projects().into_iter().any(|project| {
+        project
+            .org_project
+            .as_ref()
+            .is_some_and(|link| pending_server_move_for_link(core, link).is_some())
+    })
 }
 
 /// Schedules a debounced background catalog sync across signed-in orgs.
@@ -475,6 +689,11 @@ fn slug_key(raw: &str) -> String {
         .collect()
 }
 
+fn is_synthetic_project_identity(identity: &str) -> bool {
+    sikemux_view::workspace::is_org_project_identity(identity)
+        || sikemux_view::workspace::is_workspace_identity(identity)
+}
+
 /// Collects already-known `path -> normalized identities` strictly from in-memory workspace
 /// projects and cached share identities. Performs ZERO disk walks and ZERO git subprocesses.
 pub(crate) fn collect_in_memory_identities(core: &Core) -> HashMap<PathBuf, Vec<String>> {
@@ -493,7 +712,7 @@ pub(crate) fn collect_in_memory_identities(core: &Core) -> HashMap<PathBuf, Vec<
     for project in core.workspaces().projects() {
         if !core.workspaces().is_managed_project(&project.path) {
             if let Some(id) = project.identity.as_deref() {
-                if !sikemux_view::workspace::is_org_project_identity(id) {
+                if !is_synthetic_project_identity(id) {
                     push(project.path.clone(), id.to_owned());
                 }
             }
@@ -623,7 +842,105 @@ pub(crate) fn build_org_link(
         last_synced_at: Some(now_ms),
         discoverable: cproj.discoverable,
         paused: false,
+        pending_server_move: None,
     }
+}
+
+fn build_known_paths_by_id(
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+) -> HashMap<String, Vec<&Path>> {
+    let mut by_id: HashMap<String, Vec<&Path>> = HashMap::new();
+    for (path, ids) in known_identities {
+        for id in ids {
+            let lower = id.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                by_id.entry(lower).or_default().push(path.as_path());
+            }
+        }
+    }
+    by_id
+}
+
+fn is_strict_descendant(candidate: &Path, existing: &Path) -> bool {
+    candidate != existing && candidate.starts_with(existing)
+}
+
+fn has_strict_descendant_for_id(
+    paths_by_id: &HashMap<String, Vec<&Path>>,
+    path: &Path,
+    lower_id: &str,
+) -> bool {
+    paths_by_id.get(lower_id).is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|candidate| is_strict_descendant(candidate, path))
+    })
+}
+
+fn path_has_child_for_identity(
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    path: &Path,
+    identity: &str,
+) -> bool {
+    let lower = identity.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    known_identities.iter().any(|(candidate, ids)| {
+        is_strict_descendant(candidate, path)
+            && ids.iter().any(|id| id.trim().eq_ignore_ascii_case(&lower))
+    })
+}
+
+fn record_identity_path(
+    lookup: &mut HashMap<String, (PathBuf, bool)>,
+    id: &str,
+    path: &Path,
+    from_project: bool,
+) {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    match lookup.get_mut(&lower) {
+        None => {
+            lookup.insert(lower, (path.to_path_buf(), from_project));
+        }
+        Some((existing, existing_from_project)) => {
+            if is_strict_descendant(path, existing) {
+                *existing = path.to_path_buf();
+                *existing_from_project |= from_project;
+            } else if is_strict_descendant(existing, path) {
+                // Keep strictly deeper repo path over an ancestor container folder.
+            } else if !from_project && !*existing_from_project && path < existing.as_path() {
+                *existing = path.to_path_buf();
+            }
+        }
+    }
+}
+
+fn fallback_local_path_for(
+    project: &ProjectInfo,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    is_managed: &impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, Option<String>)> {
+    if is_managed(&project.path) {
+        return None;
+    }
+    let fallback_id = project
+        .identity
+        .as_deref()
+        .filter(|id| !is_synthetic_project_identity(id))
+        .map(str::to_owned)
+        .or_else(|| {
+            known_identities.get(&project.path).and_then(|ids| {
+                ids.iter()
+                    .find(|id| !path_has_child_for_identity(known_identities, &project.path, id))
+                    .cloned()
+            })
+        })
+        .filter(|id| !path_has_child_for_identity(known_identities, &project.path, id));
+    Some((project.path.clone(), fallback_id))
 }
 
 fn build_identity_to_path(
@@ -631,14 +948,12 @@ fn build_identity_to_path(
     known_identities: &HashMap<PathBuf, Vec<String>>,
     is_managed: &impl Fn(&Path) -> bool,
 ) -> HashMap<String, PathBuf> {
-    let mut lookup: HashMap<String, PathBuf> = HashMap::new();
+    let mut lookup: HashMap<String, (PathBuf, bool)> = HashMap::new();
     for project in projects {
         if !is_managed(&project.path) {
             if let Some(id) = project.identity.as_deref() {
-                if !sikemux_view::workspace::is_org_project_identity(id) {
-                    lookup
-                        .entry(id.to_ascii_lowercase())
-                        .or_insert_with(|| project.path.clone());
+                if !is_synthetic_project_identity(id) {
+                    record_identity_path(&mut lookup, id, &project.path, true);
                 }
             }
         }
@@ -647,29 +962,130 @@ fn build_identity_to_path(
                 continue;
             };
             if let Some(id) = repo.identity.as_deref() {
-                lookup
-                    .entry(id.to_ascii_lowercase())
-                    .or_insert_with(|| path.clone());
+                record_identity_path(&mut lookup, id, path, true);
             }
             if let Some(url) = repo.remote_url.as_deref() {
                 let norm = fast_normalized_remote(url);
                 if !norm.is_empty() {
-                    lookup.entry(norm).or_insert_with(|| path.clone());
+                    record_identity_path(&mut lookup, &norm, path, true);
                 }
             }
         }
     }
-    for (path, ids) in known_identities {
+    let paths_by_id = build_known_paths_by_id(known_identities);
+    let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
+    sikemux_base::sort::by_key(&mut sorted_known, |(a, _)| *a);
+    for (path, ids) in sorted_known {
         if is_managed(path) {
             continue;
         }
         for id in ids {
-            lookup
-                .entry(id.to_ascii_lowercase())
-                .or_insert_with(|| path.clone());
+            let lower = id.trim().to_ascii_lowercase();
+            if lower.is_empty() || has_strict_descendant_for_id(&paths_by_id, path, &lower) {
+                continue;
+            }
+            record_identity_path(&mut lookup, &lower, path, false);
         }
     }
-    lookup
+    lookup.into_iter().map(|(k, (path, _))| (k, path)).collect()
+}
+
+/// Like [`build_identity_to_path`], excluding paths owned by unlinked projects outside the org
+/// Space so read-only Viewer org projects never auto-bind a user's personal checkout.
+fn build_viewer_identity_to_path(
+    projects: &[ProjectInfo],
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    is_managed: &impl Fn(&Path) -> bool,
+    is_excluded_project: &impl Fn(&ProjectInfo) -> bool,
+) -> HashMap<String, PathBuf> {
+    let mut lookup: HashMap<String, (PathBuf, bool)> = HashMap::new();
+    let mut allowed_roots: Vec<&Path> = Vec::new();
+    let mut excluded_roots: Vec<&Path> = Vec::new();
+    let mut allowed_repo_paths: HashSet<&Path> = HashSet::new();
+    let mut excluded_repo_paths: HashSet<&Path> = HashSet::new();
+
+    for project in projects {
+        if is_excluded_project(project) {
+            if !is_managed(&project.path) {
+                excluded_roots.push(project.path.as_path());
+            }
+            for repo in &project.repos {
+                if let Some(path) = repo.path.as_deref() {
+                    excluded_repo_paths.insert(path);
+                    if !is_managed(path) {
+                        excluded_roots.push(path);
+                    }
+                }
+            }
+            continue;
+        }
+        if !is_managed(&project.path) {
+            allowed_roots.push(project.path.as_path());
+            if let Some(id) = project.identity.as_deref() {
+                if !is_synthetic_project_identity(id) {
+                    record_identity_path(&mut lookup, id, &project.path, true);
+                }
+            }
+        }
+        for repo in &project.repos {
+            let Some(path) = repo.path.as_ref() else {
+                continue;
+            };
+            allowed_repo_paths.insert(path.as_path());
+            if !is_managed(path) {
+                allowed_roots.push(path.as_path());
+            }
+            if let Some(id) = repo.identity.as_deref() {
+                record_identity_path(&mut lookup, id, path, true);
+            }
+            if let Some(url) = repo.remote_url.as_deref() {
+                let norm = fast_normalized_remote(url);
+                if !norm.is_empty() {
+                    record_identity_path(&mut lookup, &norm, path, true);
+                }
+            }
+        }
+    }
+
+    let paths_by_id = build_known_paths_by_id(known_identities);
+    let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
+    sikemux_base::sort::by_key(&mut sorted_known, |(a, _)| *a);
+    for (path, ids) in sorted_known {
+        if is_managed(path) {
+            continue;
+        }
+        let path_ref = path.as_path();
+        let allowed = if allowed_repo_paths.contains(path_ref) {
+            true
+        } else if excluded_repo_paths.contains(path_ref) {
+            false
+        } else {
+            let best_allowed = allowed_roots
+                .iter()
+                .filter(|root| path_ref.starts_with(root))
+                .map(|root| root.components().count())
+                .max()
+                .unwrap_or(0);
+            let best_excluded = excluded_roots
+                .iter()
+                .filter(|root| path_ref.starts_with(root))
+                .map(|root| root.components().count())
+                .max()
+                .unwrap_or(0);
+            best_allowed > best_excluded
+        };
+        if !allowed {
+            continue;
+        }
+        for id in ids {
+            let lower = id.trim().to_ascii_lowercase();
+            if lower.is_empty() || has_strict_descendant_for_id(&paths_by_id, path, &lower) {
+                continue;
+            }
+            record_identity_path(&mut lookup, &lower, path, false);
+        }
+    }
+    lookup.into_iter().map(|(k, (path, _))| (k, path)).collect()
 }
 
 /// A folder attached before its remote was known sits beside the org's own row for it; once both
@@ -742,21 +1158,29 @@ fn merge_catalog_repos(
         });
 
         if let Some(repo) = existing {
-            if repo.path.is_none() {
-                if let Some(found) = norm_id
-                    .as_deref()
-                    .and_then(|id| identity_to_path.get(id))
-                    .cloned()
-                    .or_else(|| {
-                        fallback_local_path.and_then(|(p, pid)| {
-                            norm_id
-                                .as_deref()
-                                .zip(pid)
-                                .filter(|(want, have)| want.eq_ignore_ascii_case(have))
-                                .map(|_| p.to_path_buf())
-                        })
+            let resolved = norm_id
+                .as_deref()
+                .and_then(|id| identity_to_path.get(id))
+                .cloned()
+                .or_else(|| {
+                    fallback_local_path.and_then(|(p, pid)| {
+                        norm_id
+                            .as_deref()
+                            .zip(pid)
+                            .filter(|(want, have)| want.eq_ignore_ascii_case(have))
+                            .map(|_| p.to_path_buf())
                     })
-                {
+                });
+            if let Some(found) = resolved {
+                let upgraded = match repo.path.as_deref() {
+                    None => true,
+                    Some(current) => is_strict_descendant(&found, current),
+                };
+                if upgraded {
+                    if repo.path.is_some() {
+                        repo.git = None;
+                        repo.code_host = None;
+                    }
                     repo.path = Some(found);
                     matched_count += 1;
                 }
@@ -878,20 +1302,29 @@ pub(crate) fn merge_single_org_repo(
                         .as_deref()
                         .is_some_and(|u| fast_normalized_remote(u).eq_ignore_ascii_case(want))
                     || repo.path.as_ref().is_some_and(|p| {
-                        known_identities
-                            .get(p)
-                            .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(want)))
+                        !path_has_child_for_identity(known_identities, p, want)
+                            && known_identities.get(p).is_some_and(|ids| {
+                                ids.iter().any(|id| id.eq_ignore_ascii_case(want))
+                            })
                     })
             })
     });
 
     if let Some(repo) = existing {
-        if repo.path.is_none() {
-            if let Some(found) = norm_id
-                .as_deref()
-                .and_then(|id| identity_to_path.get(id))
-                .cloned()
-            {
+        if let Some(found) = norm_id
+            .as_deref()
+            .and_then(|id| identity_to_path.get(id))
+            .cloned()
+        {
+            let upgraded = match repo.path.as_deref() {
+                None => true,
+                Some(current) => is_strict_descendant(&found, current),
+            };
+            if upgraded {
+                if repo.path.is_some() {
+                    repo.git = None;
+                    repo.code_host = None;
+                }
                 repo.path = Some(found);
             }
         }
@@ -944,7 +1377,7 @@ fn project_identities_in_memory(
     let mut set = HashSet::new();
     if !is_managed(&project.path) {
         if let Some(id) = project.identity.as_deref() {
-            if !sikemux_view::workspace::is_org_project_identity(id) {
+            if !is_synthetic_project_identity(id) {
                 set.insert(id.to_ascii_lowercase());
             }
         }
@@ -1003,6 +1436,55 @@ pub(crate) fn reconcile_org_catalog(
     )
 }
 
+fn cross_org_same_raw_org_and_project(
+    old_link: &OrgProjectLink,
+    canonical_org: &str,
+    cproj: &OrgCatalogProject,
+    hints: &ReconcileHints<'_>,
+) -> bool {
+    if old_link.org_project_id.trim().is_empty() || old_link.org_project_id != cproj.id {
+        return false;
+    }
+    let (Some(old_ref), Some(new_ref)) = (
+        sikemux_accounts::OrgRef::parse(&old_link.org_id),
+        sikemux_accounts::OrgRef::parse(canonical_org),
+    ) else {
+        return false;
+    };
+    if old_ref.server_id == new_ref.server_id
+        || old_ref.org_id.is_empty()
+        || old_ref.org_id != new_ref.org_id
+    {
+        return false;
+    }
+    if let (Some(old_name), Some(new_name)) = (
+        resolve_old_org_name(old_link, hints.org_names),
+        hints
+            .canonical_org_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+    ) {
+        if !org_names_match(old_name, new_name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_hint(
+    hinted_indices: &mut HashMap<usize, (u8, OrgMatchHint)>,
+    idx: usize,
+    priority: u8,
+    hint: OrgMatchHint,
+) {
+    match hinted_indices.get(&idx) {
+        Some((existing_priority, _)) if *existing_priority >= priority => {}
+        _ => {
+            hinted_indices.insert(idx, (priority, hint));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_cross_org_candidates(
     projects: &[ProjectInfo],
@@ -1036,7 +1518,36 @@ fn find_cross_org_candidates(
         true
     };
 
-    let cross_repo_matches: Vec<(usize, Option<String>)> = if !catalog_repo_ids.is_empty() {
+    let exact_id_matches: Vec<(usize, Option<String>)> = projects
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, project)| {
+            if !is_eligible(project) {
+                return None;
+            }
+            let old_link = project.org_project.as_ref()?;
+            if !cross_org_same_raw_org_and_project(old_link, canonical_org, cproj, hints) {
+                return None;
+            }
+            let matched_repo = if !catalog_repo_ids.is_empty() {
+                let local_ids = project_identities_in_memory(project, known_identities, is_managed);
+                cproj
+                    .repos
+                    .iter()
+                    .filter_map(catalog_repo_identity)
+                    .find(|want| local_ids.contains(want.as_str()))
+            } else {
+                None
+            };
+            Some((idx, matched_repo))
+        })
+        .collect();
+
+    if !exact_id_matches.is_empty() {
+        return exact_id_matches;
+    }
+
+    let mut matches: Vec<(usize, Option<String>)> = if !catalog_repo_ids.is_empty() {
         projects
             .iter()
             .enumerate()
@@ -1057,34 +1568,25 @@ fn find_cross_org_candidates(
         Vec::new()
     };
 
-    if !cross_repo_matches.is_empty() {
-        return cross_repo_matches;
-    }
-
-    let Some(new_org_name) = hints
+    if let Some(new_org_name) = hints
         .canonical_org_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
-    else {
-        return Vec::new();
-    };
-    let want_slug = slug_key(&cproj.slug);
-    let want_name = slug_key(&cproj.name);
-    projects
-        .iter()
-        .enumerate()
-        .filter(|(_, project)| {
-            if !is_eligible(project) {
-                return false;
+    {
+        let want_slug = slug_key(&cproj.slug);
+        let want_name = slug_key(&cproj.name);
+        for (idx, project) in projects.iter().enumerate() {
+            if matches.iter().any(|(existing, _)| *existing == idx) || !is_eligible(project) {
+                continue;
             }
             let Some(old_link) = project.org_project.as_ref() else {
-                return false;
+                continue;
             };
             let Some(old_org_name) = resolve_old_org_name(old_link, hints.org_names) else {
-                return false;
+                continue;
             };
             if !org_names_match(old_org_name, new_org_name) {
-                return false;
+                continue;
             }
             let old_slug = slug_key(&old_link.slug);
             let p_name = slug_key(&project.name);
@@ -1097,17 +1599,44 @@ fn find_cross_org_candidates(
             } else {
                 String::new()
             };
-            (!want_slug.is_empty()
+            let name_or_slug_matches = (!want_slug.is_empty()
                 && (old_slug == want_slug || p_name == want_slug || p_folder == want_slug))
                 || (!want_name.is_empty()
-                    && (old_slug == want_name || p_name == want_name || p_folder == want_name))
+                    && (old_slug == want_name || p_name == want_name || p_folder == want_name));
+            if name_or_slug_matches {
+                matches.push((idx, None));
+            }
+        }
+    }
+
+    matches
+}
+
+fn cross_org_same_org_name(old_link: &OrgProjectLink, hints: &ReconcileHints<'_>) -> bool {
+    hints
+        .canonical_org_name
+        .and_then(|new_name| {
+            resolve_old_org_name(old_link, hints.org_names)
+                .map(|old_name| org_names_match(old_name, new_name))
         })
-        .map(|(idx, _)| (idx, None))
-        .collect()
+        .unwrap_or(false)
+}
+
+fn cross_org_link_matches_slug_or_name(
+    project: &ProjectInfo,
+    old_link: &OrgProjectLink,
+    cproj: &OrgCatalogProject,
+) -> bool {
+    let want_slug = slug_key(&cproj.slug);
+    let want_name = slug_key(&cproj.name);
+    let old_slug = slug_key(&old_link.slug);
+    let p_name = slug_key(&project.name);
+    (!want_slug.is_empty() && (old_slug == want_slug || p_name == want_slug))
+        || (!want_name.is_empty() && (old_slug == want_name || p_name == want_name))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_unambiguous_cross_org_rebind(
+fn select_unambiguous_cross_org_rebind(
     cross_candidates: &[(usize, Option<String>)],
     projects: &[ProjectInfo],
     known_identities: &HashMap<PathBuf, Vec<String>>,
@@ -1118,21 +1647,95 @@ fn is_unambiguous_cross_org_rebind(
     stub_ctx: &StubCheckContext<'_>,
     absorbed_stub_ids: &HashSet<String>,
     is_managed: &impl Fn(&Path) -> bool,
-) -> bool {
-    let [(idx, _)] = cross_candidates else {
-        return false;
+) -> Option<usize> {
+    // Same-DB server cutover preserves `(raw_org_id, org_project_id)` across servers even for
+    // 0-repo, renamed, or nested-checkout projects. Never hijack an active link.
+    let exact_id_matches: Vec<usize> = cross_candidates
+        .iter()
+        .filter_map(|(idx, _)| {
+            let candidate = projects.get(*idx)?;
+            let old_link = candidate.org_project.as_ref()?;
+            cross_org_same_raw_org_and_project(old_link, canonical_org, cproj, hints)
+                .then_some(*idx)
+        })
+        .collect();
+    if let [idx] = exact_id_matches.as_slice() {
+        let candidate = projects.get(*idx)?;
+        let old_link = candidate.org_project.as_ref()?;
+        return (!old_link.is_active()).then_some(*idx);
+    }
+
+    let cproj_has_repos = cproj
+        .repos
+        .iter()
+        .filter_map(catalog_repo_identity)
+        .next()
+        .is_some();
+
+    // When a local folder holds checkouts of other catalog projects' repos (or an uncloned/
+    // 0-repo sibling shares the same org), repo overlap alone looks ambiguous; disambiguate when
+    // the same-named org has a unique slug/name match with an inactive old link, while refusing to
+    // steal from an active sibling claiming this local project by exact ID or repo identity (or
+    // when local and catalog repo sets are both non-empty and disjoint).
+    let slug_matches: Vec<(usize, &Option<String>)> = cross_candidates
+        .iter()
+        .filter_map(|(idx, matched_repo)| {
+            let candidate = projects.get(*idx)?;
+            let old_link = candidate.org_project.as_ref()?;
+            (cross_org_same_org_name(old_link, hints)
+                && cross_org_link_matches_slug_or_name(candidate, old_link, cproj))
+            .then_some((*idx, matched_repo))
+        })
+        .collect();
+    if let [(idx, matched_repo)] = slug_matches.as_slice() {
+        let candidate = projects.get(*idx)?;
+        let old_link = candidate.org_project.as_ref()?;
+        if !old_link.is_active() {
+            let other_claims_by_id_or_slug = catalog.projects.iter().any(|other| {
+                other.id != cproj.id
+                    && other.status == OrgProjectStatus::Active
+                    && (cross_org_same_raw_org_and_project(old_link, canonical_org, other, hints)
+                        || cross_org_link_matches_slug_or_name(candidate, old_link, other))
+            });
+            let repo_conflict = if matched_repo.is_none() {
+                let local_ids =
+                    project_identities_in_memory(candidate, known_identities, is_managed);
+                if local_ids.is_empty() {
+                    false
+                } else {
+                    cproj_has_repos
+                        || catalog.projects.iter().any(|other| {
+                            other.id != cproj.id
+                                && other.status == OrgProjectStatus::Active
+                                && other
+                                    .repos
+                                    .iter()
+                                    .filter_map(catalog_repo_identity)
+                                    .any(|id| local_ids.contains(&id))
+                        })
+                }
+            } else {
+                false
+            };
+            if !other_claims_by_id_or_slug && !repo_conflict {
+                return Some(*idx);
+            }
+        }
+    }
+
+    let [(idx, matched_repo)] = cross_candidates else {
+        return None;
     };
-    let Some(candidate) = projects.get(*idx) else {
-        return false;
-    };
-    let Some(old_link) = candidate.org_project.as_ref() else {
-        return false;
-    };
+    let candidate = projects.get(*idx)?;
+    let old_link = candidate.org_project.as_ref()?;
     if old_link.is_active() {
-        return false;
+        return None;
     }
 
     let local_ids = project_identities_in_memory(candidate, known_identities, is_managed);
+    if matched_repo.is_none() && !local_ids.is_empty() && cproj_has_repos {
+        return None;
+    }
     let old_slug = slug_key(&old_link.slug);
     let p_name = slug_key(&candidate.name);
     let p_folder = if !is_managed(&candidate.path) {
@@ -1144,17 +1747,22 @@ fn is_unambiguous_cross_org_rebind(
     } else {
         String::new()
     };
-    let same_org_name = hints
-        .canonical_org_name
-        .and_then(|new_name| {
-            resolve_old_org_name(old_link, hints.org_names)
-                .map(|old_name| org_names_match(old_name, new_name))
-        })
-        .unwrap_or(false);
+    let same_org_name = cross_org_same_org_name(old_link, hints);
 
     let other_claims_candidate = catalog.projects.iter().any(|other| {
         if other.id == cproj.id || other.status != OrgProjectStatus::Active {
             return false;
+        }
+        if cross_org_same_raw_org_and_project(old_link, canonical_org, other, hints) {
+            return true;
+        }
+        let repo_overlap = other
+            .repos
+            .iter()
+            .filter_map(catalog_repo_identity)
+            .any(|id| local_ids.contains(&id));
+        if matched_repo.is_none() && repo_overlap {
+            return true;
         }
         let already_linked_non_stub = projects.iter().any(|p| {
             !absorbed_stub_ids.contains(&p.id)
@@ -1168,16 +1776,9 @@ fn is_unambiguous_cross_org_rebind(
                     stub_ctx,
                 )
         });
-        if already_linked_non_stub
-            || kept_separate_from_org_project(candidate, canonical_org, &other.id)
-        {
+        if already_linked_non_stub {
             return false;
         }
-        let repo_overlap = other
-            .repos
-            .iter()
-            .filter_map(catalog_repo_identity)
-            .any(|id| local_ids.contains(&id));
         if repo_overlap {
             return true;
         }
@@ -1191,7 +1792,7 @@ fn is_unambiguous_cross_org_rebind(
         }
         false
     });
-    !other_claims_candidate
+    (!other_claims_candidate).then_some(*idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1246,21 +1847,14 @@ fn rebind_project_across_org(
     }
 
     let prev_identity = existing.identity.clone();
-    let fallback_id = (!is_managed(&existing.path))
-        .then(|| {
-            known_identities
-                .get(&existing.path)
-                .and_then(|v| v.first().cloned())
-        })
-        .flatten();
-    let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+    let fallback = fallback_local_path_for(existing, known_identities, is_managed);
     let matched = merge_catalog_repos(
         &mut existing.repos,
         &cproj.repos,
         identity_to_path,
-        fallback_path
-            .as_deref()
-            .map(|p| (p, fallback_id.as_deref())),
+        fallback
+            .as_ref()
+            .map(|(p, id)| (p.as_path(), id.as_deref())),
     );
     outcome.repos_matched_in_memory += matched;
     existing.name = cproj.name.clone();
@@ -1304,8 +1898,18 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     };
     let mut outcome = ReconcileOutcome::default();
     let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
+    let is_unlinked_outside_org_space = |project: &ProjectInfo| -> bool {
+        project.org_project.is_none()
+            && !org_space_id.is_some_and(|space_id| is_in_space(project, space_id))
+    };
+    let viewer_identity_to_path = build_viewer_identity_to_path(
+        projects,
+        known_identities,
+        &is_managed,
+        &is_unlinked_outside_org_space,
+    );
     let mut seen_ids: HashSet<&str> = HashSet::new();
-    let mut hinted_indices: HashMap<usize, OrgMatchHint> = HashMap::new();
+    let mut hinted_indices: HashMap<usize, (u8, OrgMatchHint)> = HashMap::new();
     let mut absorbed_source_ids: HashSet<String> = HashSet::new();
     let mut absorbed_stub_ids: HashSet<String> = HashSet::new();
 
@@ -1329,6 +1933,11 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     for cproj in &catalog.projects {
         seen_ids.insert(cproj.id.as_str());
         let mut link = build_org_link(canonical_org, cproj, now_ms);
+        let repo_identity_to_path = if link.is_viewer() {
+            &viewer_identity_to_path
+        } else {
+            &identity_to_path
+        };
         let stable_identity = org_project_identity(canonical_org, &cproj.id);
         let catalog_repo_ids: HashSet<String> = cproj
             .repos
@@ -1381,7 +1990,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     true,
                     &is_managed,
                 );
-                if let Some(&(target_idx, _)) = is_unambiguous_cross_org_rebind(
+                if let Some(target_idx) = select_unambiguous_cross_org_rebind(
                     &cross_candidates,
                     projects,
                     known_identities,
@@ -1392,17 +2001,15 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     stub_ctx,
                     &absorbed_stub_ids,
                     &is_managed,
-                )
-                .then(|| cross_candidates.first())
-                .flatten()
-                {
+                ) {
                     absorbed_stub_ids.insert(existing_id.clone());
                     outcome.absorbed_stubs.push((existing_id, existing_path));
+                    hinted_indices.remove(&target_idx);
                     if let Some(real_project) = projects.get_mut(target_idx) {
                         rebind_project_across_org(
                             real_project,
                             known_identities,
-                            &identity_to_path,
+                            repo_identity_to_path,
                             canonical_org,
                             org_space_id,
                             cproj,
@@ -1421,9 +2028,13 @@ pub(crate) fn reconcile_org_catalog_with_hints(
 
             // Step 1.5 — Repo Absorption: if a standalone unlinked local project matches a repo
             // uniquely owned by this active catalog project (and was not marked `kept_separate`),
-            // bind its local path into this project and absorb the duplicate rail row.
+            // bind its local path into this project and absorb the duplicate rail row. Never absorb
+            // standalone writable projects into a read-only Viewer org project.
             let mut to_absorb: Vec<(String, PathBuf, String)> = Vec::new();
-            if cproj.status == OrgProjectStatus::Active && !cproj.repos.is_empty() {
+            if cproj.status == OrgProjectStatus::Active
+                && !link.is_viewer()
+                && !cproj.repos.is_empty()
+            {
                 let unique_repo_ids: HashSet<String> = cproj
                     .repos
                     .iter()
@@ -1454,10 +2065,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                         }
                         let local_ids =
                             project_identities_in_memory(candidate, known_identities, &is_managed);
-                        if let Some(matched_id) = unique_repo_ids
-                            .iter()
-                            .find(|want| local_ids.contains(want.as_str()))
-                        {
+                        if let Some(matched_id) = unique_repo_ids.iter().find(|want| {
+                            local_ids.contains(want.as_str())
+                                && !path_has_child_for_identity(
+                                    known_identities,
+                                    &candidate.path,
+                                    want,
+                                )
+                        }) {
                             to_absorb.push((
                                 candidate.id.clone(),
                                 candidate.path.clone(),
@@ -1472,28 +2087,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 continue;
             };
             let prev_identity = existing.identity.clone();
-            let fallback_id = (!is_managed(&existing.path))
-                .then(|| {
-                    existing
-                        .identity
-                        .as_deref()
-                        .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            known_identities
-                                .get(&existing.path)
-                                .and_then(|v| v.first().cloned())
-                        })
-                })
-                .flatten();
-            let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+            let fallback = fallback_local_path_for(existing, known_identities, &is_managed);
             let matched = merge_catalog_repos(
                 &mut existing.repos,
                 &cproj.repos,
-                &identity_to_path,
-                fallback_path
-                    .as_deref()
-                    .map(|p| (p, fallback_id.as_deref())),
+                repo_identity_to_path,
+                fallback
+                    .as_ref()
+                    .map(|(p, id)| (p.as_path(), id.as_deref())),
             );
             outcome.repos_matched_in_memory += matched;
 
@@ -1584,6 +2185,11 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 {
                     continue;
                 }
+                if link.is_viewer()
+                    && !org_space_id.is_some_and(|space_id| is_in_space(project, space_id))
+                {
+                    continue;
+                }
                 let local_ids =
                     project_identities_in_memory(project, known_identities, &is_managed);
                 if let Some(shared) = cproj
@@ -1651,28 +2257,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
             // Unambiguous match: link in place without duplicating the rail entry.
             if let Some(existing) = projects.get_mut(*idx) {
                 let prev_identity = existing.identity.clone();
-                let fallback_id = (!is_managed(&existing.path))
-                    .then(|| {
-                        existing
-                            .identity
-                            .as_deref()
-                            .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                known_identities
-                                    .get(&existing.path)
-                                    .and_then(|v| v.first().cloned())
-                            })
-                    })
-                    .flatten();
-                let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+                let fallback = fallback_local_path_for(existing, known_identities, &is_managed);
                 let matched = merge_catalog_repos(
                     &mut existing.repos,
                     &cproj.repos,
-                    &identity_to_path,
-                    fallback_path
-                        .as_deref()
-                        .map(|p| (p, fallback_id.as_deref())),
+                    repo_identity_to_path,
+                    fallback
+                        .as_ref()
+                        .map(|(p, id)| (p.as_path(), id.as_deref())),
                 );
                 outcome.repos_matched_in_memory += matched;
                 existing.name = cproj.name.clone();
@@ -1697,8 +2289,10 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         if candidates.len() > 1 {
             // Ambiguous: expose OrgMatchHint on each candidate rather than spawning a duplicate.
             for (idx, matched_repo_identity) in candidates {
-                hinted_indices.insert(
+                record_hint(
+                    &mut hinted_indices,
                     idx,
+                    1,
                     OrgMatchHint {
                         org_id: canonical_org.to_owned(),
                         org_project_id: cproj.id.clone(),
@@ -1729,7 +2323,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         );
 
         if !cross_candidates.is_empty() {
-            if let Some(&(idx, _)) = is_unambiguous_cross_org_rebind(
+            if let Some(idx) = select_unambiguous_cross_org_rebind(
                 &cross_candidates,
                 projects,
                 known_identities,
@@ -1740,15 +2334,13 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 stub_ctx,
                 &absorbed_stub_ids,
                 &is_managed,
-            )
-            .then(|| cross_candidates.first())
-            .flatten()
-            {
+            ) {
+                hinted_indices.remove(&idx);
                 if let Some(existing) = projects.get_mut(idx) {
                     rebind_project_across_org(
                         existing,
                         known_identities,
-                        &identity_to_path,
+                        repo_identity_to_path,
                         canonical_org,
                         org_space_id,
                         cproj,
@@ -1761,10 +2353,33 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 }
             } else {
                 // Active old org or ambiguous cross-org match: never silently hijack; surface a
-                // cross-server OrgMatchHint so the user/client can rebind cleanly.
+                // cross-server OrgMatchHint so the user/client can rebind cleanly without weaker
+                // nested-repo overlap overwriting an exact project match.
                 for (idx, matched_repo_identity) in cross_candidates {
-                    hinted_indices.insert(
+                    let priority = projects
+                        .get(idx)
+                        .and_then(|project| {
+                            let old_link = project.org_project.as_ref()?;
+                            if cross_org_same_raw_org_and_project(
+                                old_link,
+                                canonical_org,
+                                cproj,
+                                hints,
+                            ) {
+                                Some(3)
+                            } else if cross_org_same_org_name(old_link, hints)
+                                && cross_org_link_matches_slug_or_name(project, old_link, cproj)
+                            {
+                                Some(2)
+                            } else {
+                                Some(0)
+                            }
+                        })
+                        .unwrap_or(0);
+                    record_hint(
+                        &mut hinted_indices,
                         idx,
+                        priority,
                         OrgMatchHint {
                             org_id: canonical_org.to_owned(),
                             org_project_id: cproj.id.clone(),
@@ -1798,7 +2413,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         let new_id = uuid::Uuid::new_v4().to_string();
         let managed_path = managed_dir_for(&new_id);
         let mut repos = Vec::new();
-        let matched = merge_catalog_repos(&mut repos, &cproj.repos, &identity_to_path, None);
+        let matched = merge_catalog_repos(&mut repos, &cproj.repos, repo_identity_to_path, None);
         outcome.repos_matched_in_memory += matched;
         outcome.created_dirs.push(managed_path.clone());
         projects.push(ProjectInfo {
@@ -1817,7 +2432,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
 
     // Apply ambiguous match hints and clear stale hints for this org.
     for (idx, project) in projects.iter_mut().enumerate() {
-        if let Some(hint) = hinted_indices.remove(&idx) {
+        if let Some((_, hint)) = hinted_indices.remove(&idx) {
             if project.org_match_hint.as_ref() != Some(&hint) {
                 project.org_match_hint = Some(hint);
                 outcome.changed = true;
@@ -2327,7 +2942,16 @@ pub(crate) fn connect_local_project_with_context(
         }
     }
 
-    let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
+    let target_link = build_org_link(canonical_org, cproj, epoch_ms());
+    let identity_to_path = if target_link.is_viewer() {
+        build_viewer_identity_to_path(projects, known_identities, &is_managed, &|project| {
+            project.id != local_project_id
+                && project.org_project.is_none()
+                && !org_space_id.is_some_and(|space_id| project.space.as_deref() == Some(space_id))
+        })
+    } else {
+        build_identity_to_path(projects, known_identities, &is_managed)
+    };
     let Some(target) = projects.iter_mut().find(|p| p.id == local_project_id) else {
         return Err(CoreError::from(format!(
             "local project {local_project_id} not found"
@@ -2360,29 +2984,15 @@ pub(crate) fn connect_local_project_with_context(
         }
     }
 
-    let fallback_id = (!is_managed(&target.path))
-        .then(|| {
-            target
-                .identity
-                .as_deref()
-                .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
-                .map(str::to_owned)
-                .or_else(|| {
-                    known_identities
-                        .get(&target.path)
-                        .and_then(|v| v.first().cloned())
-                })
-        })
-        .flatten();
-    let fallback_path = (!is_managed(&target.path)).then(|| target.path.clone());
+    let fallback = fallback_local_path_for(target, known_identities, &is_managed);
 
     merge_catalog_repos(
         &mut target.repos,
         &cproj.repos,
         &identity_to_path,
-        fallback_path
-            .as_deref()
-            .map(|p| (p, fallback_id.as_deref())),
+        fallback
+            .as_ref()
+            .map(|(p, id)| (p.as_path(), id.as_deref())),
     );
     let identity = org_project_identity(canonical_org, &cproj.id);
     target.kept_separate.retain(|kept| {
@@ -2400,7 +3010,7 @@ pub(crate) fn connect_local_project_with_context(
         *kept != identity && *kept != org_kept_away(canonical_org)
     });
     target.identity = Some(identity);
-    target.org_project = Some(build_org_link(canonical_org, cproj, epoch_ms()));
+    target.org_project = Some(target_link);
     target.org_match_hint = None;
     // Enforce Space invariant: every active org project lives in its Org Space.
     if let Some(space_id) = org_space_id {
@@ -2487,7 +3097,12 @@ pub(crate) fn keep_project_local(
     } else if project.repos.is_empty() && !is_managed(&project.path) {
         known_identities
             .get(&project.path)
-            .and_then(|ids| ids.iter().find(|id| !shares::is_non_git_identity(id)))
+            .and_then(|ids| {
+                ids.iter().find(|id| {
+                    !shares::is_non_git_identity(id)
+                        && !path_has_child_for_identity(known_identities, &project.path, id)
+                })
+            })
             .cloned()
     } else {
         None
@@ -2656,7 +3271,7 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
     let raw_org = core
         .servers()
         .for_org_str(&revoked.org_id)
-        .map(|(_, raw)| raw)
+        .map(|(_, raw)| raw.into_inner())
         .unwrap_or_else(|| revoked.org_id.clone());
 
     // 1. Org memory RAM + SQLite + local markdown mirror + Cloud State scope epoch keys.
@@ -2682,18 +3297,21 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
     }
 
     // 2. Cached org vault project entries (and whole-org PDEK/keys on org removal).
-    let mut project_keys = vec![shares::org_project_key(
+    let mut project_keys = vec![shares::org_project_key_str(
         &canonical_org,
         &revoked.org_project_id,
     )];
     if canonical_org != revoked.org_id {
-        project_keys.push(shares::org_project_key(
+        project_keys.push(shares::org_project_key_str(
             &revoked.org_id,
             &revoked.org_project_id,
         ));
     }
     if raw_org != canonical_org && raw_org != revoked.org_id {
-        project_keys.push(shares::org_project_key(&raw_org, &revoked.org_project_id));
+        project_keys.push(shares::org_project_key_str(
+            &raw_org,
+            &revoked.org_project_id,
+        ));
     }
     let member_ids = core.peer().registry_member_ids(core, &revoked.org_id);
     crate::server::vault::org::evict_project_cache(
@@ -2730,6 +3348,7 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
 
     // 5. Org triggers & cached catalog entry (preserving local folder triggers on in-place rebind).
     core.triggers().purge_org_project(
+        core,
         &revoked.project_folder,
         &revoked.org_id,
         &revoked.org_project_id,
@@ -2741,8 +3360,12 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
         &revoked.org_project_id,
         revoked.whole_org_revoked,
     );
-    core.org_catalog_sync()
-        .remove_cached_project(&canonical_org, &revoked.org_project_id);
+    if revoked.whole_org_revoked {
+        core.org_catalog_sync().remove_cached_org(&canonical_org);
+    } else {
+        core.org_catalog_sync()
+            .remove_cached_project(&canonical_org, &revoked.org_project_id);
+    }
 }
 
 fn purge_git_credential_helpers(
@@ -2968,11 +3591,30 @@ fn reconcile_single_org_in_workspace(
         .org_catalog_sync()
         .in_flight_project_ids_for(canonical_org);
     let busy = busy_project_ids(core);
-    let known_org = shares::known_org(core, canonical_org);
-    let org_names: HashMap<String, String> = shares::orgs(core)
+    let shown_orgs = core.servers().shown_orgs();
+    let known_org = shares::known_org(core, canonical_org).or_else(|| {
+        shown_orgs
+            .iter()
+            .find(|org| shares::orgs_equal(core, &org.id, canonical_org))
+            .cloned()
+    });
+    let mut org_names: HashMap<String, String> = shares::orgs(core)
         .into_iter()
         .map(|org| (org.id, org.name))
         .collect();
+    for org in shown_orgs {
+        org_names.entry(org.id).or_insert(org.name);
+    }
+    for space in core.workspaces().spaces() {
+        let Some(org_id) = space.org_id.as_deref() else {
+            continue;
+        };
+        if let Some(name) = usable_org_space_name(&space) {
+            org_names
+                .entry(org_id.to_owned())
+                .or_insert_with(|| name.to_owned());
+        }
+    }
     let stub_inputs = StubCheckInputs::collect(core);
     let stub_ctx = stub_inputs.as_context();
     let hints = ReconcileHints {
@@ -3374,7 +4016,7 @@ pub(crate) async fn reconcile_cached_local(
         let raw_org = core
             .servers()
             .for_org_str(&canonical_org)
-            .map(|(_, raw)| raw);
+            .map(|(_, raw)| raw.into_inner());
         super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
             core,
             &canonical_org,
@@ -3429,17 +4071,43 @@ pub(crate) async fn sync_all(
     only_org: Option<&str>,
     use_etag: bool,
 ) -> CoreResult<OrgCatalogSyncResult> {
+    let mut pre_refresh_unread = 0usize;
+    if only_org.is_none() {
+        // Refresh eligible signed-in servers concurrently BEFORE taking `run_lock` so slow or
+        // offline servers never stall interactive catalog RPCs (`clone_repo`, `scan_and_link`,
+        // `connect_project`, `keep_local_inner`, `reconcile_cached_local`).
+        let targets: Vec<_> = core
+            .servers()
+            .list()
+            .into_iter()
+            .filter(|server| should_refresh_server_orgs_on_sync(server, use_etag))
+            .collect();
+        if !targets.is_empty() {
+            let unread_flags =
+                futures_util::future::join_all(targets.into_iter().map(|server| async move {
+                    let ok = super::super::account::refresh_orgs_on(core, &server).await;
+                    usize::from(!ok)
+                }))
+                .await;
+            pre_refresh_unread = unread_flags.into_iter().sum();
+        }
+    }
+
     let _guard = core.org_catalog_sync().run_lock.lock().await;
+    let mut summary = OrgCatalogSyncResult {
+        unread: pre_refresh_unread,
+        ..OrgCatalogSyncResult::default()
+    };
+
     let shown_orgs = core.servers().shown_orgs();
     let target_orgs: Vec<String> = match only_org.map(str::trim).filter(|s| !s.is_empty()) {
         Some(requested) => {
             let (_, _, canonical) = super::resolve_org_server(core, requested)?;
-            vec![canonical]
+            vec![canonical.into_inner()]
         }
         None => shown_orgs.iter().map(|org| org.id.clone()).collect(),
     };
 
-    let mut summary = OrgCatalogSyncResult::default();
     let mut synced_catalogs: Vec<(String, OrgCatalogResponse)> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut absorbed_repos: Vec<AbsorbedRepo> = Vec::new();
@@ -3461,26 +4129,66 @@ pub(crate) async fn sync_all(
     if only_org.is_none() {
         let still = core.workspaces().standing_still();
         if still.is_ok() {
-            let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
+            let active_set: HashSet<String> = shown_orgs.iter().map(|org| org.id.clone()).collect();
             super::requests::settle_removed_org_project_request_asks(core, &active_set);
             let workspaces = core.workspaces();
-            let org_revoked = workspaces.mutate_projects(|projects, _, _| {
-                Ok(revoke_removed_orgs_detailed(
-                    projects,
-                    &active_set,
-                    |org_id| {
-                        core.servers()
-                            .for_org_str(org_id)
-                            .map(|(server, _)| server)
-                            .unwrap_or_else(|| core.servers().primary())
-                            .account
-                            .shown()
-                            .is_some()
-                    },
-                    |path| workspaces.is_managed_project(path),
-                    now_ms,
-                ))
-            })?;
+            let org_revoked =
+                workspaces.mutate_projects(|projects, spaces, _| {
+                    // Preserve org display names and logos before whole-org revocation so 0-repo
+                    // projects can still match, auto-rebind, and show their org mark after delayed
+                    // membership. Prefer the authoritative org record; only fall back to a dedicated
+                    // non-"Work" org Space when the org is no longer in `active_set`.
+                    for project in projects.iter_mut() {
+                        let Some(link) = project.org_project.as_mut() else {
+                            continue;
+                        };
+                        if let Some(org) = shares::known_org(core, &link.org_id).or_else(|| {
+                            shown_orgs
+                                .iter()
+                                .find(|org| shares::orgs_equal(core, &org.id, &link.org_id))
+                                .cloned()
+                        }) {
+                            if link.org_name.is_none() {
+                                let trimmed = org.name.trim();
+                                if !trimmed.is_empty() {
+                                    link.org_name = Some(trimmed.to_owned());
+                                }
+                            }
+                            if link.org_logo.is_none() {
+                                link.org_logo = org.logo;
+                            }
+                        }
+                        if link.org_name.is_some()
+                            || active_set
+                                .iter()
+                                .any(|active| org_ids_match(active, &link.org_id))
+                        {
+                            continue;
+                        }
+                        if let Some(name) = spaces.iter().find_map(|space| {
+                            space
+                                .org_id
+                                .as_deref()
+                                .is_some_and(|oid| org_ids_match(oid, &link.org_id))
+                                .then(|| usable_org_space_name(space))
+                                .flatten()
+                        }) {
+                            link.org_name = Some(name.to_owned());
+                        }
+                    }
+                    Ok(revoke_removed_orgs_detailed(
+                        projects,
+                        &active_set,
+                        |org_id| match core.servers().for_org_str(org_id) {
+                            Some((server, _)) => server.account.shown().is_some(),
+                            None => sikemux_accounts::CanonicalOrgId::parse(org_id).is_some_and(
+                                |parsed| core.servers().get(&parsed.server_id()).is_none(),
+                            ),
+                        },
+                        |path| workspaces.is_managed_project(path),
+                        now_ms,
+                    ))
+                })?;
             if !org_revoked.revoked.is_empty() {
                 summary.projects_revoked += org_revoked.revoked.len();
                 revoked_details.extend(org_revoked.revoked);
@@ -3499,72 +4207,80 @@ pub(crate) async fn sync_all(
             core.org_catalog_sync()
                 .etags
                 .locked()
-                .get(&canonical_org)
+                .get(canonical_org.as_str())
                 .cloned()
         } else {
             None
         };
-        let catalog =
-            match super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await {
-                Ok(super::CatalogFetch::NotModified) => {
-                    core.org_catalog_sync()
-                        .touch_synced_at(&canonical_org, now_ms);
-                    match core.org_catalog_sync().cached_catalog(&canonical_org) {
-                        Some(cached) => cached,
-                        None => {
-                            summary.synced_orgs += 1;
-                            continue;
-                        }
+        let fetch_result =
+            super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await;
+        if core.servers().for_org(&canonical_org).is_none() {
+            continue;
+        }
+        let catalog = match fetch_result {
+            Ok(super::CatalogFetch::NotModified) => {
+                core.org_catalog_sync()
+                    .touch_synced_at(canonical_org.as_str(), now_ms);
+                match core
+                    .org_catalog_sync()
+                    .cached_catalog(canonical_org.as_str())
+                {
+                    Some(cached) => cached,
+                    None => {
+                        summary.synced_orgs += 1;
+                        continue;
                     }
                 }
-                Ok(super::CatalogFetch::Modified { catalog, etag }) => {
-                    let known = core.org_catalog_sync().creates_in();
-                    any_changed |= known.get(&canonical_org) != Some(&catalog.can_create_projects);
-                    core.org_catalog_sync().store_cached(
-                        canonical_org.clone(),
-                        catalog.clone(),
-                        etag,
-                        now_ms,
-                    );
-                    catalog
+            }
+            Ok(super::CatalogFetch::Modified { catalog, etag }) => {
+                let known = core.org_catalog_sync().creates_in();
+                any_changed |=
+                    known.get(canonical_org.as_str()) != Some(&catalog.can_create_projects);
+                core.org_catalog_sync().store_cached(
+                    canonical_org.as_str().to_owned(),
+                    catalog.clone(),
+                    etag,
+                    now_ms,
+                );
+                catalog
+            }
+            Ok(super::CatalogFetch::Missing(error)) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Ok(super::CatalogFetch::Missing(error)) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    continue;
+                continue;
+            }
+            Ok(super::CatalogFetch::Forbidden(error)) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Ok(super::CatalogFetch::Forbidden(error)) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
-                    summary.forbidden.push(
-                        shares::known_org(core, &canonical_org)
-                            .map_or_else(|| canonical_org.clone(), |org| org.name),
-                    );
-                    continue;
+                eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
+                summary.forbidden.push(
+                    shares::known_org(core, canonical_org.as_str())
+                        .map_or_else(|| canonical_org.as_str().to_owned(), |org| org.name),
+                );
+                continue;
+            }
+            Err(error) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Err(error) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    summary.unread += 1;
-                    continue;
-                }
-            };
+                summary.unread += 1;
+                continue;
+            }
+        };
 
-        synced_catalogs.push((canonical_org.clone(), catalog.clone()));
+        synced_catalogs.push((canonical_org.as_str().to_owned(), catalog.clone()));
         super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
             core,
-            &canonical_org,
-            Some(&raw_org),
+            canonical_org.as_str(),
+            Some(raw_org.as_str()),
             &catalog,
         );
 
         let Some(outcome) = reconcile_single_org_in_workspace(
             core,
-            &canonical_org,
+            canonical_org.as_str(),
             &catalog,
             &known_identities,
             now_ms,
@@ -4497,7 +5213,7 @@ mod tests {
         let proj = add_project(&core, AddProjectParams::at(repo_dir.clone()))
             .await
             .unwrap();
-        let proj_key = crate::server::shares::org_project_key("org-acme", "op-revoked");
+        let proj_key = crate::server::shares::org_project_key_str("org-acme", "op-revoked");
 
         // (1) Seed org memory in RAM + SQLite.
         let mem_key =
@@ -6800,6 +7516,7 @@ mod tests {
                     trust_class: None,
                     topics: Vec::new(),
                     metadata: serde_json::json!({}),
+                    acl_fingerprint: None,
                     agent_id: None,
                     caller_space_id: None,
                     caller_org_id: None,
@@ -7015,6 +7732,7 @@ mod tests {
                     trust_class: None,
                     topics: vec!["deploy".into()],
                     metadata: serde_json::json!({}),
+                    acl_fingerprint: None,
                     agent_id: None,
                     caller_space_id: None,
                     caller_org_id: None,
@@ -7103,6 +7821,3356 @@ mod tests {
         assert!(
             old_sources.is_empty(),
             "old identity must not retain orphaned sources"
+        );
+    }
+
+    #[test]
+    fn cross_org_auto_rebinds_nested_folder_projects_by_unique_slug() {
+        let managed_root = PathBuf::from("/data/projects");
+        let ops_dir = PathBuf::from("/code/kestrel/ops");
+        let wb_api_dir = ops_dir.join("workbench-api");
+        let wb_ui_dir = ops_dir.join("workbench-ui");
+        let old_org = "org_cloud_kestrel";
+        let new_org = "srv_ee99887766554433/org_ee_kestrel";
+
+        let old_ops = catalog_project(
+            "op-old-ops",
+            "ops",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-old-ops",
+                "kestrel-labs/ops-core",
+                "https://github.com/kestrel-labs/ops-core.git",
+            )],
+        );
+        let old_wb = catalog_project(
+            "op-old-workbench",
+            "workbench",
+            "Workbench",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-old-wb-api",
+                    "kestrel-labs/workbench-api",
+                    "https://github.com/kestrel-labs/workbench-api.git",
+                ),
+                (
+                    "r-old-wb-ui",
+                    "kestrel-labs/workbench-ui",
+                    "https://github.com/kestrel-labs/workbench-ui.git",
+                ),
+            ],
+        );
+
+        let new_ops = catalog_project(
+            "op-new-ops",
+            "ops",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-ops",
+                "kestrel-labs/ops-core",
+                "git@github.com:kestrel-labs/ops-core.git",
+            )],
+        );
+        let new_wb = catalog_project(
+            "op-new-workbench",
+            "workbench",
+            "Workbench",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-new-wb-api",
+                    "kestrel-labs/workbench-api",
+                    "git@github.com:kestrel-labs/workbench-api.git",
+                ),
+                (
+                    "r-new-wb-ui",
+                    "kestrel-labs/workbench-ui",
+                    "git@github.com:kestrel-labs/workbench-ui.git",
+                ),
+            ],
+        );
+
+        let make_projects = |ops_state: OrgSyncState, wb_state: OrgSyncState| -> Vec<ProjectInfo> {
+            let mut ops_link = build_org_link(old_org, &old_ops, 500);
+            ops_link.org_name = Some("Kestrel Labs".into());
+            ops_link.org_sync_state = ops_state;
+            let mut wb_link = build_org_link(old_org, &old_wb, 500);
+            wb_link.org_name = Some("Kestrel Labs".into());
+            wb_link.org_sync_state = wb_state;
+            vec![
+                ProjectInfo {
+                    id: "local-ops".into(),
+                    name: "Ops".into(),
+                    path: ops_dir.clone(),
+                    space: Some("space-old".into()),
+                    identity: Some(org_project_identity(old_org, "op-old-ops")),
+                    org_project: Some(ops_link),
+                    repos: vec![AttachedRepo {
+                        id: "org-repo-r-old-ops".into(),
+                        name: "ops-core".into(),
+                        path: Some(ops_dir.clone()),
+                        primary: true,
+                        identity: Some("github.com/kestrel-labs/ops-core".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-old-ops".into()),
+                        remote_url: Some("https://github.com/kestrel-labs/ops-core.git".into()),
+                        repo_slug: Some("kestrel-labs/ops-core".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }],
+                    ..ProjectInfo::default()
+                },
+                ProjectInfo {
+                    id: "local-workbench".into(),
+                    name: "Workbench".into(),
+                    path: wb_api_dir.clone(),
+                    space: Some("space-old".into()),
+                    identity: Some(org_project_identity(old_org, "op-old-workbench")),
+                    org_project: Some(wb_link),
+                    repos: vec![
+                        AttachedRepo {
+                            id: "org-repo-r-old-wb-api".into(),
+                            name: "workbench-api".into(),
+                            path: Some(wb_api_dir.clone()),
+                            primary: true,
+                            identity: Some("github.com/kestrel-labs/workbench-api".into()),
+                            git: None,
+                            code_host: None,
+                            org_repo_id: Some("r-old-wb-api".into()),
+                            remote_url: Some(
+                                "https://github.com/kestrel-labs/workbench-api.git".into(),
+                            ),
+                            repo_slug: Some("kestrel-labs/workbench-api".into()),
+                            provider: Some(GitProvider::Github),
+                            default_branch: Some("main".into()),
+                            suggested_local_path: None,
+                            existing_project: None,
+                        },
+                        AttachedRepo {
+                            id: "org-repo-r-old-wb-ui".into(),
+                            name: "workbench-ui".into(),
+                            path: Some(wb_ui_dir.clone()),
+                            primary: false,
+                            identity: Some("github.com/kestrel-labs/workbench-ui".into()),
+                            git: None,
+                            code_host: None,
+                            org_repo_id: Some("r-old-wb-ui".into()),
+                            remote_url: Some(
+                                "https://github.com/kestrel-labs/workbench-ui.git".into(),
+                            ),
+                            repo_slug: Some("kestrel-labs/workbench-ui".into()),
+                            provider: Some(GitProvider::Github),
+                            default_branch: Some("main".into()),
+                            suggested_local_path: None,
+                            existing_project: None,
+                        },
+                    ],
+                    ..ProjectInfo::default()
+                },
+            ]
+        };
+
+        // Ops's folder contains nested checkouts of Workbench's repos, matching
+        // `collect_in_memory_identities`'s `ProjectIdentities::Children` entries.
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            ops_dir.clone(),
+            vec![
+                "github.com/kestrel-labs/ops-core".into(),
+                "github.com/kestrel-labs/workbench-api".into(),
+                "github.com/kestrel-labs/workbench-ui".into(),
+            ],
+        );
+        known_identities.insert(
+            wb_api_dir.clone(),
+            vec!["github.com/kestrel-labs/workbench-api".into()],
+        );
+        known_identities.insert(
+            wb_ui_dir.clone(),
+            vec!["github.com/kestrel-labs/workbench-ui".into()],
+        );
+
+        let hints = ReconcileHints {
+            canonical_org_name: Some("Kestrel Labs"),
+            ..ReconcileHints::default()
+        };
+
+        // Both catalog orders must auto-rebind both revoked projects without hints or duplicates.
+        for catalog_projects in [
+            vec![new_ops.clone(), new_wb.clone()],
+            vec![new_wb.clone(), new_ops.clone()],
+        ] {
+            let mut projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+            let mut catalog = catalog_response(2, catalog_projects);
+            catalog.org_id = new_org.into();
+            let out = reconcile_org_catalog_with_hints(
+                &mut projects,
+                &known_identities,
+                new_org,
+                Some("space-new"),
+                &catalog,
+                2_000,
+                &hints,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+            assert_eq!(out.projects_materialized, 0);
+            assert_eq!(out.projects_updated, 2);
+            assert_eq!(projects.len(), 2);
+
+            let ops = projects.iter().find(|p| p.id == "local-ops").unwrap();
+            assert_eq!(
+                ops.org_project.as_ref().map(|l| (
+                    l.org_id.as_str(),
+                    l.org_project_id.as_str(),
+                    l.org_sync_state
+                )),
+                Some((new_org, "op-new-ops", OrgSyncState::Active))
+            );
+            assert!(ops.org_match_hint.is_none());
+
+            let wb = projects.iter().find(|p| p.id == "local-workbench").unwrap();
+            assert_eq!(
+                wb.org_project.as_ref().map(|l| (
+                    l.org_id.as_str(),
+                    l.org_project_id.as_str(),
+                    l.org_sync_state
+                )),
+                Some((new_org, "op-new-workbench", OrgSyncState::Active))
+            );
+            assert!(wb.org_match_hint.is_none());
+        }
+
+        // Conservative checks: an Active old link is never auto-rebound, and kept_separate /
+        // kept_away are never overridden.
+        let mut active_wb_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Active);
+        let mut catalog = catalog_response(2, vec![new_wb.clone(), new_ops.clone()]);
+        catalog.org_id = new_org.into();
+        reconcile_org_catalog_with_hints(
+            &mut active_wb_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let ops = active_wb_projects
+            .iter()
+            .find(|p| p.id == "local-ops")
+            .unwrap();
+        assert_eq!(
+            ops.org_project.as_ref().map(|l| l.org_id.as_str()),
+            Some(new_org)
+        );
+        assert!(ops.org_match_hint.is_none());
+        let wb = active_wb_projects
+            .iter()
+            .find(|p| p.id == "local-workbench")
+            .unwrap();
+        assert_eq!(
+            wb.org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Active))
+        );
+        assert_eq!(
+            wb.org_match_hint
+                .as_ref()
+                .map(|h| (h.org_id.as_str(), h.org_project_id.as_str())),
+            Some((new_org, "op-new-workbench"))
+        );
+
+        let mut kept_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+        kept_projects[0]
+            .kept_separate
+            .push(org_project_identity(new_org, "op-new-ops"));
+        kept_projects[1].kept_separate.push(org_kept_away(new_org));
+        reconcile_org_catalog_with_hints(
+            &mut kept_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let kept_ops = kept_projects.iter().find(|p| p.id == "local-ops").unwrap();
+        assert_eq!(
+            kept_ops
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+        let kept_wb = kept_projects
+            .iter()
+            .find(|p| p.id == "local-workbench")
+            .unwrap();
+        assert_eq!(
+            kept_wb
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+
+        // Truly ambiguous: two active catalog projects matching the same slug/name stay as hints.
+        let dup_ops = catalog_project(
+            "op-new-ops-dup",
+            "ops-alt",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-ops-dup",
+                "kestrel-labs/ops-core",
+                "git@github.com:kestrel-labs/ops-core.git",
+            )],
+        );
+        let mut ambiguous_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+        let mut ambiguous_catalog = catalog_response(2, vec![new_ops, dup_ops, new_wb]);
+        ambiguous_catalog.org_id = new_org.into();
+        reconcile_org_catalog_with_hints(
+            &mut ambiguous_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &ambiguous_catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let ambig_ops = ambiguous_projects
+            .iter()
+            .find(|p| p.id == "local-ops")
+            .unwrap();
+        assert_eq!(
+            ambig_ops
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+        assert!(ambig_ops.org_match_hint.is_some());
+    }
+
+    #[tokio::test]
+    async fn delayed_org_server_move_surfaces_pending_move_and_auto_rebinds_when_added() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{
+            add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
+        };
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use sikemux_view::workspace::SpaceInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let columbus_dir = dir.path().join("columbus");
+        let ops_dir = dir.path().join("ops-playbook");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&columbus_dir).unwrap();
+        std::fs::create_dir_all(&ops_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let cloud_org = "org-cloud-swishx";
+        let cloud = core.servers().primary();
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: cloud_org.into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        let swishx_space_id = format!("space-org-{cloud_org}");
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: swishx_space_id.clone(),
+                    name: "SwishX".into(),
+                    icon: "building".into(),
+                    browser_profile: None,
+                    org_id: Some(cloud_org.into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let columbus = add_project(&core, AddProjectParams::at(columbus_dir.clone()))
+            .await
+            .unwrap();
+        let ops = add_project(&core, AddProjectParams::at(ops_dir.clone()))
+            .await
+            .unwrap();
+
+        let cloud_columbus = catalog_project(
+            "op-cloud-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-cloud-1",
+                "swishx/columbus",
+                "https://github.com/swishx/columbus.git",
+            )],
+        );
+        let cloud_ops = catalog_project(
+            "op-cloud-ops",
+            "ops-playbook",
+            "Ops Playbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == columbus.id) {
+                    p.name = "Columbus".into();
+                    p.space = Some(swishx_space_id.clone());
+                    p.identity = Some(org_project_identity(cloud_org, "op-cloud-columbus"));
+                    let mut link = build_org_link(cloud_org, &cloud_columbus, 1_000);
+                    link.org_name = Some("SwishX".into());
+                    p.org_project = Some(link);
+                    p.repos = vec![AttachedRepo {
+                        id: "org-repo-r-cloud-1".into(),
+                        name: "columbus".into(),
+                        path: Some(columbus.path.clone()),
+                        primary: true,
+                        identity: Some("github.com/swishx/columbus".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-cloud-1".into()),
+                        remote_url: Some("https://github.com/swishx/columbus.git".into()),
+                        repo_slug: Some("swishx/columbus".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }];
+                }
+                if let Some(p) = projects.iter_mut().find(|p| p.id == ops.id) {
+                    p.name = "Ops Playbook".into();
+                    p.space = Some(swishx_space_id.clone());
+                    p.identity = Some(org_project_identity(cloud_org, "op-cloud-ops"));
+                    // Leave `org_name: None` intentionally to verify whole-org revocation
+                    // preserves the Space display name for delayed 0-repo cross-org rebinding.
+                    p.org_project = Some(build_org_link(cloud_org, &cloud_ops, 1_000));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Phase 2: Org moves to self-hosted server "SwishX". Member signs into the new server
+        // BEFORE an admin adds them to the org there (`orgs: []`), while Cloud removes the org.
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+
+        let revoked_summary = sync_all(&core, None, false).await.unwrap();
+        assert_eq!(revoked_summary.projects_revoked, 2);
+        assert!(has_pending_server_move(&core));
+
+        // Verify both projects are Revoked, preserve org_name, and carry clear migration-pending
+        // status without forcing local YOLO mode clamping.
+        let view_projects = core.workspace_view().projects;
+        for proj_id in [&columbus.id, &ops.id] {
+            let vp = view_projects
+                .iter()
+                .find(|p| p.id == *proj_id)
+                .expect("project in view");
+            let link = vp.org_project.as_ref().expect("org link");
+            assert_eq!(link.org_sync_state, OrgSyncState::Revoked);
+            assert!(!link.can_write);
+            assert_eq!(link.org_name.as_deref(), Some("SwishX"));
+            assert!(link.is_pending_server_move());
+            assert_eq!(
+                link.pending_server_move,
+                Some(PendingOrgServerMove {
+                    server_name: "SwishX".into(),
+                    pending_approval: false,
+                })
+            );
+        }
+
+        // Repeated sync while still not added to the org on SwishX keeps pending-move state.
+        sync_all(&core, None, false).await.unwrap();
+        assert!(has_pending_server_move(&core));
+
+        // Phase 3: Admin adds member to the org on the self-hosted server -> next sync
+        // automatically rebinds both projects & the Space in place and restores access.
+        let ee_raw_org = "org-ee-swishx";
+        let ee_org = ee.canonical_org_id(ee_raw_org);
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: ee_raw_org.into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        crate::server::org_spaces::link(&core);
+
+        let ee_columbus = catalog_project(
+            "op-ee-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ee-1",
+                "swishx/columbus",
+                "git@github.com:swishx/columbus.git",
+            )],
+        );
+        let ee_ops = catalog_project(
+            "op-ee-ops",
+            "ops-playbook",
+            "Ops Playbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let mut ee_catalog = catalog_response(2, vec![ee_columbus, ee_ops]);
+        ee_catalog.org_id = ee_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_org.clone(), ee_catalog, None, 2_000);
+
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        assert!(!has_pending_server_move(&core));
+        let projects_after = core.workspace_view().projects;
+        let non_home: Vec<&ProjectInfo> = projects_after.iter().filter(|p| !p.space_home).collect();
+        assert_eq!(
+            non_home.len(),
+            2,
+            "delayed rebind must update both projects in place without creating duplicates"
+        );
+
+        for (proj_id, expected_op_id) in [(&columbus.id, "op-ee-columbus"), (&ops.id, "op-ee-ops")]
+        {
+            let p = non_home
+                .iter()
+                .find(|p| p.id == *proj_id)
+                .expect("original local project preserved");
+            let link = p.org_project.as_ref().expect("rebound org link");
+            assert_eq!(link.org_id, ee_org);
+            assert_eq!(link.org_project_id, expected_op_id);
+            assert_eq!(link.org_sync_state, OrgSyncState::Active);
+            assert!(link.can_write);
+            assert_eq!(link.git_permission, GitPermission::Write);
+            assert_eq!(link.org_name.as_deref(), Some("SwishX"));
+            assert!(link.pending_server_move.is_none());
+            assert_eq!(p.space.as_deref(), Some(swishx_space_id.as_str()));
+        }
+
+        let spaces = core.workspaces().spaces();
+        let org_spaces: Vec<&SpaceInfo> = spaces
+            .iter()
+            .filter(|s| s.org_id.as_deref() == Some(ee_org.as_str()))
+            .collect();
+        assert_eq!(org_spaces.len(), 1);
+        assert_eq!(org_spaces[0].id, swishx_space_id);
+    }
+
+    #[tokio::test]
+    async fn genuinely_revoked_user_stays_revoked_and_never_auto_rebinds() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let secret_dir = dir.path().join("secret-proj");
+        let ee_only_dir = dir.path().join("ee-only-proj");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::create_dir_all(&ee_only_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let cloud = core.servers().primary();
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+
+        let secret_proj = add_project(&core, AddProjectParams::at(secret_dir.clone()))
+            .await
+            .unwrap();
+        let cloud_secret = catalog_project(
+            "op-cloud-secret",
+            "secret-proj",
+            "Secret Proj",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-cloud-sec",
+                "acme/secret",
+                "https://github.com/acme/secret.git",
+            )],
+        );
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == secret_proj.id) {
+                    p.name = "Secret Proj".into();
+                    let mut link = build_org_link("org-cloud-acme", &cloud_secret, 1_000);
+                    link.org_name = Some("Acme".into());
+                    link.org_sync_state = OrgSyncState::Revoked;
+                    link.can_write = false;
+                    link.git_permission = GitPermission::Read;
+                    p.org_project = Some(link);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Case A: Genuinely revoked with no dedicated server -> stays Revoked with no pending move.
+        assert!(!has_pending_server_move(&core));
+        let vp = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == secret_proj.id)
+            .unwrap();
+        assert!(vp
+            .org_project
+            .as_ref()
+            .unwrap()
+            .pending_server_move
+            .is_none());
+
+        // Case B: Member IS in an org on a dedicated server whose catalog does NOT grant access to
+        // `secret-proj` -> stays Revoked, does NOT auto-rebind, and has no pending-move hint.
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.acme.example", None, None, false).unwrap();
+        ee_entry.server_name = "Acme Server".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_org = ee.canonical_org_id("org-ee-acme");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-ee-acme".into(),
+                name: "Acme".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        let unrelated = catalog_project(
+            "op-ee-public",
+            "public-docs",
+            "Public Docs",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ee-pub",
+                "acme/public-docs",
+                "https://github.com/acme/public-docs.git",
+            )],
+        );
+        let mut ee_catalog = catalog_response(1, vec![unrelated]);
+        ee_catalog.org_id = ee_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_org.clone(), ee_catalog, None, 2_000);
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        let secret_after = core
+            .workspaces()
+            .project_by_path_or_id(&secret_proj.id)
+            .unwrap();
+        let secret_link = secret_after.org_project.as_ref().unwrap();
+        assert_eq!(secret_link.org_id, "org-cloud-acme");
+        assert_eq!(secret_link.org_sync_state, OrgSyncState::Revoked);
+        assert!(!secret_link.can_write);
+
+        // Case C: Genuinely revoked on the dedicated server while personal Sikemux Cloud account
+        // has `orgs: []` MUST NOT false-trigger migration-pending for Cloud!
+        let ee_proj = add_project(&core, AddProjectParams::at(ee_only_dir.clone()))
+            .await
+            .unwrap();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == ee_proj.id) {
+                    p.name = "EE Only".into();
+                    let mut link = build_org_link(&ee_org, &cloud_secret, 2_000);
+                    link.org_project_id = "op-ee-revoked".into();
+                    link.org_sync_state = OrgSyncState::Revoked;
+                    link.can_write = false;
+                    link.git_permission = GitPermission::Read;
+                    p.org_project = Some(link);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let ee_view = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == ee_proj.id)
+            .unwrap();
+        assert!(
+            ee_view
+                .org_project
+                .as_ref()
+                .unwrap()
+                .pending_server_move
+                .is_none(),
+            "empty personal Sikemux Cloud account must never trigger migration-pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_host_approval_on_new_server_surfaces_approval_and_membership_guidance() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::device::AccountInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let proj_dir = dir.path().join("columbus");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.account
+            .set_pending_approval(Some("Host awaiting admin approval".into()));
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: true,
+            pending_approval_reason: Some("Host awaiting admin approval".into()),
+            orgs: Vec::new(),
+        });
+
+        let proj = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .unwrap();
+        let cloud_cproj = catalog_project(
+            "op-cloud-1",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == proj.id) {
+                    p.name = "Columbus".into();
+                    let mut link = build_org_link("org-cloud-swishx", &cloud_cproj, 1_000);
+                    link.org_sync_state = OrgSyncState::Revoked;
+                    link.can_write = false;
+                    link.git_permission = GitPermission::Read;
+                    p.org_project = Some(link);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let vp = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .unwrap();
+        assert_eq!(
+            vp.org_project.as_ref().unwrap().pending_server_move,
+            Some(PendingOrgServerMove {
+                server_name: "SwishX".into(),
+                pending_approval: true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn work_and_custom_spaces_are_never_backfilled_as_org_name_or_false_rebound() {
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{
+            add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
+        };
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use sikemux_view::workspace::SpaceInfo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let work_proj_dir = dir.path().join("work-ops");
+        let custom_proj_dir = dir.path().join("custom-ops");
+        let active_proj_dir = dir.path().join("active-ops");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&work_proj_dir).unwrap();
+        std::fs::create_dir_all(&custom_proj_dir).unwrap();
+        std::fs::create_dir_all(&active_proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let removed_work_org = "org-cloud-work-only";
+        let removed_custom_org = "org-cloud-custom-space";
+        let active_org = "org-cloud-still-active";
+        let cloud = core.servers().primary();
+        // Only `active_org` remains active on Cloud; the other two orgs were removed.
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: active_org.into(),
+                name: "Authoritative Corp".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "work".into(),
+                        name: "Work".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some(removed_work_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "custom-space".into(),
+                        name: "SwishX".into(),
+                        icon: "folder".into(),
+                        browser_profile: None,
+                        org_id: Some(removed_custom_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: format!("space-org-{active_org}"),
+                        name: "Work".into(),
+                        icon: "building".into(),
+                        browser_profile: None,
+                        org_id: Some(active_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let work_proj = add_project(&core, AddProjectParams::at(work_proj_dir.clone()))
+            .await
+            .unwrap();
+        let custom_proj = add_project(&core, AddProjectParams::at(custom_proj_dir.clone()))
+            .await
+            .unwrap();
+        let active_proj = add_project(&core, AddProjectParams::at(active_proj_dir.clone()))
+            .await
+            .unwrap();
+
+        let c_work = catalog_project(
+            "op-work-0",
+            "ops-runbook",
+            "Ops Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_custom = catalog_project(
+            "op-custom-0",
+            "custom-runbook",
+            "Custom Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_active = catalog_project(
+            "op-active-0",
+            "active-runbook",
+            "Active Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == work_proj.id) {
+                    p.name = "Ops Runbook".into();
+                    p.space = Some("work".into());
+                    p.org_project = Some(build_org_link(removed_work_org, &c_work, 1_000));
+                }
+                if let Some(p) = projects.iter_mut().find(|p| p.id == custom_proj.id) {
+                    p.name = "Custom Runbook".into();
+                    p.space = Some("custom-space".into());
+                    p.org_project = Some(build_org_link(removed_custom_org, &c_custom, 1_000));
+                }
+                if let Some(p) = projects.iter_mut().find(|p| p.id == active_proj.id) {
+                    p.name = "Active Runbook".into();
+                    p.space = Some(format!("space-org-{active_org}"));
+                    p.org_project = Some(build_org_link(active_org, &c_active, 1_000));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Trigger whole-org revocation pass via sync_all (no network since `active_org` has no
+        // signed-in owner on Cloud; only the revocation pass runs before catalog fetch fails).
+        let _ = sync_all(&core, None, false).await;
+
+        let work_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&work_proj.id)
+            .unwrap();
+        let custom_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&custom_proj.id)
+            .unwrap();
+        let active_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&active_proj.id)
+            .unwrap();
+
+        // Default "Work" Space and non-`space-org-*` custom Space MUST NOT be backfilled.
+        assert_eq!(
+            work_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_sync_state,
+            OrgSyncState::Revoked
+        );
+        assert_eq!(
+            work_after_revoke.org_project.as_ref().unwrap().org_name,
+            None
+        );
+        assert_eq!(
+            custom_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_sync_state,
+            OrgSyncState::Revoked
+        );
+        assert_eq!(
+            custom_after_revoke.org_project.as_ref().unwrap().org_name,
+            None
+        );
+        // Authoritative `shares::org_name` wins over a Space named "Work".
+        assert_eq!(
+            active_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_name
+                .as_deref(),
+            Some("Authoritative Corp")
+        );
+
+        // Now join unrelated dedicated-server orgs literally named "Work" and "SwishX" with
+        // matching 0-repo slugs -> neither revoked project may falsely cross-org rebind!
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.unrelated.example", None, None, false)
+                .unwrap();
+        ee_entry.server_name = "Unrelated".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_work_org = ee.canonical_org_id("org-ee-work");
+        let ee_swishx_org = ee.canonical_org_id("org-ee-swishx");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![
+                AccountOrg {
+                    id: "org-ee-work".into(),
+                    name: "Work".into(),
+                    role: OrgRole::Member,
+                    active: true,
+                    preview: false,
+                    hidden: false,
+                    logo: None,
+                },
+                AccountOrg {
+                    id: "org-ee-swishx".into(),
+                    name: "SwishX".into(),
+                    role: OrgRole::Member,
+                    active: true,
+                    preview: false,
+                    hidden: false,
+                    logo: None,
+                },
+            ],
+        });
+
+        let mut work_cat = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-ee-work-0",
+                "ops-runbook",
+                "Ops Runbook",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                vec![],
+            )],
+        );
+        work_cat.org_id = ee_work_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_work_org.clone(), work_cat, None, 2_000);
+
+        let mut swishx_cat = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-ee-custom-0",
+                "custom-runbook",
+                "Custom Runbook",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                vec![],
+            )],
+        );
+        swishx_cat.org_id = ee_swishx_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_swishx_org.clone(), swishx_cat, None, 2_000);
+
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        for (proj_id, expected_old_org) in [
+            (&work_proj.id, removed_work_org),
+            (&custom_proj.id, removed_custom_org),
+        ] {
+            let p = core.workspaces().project_by_path_or_id(proj_id).unwrap();
+            let link = p.org_project.as_ref().unwrap();
+            assert_eq!(link.org_id, expected_old_org);
+            assert_eq!(link.org_sync_state, OrgSyncState::Revoked);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_all_refreshes_orgs_outside_run_lock_and_filters_cloud_and_disconnected_servers() {
+        use crate::server::registry::ServerEntry;
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        // 1. Unit matrix for `should_refresh_server_orgs_on_sync`.
+        let cloud = core.servers().primary();
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, false));
+
+        cloud.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[1u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        // Background wakes skip empty-org Cloud; explicit foreground wakes refresh it.
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
+
+        // Mock HTTP server for the empty-org dedicated server (parks request on a barrier so we
+        // can prove `run_lock` is NOT held while `refresh_orgs_on` is awaiting HTTP).
+        let ee_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ee_addr = ee_listener.local_addr().unwrap();
+        let ee_origin = format!("http://{ee_addr}");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let ee_hits = Arc::new(AtomicUsize::new(0));
+        let ee_hits_srv = Arc::clone(&ee_hits);
+        let ee_server_task = tokio::spawn(async move {
+            let (mut sock, _) = ee_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            ee_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        // Second mock server shared by Cloud and disconnected dedicated servers: MUST receive 0 hits.
+        let skipped_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let skipped_addr = skipped_listener.local_addr().unwrap();
+        let skipped_origin = format!("http://{skipped_addr}");
+        let skipped_hits = Arc::new(AtomicUsize::new(0));
+        let skipped_hits_srv = Arc::clone(&skipped_hits);
+        let skipped_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = skipped_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                skipped_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"orgs\":[]}")
+                    .await;
+            }
+        });
+
+        cloud.remote.set_accounts_api(&skipped_origin);
+
+        let mut ee_entry = ServerEntry::from_origin(&ee_origin, None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[2u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        ee.remote.set_accounts_api(&ee_origin);
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        assert!(should_refresh_server_orgs_on_sync(&ee, true));
+        assert!(should_refresh_server_orgs_on_sync(&ee, false));
+
+        // Dedicated server that already has orgs -> skipped.
+        let mut populated_entry =
+            ServerEntry::from_origin("https://populated.example", None, None, false).unwrap();
+        populated_entry.server_name = "Populated".into();
+        let populated = core
+            .servers()
+            .add_or_update(populated_entry, false)
+            .unwrap();
+        populated.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[3u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        populated.remote.set_accounts_api(&skipped_origin);
+        populated.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-pop".into(),
+                name: "Populated".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        assert!(!should_refresh_server_orgs_on_sync(&populated, true));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, false));
+        // Clear populated's orgs before sync_all and mark it Removed to verify Removed exclusion.
+        populated.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        populated.set_reach(ServerReach::Removed, Some("removed".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, true));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, false));
+
+        // Dedicated server with AuthExpired -> skipped.
+        let mut expired_entry =
+            ServerEntry::from_origin("https://expired.example", None, None, false).unwrap();
+        expired_entry.server_name = "Expired".into();
+        let expired = core.servers().add_or_update(expired_entry, false).unwrap();
+        expired.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[4u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        expired.remote.set_accounts_api(&skipped_origin);
+        expired.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        expired.set_reach(ServerReach::AuthExpired, Some("expired".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&expired, true));
+        assert!(!should_refresh_server_orgs_on_sync(&expired, false));
+
+        // 2. Run `sync_all(&core, None, true)` and verify `run_lock` stays FREE while HTTP is open.
+        let core_bg = Arc::clone(&core);
+        let sync_task = tokio::spawn(async move { sync_all(&core_bg, None, true).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("ee server should receive /v1/account/orgs refresh")
+            .unwrap();
+        assert!(
+            core.org_catalog_sync().run_lock.try_lock().is_ok(),
+            "refresh_orgs_on must run BEFORE taking CatalogSync::run_lock"
+        );
+
+        let _ = release_tx.send(());
+        let summary = sync_task.await.unwrap().unwrap();
+        ee_server_task.await.unwrap();
+        skipped_task.abort();
+
+        assert_eq!(ee_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            skipped_hits.load(Ordering::SeqCst),
+            0,
+            "reachable Cloud, Removed, and AuthExpired servers must not be polled on background wake"
+        );
+        assert_eq!(summary.unread, 1);
+    }
+
+    #[tokio::test]
+    async fn viewer_downgrade_on_delayed_rebind_and_disconnected_servers_excluded() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let proj_dir = dir.path().join("columbus");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let cloud_org = "org-cloud-swishx";
+
+        let proj = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .unwrap();
+        let cloud_cproj = catalog_project(
+            "op-cloud-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-cloud-1",
+                "swishx/columbus",
+                "https://github.com/swishx/columbus.git",
+            )],
+        );
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == proj.id) {
+                    p.name = "Columbus".into();
+                    let mut link = build_org_link(cloud_org, &cloud_cproj, 1_000);
+                    link.org_name = Some("SwishX".into());
+                    link.org_sync_state = OrgSyncState::Revoked;
+                    link.can_write = false;
+                    link.git_permission = GitPermission::Read;
+                    p.org_project = Some(link);
+                    p.repos = vec![AttachedRepo {
+                        id: "org-repo-r-cloud-1".into(),
+                        name: "columbus".into(),
+                        path: Some(proj.path.clone()),
+                        primary: true,
+                        identity: Some("github.com/swishx/columbus".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-cloud-1".into()),
+                        remote_url: Some("https://github.com/swishx/columbus.git".into()),
+                        repo_slug: Some("swishx/columbus".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }];
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Part 1: Dedicated empty-org servers in `Removed` or `AuthExpired` MUST be excluded from
+        // `pending_server_moves_for_org`, `has_pending_server_move`, and view hints.
+        let mut removed_entry =
+            ServerEntry::from_origin("https://removed.swishx.example", None, None, false).unwrap();
+        removed_entry.server_name = "Removed SwishX".into();
+        let removed_srv = core.servers().add_or_update(removed_entry, false).unwrap();
+        removed_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        removed_srv.set_reach(ServerReach::Removed, Some("host removed".into()));
+
+        let mut expired_entry =
+            ServerEntry::from_origin("https://expired.swishx.example", None, None, false).unwrap();
+        expired_entry.server_name = "Expired SwishX".into();
+        let expired_srv = core.servers().add_or_update(expired_entry, false).unwrap();
+        expired_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        expired_srv.set_reach(ServerReach::AuthExpired, Some("session expired".into()));
+
+        assert!(pending_server_moves_for_org(&core, cloud_org).is_empty());
+        assert!(!has_pending_server_move(&core));
+        let vp_disconnected = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .unwrap();
+        assert!(vp_disconnected
+            .org_project
+            .as_ref()
+            .unwrap()
+            .pending_server_move
+            .is_none());
+
+        // Part 2: Member is later added to the new server, but downgraded to Viewer on the project.
+        // Rebind clears `pending_server_move`, transitions to Active, and preserves read-only
+        // Viewer metadata without clamping local chat mode.
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_org = ee.canonical_org_id("org-ee-swishx");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-ee-swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        let mut ee_viewer_proj = catalog_project(
+            "op-ee-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ee-1",
+                "swishx/columbus",
+                "https://github.com/swishx/columbus.git",
+            )],
+        );
+        ee_viewer_proj.can_write = false;
+        ee_viewer_proj.git_permission = GitPermission::Read;
+        let mut ee_catalog = catalog_response(1, vec![ee_viewer_proj]);
+        ee_catalog.org_id = ee_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_org.clone(), ee_catalog, None, 2_000);
+
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        let vp_viewer = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .unwrap();
+        let link = vp_viewer.org_project.as_ref().unwrap();
+        assert_eq!(link.org_id, ee_org);
+        assert_eq!(link.org_sync_state, OrgSyncState::Active);
+        assert_eq!(link.role, ProjectRole::Viewer);
+        assert!(!link.can_write);
+        assert!(link.pending_server_move.is_none());
+    }
+
+    #[tokio::test]
+    async fn server_domain_cutover_rebinds_all_projects_without_cloud_signin() {
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let studio_dir = dir.path().join("marketingiq");
+        let infra_dir = dir.path().join("terraform");
+        let platform_web_dir = studio_dir.join("platform-web");
+        let academy_web_dir = studio_dir.join("sales-academy-web");
+        let channeliq_dir = dir.path().join("channeliq");
+        let docs_dir = dir.path().join("ops-docs");
+        let other_org_dir = dir.path().join("other-org");
+        for d in [
+            &data,
+            &studio_dir,
+            &infra_dir,
+            &platform_web_dir,
+            &academy_web_dir,
+            &channeliq_dir,
+            &docs_dir,
+            &other_org_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        // Cloud (primary) stays signed out throughout (pure self-hosted Enterprise user).
+        assert!(core.servers().primary().account.shown().is_none());
+
+        let old_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, false).unwrap();
+        let old_srv = core.servers().add_or_update(old_entry, false).unwrap();
+        let raw_org_id = "b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let old_org = old_srv.canonical_org_id(raw_org_id);
+        let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+
+        let studio_proj = add_project(&core, AddProjectParams::at(studio_dir.clone()))
+            .await
+            .unwrap();
+        let infra_proj = add_project(&core, AddProjectParams::at(infra_dir.clone()))
+            .await
+            .unwrap();
+        let academy_dir = core.workspaces().project_dir("academy-managed");
+        std::fs::create_dir_all(&academy_dir).unwrap();
+        let academy_proj = add_project(&core, AddProjectParams::at(academy_dir.clone()))
+            .await
+            .unwrap();
+        let channeliq_proj = add_project(&core, AddProjectParams::at(channeliq_dir.clone()))
+            .await
+            .unwrap();
+        let docs_proj = add_project(&core, AddProjectParams::at(docs_dir.clone()))
+            .await
+            .unwrap();
+        let other_proj = add_project(&core, AddProjectParams::at(other_org_dir.clone()))
+            .await
+            .unwrap();
+
+        let mk_attached =
+            |id: &str, name: &str, path: Option<PathBuf>, slug: &str, url: &str| AttachedRepo {
+                id: format!("org-repo-{id}"),
+                name: name.into(),
+                path,
+                primary: true,
+                identity: Some(format!("github.com/{slug}")),
+                git: None,
+                code_host: None,
+                org_repo_id: Some(id.into()),
+                remote_url: Some(url.into()),
+                repo_slug: Some(slug.into()),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            };
+
+        let c_studio = catalog_project(
+            "262ff0f1-302e-435b-8c96-d5ece0603303",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-studio",
+                "swishx/marketingiq",
+                "https://github.com/swishx/marketingiq.git",
+            )],
+        );
+        let c_infra = catalog_project(
+            "a8aecc46-818d-483d-9625-44ee227e8d75",
+            "infra",
+            "Infra",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-tf",
+                    "swishx/terraform",
+                    "https://github.com/swishx/terraform.git",
+                ),
+                (
+                    "r-pw",
+                    "swishx/platform-web",
+                    "https://github.com/swishx/platform-web.git",
+                ),
+            ],
+        );
+        let c_academy = catalog_project(
+            "c41d60d7-fd97-4b98-9837-49d70ccba351",
+            "academy",
+            "Academy",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-acad",
+                "swishx/sales-academy-web",
+                "https://github.com/swishx/sales-academy-web.git",
+            )],
+        );
+        let c_channeliq = catalog_project(
+            "89601df0-72cb-4098-95e9-f8aa3dfc0f4f",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ciq",
+                "swishx/channeliq",
+                "https://github.com/swishx/channeliq.git",
+            )],
+        );
+        let c_docs = catalog_project(
+            "55555555-5555-4555-8555-555555555555",
+            "ops-docs",
+            "Ops Docs",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_other = catalog_project(
+            "99999999-9999-4999-8999-999999999999",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        // Keep an unrelated signed-in server with a differently named org that must stay untouched.
+        let keep_entry =
+            ServerEntry::from_origin("https://sikemux.other.example", None, None, false).unwrap();
+        let keep_srv = core.servers().add_or_update(keep_entry, false).unwrap();
+        let other_org = keep_srv.canonical_org_id("org-other");
+        keep_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: other_org.clone(),
+                name: "OtherCorp".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == studio_proj.id {
+                        p.name = "Studio".into();
+                        let mut link = build_org_link(&old_org, &c_studio, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![
+                            mk_attached(
+                                "r-studio",
+                                "marketingiq",
+                                Some(studio_dir.clone()),
+                                "swishx/marketingiq",
+                                "https://github.com/swishx/marketingiq.git",
+                            ),
+                            mk_attached(
+                                "r-pw-nested",
+                                "platform-web",
+                                Some(platform_web_dir.clone()),
+                                "swishx/platform-web",
+                                "https://github.com/swishx/platform-web.git",
+                            ),
+                        ];
+                    } else if p.id == infra_proj.id {
+                        p.name = "Infra".into();
+                        let mut link = build_org_link(&old_org, &c_infra, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![
+                            mk_attached(
+                                "r-tf",
+                                "terraform",
+                                Some(infra_dir.clone()),
+                                "swishx/terraform",
+                                "https://github.com/swishx/terraform.git",
+                            ),
+                            mk_attached(
+                                "r-pw",
+                                "platform-web",
+                                Some(platform_web_dir.clone()),
+                                "swishx/platform-web",
+                                "https://github.com/swishx/platform-web.git",
+                            ),
+                        ];
+                    } else if p.id == academy_proj.id {
+                        p.name = "Academy".into();
+                        let mut link = build_org_link(&old_org, &c_academy, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![mk_attached(
+                            "r-acad",
+                            "sales-academy-web",
+                            Some(academy_web_dir.clone()),
+                            "swishx/sales-academy-web",
+                            "https://github.com/swishx/sales-academy-web.git",
+                        )];
+                    } else if p.id == channeliq_proj.id {
+                        p.name = "ChannelIQ".into();
+                        let mut link = build_org_link(&old_org, &c_channeliq, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![mk_attached(
+                            "r-ciq",
+                            "channeliq",
+                            Some(channeliq_dir.clone()),
+                            "swishx/channeliq",
+                            "https://github.com/swishx/channeliq.git",
+                        )];
+                    } else if p.id == docs_proj.id {
+                        // 0-repo project renamed locally and missing org_name on the old link.
+                        p.name = "My Local Ops Notes".into();
+                        let mut link = build_org_link(&old_org, &c_docs, 1_000);
+                        link.slug = "old-ops-slug".into();
+                        link.org_name = None;
+                        p.org_project = Some(link);
+                    } else if p.id == other_proj.id {
+                        p.name = "Studio".into();
+                        let mut link = build_org_link(&other_org, &c_other, 1_000);
+                        link.org_name = Some("OtherCorp".into());
+                        p.org_project = Some(link);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Remove the retired server (`api.sikemux.swishx.com`) while Cloud stays signed out.
+        core.servers().remove(&old_srv.server_id).unwrap();
+        let revoke_summary = sync_all(&core, None, true).await.unwrap();
+        assert_eq!(
+            revoke_summary.projects_revoked, 5,
+            "removing a self-hosted server must revoke its links even when Cloud is signed out"
+        );
+
+        // Connect replacement server (`sikemux-api.swishxhq.com`) hosting the same org DB.
+        let new_entry =
+            ServerEntry::from_origin("https://sikemux-api.swishxhq.com", None, None, false)
+                .unwrap();
+        let new_srv = core.servers().add_or_update(new_entry, false).unwrap();
+        let new_org = new_srv.canonical_org_id(raw_org_id);
+        new_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: new_org.clone(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: Some(logo_id.into()),
+            }],
+        });
+
+        let mut new_catalog =
+            catalog_response(2, vec![c_infra, c_studio, c_academy, c_channeliq, c_docs]);
+        new_catalog.org_id = new_org.clone();
+        core.org_catalog_sync()
+            .store_cached(new_org.clone(), new_catalog, None, 2_000);
+
+        let rebind_summary = reconcile_cached_local(&core, None).await.unwrap();
+        assert_eq!(rebind_summary.projects_materialized, 0);
+        assert_eq!(rebind_summary.projects_updated, 5);
+
+        let projects = core.workspaces().projects();
+        assert_eq!(projects.len(), 6, "zero duplicate projects materialized");
+        for (pid, expected_cproj) in [
+            (&studio_proj.id, "262ff0f1-302e-435b-8c96-d5ece0603303"),
+            (&infra_proj.id, "a8aecc46-818d-483d-9625-44ee227e8d75"),
+            (&academy_proj.id, "c41d60d7-fd97-4b98-9837-49d70ccba351"),
+            (&channeliq_proj.id, "89601df0-72cb-4098-95e9-f8aa3dfc0f4f"),
+            (&docs_proj.id, "55555555-5555-4555-8555-555555555555"),
+        ] {
+            let p = projects.iter().find(|p| &p.id == pid).unwrap();
+            let link = p.org_project.as_ref().unwrap();
+            assert_eq!(link.org_id, new_org, "project {} rebound org_id", p.name);
+            assert_eq!(link.org_project_id, expected_cproj);
+            assert_eq!(link.org_sync_state, OrgSyncState::Active);
+            assert_eq!(link.org_name.as_deref(), Some("SwishX"));
+            assert_eq!(link.org_logo.as_deref(), Some(logo_id));
+            assert!(p.org_match_hint.is_none());
+        }
+
+        // Unrelated OtherCorp project must remain completely untouched.
+        let other = projects.iter().find(|p| p.id == other_proj.id).unwrap();
+        let other_link = other.org_project.as_ref().unwrap();
+        assert_eq!(other_link.org_id, other_org);
+        assert_eq!(other_link.org_sync_state, OrgSyncState::Active);
+    }
+
+    #[test]
+    fn cross_org_hint_priority_never_overwrites_exact_project_with_nested_repo_overlap() {
+        let managed_root = PathBuf::from("/data/projects");
+        let studio_dir = PathBuf::from("/code/swishx/marketingiq");
+        let infra_dir = PathBuf::from("/code/swishx/terraform");
+        let platform_web_dir = studio_dir.join("platform-web");
+        let old_org = "srv_aae0550a1b664088/b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let new_org = "srv_2a722a2712da58dc/b76b693f-80fb-4048-a6cb-335a6d71610f";
+
+        let c_studio = catalog_project(
+            "262ff0f1-302e-435b-8c96-d5ece0603303",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-studio",
+                "swishx/marketingiq",
+                "https://github.com/swishx/marketingiq.git",
+            )],
+        );
+        let c_infra = catalog_project(
+            "a8aecc46-818d-483d-9625-44ee227e8d75",
+            "infra",
+            "Infra",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-tf",
+                    "swishx/terraform",
+                    "https://github.com/swishx/terraform.git",
+                ),
+                (
+                    "r-pw",
+                    "swishx/platform-web",
+                    "https://github.com/swishx/platform-web.git",
+                ),
+            ],
+        );
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            studio_dir.clone(),
+            vec![
+                "github.com/swishx/marketingiq".into(),
+                "github.com/swishx/platform-web".into(),
+            ],
+        );
+        known_identities.insert(
+            infra_dir.clone(),
+            vec!["github.com/swishx/terraform".into()],
+        );
+        known_identities.insert(
+            platform_web_dir.clone(),
+            vec!["github.com/swishx/platform-web".into()],
+        );
+
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        for catalog_order in [
+            vec![c_studio.clone(), c_infra.clone()],
+            vec![c_infra.clone(), c_studio.clone()],
+        ] {
+            let mut studio_link = build_org_link(old_org, &c_studio, 500);
+            studio_link.org_name = Some("SwishX".into());
+            let mut infra_link = build_org_link(old_org, &c_infra, 500);
+            infra_link.org_name = Some("SwishX".into());
+
+            // Both old links are still Active so hints (not auto-rebinds) are emitted.
+            let mut projects = vec![
+                ProjectInfo {
+                    id: "local-studio".into(),
+                    name: "Studio".into(),
+                    path: studio_dir.clone(),
+                    identity: Some(org_project_identity(old_org, &c_studio.id)),
+                    org_project: Some(studio_link),
+                    ..ProjectInfo::default()
+                },
+                ProjectInfo {
+                    id: "local-infra".into(),
+                    name: "Infra".into(),
+                    path: infra_dir.clone(),
+                    identity: Some(org_project_identity(old_org, &c_infra.id)),
+                    org_project: Some(infra_link),
+                    ..ProjectInfo::default()
+                },
+            ];
+
+            let mut catalog = catalog_response(2, catalog_order);
+            catalog.org_id = new_org.into();
+            reconcile_org_catalog_with_hints(
+                &mut projects,
+                &known_identities,
+                new_org,
+                Some("space-new"),
+                &catalog,
+                2_000,
+                &hints,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+
+            let studio = projects.iter().find(|p| p.id == "local-studio").unwrap();
+            assert_eq!(
+                studio
+                    .org_match_hint
+                    .as_ref()
+                    .map(|h| h.org_project_slug.as_str()),
+                Some("studio"),
+                "Studio hint must stay Studio and never be overwritten by nested Infra repo overlap"
+            );
+            let infra = projects.iter().find(|p| p.id == "local-infra").unwrap();
+            assert_eq!(
+                infra
+                    .org_match_hint
+                    .as_ref()
+                    .map(|h| h.org_project_slug.as_str()),
+                Some("infra")
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_sync_invalidates_etags_on_revocation_and_server_lifecycle() {
+        let sync = CatalogSync::default();
+        let srv_a =
+            sikemux_accounts::ServerId::from_origin("https://sikemux-api.swishxhq.com").unwrap();
+        let srv_b =
+            sikemux_accounts::ServerId::from_origin("https://sikemux.other.example").unwrap();
+        let org_a = format!("{srv_a}/org-swishx");
+        let org_b = format!("{srv_b}/org-other");
+
+        let proj = catalog_project(
+            "op-channeliq",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let mut cat_a = catalog_response(1, vec![proj]);
+        cat_a.org_id = org_a.clone();
+        let mut cat_b = catalog_response(1, vec![]);
+        cat_b.org_id = org_b.clone();
+
+        sync.store_cached(org_a.clone(), cat_a.clone(), Some("\"etag-a\"".into()), 100);
+        sync.store_cached(org_b.clone(), cat_b.clone(), Some("\"etag-b\"".into()), 100);
+
+        // Removing a revoked project must clear its org's ETag so a subsequent 304 cannot replay
+        // a mutilated cache after re-sign-in or restored membership.
+        sync.remove_cached_project(&org_a, "op-channeliq");
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).unwrap().etag.is_none());
+        assert_eq!(
+            sync.etags.locked().get(&org_b).map(String::as_str),
+            Some("\"etag-b\"")
+        );
+
+        // Clearing ETags for a server (e.g. on sign_in_finish) leaves other servers untouched.
+        sync.store_cached(
+            org_a.clone(),
+            cat_a.clone(),
+            Some("\"etag-a2\"".into()),
+            200,
+        );
+        sync.clear_etags_for_server(&srv_a);
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).is_some());
+        assert_eq!(
+            sync.etags.locked().get(&org_b).map(String::as_str),
+            Some("\"etag-b\"")
+        );
+
+        // Storing a catalog with `etag = None` must remove any stale ETag so a subsequent fetch
+        // never sends an outdated conditional request.
+        sync.store_cached(
+            org_a.clone(),
+            cat_a.clone(),
+            Some("\"etag-a3\"".into()),
+            300,
+        );
+        sync.store_cached(org_a.clone(), cat_a.clone(), None, 350);
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).unwrap().etag.is_none());
+
+        // Removing a whole org or clearing a server drops both catalog and ETag for that server.
+        sync.store_cached(org_a.clone(), cat_a, Some("\"etag-a4\"".into()), 400);
+        sync.clear_server(&srv_a);
+        assert!(sync.cached(&org_a).is_none());
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_b).is_some());
+    }
+
+    #[test]
+    fn slug_rebind_refuses_to_steal_renamed_project_claimed_by_exact_id() {
+        let managed_root = PathBuf::from("/data/projects");
+        let studio_dir = PathBuf::from("/code/swishx/studio");
+        let old_org = "srv_aae0550a1b664088/b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let new_org = "srv_2a722a2712da58dc/b76b693f-80fb-4048-a6cb-335a6d71610f";
+
+        // Original project `op-studio-orig` was renamed to `brand-studio`, while a brand-new
+        // project `op-studio-new` reused the old `studio` slug and appears FIRST in the catalog.
+        let c_old_studio_prev = catalog_project(
+            "op-studio-orig",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_new_reused_slug = catalog_project(
+            "op-studio-new",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_renamed_orig = catalog_project(
+            "op-studio-orig",
+            "brand-studio",
+            "Brand Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        let mut old_link = build_org_link(old_org, &c_old_studio_prev, 500);
+        old_link.org_name = Some("SwishX".into());
+        old_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut projects = vec![ProjectInfo {
+            id: "local-studio".into(),
+            name: "Studio".into(),
+            path: studio_dir,
+            identity: Some(org_project_identity(old_org, &c_old_studio_prev.id)),
+            org_project: Some(old_link),
+            ..ProjectInfo::default()
+        }];
+
+        let mut catalog = catalog_response(2, vec![c_new_reused_slug, c_renamed_orig]);
+        catalog.org_id = new_org.into();
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        reconcile_org_catalog_with_hints(
+            &mut projects,
+            &HashMap::new(),
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+
+        let local = projects.iter().find(|p| p.id == "local-studio").unwrap();
+        let link = local.org_project.as_ref().unwrap();
+        assert_eq!(link.org_id, new_org);
+        assert_eq!(
+            link.org_project_id, "op-studio-orig",
+            "newly created project reusing old slug must not steal renamed project claimed by exact ID"
+        );
+        assert_eq!(link.slug, "brand-studio");
+    }
+
+    #[test]
+    fn slug_rebind_refuses_to_steal_when_repos_belong_to_sibling_or_are_disjoint() {
+        let managed_root = PathBuf::from("/data/projects");
+        let alpha_dir = PathBuf::from("/code/swishx/alpha");
+        let beta_dir = PathBuf::from("/code/swishx/beta");
+        let old_org = "srv_aae0550a1b664088/org-old";
+        let new_org = "srv_2a722a2712da58dc/org-new";
+
+        let old_alpha = catalog_project(
+            "op-old-alpha",
+            "alpha",
+            "Alpha",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let old_beta = catalog_project(
+            "op-old-beta",
+            "beta",
+            "Beta",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        // Case 1: `op-new-alpha` (0 repos) matches `local-alpha` by slug alone (`matched_repo = None`),
+        // while active sibling `op-new-platform` claims `local-alpha` by repo identity.
+        let c_new_alpha = catalog_project(
+            "op-new-alpha",
+            "alpha",
+            "Alpha",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_new_platform = catalog_project(
+            "op-new-platform",
+            "platform",
+            "Platform",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-platform",
+                "swishx/platform-api",
+                "https://github.com/swishx/platform-api.git",
+            )],
+        );
+
+        // Case 2: `op-new-beta` matches `local-beta` by slug, but both have non-empty, completely
+        // disjoint repos (`matched_repo = None`).
+        let c_new_beta = catalog_project(
+            "op-new-beta",
+            "beta",
+            "Beta",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-beta",
+                "swishx/rewritten-beta",
+                "https://github.com/swishx/rewritten-beta.git",
+            )],
+        );
+
+        let mut alpha_link = build_org_link(old_org, &old_alpha, 500);
+        alpha_link.org_name = Some("SwishX".into());
+        alpha_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut beta_link = build_org_link(old_org, &old_beta, 500);
+        beta_link.org_name = Some("SwishX".into());
+        beta_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "local-alpha".into(),
+                name: "Alpha".into(),
+                path: alpha_dir.clone(),
+                identity: Some(org_project_identity(old_org, &old_alpha.id)),
+                org_project: Some(alpha_link),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-beta".into(),
+                name: "Beta".into(),
+                path: beta_dir.clone(),
+                identity: Some(org_project_identity(old_org, &old_beta.id)),
+                org_project: Some(beta_link),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(alpha_dir, vec!["github.com/swishx/platform-api".into()]);
+        known_identities.insert(beta_dir, vec!["github.com/swishx/legacy-beta".into()]);
+
+        let mut catalog = catalog_response(2, vec![c_new_alpha, c_new_platform, c_new_beta]);
+        catalog.org_id = new_org.into();
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        reconcile_org_catalog_with_hints(
+            &mut projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+
+        let alpha = projects.iter().find(|p| p.id == "local-alpha").unwrap();
+        let alpha_link_after = alpha.org_project.as_ref().unwrap();
+        assert_eq!(
+            alpha_link_after.org_id, old_org,
+            "0-repo slug match must not steal local project claimed by another project's repo"
+        );
+        assert_eq!(alpha_link_after.org_sync_state, OrgSyncState::Revoked);
+
+        let beta = projects.iter().find(|p| p.id == "local-beta").unwrap();
+        let beta_link_after = beta.org_project.as_ref().unwrap();
+        assert_eq!(
+            beta_link_after.org_id, old_org,
+            "slug match with disjoint non-empty repos must not auto-rebind"
+        );
+        assert_eq!(beta_link_after.org_sync_state, OrgSyncState::Revoked);
+    }
+
+    #[test]
+    fn viewer_org_project_never_auto_adopts_or_absorbs_personal_project_across_sync_ticks() {
+        let managed_root = PathBuf::from("/data/projects");
+        let personal_dir = PathBuf::from("/code/personal/payments");
+        let org_viewer = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![(
+                "r-pay",
+                "acme/payments",
+                "https://github.com/acme/payments.git",
+            )],
+        );
+        let catalog = catalog_response(1, vec![org_viewer.clone()]);
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            personal_dir.clone(),
+            vec!["github.com/acme/payments".into()],
+        );
+
+        // 1. Pre-existing unlinked Personal-space project matching an active Viewer org project.
+        //    Run reconciliation TWICE: Tick 1 (Step 2 -> Step 3) and Tick 2 (Step 1 + Step 1.5).
+        let mut projects = vec![ProjectInfo {
+            id: "local-personal-pay".into(),
+            name: "payments".into(),
+            path: personal_dir.clone(),
+            space: Some("space-personal".into()),
+            identity: Some("github.com/acme/payments".into()),
+            ..ProjectInfo::default()
+        }];
+
+        let tick1 = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            1_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(tick1.projects_materialized, 1);
+        assert_eq!(tick1.projects_updated, 0);
+        assert_eq!(tick1.repos_matched_in_memory, 0);
+        assert_eq!(tick1.repos_absorbed, 0);
+        assert_eq!(projects.len(), 2);
+
+        let tick2 = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            2_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(tick2.projects_materialized, 0);
+        assert_eq!(tick2.projects_updated, 1);
+        assert_eq!(tick2.repos_matched_in_memory, 0);
+        assert_eq!(tick2.repos_absorbed, 0);
+        assert_eq!(projects.len(), 2);
+
+        let personal = projects
+            .iter()
+            .find(|p| p.id == "local-personal-pay")
+            .expect("personal project untouched");
+        assert!(personal.org_project.is_none());
+        assert!(personal.org_match_hint.is_none());
+        assert_eq!(personal.space.as_deref(), Some("space-personal"));
+
+        let stub = projects
+            .iter()
+            .find(|p| p.id != "local-personal-pay")
+            .expect("managed viewer stub materialized");
+        assert!(stub.path.starts_with(&managed_root));
+        assert_eq!(stub.space.as_deref(), Some("space-acme"));
+        let stub_link = stub.org_project.as_ref().expect("viewer link");
+        assert!(stub_link.is_viewer());
+        assert_eq!(stub.repos.len(), 1);
+        assert!(
+            stub.repos.first().and_then(|r| r.path.as_ref()).is_none(),
+            "managed Viewer stub must remain uncloned across both tick 1 and tick 2"
+        );
+        let stub_id = stub.id.clone();
+
+        // 2. Explicit opt-in via connect_local_project_with_context links the Personal project and
+        //    cleanly absorbs the untouched empty Viewer stub.
+        let connected = connect_local_project_with_context(
+            &mut projects,
+            &known_identities,
+            "local-personal-pay",
+            "org-acme",
+            Some("space-acme"),
+            &org_viewer,
+            1,
+            &StubCheckContext::default(),
+            |p| p.starts_with(&managed_root),
+        )
+        .expect("explicit connect succeeds and absorbs empty viewer stub");
+        assert_eq!(connected.absorbed_stubs.len(), 1);
+        assert_eq!(
+            connected.absorbed_stubs.first().map(|(id, _)| id.as_str()),
+            Some(stub_id.as_str())
+        );
+        assert_eq!(projects.len(), 1);
+        assert_eq!(connected.project.id, "local-personal-pay");
+        assert_eq!(connected.project.space.as_deref(), Some("space-acme"));
+        assert!(connected
+            .project
+            .org_project
+            .as_ref()
+            .is_some_and(OrgProjectLink::is_viewer));
+        assert_eq!(
+            connected
+                .project
+                .repos
+                .first()
+                .and_then(|r| r.path.as_deref()),
+            Some(personal_dir.as_path())
+        );
+
+        // 3. When org_space_id is None, Personal projects are still protected from Viewer adoption.
+        let mut projects_no_space = vec![ProjectInfo {
+            id: "local-personal-only".into(),
+            name: "payments".into(),
+            path: personal_dir.clone(),
+            space: None,
+            identity: Some("github.com/acme/payments".into()),
+            ..ProjectInfo::default()
+        }];
+        let out_no_space = reconcile_org_catalog(
+            &mut projects_no_space,
+            &known_identities,
+            "org-acme",
+            None,
+            &catalog,
+            3_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(out_no_space.projects_materialized, 1);
+        assert_eq!(out_no_space.repos_matched_in_memory, 0);
+        let kept_personal = projects_no_space
+            .iter()
+            .find(|p| p.id == "local-personal-only")
+            .expect("personal kept");
+        assert!(kept_personal.org_project.is_none());
+
+        // 4. With 1 Personal match + 1 Org-Space match, Viewer auto-links the Org-Space project
+        //    and leaves the Personal project completely untouched.
+        let org_space_dir = PathBuf::from("/code/acme/payments");
+        known_identities.insert(
+            org_space_dir.clone(),
+            vec!["github.com/acme/payments".into()],
+        );
+        let mut mixed_projects = vec![
+            ProjectInfo {
+                id: "local-personal-mixed".into(),
+                name: "payments".into(),
+                path: personal_dir.clone(),
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/payments".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-org-space-mixed".into(),
+                name: "payments".into(),
+                path: org_space_dir.clone(),
+                space: Some("space-acme".into()),
+                identity: Some("github.com/acme/payments".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+        let mixed_out = reconcile_org_catalog(
+            &mut mixed_projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            4_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(mixed_out.projects_materialized, 0);
+        assert_eq!(mixed_out.projects_updated, 1);
+        assert_eq!(mixed_projects.len(), 2);
+        let personal_mixed = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-personal-mixed")
+            .expect("personal remains");
+        assert!(personal_mixed.org_project.is_none());
+        assert!(personal_mixed.org_match_hint.is_none());
+        assert_eq!(personal_mixed.space.as_deref(), Some("space-personal"));
+        let org_mixed = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-org-space-mixed")
+            .expect("org space project linked");
+        assert!(org_mixed
+            .org_project
+            .as_ref()
+            .is_some_and(OrgProjectLink::is_viewer));
+        assert_eq!(
+            org_mixed.repos.first().and_then(|r| r.path.as_deref()),
+            Some(org_space_dir.as_path())
+        );
+
+        // 5. Step 1.5 must never absorb a standalone unlinked project into an already-linked
+        //    read-only Viewer org project (neither in org_space_id nor in Personal), and a
+        //    standalone Personal repo outside org_space_id must not be path-bound onto the
+        //    active Viewer org project's repos.
+        let billing_dir = PathBuf::from("/code/acme/billing");
+        let personal_ledger_dir = PathBuf::from("/code/personal/ledger");
+        known_identities.insert(billing_dir.clone(), vec!["github.com/acme/billing".into()]);
+        known_identities.insert(
+            personal_ledger_dir.clone(),
+            vec!["github.com/acme/ledger".into()],
+        );
+        let three_repo_viewer = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![
+                (
+                    "r-pay",
+                    "acme/payments",
+                    "https://github.com/acme/payments.git",
+                ),
+                (
+                    "r-bill",
+                    "acme/billing",
+                    "https://github.com/acme/billing.git",
+                ),
+                (
+                    "r-ledger",
+                    "acme/ledger",
+                    "https://github.com/acme/ledger.git",
+                ),
+            ],
+        );
+        mixed_projects.push(ProjectInfo {
+            id: "local-standalone-billing".into(),
+            name: "billing".into(),
+            path: billing_dir,
+            space: Some("space-acme".into()),
+            identity: Some("github.com/acme/billing".into()),
+            ..ProjectInfo::default()
+        });
+        mixed_projects.push(ProjectInfo {
+            id: "local-personal-ledger".into(),
+            name: "ledger".into(),
+            path: personal_ledger_dir,
+            space: Some("space-personal".into()),
+            identity: Some("github.com/acme/ledger".into()),
+            ..ProjectInfo::default()
+        });
+        let three_repo_catalog = catalog_response(2, vec![three_repo_viewer]);
+        let step15_out = reconcile_org_catalog(
+            &mut mixed_projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &three_repo_catalog,
+            5_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(step15_out.repos_absorbed, 0);
+        assert!(step15_out.absorbed_repos.is_empty());
+        let billing = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-standalone-billing")
+            .expect("standalone billing project must not be absorbed into Viewer org project");
+        assert!(billing.org_project.is_none());
+        let personal_ledger = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-personal-ledger")
+            .expect(
+                "standalone Personal ledger project must not be absorbed into Viewer org project",
+            );
+        assert!(personal_ledger.org_project.is_none());
+        assert_eq!(personal_ledger.space.as_deref(), Some("space-personal"));
+        let active_viewer = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-org-space-mixed")
+            .expect("active Viewer org project present");
+        let ledger_repo = active_viewer
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-ledger"))
+            .expect("ledger catalog repo present on active Viewer project");
+        assert!(
+            ledger_repo.path.is_none(),
+            "standalone Personal repo outside org_space_id must not be path-bound onto active Viewer project"
+        );
+
+        // 6. Explicit opt-in of Personal project A into a multi-repo Viewer org project must bind
+        //    only A and never silently path-bind a separate unlinked Personal project B.
+        let personal_a_dir = PathBuf::from("/code/personal/alpha");
+        let personal_b_dir = PathBuf::from("/code/personal/beta");
+        let mut opt_in_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        opt_in_identities.insert(personal_a_dir.clone(), vec!["github.com/acme/alpha".into()]);
+        opt_in_identities.insert(personal_b_dir.clone(), vec!["github.com/acme/beta".into()]);
+        let multi_repo_viewer = catalog_project(
+            "op-suite",
+            "suite",
+            "Suite",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![
+                ("r-alpha", "acme/alpha", "https://github.com/acme/alpha.git"),
+                ("r-beta", "acme/beta", "https://github.com/acme/beta.git"),
+            ],
+        );
+        let mut opt_in_projects = vec![
+            ProjectInfo {
+                id: "local-personal-a".into(),
+                name: "alpha".into(),
+                path: personal_a_dir.clone(),
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/alpha".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-personal-b".into(),
+                name: "beta".into(),
+                path: personal_b_dir,
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/beta".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+        let opt_in_outcome = connect_local_project_with_context(
+            &mut opt_in_projects,
+            &opt_in_identities,
+            "local-personal-a",
+            "org-acme",
+            Some("space-acme"),
+            &multi_repo_viewer,
+            1,
+            &StubCheckContext::default(),
+            |p| p.starts_with(&managed_root),
+        )
+        .expect("explicit connect of Personal project A succeeds");
+        let alpha_repo = opt_in_outcome
+            .project
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-alpha"))
+            .expect("alpha repo present");
+        assert_eq!(alpha_repo.path.as_deref(), Some(personal_a_dir.as_path()));
+        let beta_repo = opt_in_outcome
+            .project
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-beta"))
+            .expect("beta repo present");
+        assert!(
+            beta_repo.path.is_none(),
+            "explicit opt-in of Personal project A must not bind unlinked Personal project B"
+        );
+        let personal_b = opt_in_projects
+            .iter()
+            .find(|p| p.id == "local-personal-b")
+            .expect("Personal project B untouched");
+        assert!(personal_b.org_project.is_none());
+        assert_eq!(personal_b.space.as_deref(), Some("space-personal"));
+
+        // 7. A nested sub-repo under an excluded managed multi-repo Personal project must not
+        //    leak through an ancestor allowed root.
+        let allowed_ancestor = PathBuf::from("/code/monorepo");
+        let excluded_subrepo = PathBuf::from("/code/monorepo/personal-sub");
+        let nested_under_excluded = PathBuf::from("/code/monorepo/personal-sub/secret");
+        let mut nested_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        nested_identities.insert(nested_under_excluded, vec!["github.com/acme/secret".into()]);
+        let secret_viewer = catalog_project(
+            "op-secret",
+            "secret",
+            "Secret",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![(
+                "r-secret",
+                "acme/secret",
+                "https://github.com/acme/secret.git",
+            )],
+        );
+        let mut nested_projects = vec![
+            ProjectInfo {
+                id: "allowed-monorepo".into(),
+                name: "monorepo".into(),
+                path: allowed_ancestor,
+                space: Some("space-acme".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "excluded-managed-personal".into(),
+                name: "personal-multi".into(),
+                path: managed_root.join("personal-multi"),
+                space: Some("space-personal".into()),
+                repos: vec![AttachedRepo {
+                    id: "ar-sub".into(),
+                    name: "personal-sub".into(),
+                    path: Some(excluded_subrepo),
+                    primary: true,
+                    identity: None,
+                    git: None,
+                    code_host: None,
+                    org_repo_id: None,
+                    remote_url: None,
+                    repo_slug: None,
+                    provider: None,
+                    default_branch: None,
+                    suggested_local_path: None,
+                    existing_project: None,
+                }],
+                ..ProjectInfo::default()
+            },
+        ];
+        let nested_catalog = catalog_response(3, vec![secret_viewer]);
+        let nested_out = reconcile_org_catalog(
+            &mut nested_projects,
+            &nested_identities,
+            "org-acme",
+            Some("space-acme"),
+            &nested_catalog,
+            6_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(nested_out.projects_materialized, 1);
+        assert_eq!(nested_out.repos_matched_in_memory, 0);
+        let secret_stub = nested_projects
+            .iter()
+            .find(|p| {
+                p.org_project
+                    .as_ref()
+                    .is_some_and(|l| l.org_project_id == "op-secret")
+            })
+            .expect("secret viewer stub materialized");
+        assert!(
+            secret_stub
+                .repos
+                .first()
+                .and_then(|r| r.path.as_ref())
+                .is_none(),
+            "nested sub-repo under excluded managed Personal repo must not leak via ancestor root"
+        );
+
+        // 8. An already-linked Contributor project demoted to Viewer stays linked in Step 1 with
+        //    role == Viewer and can_write == false (no RBAC downgrade bypass).
+        let contrib_dir = PathBuf::from("/code/acme/core");
+        let mut demote_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        demote_identities.insert(contrib_dir.clone(), vec!["github.com/acme/core".into()]);
+        let contrib_catalog_proj = catalog_project(
+            "op-core",
+            "core",
+            "Core",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![("r-core", "acme/core", "https://github.com/acme/core.git")],
+        );
+        let mut demote_projects = vec![ProjectInfo {
+            id: "linked-core".into(),
+            name: "Core".into(),
+            path: contrib_dir,
+            space: Some("space-acme".into()),
+            identity: Some(org_project_identity("org-acme", "op-core")),
+            org_project: Some(build_org_link("org-acme", &contrib_catalog_proj, 1_000)),
+            ..ProjectInfo::default()
+        }];
+        let demoted_catalog_proj = catalog_project(
+            "op-core",
+            "core",
+            "Core",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![("r-core", "acme/core", "https://github.com/acme/core.git")],
+        );
+        let demote_out = reconcile_org_catalog(
+            &mut demote_projects,
+            &demote_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog_response(4, vec![demoted_catalog_proj]),
+            7_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(demote_out.projects_materialized, 0);
+        assert_eq!(demote_out.projects_updated, 1);
+        let demoted = demote_projects
+            .iter()
+            .find(|p| p.id == "linked-core")
+            .expect("already-linked project remains linked after downgrade");
+        let demoted_link = demoted.org_project.as_ref().expect("link preserved");
+        assert_eq!(demoted_link.role, ProjectRole::Viewer);
+        assert!(!demoted_link.can_write);
+        assert!(demoted_link.is_viewer());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_to_viewer_org_project_preserves_live_chat_permission_mode() {
+        use crate::server::workspace::{
+            add_project, new_agent, set_spaces, AddProjectParams, AddProjectParamsExt, SpacesParams,
+        };
+        use crate::server::ServerCore;
+        use sikemux_view::workspace::SpaceInfo;
+        use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let proj_dir = dir.path().join("payments");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let proj = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .unwrap();
+        let agent_id = "ag-live-policy".to_owned();
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.clone(),
+                "claude".into(),
+                proj.id.clone(),
+                proj.path.clone(),
+                PermissionMode::Bypass,
+            ))
+            .unwrap();
+        let launch = ChatLaunch {
+            agent_id: agent_id.clone(),
+            provider: "claude".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: proj.path.clone(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Bypass,
+            resume_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, Default::default(), None)
+            .unwrap();
+
+        let chat = core.chats().get(&agent_id).expect("live chat");
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+
+        // Connecting to a Viewer org project records Viewer role/read-only badge metadata
+        // without clamping the user's local chat permission mode.
+        let viewer_proj = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-pay",
+                "acme/payments",
+                "https://github.com/acme/payments.git",
+            )],
+        );
+        let catalog = catalog_response(1, vec![viewer_proj]);
+        crate::server::org_catalog::connect_project_with_catalog(
+            &core,
+            "org-acme",
+            "org-acme",
+            &proj.id,
+            "op-payments",
+            catalog,
+        )
+        .await
+        .expect("connect to viewer org project");
+
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+        let linked = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .expect("linked project");
+        assert!(linked
+            .org_project
+            .as_ref()
+            .is_some_and(|link| link.is_viewer() && !link.can_write));
+
+        crate::server::org_catalog::keep_local_inner(&core, &proj.id, true)
+            .await
+            .expect("disconnect back to personal");
+
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+        let unlinked = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .expect("unlinked project");
+        assert!(unlinked.org_project.is_none());
+    }
+
+    #[test]
+    fn multi_repo_parent_folder_binds_child_repos_deterministically_and_links_project() {
+        use sikemux_git::remote::ChildRepo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let parent = dir.path().join("swishx-backend");
+        let managed_root = dir.path().join("managed");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+
+        let service_names = [
+            "analytics-service",
+            "auth-service",
+            "billing-service",
+            "notification-service",
+            "wallet-service",
+        ];
+        let children: Vec<ChildRepo> = service_names
+            .iter()
+            .map(|name| ChildRepo {
+                name: (*name).into(),
+                rel_path: (*name).into(),
+                identity: format!("github.com/swishx/{name}"),
+            })
+            .collect();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        shares::set_identities(
+            &core,
+            &[(parent.clone(), Some(ProjectIdentities::Children(children)))],
+        );
+
+        let catalog_repos: Vec<(&str, String, String)> = service_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    match i {
+                        0 => "r-analytics",
+                        1 => "r-auth",
+                        2 => "r-billing",
+                        3 => "r-notification",
+                        _ => "r-wallet",
+                    },
+                    format!("swishx/{name}"),
+                    format!("https://github.com/swishx/{name}.git"),
+                )
+            })
+            .collect();
+        let catalog = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-channeliq",
+                "channeliq",
+                "ChannelIQ",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                catalog_repos
+                    .iter()
+                    .map(|(id, slug, url)| (*id, slug.as_str(), url.as_str()))
+                    .collect(),
+            )],
+        );
+
+        // Run repeatedly across fresh HashMap seeds to confirm 100% deterministic child binding.
+        for _ in 0..8 {
+            let known_identities = collect_in_memory_identities(&core);
+            let mut projects = vec![ProjectInfo {
+                id: "local-swishx-backend".into(),
+                name: "swishx-backend".into(),
+                path: parent.clone(),
+                space: Some("space-swishx".into()),
+                ..ProjectInfo::default()
+            }];
+
+            let out = reconcile_org_catalog(
+                &mut projects,
+                &known_identities,
+                "org-swishx",
+                Some("space-swishx"),
+                &catalog,
+                1_000,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+            assert_eq!(out.projects_materialized, 0);
+            assert_eq!(out.projects_updated, 1);
+            assert_eq!(projects.len(), 1);
+
+            let linked = &projects[0];
+            assert_eq!(linked.id, "local-swishx-backend");
+            assert_eq!(linked.path, parent);
+            assert_eq!(
+                linked
+                    .org_project
+                    .as_ref()
+                    .map(|l| l.org_project_id.as_str()),
+                Some("op-channeliq")
+            );
+            assert_eq!(linked.repos.len(), service_names.len());
+            for name in &service_names {
+                let expected = parent.join(name);
+                let repo = linked
+                    .repos
+                    .iter()
+                    .find(|r| r.name == *name)
+                    .unwrap_or_else(|| panic!("missing org repo {name}"));
+                assert_eq!(
+                    repo.path.as_deref(),
+                    Some(expected.as_path()),
+                    "repo {name} must bind to child dir, never parent container folder"
+                );
+            }
+        }
+
+        // Trigger repo-path resolution must also map child identities to child dirs, never parent.
+        let trigger_repos = crate::server::triggers::repo_path::local_repos_for(&core);
+        for name in &service_names {
+            let expected = parent.join(name);
+            let resolved = crate::server::triggers::repo_path::resolve_repo_path(
+                &format!("repo:github.com/swishx/{name}"),
+                &trigger_repos,
+            );
+            assert_eq!(
+                resolved,
+                crate::server::triggers::repo_path::RepoPathResolution::Resolved(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_parent_folder_repo_paths_auto_heal_while_monorepo_stays_intact() {
+        use sikemux_view::workspace::ProjectGit;
+
+        let managed_root = PathBuf::from("/data/projects");
+        let parent = PathBuf::from("/Users/dev/Documents/swishx/swishx-backend");
+        let mono = PathBuf::from("/Users/dev/Documents/swishx/shared-monorepo");
+
+        let services = [
+            ("r-analytics", "analytics-service"),
+            ("r-auth", "auth-service"),
+            ("r-billing", "billing-service"),
+            ("r-notification", "notification-service"),
+            ("r-wallet", "wallet-service"),
+        ];
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            parent.clone(),
+            services
+                .iter()
+                .map(|(_, name)| format!("github.com/swishx/{name}"))
+                .collect(),
+        );
+        for (_, name) in &services {
+            known_identities.insert(parent.join(name), vec![format!("github.com/swishx/{name}")]);
+        }
+        known_identities.insert(
+            mono.clone(),
+            vec![
+                "github.com/swishx/mono-api".into(),
+                "github.com/swishx/mono-web".into(),
+            ],
+        );
+
+        let c_channeliq = catalog_project(
+            "op-channeliq",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-analytics",
+                    "swishx/analytics-service",
+                    "https://github.com/swishx/analytics-service.git",
+                ),
+                (
+                    "r-auth",
+                    "swishx/auth-service",
+                    "https://github.com/swishx/auth-service.git",
+                ),
+                (
+                    "r-billing",
+                    "swishx/billing-service",
+                    "https://github.com/swishx/billing-service.git",
+                ),
+                (
+                    "r-notification",
+                    "swishx/notification-service",
+                    "https://github.com/swishx/notification-service.git",
+                ),
+                (
+                    "r-wallet",
+                    "swishx/wallet-service",
+                    "https://github.com/swishx/wallet-service.git",
+                ),
+            ],
+        );
+        let c_mono = catalog_project(
+            "op-mono",
+            "monorepo",
+            "Monorepo",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-mono-api",
+                    "swishx/mono-api",
+                    "https://github.com/swishx/mono-api.git",
+                ),
+                (
+                    "r-mono-web",
+                    "swishx/mono-web",
+                    "https://github.com/swishx/mono-web.git",
+                ),
+            ],
+        );
+
+        let stale_git = ProjectGit {
+            branch: "stale".into(),
+            upstream: false,
+            ahead: 0,
+            behind: 0,
+            dirty: false,
+            files: 0,
+            pull: None,
+            needs_pull: false,
+        };
+        let make_attached =
+            |id: &str, name: &str, path: Option<PathBuf>, primary: bool| AttachedRepo {
+                id: format!("org-repo-{id}"),
+                name: name.into(),
+                path,
+                primary,
+                identity: Some(format!("github.com/swishx/{name}")),
+                git: Some(stale_git.clone()),
+                code_host: None,
+                org_repo_id: Some(id.into()),
+                remote_url: Some(format!("https://github.com/swishx/{name}.git")),
+                repo_slug: Some(format!("swishx/{name}")),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            };
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "proj-channeliq".into(),
+                name: "ChannelIQ".into(),
+                path: parent.clone(),
+                space: Some("space-swishx".into()),
+                identity: Some(org_project_identity("org-swishx", "op-channeliq")),
+                org_project: Some(build_org_link("org-swishx", &c_channeliq, 500)),
+                repos: vec![
+                    // Poisoned to parent folder
+                    make_attached(
+                        "r-analytics",
+                        "analytics-service",
+                        Some(parent.clone()),
+                        true,
+                    ),
+                    make_attached("r-auth", "auth-service", Some(parent.clone()), false),
+                    make_attached("r-billing", "billing-service", Some(parent.clone()), false),
+                    // Already bound properly
+                    make_attached(
+                        "r-notification",
+                        "notification-service",
+                        Some(parent.join("notification-service")),
+                        false,
+                    ),
+                    // Previously truncated / unbound
+                    make_attached("r-wallet", "wallet-service", None, false),
+                ],
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "proj-mono".into(),
+                name: "Monorepo".into(),
+                path: mono.clone(),
+                space: Some("space-swishx".into()),
+                identity: Some(org_project_identity("org-swishx", "op-mono")),
+                org_project: Some(build_org_link("org-swishx", &c_mono, 500)),
+                repos: vec![
+                    make_attached("r-mono-api", "mono-api", Some(mono.clone()), true),
+                    make_attached("r-mono-web", "mono-web", Some(mono.clone()), false),
+                ],
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let catalog = catalog_response(2, vec![c_channeliq, c_mono]);
+        let out = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-swishx",
+            Some("space-swishx"),
+            &catalog,
+            2_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(out.projects_updated, 2);
+        // 3 poisoned healed + 1 previously unbound matched = 4.
+        assert_eq!(out.repos_matched_in_memory, 4);
+
+        let channeliq = projects.iter().find(|p| p.id == "proj-channeliq").unwrap();
+        assert_eq!(channeliq.repos.len(), 5);
+        for (id, name) in &services {
+            let repo = channeliq
+                .repos
+                .iter()
+                .find(|r| r.org_repo_id.as_deref() == Some(*id))
+                .unwrap();
+            assert_eq!(repo.path.as_deref(), Some(parent.join(name).as_path()));
+            if *name == "notification-service" {
+                assert!(repo.git.is_some(), "unchanged repo keeps its git metadata");
+            } else if *name != "wallet-service" {
+                assert!(
+                    repo.git.is_none(),
+                    "healed repo clears stale parent git metadata"
+                );
+            }
+        }
+
+        // Legitimate monorepo entries without a strictly deeper child checkout stay intact.
+        let monorepo = projects.iter().find(|p| p.id == "proj-mono").unwrap();
+        assert_eq!(monorepo.repos.len(), 2);
+        for repo in &monorepo.repos {
+            assert_eq!(repo.path.as_deref(), Some(mono.as_path()));
+            assert!(repo.git.is_some());
+        }
+    }
+
+    #[test]
+    fn viewer_identity_to_path_resolves_allowed_children_and_blocks_personal_checkouts() {
+        let managed_root = PathBuf::from("/data/projects");
+        let org_parent = PathBuf::from("/code/swishx-backend");
+        let allowed_child = org_parent.join("analytics-service");
+        let excluded_nested_child = org_parent.join("personal-nested");
+        let excluded_outside = PathBuf::from("/code/personal/secret-service");
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            org_parent.clone(),
+            vec![
+                "github.com/swishx/analytics-service".into(),
+                "github.com/swishx/personal-nested".into(),
+            ],
+        );
+        known_identities.insert(
+            allowed_child.clone(),
+            vec!["github.com/swishx/analytics-service".into()],
+        );
+        known_identities.insert(
+            excluded_nested_child.clone(),
+            vec!["github.com/swishx/personal-nested".into()],
+        );
+        known_identities.insert(
+            excluded_outside.clone(),
+            vec!["github.com/swishx/secret-service".into()],
+        );
+
+        let projects = vec![
+            ProjectInfo {
+                id: "org-parent".into(),
+                name: "swishx-backend".into(),
+                path: org_parent,
+                space: Some("space-swishx".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "personal-nested".into(),
+                name: "personal-nested".into(),
+                path: excluded_nested_child,
+                space: Some("space-personal".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "personal-outside".into(),
+                name: "secret-service".into(),
+                path: excluded_outside,
+                space: Some("space-personal".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let lookup = build_viewer_identity_to_path(
+            &projects,
+            &known_identities,
+            &|p| p.starts_with(&managed_root),
+            &|p| p.org_project.is_none() && p.space.as_deref() != Some("space-swishx"),
+        );
+
+        assert_eq!(
+            lookup
+                .get("github.com/swishx/analytics-service")
+                .map(PathBuf::as_path),
+            Some(allowed_child.as_path()),
+            "allowed child repo must resolve to child directory, never parent container folder"
+        );
+        assert!(
+            !lookup.contains_key("github.com/swishx/personal-nested"),
+            "excluded Personal child must not leak via parent container folder"
+        );
+        assert!(
+            !lookup.contains_key("github.com/swishx/secret-service"),
+            "excluded Personal checkout outside org Space must never be auto-bound"
         );
     }
 }

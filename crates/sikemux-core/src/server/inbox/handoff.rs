@@ -87,7 +87,7 @@ fn handoff_with(core: &Core, agent_id: &str, sync: bool) -> InboxHandoff {
                         let is_uncommitted = {
                             let (arc, agent, project, cwd) =
                                 (arc.clone(), agent.clone(), project.clone(), cwd.clone());
-                            tokio::task::spawn_blocking(move || {
+                            sikemux_base::runtime::spawn_blocking(move || {
                                 uncommitted(&arc, &project, &agent, &cwd)
                             })
                             .await

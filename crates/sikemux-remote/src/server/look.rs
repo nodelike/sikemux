@@ -16,6 +16,15 @@ const TICKET: Duration = Duration::from_secs(5);
 const LINGER: Duration = Duration::from_secs(5);
 
 pub async fn serve(core: Arc<Core>, connection: Connection) {
+    let server = core.servers().primary();
+    serve_on(core, server, connection).await;
+}
+
+pub async fn serve_on(
+    core: Arc<Core>,
+    server: Arc<crate::server::registry::ServerContext>,
+    connection: Connection,
+) {
     let browser = connection.remote_id().to_string();
     let Ok(Ok((mut writer, mut reader))) =
         tokio::time::timeout(TICKET, connection.accept_bi()).await
@@ -26,10 +35,17 @@ pub async fn serve(core: Arc<Core>, connection: Connection) {
         Err(_) => LookReply::Refused {
             reason: "unreadable".into(),
         },
-        Ok(ticket) => match core.remote().check_look(&ticket, &browser) {
-            Err(refusal) => LookReply::Refused {
-                reason: refusal.reason().into(),
-            },
+        Ok(ticket) => match server.remote.check_look(&ticket, &browser) {
+            Err(refusal) => {
+                if matches!(refusal, crate::join::Refusal::UnknownKey) {
+                    crate::server::account::trigger_auth_config_refresh_on_unknown_key(
+                        &core, &server,
+                    );
+                }
+                LookReply::Refused {
+                    reason: refusal.reason().into(),
+                }
+            }
             Ok(()) => (core.remote_above().host_look)(&core),
         },
     };

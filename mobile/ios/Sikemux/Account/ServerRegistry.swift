@@ -242,12 +242,23 @@ final class ServerRegistry: ServerDeviceResolver {
         plane(forServerId: serverId(forHost: core))
     }
 
-    func plane(forOrigin origin: String?) -> ServerPlane {
-        guard let origin,
-            let serverId = ServerId.fromOrigin(origin, defaultCloudOrigin: defaultCloudOrigin),
-            let found = planesById[serverId]
-        else { return activePlane }
-        return found
+    func findPlane(forOrigin origin: String) -> ServerPlane? {
+        let descriptors = planes.map {
+            ServerPlaneDescriptor(serverId: $0.serverId, appOrigin: $0.authConfig?.appOrigin)
+        }
+        guard
+            let matchedId = ServerOriginMatcher.matchExplicitOrigin(
+                origin,
+                planes: descriptors,
+                defaultCloudOrigin: defaultCloudOrigin
+            )
+        else { return nil }
+        return planesById[matchedId]
+    }
+
+    func plane(forOrigin origin: String?) -> ServerPlane? {
+        guard let origin else { return activePlane }
+        return findPlane(forOrigin: origin)
     }
 
     /// Recomputes `servers`, `allHosts`, `hasSignedInServer`, and feeds non-Cloud hosts to `AccountHosts`.

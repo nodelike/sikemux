@@ -387,6 +387,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .into_iter()
                 .flatten()
                 .collect(),
+            limits::section(bench, cx),
         ))
         .into_any_element()
 }

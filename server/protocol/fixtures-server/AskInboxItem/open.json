@@ -1,0 +1,32 @@
+{
+  "askId": "question-0194b8c0-7a12-7000-8000-000000000001",
+  "userId": "user_2abc123",
+  "originHostId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "originAgentId": "agent-chief-1",
+  "orgId": null,
+  "version": 1,
+  "status": "open",
+  "closeReason": null,
+  "snoozedUntil": null,
+  "expiresAt": "2027-01-07T04:00:00.000Z",
+  "ciphertext": "Q2lwaGVydGV4dFBheWxvYWRGb3JBc2tJbmJveFRlc3Q",
+  "nonce": "MTIzNDU2Nzg5MDEy",
+  "aad": "sikemux-ask-inbox-v1|user_2abc123||question-0194b8c0-7a12-7000-8000-000000000001|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1",
+  "answerCiphertext": null,
+  "answerNonce": null,
+  "answerAad": null,
+  "keySlots": [
+    {
+      "recipientDeviceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "recipientRole": "client",
+      "envelopeVersion": 1,
+      "wrappedDek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "createdAt": "2026-12-31T04:00:00.000Z",
+      "updatedAt": "2026-12-31T04:00:00.000Z"
+    }
+  ],
+  "answeredByDeviceId": null,
+  "answeredAt": null,
+  "createdAt": "2026-12-31T04:00:00.000Z",
+  "updatedAt": "2026-12-31T04:00:00.000Z"
+}

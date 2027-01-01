@@ -334,7 +334,7 @@ fn footer(
         tree: &tree,
         parents: &parents,
     };
-    let key = core.remote().host_key();
+    let key = core.servers().any_host_key();
     let note = staged
         .ok()
         .and_then(|(owners, diff)| note::of(&owners, &diff, &keys, fallback.is_none()))
@@ -590,12 +590,23 @@ pub fn known(core: &Core, dir: &Path, agent_id: &str) -> Option<Agent> {
     })
 }
 
-/// The agents `commit`'s footer names that this host knows: a session one of its CLIs keeps, or
-/// a chat it recorded. The footer's signature is not asked for, so a commit keeps its agents
-/// through a rebase, a reword or an amend. A commit without a footer has the agents its
-/// signed note of who made it names.
+/// The agents `commit`'s footer names that this host knows: a footer signed by this host or a
+/// linked host, a session one of its CLIs keeps, or a chat/lineage it recorded. Unverified
+/// signatures still fall back to recorded agents so a commit keeps its agents through a rebase,
+/// a reword or an amend. A commit without a footer has the agents its signed note of who made
+/// it names.
 pub fn verified(core: &Core, dir: &Path, commit: &str) -> Result<Vec<Agent>, String> {
-    let (_, _, message) = read_commit(dir, commit)?;
+    let (tree, parents, message) = read_commit(dir, commit)?;
+    let made_of = Commit {
+        tree: &tree,
+        parents: &parents,
+    };
+    let hosts = core.servers().all_host_keys();
+    if let Some((_, signed)) = trailers::verify(&message, &made_of, &hosts) {
+        if !signed.is_empty() {
+            return Ok(signed);
+        }
+    }
     let project = core.workspaces().project_of(dir);
     let named = trailers::agents(&message);
     if named.is_empty() {
@@ -631,8 +642,9 @@ fn recorded(core: &Core, project: &str, agent: &Agent) -> bool {
         .session
         .as_deref()
         .is_some_and(|session| core.names().knows_session(session))
-        || core.names().name(chat).is_some()
+        || core.names().knows_agent(chat)
         || core.names().last_session(chat).is_some()
+        || (core.repo_above().knows_foreign_agent)(core, chat)
         || !core
             .edits()
             .matching(project, |edit| edit.agent_id == chat)

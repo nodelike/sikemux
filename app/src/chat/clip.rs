@@ -62,7 +62,7 @@ pub(crate) fn preload(cx: &mut App) {
             .background_executor()
             .spawn(async move {
                 let bytes = std::fs::read(path).ok()?;
-                serde_json::from_slice::<Clip>(&bytes).ok()
+                sikemux_base::json::from_slice::<Clip>(&bytes).ok()
             })
             .await;
         if let Some(saved) = saved {

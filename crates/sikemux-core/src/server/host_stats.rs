@@ -372,7 +372,7 @@ fn alerts_named(core: &Core) -> Vec<(HostAlerted, Option<String>)> {
     if offline.is_empty() {
         return listed;
     }
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     for (host, since) in offline {
         let Some(link) = links.iter().find(|link| link.id == host) else {
             continue;
@@ -715,12 +715,16 @@ impl Looker {
             agent.cpu = share(agent_busy.get(agent_id).copied().unwrap_or(0));
         }
         let mut agents: Vec<AgentUse> = agents.into_values().collect();
-        agents.sort_by(|a, b| (b.cpu, b.memory, &a.agent_id).cmp(&(a.cpu, a.memory, &b.agent_id)));
+        sikemux_base::sort::by(&mut agents, |a, b| {
+            (b.cpu, b.memory, &a.agent_id).cmp(&(a.cpu, a.memory, &b.agent_id))
+        });
         let mut order: Vec<(&Usage, u64)> = (usages.iter().zip(&busy).zip(&tree.owner))
             .filter(|(_, owner)| owner.is_none())
             .map(|((usage, usage_busy), _)| (usage, *usage_busy))
             .collect();
-        order.sort_by(|(a, a_busy), (b, b_busy)| (b_busy, b.memory).cmp(&(a_busy, a.memory)));
+        sikemux_base::sort::by(&mut order, |(a, a_busy), (b, b_busy)| {
+            (b_busy, b.memory).cmp(&(a_busy, a.memory))
+        });
         rest.cpu = share(rest_busy);
         let mut named = HashSet::new();
         rest.names = (order.iter())
@@ -771,8 +775,12 @@ impl Looker {
         let mut busiest: Vec<(usize, &(ProcessUse, u64, u64))> =
             grouped.iter().enumerate().collect();
         let mut heaviest = busiest.clone();
-        busiest.sort_by_key(|(_, (usage, busy, _))| std::cmp::Reverse((*busy, usage.memory)));
-        heaviest.sort_by_key(|(_, (usage, _, _))| std::cmp::Reverse(usage.memory));
+        sikemux_base::sort::by_key(&mut busiest, |(_, (usage, busy, _))| {
+            std::cmp::Reverse((*busy, usage.memory))
+        });
+        sikemux_base::sort::by_key(&mut heaviest, |(_, (usage, _, _))| {
+            std::cmp::Reverse(usage.memory)
+        });
         let mut kept = HashSet::new();
         let top: Vec<ProcessUse> = (busiest.iter().take(TOP_KEPT))
             .chain(heaviest.iter().take(TOP_KEPT))
@@ -1114,7 +1122,7 @@ fn measure_disk_parts(core: &Arc<Core>) {
                     clearable: false,
                 });
                 parts.retain(|part| part.bytes > 0);
-                parts.sort_by_key(|part| std::cmp::Reverse(part.bytes));
+                sikemux_base::sort::by_key(&mut parts, |part| std::cmp::Reverse(part.bytes));
                 state.disk_parts = parts;
                 state.disk_parts_at = Some(Instant::now());
             }

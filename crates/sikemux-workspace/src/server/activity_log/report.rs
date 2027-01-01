@@ -281,7 +281,7 @@ fn days_between(
             });
         }
     }
-    days.sort_by_key(|day| day.day);
+    sikemux_base::sort::by_key(&mut days, |day| day.day);
     Ok(days)
 }
 

@@ -75,6 +75,15 @@ pub struct AccountEvent {
     /// The fold that finished, on orgs.changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fold_id: Option<String>,
+    /// The person-scoped ask that changed, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_version: Option<i64>,
+    /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_status: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +120,8 @@ pub enum AccountEventType {
     FederationChanged,
     #[serde(rename = "dead_drop.ready")]
     DeadDropReady,
+    #[serde(rename = "ask_inbox.changed")]
+    AskInboxChanged,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -209,6 +220,12 @@ pub struct AuthConfig {
     pub clerk: Option<ClerkAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcAuthConfig>,
+    /// Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_public_key: Option<String>,
+    /// Identifier of the Ed25519 join/peer ticket signing key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_key_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -633,6 +650,20 @@ pub enum ErrorCode {
     SameAccount,
     #[serde(rename = "device_pending_approval")]
     DevicePendingApproval,
+    #[serde(rename = "org_sign_in_required")]
+    OrgSignInRequired,
+    #[serde(rename = "org_access_denied")]
+    OrgAccessDenied,
+    #[serde(rename = "public_links_disabled")]
+    PublicLinksDisabled,
+    #[serde(rename = "attached_page_not_public")]
+    AttachedPageNotPublic,
+    #[serde(rename = "request_expired")]
+    RequestExpired,
+    #[serde(rename = "request_withdrawn")]
+    RequestWithdrawn,
+    #[serde(rename = "request_forwarded")]
+    RequestForwarded,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -649,6 +680,26 @@ pub struct ErrorDetail {
     /// Only with reverify_required: how recently the person must have proved their first factor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverify_within_minutes: Option<i64>,
+    /// Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<ErrorOrg>,
+    /// Only with rate_limited: seconds until the caller may try again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<i64>,
+    /// Only with rate_limited: ISO-8601 instant when the lockout expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_until: Option<String>,
+    /// Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockout_reason: Option<LockoutReason>,
+}
+
+/// Safe org branding returned on org-gated page auth errors after proof succeeds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorOrg {
+    pub id: String,
+    pub name: String,
 }
 
 /// An account event's place in the log. Later events have larger ids.
@@ -665,6 +716,70 @@ pub enum ExternalRequestAction {
     Upload,
     #[serde(rename = "forward")]
     Forward,
+    #[serde(rename = "reply")]
+    Reply,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether the sender's agent is currently working on requested changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalRequestAgentState {
+    #[serde(rename = "idle")]
+    Idle,
+    #[serde(rename = "working")]
+    Working,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Current agent status surfaced in the approval thread payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestAgentStatus {
+    pub state: ExternalRequestAgentState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
+    pub updated_at: String,
+}
+
+/// Updated agent status returned by PATCH /v1/requests/:id/status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestAgentStatusResult {
+    pub request_id: ExternalRequestId,
+    pub root_request_id: ExternalRequestId,
+    pub agent_status: ExternalRequestAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_updated_at: Option<String>,
+}
+
+/// Updates the current agent status (and optional page revision) on an active approval thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestAgentStatusUpdate {
+    pub state: ExternalRequestAgentState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+}
+
+/// Whether a thread entry or upload was authored by a recipient or the owning sender/agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalRequestAuthorRole {
+    #[serde(rename = "recipient")]
+    Recipient,
+    #[serde(rename = "sender")]
+    Sender,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -674,19 +789,30 @@ pub enum ExternalRequestAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestCreate {
-    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_id: Option<PageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_actions: Option<Vec<ExternalRequestAction>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -717,6 +843,8 @@ pub struct ExternalRequestCreated {
     pub id: ExternalRequestId,
     pub token: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<bool>,
     pub status: ExternalRequestStatus,
     pub title: String,
     pub response_policy: ExternalRequestPolicy,
@@ -728,7 +856,11 @@ pub struct ExternalRequestCreated {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_id: Option<PageId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInfo>>,
     pub expires_at: String,
     pub created_at: String,
 }
@@ -739,22 +871,51 @@ pub struct ExternalRequestCreated {
 pub struct ExternalRequestDelegationHop {
     pub request_id: ExternalRequestId,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from_label: Option<String>,
     pub to_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
     pub forwarded_at: String,
+}
+
+/// Action recorded on a thread entry (recipient actions, forwards, or sender follow-ups/revisions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalRequestEntryAction {
+    #[serde(rename = "approve")]
+    Approve,
+    #[serde(rename = "request_changes")]
+    RequestChanges,
+    #[serde(rename = "upload")]
+    Upload,
+    #[serde(rename = "forward")]
+    Forward,
+    #[serde(rename = "reply")]
+    Reply,
+    #[serde(rename = "revise")]
+    Revise,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestForward {
-    pub recipient_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passcode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -767,6 +928,8 @@ pub struct ExternalRequestForward {
 pub struct ExternalRequestForwardResult {
     pub parent_request_id: ExternalRequestId,
     pub child_request_id: ExternalRequestId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<ExternalRequestId>,
     pub token: String,
     pub url: String,
     pub expires_at: String,
@@ -790,19 +953,25 @@ pub enum ExternalRequestPolicy {
     Unknown,
 }
 
-/// Submits an approve, request_changes, or upload action on an external magic approval link.
+/// Submits an approve, request_changes, reply, or upload action (optionally with multiple files atomically) on an external magic approval link.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestRespond {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<ExternalRequestId>,
     pub action: ExternalRequestResponseAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub passcode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload: Option<ExternalRequestUploadInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInput>>,
 }
 
 /// Acknowledgement returned to the external recipient after submitting a response.
@@ -816,6 +985,8 @@ pub struct ExternalRequestRespondResult {
     pub responded_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload: Option<ExternalRequestUploadInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInfo>>,
 }
 
 /// Response actions accepted by POST /v1/requests/:token/respond.
@@ -827,25 +998,41 @@ pub enum ExternalRequestResponseAction {
     RequestChanges,
     #[serde(rename = "upload")]
     Upload,
+    #[serde(rename = "reply")]
+    Reply,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
 }
 
-/// One recorded response or delegation event on an external magic approval request.
+/// One recorded response, sender post, file update, or delegation event in an external request thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestResponseEntry {
     pub id: ExternalRequestId,
-    pub action: ExternalRequestAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<ExternalRequestId>,
+    pub action: ExternalRequestEntryAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_role: Option<ExternalRequestAuthorRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_agent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub upload: Option<ExternalRequestUploadInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub forwarded_to_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<PageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
     pub responded_at: String,
 }
 
@@ -870,6 +1057,59 @@ pub struct ExternalRequestRevokeResult {
     pub revoked_at: String,
 }
 
+/// Follow-up message or file update posted into an external request thread by the owning sender or agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestSenderMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ExternalRequestSenderMessageKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_agent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<PageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploads: Option<Vec<ExternalRequestUploadInput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<ExternalRequestAgentStatusUpdate>,
+}
+
+/// Kind of thread entry posted by the sender or agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalRequestSenderMessageKind {
+    #[serde(rename = "reply")]
+    Reply,
+    #[serde(rename = "revise")]
+    Revise,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Recorded sender message or file revision returned by POST /v1/requests/:id/messages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestSenderMessageResult {
+    pub request_id: ExternalRequestId,
+    pub root_request_id: ExternalRequestId,
+    pub entry: ExternalRequestResponseEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<PageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<ExternalRequestAgentStatus>,
+}
+
 /// Host/owner view of an external magic approval link, including responses, uploads, and delegation chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -880,8 +1120,14 @@ pub struct ExternalRequestState {
     pub parent_request_id: Option<ExternalRequestId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forwarded_to_request_id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<bool>,
     pub status: ExternalRequestStatus,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_sealed: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sender_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -897,6 +1143,12 @@ pub struct ExternalRequestState {
     pub max_forward_depth: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_id: Option<PageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<ExternalRequestAgentStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hook_id: Option<String>,
     pub delegation_chain: Vec<ExternalRequestDelegationHop>,
@@ -935,25 +1187,41 @@ pub enum ExternalRequestStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestUploadInfo {
     pub id: ExternalRequestId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_role: Option<ExternalRequestAuthorRole>,
     pub filename: String,
     pub content_type: String,
     pub size: i64,
     pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta_sealed: Option<String>,
     pub uploaded_at: String,
 }
 
-/// Scoped file attachment submitted by an external recipient via action=upload.
+/// Scoped file attachment submitted on an external request thread (plaintext or client-encrypted with #key).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestUploadInput {
-    pub filename: String,
-    pub content_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta_sealed: Option<String>,
 }
 
 /// Strictly scoped external view of a magic approval link. Contains zero org, host, user, or internal transcript fields.
@@ -961,6 +1229,10 @@ pub struct ExternalRequestUploadInput {
 #[serde(rename_all = "camelCase")]
 pub struct ExternalRequestView {
     pub id: ExternalRequestId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_request_id: Option<ExternalRequestId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2ee: Option<bool>,
     /// True when a passcode is required and has not been supplied yet; payload fields are omitted while locked.
     pub locked: bool,
     pub status: ExternalRequestStatus,
@@ -970,7 +1242,15 @@ pub struct ExternalRequestView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipient_label: Option<String>,
     pub passcode_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locked_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<i64>,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -979,6 +1259,12 @@ pub struct ExternalRequestView {
     pub payload_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page_id: Option<PageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<ExternalRequestAgentStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_actions: Option<Vec<ExternalRequestAction>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1003,6 +1289,19 @@ pub struct ExternalRequestView {
     pub responses: Option<Vec<ExternalRequestResponseEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uploads: Option<Vec<ExternalRequestUploadInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<ExternalRequestViewer>,
+}
+
+/// Minimal signed-in viewer profile metadata returned only when the caller presents a valid session JWT.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalRequestViewer {
+    pub signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 /// An FCM token.
@@ -1312,6 +1611,8 @@ pub enum LiveCloseCode {
     HelloTimeout,
     /// A newer connection for the same device took over. Reconnecting at once would push that one off.
     Replaced,
+    /// The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.
+    PendingApproval,
     /// Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute.
     OverLimit,
     /// Something failed on the server. Reconnect with backoff.
@@ -1330,6 +1631,7 @@ impl LiveCloseCode {
             Self::Revoked => 4403,
             Self::HelloTimeout => 4408,
             Self::Replaced => 4409,
+            Self::PendingApproval => 4423,
             Self::OverLimit => 4429,
             Self::ServerError => 1011,
             Self::Restarting => 1012,
@@ -1344,6 +1646,7 @@ impl LiveCloseCode {
             4403 => Some(Self::Revoked),
             4408 => Some(Self::HelloTimeout),
             4409 => Some(Self::Replaced),
+            4423 => Some(Self::PendingApproval),
             4429 => Some(Self::OverLimit),
             1011 => Some(Self::ServerError),
             1012 => Some(Self::Restarting),
@@ -1528,6 +1831,18 @@ pub enum LiveServerMessage {
     #[serde(rename = "presence")]
     Presence(LivePresence),
     /// A message added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a rate_limited lockout was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LockoutReason {
+    #[serde(rename = "passcode_attempts")]
+    PasscodeAttempts,
+    #[serde(rename = "rate_limit")]
+    RateLimit,
+    /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
 }
@@ -2063,6 +2378,12 @@ pub struct OrgInvite {
     pub invited_by: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    /// The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_ids: Option<Vec<OrgTeamId>>,
+    /// The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_grants: Option<Vec<OrgInviteProjectGrant>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2072,6 +2393,12 @@ pub struct OrgInviteCreate {
     /// Email the invite to this address. Omit to make a shareable link without sending mail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_ids: Option<Vec<OrgTeamId>>,
+    /// Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_grants: Option<Vec<OrgInviteProjectGrant>>,
 }
 
 /// A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days.
@@ -2098,6 +2425,14 @@ pub struct OrgInviteList {
 #[serde(rename_all = "camelCase")]
 pub struct OrgInvitePreview {
     pub org_name: Option<String>,
+}
+
+/// A project an invite opens on its own, and what whoever accepts it may do there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgInviteProjectGrant {
+    pub project_id: OrgProjectId,
+    pub role: OrgProjectRole,
 }
 
 /// The secret an invite link carries: 32 random bytes in unpadded base64url. The server keeps only its hash.
@@ -2242,6 +2577,23 @@ pub struct OrgPolicy {
     /// Whether teammates' agents may ask yours about a task.
     pub asking: bool,
     pub daily_questions: OrgDailyQuestions,
+}
+
+/// An org project's id, a UUID in lowercase.
+pub type OrgProjectId = String;
+
+/// What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgProjectRole {
+    #[serde(rename = "lead")]
+    Lead,
+    #[serde(rename = "contributor")]
+    Contributor,
+    #[serde(rename = "viewer")]
+    Viewer,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2468,6 +2820,31 @@ pub enum PaddleEnvironment {
     Unknown,
 }
 
+/// Who may view a shared page holding its /p/<id>#<key> link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageAccessLevel {
+    #[serde(rename = "public")]
+    Public,
+    #[serde(rename = "org")]
+    Org,
+    #[serde(rename = "project")]
+    Project,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Changes who may open an existing shared page without changing its URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAccessUpdate {
+    pub access_level: PageAccessLevel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
 /// An opaque asset identifier inside a chunked shared page.
 pub type PageAssetId = String;
 
@@ -2492,6 +2869,12 @@ pub struct PageShare {
     pub expires_at: i64,
     /// How many times a viewer has opened the page.
     pub views: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// A shared page as it stands, and whether the host stopped it.
@@ -2504,6 +2887,12 @@ pub struct PageShareState {
     pub views: i64,
     /// The host stopped sharing it. An expired page is not ended; its expiresAt is past.
     pub ended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// A chunked-AEAD asset to upload directly to R2 for a shared page.
@@ -2552,6 +2941,12 @@ pub struct PageUploadStartRequest {
     pub shared_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Byte length of the sealed manifest text to upload directly to R2.
     pub manifest_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2854,6 +3249,9 @@ pub struct ShareMember {
     /// Whether this member currently has a live host connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<DeviceKey>>,
 }
 
 /// Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended.
@@ -3312,11 +3710,18 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "DeviceRole" => through::<DeviceRole>(json),
         "ErrorCode" => through::<ErrorCode>(json),
         "ErrorDetail" => through::<ErrorDetail>(json),
+        "ErrorOrg" => through::<ErrorOrg>(json),
         "EventId" => through::<EventId>(json),
         "ExternalRequestAction" => through::<ExternalRequestAction>(json),
+        "ExternalRequestAgentState" => through::<ExternalRequestAgentState>(json),
+        "ExternalRequestAgentStatus" => through::<ExternalRequestAgentStatus>(json),
+        "ExternalRequestAgentStatusResult" => through::<ExternalRequestAgentStatusResult>(json),
+        "ExternalRequestAgentStatusUpdate" => through::<ExternalRequestAgentStatusUpdate>(json),
+        "ExternalRequestAuthorRole" => through::<ExternalRequestAuthorRole>(json),
         "ExternalRequestCreate" => through::<ExternalRequestCreate>(json),
         "ExternalRequestCreated" => through::<ExternalRequestCreated>(json),
         "ExternalRequestDelegationHop" => through::<ExternalRequestDelegationHop>(json),
+        "ExternalRequestEntryAction" => through::<ExternalRequestEntryAction>(json),
         "ExternalRequestForward" => through::<ExternalRequestForward>(json),
         "ExternalRequestForwardResult" => through::<ExternalRequestForwardResult>(json),
         "ExternalRequestId" => through::<ExternalRequestId>(json),
@@ -3327,11 +3732,15 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "ExternalRequestResponseEntry" => through::<ExternalRequestResponseEntry>(json),
         "ExternalRequestRevoke" => through::<ExternalRequestRevoke>(json),
         "ExternalRequestRevokeResult" => through::<ExternalRequestRevokeResult>(json),
+        "ExternalRequestSenderMessage" => through::<ExternalRequestSenderMessage>(json),
+        "ExternalRequestSenderMessageKind" => through::<ExternalRequestSenderMessageKind>(json),
+        "ExternalRequestSenderMessageResult" => through::<ExternalRequestSenderMessageResult>(json),
         "ExternalRequestState" => through::<ExternalRequestState>(json),
         "ExternalRequestStatus" => through::<ExternalRequestStatus>(json),
         "ExternalRequestUploadInfo" => through::<ExternalRequestUploadInfo>(json),
         "ExternalRequestUploadInput" => through::<ExternalRequestUploadInput>(json),
         "ExternalRequestView" => through::<ExternalRequestView>(json),
+        "ExternalRequestViewer" => through::<ExternalRequestViewer>(json),
         "FcmTokenRegistration" => through::<PushTokenRegistration>(json),
         "Flags" => through::<Flags>(json),
         "FoldCatch" => through::<FoldCatch>(json),
@@ -3373,6 +3782,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "LiveRevoked" => through::<LiveServerMessage>(json),
         "LiveRole" => through::<LiveRole>(json),
         "LiveServerMessage" => through::<LiveServerMessage>(json),
+        "LockoutReason" => through::<LockoutReason>(json),
         "MacSignIn" => through::<MacSignIn>(json),
         "MacSignInFinish" => through::<MacSignInFinish>(json),
         "MacSignInState" => through::<MacSignInState>(json),
@@ -3416,6 +3826,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgInviteId" => through::<OrgInviteId>(json),
         "OrgInviteList" => through::<OrgInviteList>(json),
         "OrgInvitePreview" => through::<OrgInvitePreview>(json),
+        "OrgInviteProjectGrant" => through::<OrgInviteProjectGrant>(json),
         "OrgInviteToken" => through::<OrgInviteToken>(json),
         "OrgJoin" => through::<OrgJoin>(json),
         "OrgJoinedVia" => through::<OrgJoinedVia>(json),
@@ -3431,6 +3842,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgOfferList" => through::<OrgOfferList>(json),
         "OrgPlan" => through::<OrgPlan>(json),
         "OrgPolicy" => through::<OrgPolicy>(json),
+        "OrgProjectId" => through::<OrgProjectId>(json),
+        "OrgProjectRole" => through::<OrgProjectRole>(json),
         "OrgRename" => through::<OrgRename>(json),
         "OrgRepoRequest" => through::<OrgRepoRequest>(json),
         "OrgRepoRequestCreate" => through::<OrgRepoRequestCreate>(json),
@@ -3456,6 +3869,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgTeamRename" => through::<OrgTeamRename>(json),
         "PaddleCheckout" => through::<PaddleCheckout>(json),
         "PaddleEnvironment" => through::<PaddleEnvironment>(json),
+        "PageAccessLevel" => through::<PageAccessLevel>(json),
+        "PageAccessUpdate" => through::<PageAccessUpdate>(json),
         "PageAssetId" => through::<PageAssetId>(json),
         "PageAssetUrl" => through::<PageAssetUrl>(json),
         "PageId" => through::<PageId>(json),

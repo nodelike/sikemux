@@ -4,7 +4,10 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolRow};
 
-use super::row::{basename, first_short_argument, said};
+use super::row::{
+    basename, meaningful_argument, meaningful_argument_no_text, safe_field_argument, said,
+    tool_summary_fallback,
+};
 
 const MAX_VERB_CHARS: usize = 12;
 
@@ -34,12 +37,13 @@ pub(super) fn row(server: &str, name: &str, args: &Map<String, Value>) -> ToolRo
     let name = name.lines().next().unwrap_or_default().trim();
     let shown = shown_server(server);
     let mut row = if is_jira(server, name) {
-        jira(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), Some("jira")))
+        jira(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), Some("jira"), false))
     } else if is_browser(server) {
-        browser(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), None))
+        browser(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), None, true))
     } else {
         let mark = shown.as_deref().and_then(brand);
-        any(name, args, shown.as_deref(), mark)
+        let browser_like = is_browser_like_server(server);
+        any(name, args, shown.as_deref(), mark, browser_like)
     };
     row.server = Some(server.to_owned());
     row
@@ -48,6 +52,16 @@ pub(super) fn row(server: &str, name: &str, args: &Map<String, Value>) -> ToolRo
 pub(super) fn is_browser(server: &str) -> bool {
     let server = server.to_lowercase();
     server.contains("browser") || server.contains("chrome")
+}
+
+fn is_browser_like_server(server: &str) -> bool {
+    let server = server.to_lowercase();
+    server.contains("browser")
+        || server.contains("chrome")
+        || server.contains("playwright")
+        || server.contains("puppeteer")
+        || server.contains("selenium")
+        || server.contains("webdriver")
 }
 
 pub(super) fn is_jira(server: &str, name: &str) -> bool {
@@ -88,8 +102,30 @@ fn text(args: &Map<String, Value>, key: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+fn any_text(args: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = text(args, key) {
+            return Some(found);
+        }
+        if let Some(actual) = args.keys().find(|k| k.eq_ignore_ascii_case(key)) {
+            if let Some(found) = text(args, actual) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
-    let key = || text(args, "issueIdOrKey").unwrap_or_default();
+    let key = || {
+        any_text(
+            args,
+            &["issueIdOrKey", "issueKey", "issue_key", "key", "id"],
+        )
+        .or_else(|| meaningful_argument(args))
+        .or_else(|| tool_summary_fallback(args))
+        .unwrap_or_default()
+    };
     let mark = Some("jira");
     let row = match name {
         "getJiraIssue" => said(ToolAction::Read, "read", mark, key(), None),
@@ -97,15 +133,21 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             ToolAction::Search,
             "search",
             mark,
-            text(args, "jql").unwrap_or_default(),
+            any_text(args, &["jql", "query", "search"])
+                .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
+                .unwrap_or_default(),
             None,
         ),
         "createJiraIssue" => said(
             ToolAction::Edit,
             "create",
             mark,
-            text(args, "summary").unwrap_or_default(),
-            text(args, "projectKey"),
+            any_text(args, &["summary", "title", "name"])
+                .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
+                .unwrap_or_default(),
+            any_text(args, &["projectKey", "project"]),
         ),
         "editJiraIssue" => said(ToolAction::Edit, "edit", mark, key(), None),
         "transitionJiraIssue" => said(
@@ -113,7 +155,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             "move",
             mark,
             key(),
-            text(args, "transitionName").map(|status| format!("to {status}")),
+            any_text(args, &["transitionName", "status"]).map(|status| format!("to {status}")),
         ),
         "addCommentToJiraIssue" | "addOrEditJiraIssueComment" => {
             said(ToolAction::Edit, "comment", mark, key(), None)
@@ -126,7 +168,10 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             ToolAction::Search,
             "find",
             mark,
-            text(args, "query").unwrap_or_default(),
+            any_text(args, &["query", "search", "text"])
+                .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
+                .unwrap_or_default(),
             None,
         ),
         _ => return None,
@@ -138,25 +183,43 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
 fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
     use ToolAction as A;
     let arg = |key: &str| text(args, key);
-    let quoted = |key: &str| arg(key).map(|text| format!("“{text}”"));
-    let tab = || arg("tabId").map(|tab| format!("tab {tab}"));
+    let quoted = |keys: &[&str]| any_text(args, keys).map(|text| format!("“{text}”"));
+    let tab = || any_text(args, &["tabId", "tab", "tab_id"]).map(|tab| format!("tab {tab}"));
     let name = name.strip_suffix("_mcp").unwrap_or(name);
     let (action, verb, icon, target) = match name {
-        "navigate" | "preview_start" => (A::Fetch, "open", "globe", arg("url").map(page)),
-        "javascript_tool" => (A::Execute, "eval", "code", arg("text")),
+        "navigate" | "preview_start" => (
+            A::Fetch,
+            "open",
+            "globe",
+            any_text(args, &["url", "href", "link"]).map(page),
+        ),
+        "javascript_tool" => (
+            A::Execute,
+            "eval",
+            "code",
+            any_text(args, &["text", "script", "code"]),
+        ),
         "computer" => return computer(args),
         "browser_batch" => {
             let steps = args.get("actions").and_then(Value::as_array).map(Vec::len);
             let target = steps.map(|steps| format!("{steps}-step sequence"));
             (A::Edit, "act", "steps", target)
         }
-        "find" => (A::Search, "find", "search", quoted("query")),
+        "find" => (
+            A::Search,
+            "find",
+            "search",
+            quoted(&["query", "text", "selector"]),
+        ),
         "read_page" | "get_page_text" => (A::Read, "read", "eye", Some("the page".into())),
         "form_input" => (
             A::Edit,
             "type",
             "text",
-            arg("ref").map(|field| format!("into {field}")),
+            Some(safe_field_argument(args).map_or_else(
+                || "into the focused field".into(),
+                |field| format!("into {field}"),
+            )),
         ),
         "tabs_context" => (A::Read, "list", "tabs", Some("tabs".into())),
         "tabs_create" => (A::Fetch, "open", "tabs", Some("a new tab".into())),
@@ -175,7 +238,7 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             A::Read,
             "network",
             "network",
-            quoted("urlPattern").or(Some("recent requests".into())),
+            quoted(&["urlPattern", "filter"]).or(Some("recent requests".into())),
         ),
         "preview_logs" => (A::Read, "read", "log-lines", Some("preview logs".into())),
         "preview_stop" => (A::Execute, "stop", "stop", Some("the preview".into())),
@@ -186,7 +249,10 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
         action,
         verb,
         Some(icon),
-        target.unwrap_or_default(),
+        target
+            .or_else(|| meaningful_argument_no_text(args))
+            .or_else(|| tool_summary_fallback(args))
+            .unwrap_or_default(),
         None,
     ))
 }
@@ -245,9 +311,55 @@ fn computer(args: &Map<String, Value>) -> Option<ToolRow> {
     ))
 }
 
+fn is_input_tool(words: &[String]) -> bool {
+    let Some(first) = words.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(first, "type" | "fill" | "input" | "enter" | "paste") {
+        return true;
+    }
+    let has = |w: &str| words.iter().any(|word| word == w);
+    let has_any = |targets: &[&str]| words.iter().any(|word| targets.contains(&word.as_str()));
+    if has_any(&[
+        "browser",
+        "chrome",
+        "playwright",
+        "puppeteer",
+        "selenium",
+        "webdriver",
+        "keyboard",
+        "desktop",
+        "mobile",
+        "sim",
+        "device",
+        "page",
+        "element",
+        "field",
+        "form",
+    ]) && has_any(&["type", "fill", "input"])
+    {
+        return true;
+    }
+    (has_any(&[
+        "send", "insert", "write", "enter", "press", "paste", "type", "input",
+    ]) && has_any(&["text", "keys", "chars", "string"]))
+        || (has_any(&["send", "insert", "write", "enter", "press", "paste"]) && has("input"))
+}
+
+fn is_vault_tool(words: &[String], server: Option<&str>) -> bool {
+    words.first().map(String::as_str) == Some("vault")
+        || server.is_some_and(|s| s.to_ascii_lowercase().contains("vault"))
+}
+
 /// Any other server's tool: the first word of its name as the verb, what it was given or the
 /// rest of its name as the target, and the server at the quiet end.
-fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option<&str>) -> ToolRow {
+fn any(
+    name: &str,
+    args: &Map<String, Value>,
+    server: Option<&str>,
+    mark: Option<&str>,
+    browser_like: bool,
+) -> ToolRow {
     let words = words(name);
     let (first, rest) = words
         .split_first()
@@ -261,7 +373,24 @@ fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option
         .filter(|(key, _)| key.as_str() != "cloudId")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let target = first_short_argument(&given).unwrap_or_else(|| rest.join(" "));
+    let rest_words = rest.join(" ");
+    let target = if is_vault_tool(&words, server) {
+        rest_words
+    } else if is_input_tool(&words) {
+        safe_field_argument(&given)
+            .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
+            .unwrap_or_else(|| "into the focused field".to_owned())
+    } else {
+        let arg_target = if browser_like {
+            meaningful_argument_no_text(&given)
+        } else {
+            meaningful_argument(&given)
+        };
+        arg_target
+            .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
+            .or_else(|| tool_summary_fallback(&given))
+            .unwrap_or_default()
+    };
     let mut row = said(
         ToolAction::Mcp,
         &verb,
@@ -275,18 +404,25 @@ fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option
     row
 }
 
-/// A tool's name as lowercase words, split at underscores, dashes and capitals.
+/// A tool's name as lowercase words, split at punctuation, whitespace, and capitals.
 fn words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
     let mut words = Vec::new();
     let mut word = String::new();
-    for c in name.chars() {
-        if c == '_' || c == '-' || c.is_whitespace() {
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '_' | '-' | '.' | ':' | '/') || c.is_whitespace() {
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
             continue;
         }
-        if c.is_uppercase() && !word.is_empty() {
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+        let next = chars.get(i + 1).copied();
+        let split_before = !word.is_empty()
+            && c.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase)));
+        if split_before {
             words.push(std::mem::take(&mut word));
         }
         word.extend(c.to_lowercase());

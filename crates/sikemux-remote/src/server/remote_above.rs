@@ -33,6 +33,9 @@ pub struct RemoteAbove {
     pub hooks_connect: fn(&Arc<Core>),
     /// Remote access went off: every link connection closes with it.
     pub hosts_halt: fn(&Core),
+    /// Remote access went off on one server: evict connections bound to that server's endpoint
+    /// (and tear down tunnels if no other listening server still links `host`).
+    pub hosts_halt_host: fn(&Core, &str, &str),
     /// The person here removed the link with `host`: the other host hears of it
     /// if it can, and the agents working across the link are let go.
     pub hosts_unlink: fn(&Core, &str),
@@ -67,14 +70,16 @@ pub struct RemoteAbove {
     pub hosts_wake: fn(&Core),
     /// The hosts of the account are linked again.
     pub hosts_relink: fn(&Core),
-    /// A linked host connected: its link is served until it ends.
-    pub serve_link: fn(Arc<Core>, Connection) -> Serving,
+    /// A linked host connected on `server`: its link is served until it ends.
+    pub serve_link:
+        fn(Arc<Core>, Arc<crate::server::registry::ServerContext>, Connection) -> Serving,
     /// Answers a teammate's host reading a project shared with their org on the receiving server.
     pub serve_peer: fn(Arc<Core>, crate::accounts::ServerId, Connection) -> Serving,
     /// What this host draws behind its panes, for a browser on the account.
     pub host_look: fn(&Core) -> LookReply,
-    /// The account no longer has these hosts, so their links go.
-    pub forget_hosts_off_account: fn(&Core, &DeviceList) -> CoreResult<()>,
+    /// The account no longer has these hosts on `server`, so their links go on that server only.
+    pub forget_hosts_off_account:
+        fn(&Core, &crate::server::registry::ServerContext, &DeviceList) -> CoreResult<()>,
     /// The hosts this one lists, linked or found over SSH.
     pub host_rows: fn(&Core) -> Vec<HostRow>,
     /// The hosts linked with this one, as its devices are shown them.
@@ -95,6 +100,14 @@ pub struct RemoteAbove {
     pub catalog_changed: fn(&Arc<Core>),
     /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
     pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
+    /// Person-scoped E2EE ask inbox changed (or reconnected when receipts is empty) on `server_id`.
+    pub ask_inbox_changed: fn(
+        &Arc<Core>,
+        crate::accounts::ServerId,
+        Vec<crate::accounts::ask_inbox::AskInboxSyncReceipt>,
+    ),
+    /// A new device joined `server_id`, so open person-scoped asks can top up its wrapped DEK slot.
+    pub ask_inbox_device_added: fn(&Arc<Core>, crate::accounts::ServerId, String),
     /// An org teammate's live host presence changed on `/v1/live`.
     pub presence_heard: fn(&Core, String, String, bool),
     /// The live connection is up again: the stash and the mods read what the account kept while

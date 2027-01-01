@@ -135,13 +135,18 @@ pub(super) fn reword(
         }
         "SendUserFile" => {
             let files = args.get("files").and_then(Value::as_array);
-            row.target = files
+            let joined = files
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(basename)
                 .collect::<Vec<_>>()
                 .join(", ");
+            row.target = if joined.is_empty() {
+                "files".into()
+            } else {
+                joined
+            };
             ("send", "upload")
         }
         "PushNotification" => {

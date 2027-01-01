@@ -9,7 +9,7 @@ use gpui_kit::{
 use sikemux_view::calls::PersonCall;
 
 use super::card::{asker_mark, card, notice, Through};
-use super::{list, page, prose, CallsOf, Cards, CARD_WIDTH};
+use super::{list, page, prose, updating, CallsOf, Cards, CARD_WIDTH};
 use crate::chat::Press;
 use crate::core::Target;
 use crate::icons::Icon;
@@ -63,7 +63,7 @@ impl InChat {
         let t = Tokens::get(cx);
         let bench = self.bench.upgrade();
         let mark = |call: &PersonCall| match &bench {
-            Some(bench) => asker_mark(bench.read(cx), call, ASKER_MARK, cx),
+            Some(bench) => asker_mark(bench.read(cx), &call.asker, ASKER_MARK, cx),
             None => ui::mark(&call.asker.cli, ASKER_MARK, cx),
         };
         let notices: Vec<AnyElement> = (self.calls.settled.iter())
@@ -171,23 +171,25 @@ pub(super) fn answered_in_chat<'a>(
 }
 
 /// The top bar's bell over the calls waiting on the person in every project on every host this
-/// window reaches, with their count, which opens them; dimmed with no badge when only snoozed
-/// calls exist, and none while nothing is open.
+/// window reaches, with their count, which opens them; dimmed with no badge when every one
+/// is snoozed or being updated, and none while nothing is open.
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let count = bench.count_everywhere(cx);
+    let updating = bench.updating_count_everywhere(cx);
     let snoozed = bench.snoozed_count_everywhere(cx);
-    if count == 0 && snoozed == 0 {
+    if count == 0 && updating == 0 && snoozed == 0 {
         return None;
     }
     let t = Tokens::get(cx).clone();
     let this = cx.entity().downgrade();
     let cards = bench.calls.clone();
-    let words = match (count, snoozed) {
-        (1, _) => t!("1 ask").to_owned(),
-        (count, _) if count > 1 => t!("{count} asks", count = count),
-        (0, 1) => t!("1 snoozed ask").to_owned(),
-        (0, snoozed) => t!("{count} snoozed asks", count = snoozed),
-        _ => t!("Asks").to_owned(),
+    let words = match (count, updating, snoozed) {
+        (1, ..) => t!("1 ask").to_owned(),
+        (0, 0, 1) => t!("1 snoozed ask").to_owned(),
+        (0, 0, snoozed) => t!("{count} snoozed asks", count = snoozed),
+        (0, 1, _) => t!("1 ask being updated").to_owned(),
+        (0, updating, _) => t!("{count} asks being updated", count = updating),
+        (count, ..) => t!("{count} asks", count = count),
     };
     let hover = t.surface_hover;
     let bell_color = if count > 0 {
@@ -230,6 +232,7 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
             let Some(bench) = this.upgrade() else {
                 return div().into_any_element();
             };
+            crate::keyboard::keep_in_popover(&this, window, cx);
             let dismiss = crate::ui::list_picker::dismiss(cx.entity());
             popover(&bench, &cards, dismiss, window, cx)
         });
@@ -346,7 +349,8 @@ pub(super) fn popover(
     };
     let (rendered, select, focus, scroll) =
         cards.update(cx, |cards, cx| cards.popover_prose(&open, cx));
-    let styles = prose::ProseStyles::popover(&open, through, dismiss.clone(), window, cx);
+    let styles =
+        prose::ProseStyles::popover(&open, &rendered, through, dismiss.clone(), window, cx);
     let prose = prose::Prose::new(&rendered, styles, select, focus.clone());
     let shown = card(&open, dismiss, through, &prose, window, cx);
     let rest: Vec<AnyElement> = (calls.iter())
@@ -561,7 +565,7 @@ pub(super) fn snoozed_row(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
+        .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
     let (cards_open, id_open) = (cards.clone(), call.id.clone());
     let (bench_wake, id_wake) = (bench.clone(), call.id.clone());
@@ -657,8 +661,25 @@ pub(super) fn folded(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
+        .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
+    let words = updating::row_words(
+        call,
+        div()
+            .line_height(relative(ui::LABEL_LINE))
+            .child(prose::plain_headline(call)),
+        (page::work_tag(call, false, t).map(IntoElement::into_any_element))
+            .into_iter()
+            .chain(elsewhere.map(|named| {
+                let place = named.tag(11.5, cx).flex_none().max_w(px(140.));
+                place.into_any_element()
+            }))
+            .collect(),
+        9.,
+        |_| updating::pill(call, target, 11.5_f32.into(), bench, cx),
+        t,
+    );
+    let updated = updating::row_tag(call, t);
     let (cards, id) = (cards.clone(), call.id.clone());
     let hover = t.surface_hover;
     BaseButton::new(SharedString::from(format!("call-row-{}", call.id)))
@@ -671,6 +692,7 @@ pub(super) fn folded(
         .gap(px(9.))
         .rounded(radius_2())
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
@@ -703,26 +725,21 @@ pub(super) fn folded(
             )
             .into_any_element()
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .child(prose::plain_headline(call)),
-        )
-        .children(page::work_tag(call, false, t))
-        .children(elsewhere.map(|named| named.tag(11.5, cx).flex_none().max_w(px(140.))))
+        .children(words)
         .child(
             div()
                 .flex_none()
-                .w(px(26.))
+                .when(updated.is_none(), |tail| tail.w(px(26.)))
                 .flex()
                 .justify_end()
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(prose::age(call)),
+                .child(match (updated, updating::working(call, t)) {
+                    (Some(tag), _) => tag.into_any_element(),
+                    (None, Some(dots)) => dots,
+                    (None, None) => prose::age(call).into_any_element(),
+                }),
         )
         .into_any_element()
 }

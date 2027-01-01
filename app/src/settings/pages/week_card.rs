@@ -103,7 +103,7 @@ impl Card {
             return None;
         }
         let mut ranked: Vec<(Family, u64)> = families.into_values().collect();
-        ranked.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut ranked, |a, b| {
             (a.0.icon.is_none().cmp(&b.0.icon.is_none()))
                 .then(b.1.cmp(&a.1))
                 .then(a.0.label.cmp(&b.0.label))
@@ -195,11 +195,13 @@ fn whole_percents(shares: &[u64], total: u64) -> Vec<u64> {
         .map(|(at, share)| (at, share * 100 / total, share * 100 % total))
         .collect();
     let short = 100 - parts.iter().map(|(_, whole, _)| whole).sum::<u64>();
-    parts.sort_by_key(|(_, _, remainder)| std::cmp::Reverse(*remainder));
+    sikemux_base::sort::by_key(&mut parts, |(_, _, remainder)| {
+        std::cmp::Reverse(*remainder)
+    });
     for (_, whole, _) in parts.iter_mut().take(short as usize) {
         *whole += 1;
     }
-    parts.sort_by_key(|(at, _, _)| *at);
+    sikemux_base::sort::by_key(&mut parts, |(at, _, _)| *at);
     parts.into_iter().map(|(_, whole, _)| whole).collect()
 }
 
@@ -304,11 +306,8 @@ pub fn draw(card: &Card, scale: f32) -> Result<Vec<u8>, String> {
     );
     let pixels = image::RgbaImage::from_raw(width, height, pixmap.take())
         .ok_or("The card could not be made")?;
-    let mut png = Vec::new();
-    pixels
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|fault| fault.to_string())?;
-    Ok(png)
+    crate::picture::encode_png(&image::DynamicImage::ImageRgba8(pixels))
+        .map_err(|fault| fault.to_string())
 }
 
 /// How wide each key's words are set, measured by laying them out once on their own.

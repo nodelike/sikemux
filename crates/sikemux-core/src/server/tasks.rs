@@ -52,7 +52,7 @@ mod writing;
 pub(crate) use test_results::module_tests;
 use test_results::*;
 use trust::*;
-pub(crate) use trust::{answer_trust, asks, command_allowed};
+pub(crate) use trust::{answer_trust, asks, command_allowed, validate_containment_request};
 pub use writing::*;
 
 const TRUST_FILE: &str = "task-trust.json";
@@ -65,7 +65,7 @@ const MAX_RERUNS: usize = 16;
 const INSTALL_WAIT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Commands the person allowed for non-bypass agents on this host, newest last.
+/// Commands the person allowed on this host, newest last.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrustRecord {
@@ -99,6 +99,8 @@ struct State {
     asking: HashMap<String, Asked>,
     /// One-shot org-policy escalations approved by the person, by ask id.
     one_shot_approved: HashSet<String>,
+    /// Execution IDs granted a strictly single-use uncontained launch (never persisted).
+    uncontained_once: HashSet<String>,
     /// Results a finished test run left, by execution id.
     tests: HashMap<String, TestResults>,
     /// Ports a detected task's app moved to, by project and task id.
@@ -126,36 +128,53 @@ impl Tasks {
         }
     }
 
-    fn trusts(&self, task: &TrustedTask) -> bool {
+    fn trusts(&self, grant: &TrustGrant) -> bool {
         let state = self.state.locked();
-        state
-            .trust
-            .personal
-            .iter()
-            .any(|known| known.trusted == *task)
+        match grant {
+            TrustGrant::Command(task) => state
+                .trust
+                .personal
+                .iter()
+                .any(|known| known.trusted == *task),
+            TrustGrant::UncontainedOnce { execution_id } => {
+                state.uncontained_once.contains(execution_id)
+            }
+        }
     }
 
-    fn grant(&self, task: TrustedTask, answered_by: Option<String>) {
-        if let Some(device) = &answered_by {
-            eprintln!(
-                "sikemux core: trusted {} in {}, from {device}",
-                task.command, task.cwd
-            );
-        }
-        let save = {
-            let mut state = self.state.locked();
-            let trust = &mut state.trust;
-            trust.personal.retain(|known| known.trusted != task);
-            trust.personal.push(Granted {
-                trusted: task,
-                answered_by,
-            });
-            let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
-            trust.personal.drain(..over);
-            self.kept.prepare(&state.trust)
-        };
-        if let Some(save) = save {
-            save.write_blocking();
+    pub(crate) fn take_uncontained_once(&self, execution_id: &str) -> bool {
+        self.state.locked().uncontained_once.remove(execution_id)
+    }
+
+    pub(crate) fn clear_uncontained_once(&self, execution_id: &str) {
+        self.state.locked().uncontained_once.remove(execution_id);
+    }
+
+    fn grant_locked(
+        &self,
+        state: &mut State,
+        grant: TrustGrant,
+        answered_by: Option<String>,
+    ) -> Option<super::kept::PreparedSave> {
+        match grant {
+            TrustGrant::Command(task) => {
+                if let Some(device) = &answered_by {
+                    eprintln!(
+                        "sikemux core: trusted {} in {}, from {device}",
+                        task.command, task.cwd
+                    );
+                }
+                let trust = &mut state.trust;
+                trust.personal.retain(|known| known.trusted != task);
+                trust.personal.push(Granted {
+                    trusted: task,
+                    answered_by,
+                });
+                let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
+                trust.personal.drain(..over);
+                self.kept.prepare(&state.trust)
+            }
+            TrustGrant::UncontainedOnce { .. } => None,
         }
     }
 
@@ -193,11 +212,16 @@ impl Tasks {
                 if let Some(next) = rebase(&asked.project) {
                     asked.project = next;
                 }
-                if let Some(next) = rebase(&asked.ask.grant.project) {
-                    asked.ask.grant.project = next;
-                }
-                if let Some(next) = rebase(&asked.ask.grant.cwd) {
-                    asked.ask.grant.cwd = next;
+                match &mut asked.ask.grant {
+                    TrustGrant::Command(task) => {
+                        if let Some(next) = rebase(&task.project) {
+                            task.project = next;
+                        }
+                        if let Some(next) = rebase(&task.cwd) {
+                            task.cwd = next;
+                        }
+                    }
+                    TrustGrant::UncontainedOnce { .. } => {}
                 }
             }
             let moved: Vec<_> = std::mem::take(&mut state.moved).into_iter().collect();
@@ -240,6 +264,18 @@ impl Tasks {
     fn retain(&self, known: impl Fn(&str) -> bool) {
         let mut state = self.state.locked();
         state.tests.retain(|id, _| known(id));
+        state.uncontained_once.retain(|id| known(id));
+    }
+}
+
+struct UncontainedGuard {
+    core: Arc<Core>,
+    execution_id: String,
+}
+
+impl Drop for UncontainedGuard {
+    fn drop(&mut self) {
+        self.core.tasks().clear_uncontained_once(&self.execution_id);
     }
 }
 
@@ -352,7 +388,7 @@ fn offered(core: &Core, project: &Path) -> Offered {
         }
     }
     drop(state);
-    found.sort_by_key(|task| detect::rank(&task.id));
+    sikemux_base::sort::by_key(&mut found, |task| detect::rank(&task.id));
     tasks.extend(found);
     Offered { config, tasks }
 }
@@ -692,7 +728,14 @@ pub(crate) async fn launch(
             .await
             .map_err(|error| error.to_string())??
     };
+    let _uncontained_guard = UncontainedGuard {
+        core: core.clone(),
+        execution_id: execution_id.to_owned(),
+    };
     let (mut task, config) = resolved;
+    // Validate uncontained before any trust prompt so hard-blocked requests fail
+    // immediately without creating even a command trust ask.
+    validate_containment_request(core, &task.cwd, run.agent_id.as_deref(), run.uncontained)?;
     if let Some((ask, reason)) = policy_trust_for(core, &project, &task, run.agent_id.as_deref()) {
         if !ask_person(core, &run.project, ask, Some(execution_id)).await {
             return Err(reason);
@@ -702,6 +745,15 @@ pub(crate) async fn launch(
             if !ask_person(core, &run.project, ask, Some(execution_id)).await {
                 return Err("The person did not approve it".into());
             }
+        }
+    }
+    if let Some(ask) = containment_trust_for(core, &task, &run)? {
+        let denied = match &ask.grant {
+            TrustGrant::UncontainedOnce { .. } => "Uncontained launch was not approved",
+            TrustGrant::Command(_) => "The person did not approve it",
+        };
+        if !ask_person(core, &run.project, ask, Some(execution_id)).await {
+            return Err(denied.into());
         }
     }
     let here = {
@@ -879,7 +931,7 @@ fn install_dependencies(cwd: &Path, install: &str) -> Result<(), String> {
 
 pub(crate) async fn start(core: &Arc<Core>, params: TaskStartParams) -> CoreResult<TaskStarted> {
     let project = PathBuf::from(&params.project);
-    if let Some(why) = super::yolo_policy::kept_elsewhere(core, &project) {
+    if let Some(why) = super::exec_policy::kept_elsewhere(core, &project) {
         return Err(why.into());
     }
     if !params.force {
@@ -915,7 +967,7 @@ pub(crate) async fn rerun_failed(
         .harness()
         .run_of(&params.execution_id)
         .ok_or("That run is gone")?;
-    if let Some(why) = super::yolo_policy::kept_elsewhere(core, Path::new(&run.project)) {
+    if let Some(why) = super::exec_policy::kept_elsewhere(core, Path::new(&run.project)) {
         return Err(why.into());
     }
     let failures = core
@@ -1051,7 +1103,7 @@ pub(crate) async fn publish_runs(core: Arc<Core>) {
 /// The name of the device the person acted from, when it was not this host's own window.
 pub(crate) fn answered_by(core: &Core, peer: &Peer) -> Option<String> {
     let device = peer.device_id()?;
-    Some(core.remote().device_name(&device).unwrap_or(device))
+    Some(core.servers().device_name(&device).unwrap_or(device))
 }
 
 pub(crate) fn answer_trust_for(
@@ -1064,6 +1116,8 @@ pub(crate) fn answer_trust_for(
 
 impl super::part::Part for Tasks {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(publish_runs(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(publish_runs(
+            core.clone(),
+        ))]
     }
 }

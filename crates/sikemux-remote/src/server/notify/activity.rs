@@ -17,18 +17,31 @@ use crate::server::CoreResult;
 
 /// Keeps the calling phone's Live Activity current from now on, or stops once it ended.
 pub fn live_activity(core: &Core, peer: &Peer, params: ActivityParams) -> CoreResult<()> {
-    let id = peer
-        .device_id()
-        .ok_or("only a phone shows a Live Activity")?;
+    let Peer::Device { server_id, id } = peer else {
+        return Err("only a phone shows a Live Activity".into());
+    };
+    let server = core
+        .servers()
+        .get_str(server_id)
+        .ok_or_else(|| format!("unknown server `{server_id}`"))?;
+    let activity_key = (server_id.clone(), id.clone());
     if let Some(enabled) = params.enabled {
-        if core.remote().set_activity_enabled(&id, enabled)? {
-            core.notify().state.locked().activities.remove(&id);
+        if server.remote.set_activity_enabled(id, enabled)? {
+            core.notify()
+                .state
+                .locked()
+                .activities
+                .remove(&activity_key);
             core.notify().inbox_moved();
         }
         return Ok(());
     }
-    core.remote().set_activity(&id, params.token)?;
-    core.notify().state.locked().activities.remove(&id);
+    server.remote.set_activity(id, params.token)?;
+    core.notify()
+        .state
+        .locked()
+        .activities
+        .remove(&activity_key);
     core.notify().inbox_moved();
     Ok(())
 }
@@ -50,62 +63,65 @@ const CARD: &str = "activity";
 
 /// Sends each phone showing a Live Activity of this host what its agents do now, when that changed.
 pub fn tell(core: &Core, now: u64) {
-    let Some((host, targets)) = core.remote().activity_targets() else {
-        return;
-    };
-    if targets.is_empty() {
+    let mut batches = Vec::new();
+    for server in core.servers().list() {
+        if let Some((host, targets)) = server.remote.activity_targets() {
+            if !targets.is_empty() {
+                batches.push((server, host, targets));
+            }
+        }
+    }
+    if batches.is_empty() {
         core.notify().state.locked().activities.clear();
         return;
     }
     let glance = (core.remote_above().activity_glance)(core);
-    let outbox = core.remote().outbox();
-    for crate::server::remote::push::ActivityTarget { target, token } in targets {
-        let last = core
-            .notify()
-            .state
-            .locked()
-            .activities
-            .get(&target.device_id)
-            .cloned();
-        let fresh = last.as_ref().is_some_and(|last| {
-            last.token == token
-                && last.glance == glance
-                && (!glance.active() || now.saturating_sub(last.at) < REFRESH_MS)
-        });
-        let ended = !glance.active() && last.as_ref().is_none_or(|last| !last.glance.active());
-        if fresh || ended {
-            continue;
-        }
-        let Some(blob) = sealed(&glance, &host, &target) else {
-            continue;
-        };
-        let kind = if glance.active() {
-            PushKind::Activity
-        } else {
-            PushKind::ActivityEnd
-        };
-        outbox.post(Push {
-            to: target.device_id.clone(),
-            kind,
-            collapse_id: target.key.collapse_id(CARD),
-            activity_token: token.clone(),
-            blob,
-            expires_at: now + LIFE_MS,
-        });
-        let mut state = core.notify().state.locked();
-        if kind == PushKind::ActivityEnd {
-            state.activities.remove(&target.device_id);
-            drop(state);
-            if let Some(token) = token {
-                core.remote().activity_gone(&target.device_id, &token);
+    for (server, host, targets) in batches {
+        let outbox = server.remote.outbox();
+        let server_id = server.server_id.to_string();
+        for crate::server::remote::push::ActivityTarget { target, token } in targets {
+            let key = (server_id.clone(), target.device_id.clone());
+            let last = core.notify().state.locked().activities.get(&key).cloned();
+            let fresh = last.as_ref().is_some_and(|last| {
+                last.token == token
+                    && last.glance == glance
+                    && (!glance.active() || now.saturating_sub(last.at) < REFRESH_MS)
+            });
+            let ended = !glance.active() && last.as_ref().is_none_or(|last| !last.glance.active());
+            if fresh || ended {
+                continue;
             }
-        } else {
-            let sent = Sent {
-                glance: glance.clone(),
-                token,
-                at: now,
+            let Some(blob) = sealed(&glance, &host, &target) else {
+                continue;
             };
-            state.activities.insert(target.device_id.clone(), sent);
+            let kind = if glance.active() {
+                PushKind::Activity
+            } else {
+                PushKind::ActivityEnd
+            };
+            outbox.post(Push {
+                to: target.device_id.clone(),
+                kind,
+                collapse_id: target.key.collapse_id(CARD),
+                activity_token: token.clone(),
+                blob,
+                expires_at: now + LIFE_MS,
+            });
+            let mut state = core.notify().state.locked();
+            if kind == PushKind::ActivityEnd {
+                state.activities.remove(&key);
+                drop(state);
+                if let Some(token) = token {
+                    server.remote.activity_gone(&target.device_id, &token);
+                }
+            } else {
+                let sent = Sent {
+                    glance: glance.clone(),
+                    token,
+                    at: now,
+                };
+                state.activities.insert(key, sent);
+            }
         }
     }
 }

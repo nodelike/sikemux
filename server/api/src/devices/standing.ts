@@ -2,12 +2,13 @@ import type { Kysely } from "kysely";
 
 import type { Tables } from "../db.ts";
 
-/** Every device on an account that stands: one that is not on its way to being deleted. */
+/** Every device on an account that stands: neither deleting nor frozen. */
 export function standingDevices(db: Kysely<Tables>) {
   return db
     .selectFrom("devices")
     .innerJoin("users", "users.id", "devices.user_id")
-    .where("users.deleted_at", "is", null);
+    .where("users.deleted_at", "is", null)
+    .where("users.frozen_at", "is", null);
 }
 
 /** The hosts among `keys` still on an account that stands, with the account each is on. */

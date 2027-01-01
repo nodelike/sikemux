@@ -63,13 +63,14 @@ mod tally;
 mod waits;
 
 pub(crate) use deliverables::{
-    deliverable_info, deliverable_shares, share_deliverable, stop_deliverable_share,
+    deliverable_info, deliverable_shares, share_deliverable_for_peer, stop_deliverable_share,
 };
 use inspect::*;
 use methods::tool_word;
 use pages::*;
 pub(crate) use pages::{
-    library, page_versions, pin_page, read_page, read_page_asset, share_page, stop_page_share,
+    library, page_versions, pin_page, read_page, read_page_asset, share_page_for_peer,
+    stop_page_share,
 };
 pub use processes::RunSelector;
 use processes::*;
@@ -196,6 +197,8 @@ pub(crate) struct Harness {
     pub(crate) mailbox: Mailbox,
     /// Questions agents asked that wait on an answer.
     pub(crate) questions: Questions,
+    /// E2EE person-scoped asks sync state across connected servers.
+    pub(crate) ask_inbox: super::ask_inbox::AskInboxSync,
     pub(crate) spawning: spawn::Spawning,
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
@@ -221,6 +224,7 @@ impl Harness {
             plugins: watch::channel(0).0,
             mailbox: Mailbox::new(data_dir, &known),
             questions: Questions::new(data_dir, &known),
+            ask_inbox: super::ask_inbox::AskInboxSync::default(),
             spawning: spawn::Spawning::default(),
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),
@@ -655,6 +659,7 @@ pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Valu
 pub(crate) async fn call(
     core: &Arc<Core>,
     mut request: HarnessRequest,
+    tools_token: Option<&str>,
     peer: std::net::SocketAddr,
     port: u16,
 ) -> Result<Value, String> {
@@ -683,12 +688,21 @@ pub(crate) async fn call(
     } else {
         None
     };
+    let claimed_agent_id = request.agent_id.clone();
+    let tools_token = tools_token.map(str::to_owned);
     request.agent_id = match grant {
         Some(_) => None,
-        None => tokio::task::spawn_blocking(move || super::callers::identify(peer, port))
-            .await
-            .ok()
-            .flatten(),
+        None => tokio::task::spawn_blocking(move || {
+            // Process-tree identity wins so one agent can never impersonate another via a token.
+            super::callers::identify(peer, port).or_else(|| {
+                tools_token.as_deref().and_then(|token| {
+                    super::callers::identify_tools_token(token, claimed_agent_id.as_deref())
+                })
+            })
+        })
+        .await
+        .ok()
+        .flatten(),
     };
     if request.agent_id.is_none() && grant.is_none() && methods::of(&request.method).as_agent {
         return Err(format!(
@@ -863,6 +877,7 @@ async fn dispatch(
             }
         }
     }
+    check_org_viewer_harness_policy(core, &request)?;
     let mut matched_mandate = super::action_mandate::check_harness_mandate(
         core,
         &request,
@@ -915,7 +930,7 @@ async fn dispatch(
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         if let Some(guard) = matched_mandate.take() {
             match &answered {
-                Ok(val) if !is_pending_approval_envelope(val) => {
+                Ok(val) if !is_deferred_outcome_envelope(val) => {
                     guard.commit_auto(request.agent_id.as_deref());
                 }
                 _ => {
@@ -1147,11 +1162,10 @@ async fn dispatch(
         "mail.draft" | "mail.label" | "mail.send" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
         }
-        "request.create" | "request.list" | "request.revoke" => {
-            DispatchOutcome::Pending(Box::pin(async move {
-                super::external_requests::handle(core, request).await
-            }))
-        }
+        "request.create" | "request.list" | "request.revoke" | "request.reply"
+        | "request.status" | "request.read" => DispatchOutcome::Pending(Box::pin(async move {
+            super::external_requests::handle(core, request).await
+        })),
         "microsoft.accounts" | "microsoft.calendar.events" | "microsoft.calendar.create" => {
             DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
         }
@@ -1462,7 +1476,7 @@ async fn dispatch(
                 .record_tab_url(agent_for_taint.as_deref(), tab_id, nav_url);
         }
         if let Some(guard) = matched_mandate.take() {
-            if !is_pending_approval_envelope(value) {
+            if !is_deferred_outcome_envelope(value) {
                 guard.commit_auto(agent_for_taint.as_deref());
             } else {
                 guard.release();
@@ -1489,16 +1503,18 @@ async fn dispatch(
             }
         }
     }
-    if outcome.is_ok() {
-        if let Some(agent_id) = agent_for_taint.as_deref() {
-            let key = super::advisor::budget_key_for_agent(core, agent_id);
-            let _ = core.harness().advisor.observe_tool_outcome(
-                &key,
-                &method_for_taint,
-                true,
-                None,
-                false,
-            );
+    if let Ok(value) = &outcome {
+        if !is_deferred_outcome_envelope(value) {
+            if let Some(agent_id) = agent_for_taint.as_deref() {
+                let key = super::advisor::budget_key_for_agent(core, agent_id);
+                let _ = core.harness().advisor.observe_tool_outcome(
+                    &key,
+                    &method_for_taint,
+                    true,
+                    None,
+                    false,
+                );
+            }
         }
     }
     outcome
@@ -1634,7 +1650,10 @@ fn record_visual_verification_receipt(
     if duplicate {
         return;
     }
-    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    let host_key = core
+        .servers()
+        .any_host_key()
+        .map(|key| key.public().to_string());
     let mut new = board::verifier::NewReceipt::org(
         sikemux_view::proof::ProofKind::VisualCheck,
         sikemux_view::proof::RiskTier::Low,
@@ -1717,7 +1736,8 @@ pub(crate) fn build_browser_nav_policy(
     agent_id: &str,
     raw_url: &str,
 ) -> Option<Value> {
-    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let org_policy =
+        super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
     if taint.is_lethal_trifecta() || taint.external_chat.is_some() {
         let parsed = url::Url::parse(raw_url.trim()).ok();
@@ -1764,7 +1784,8 @@ pub(crate) fn build_browser_drive_nav_policy(
     agent_id: &str,
     project_hint: Option<&str>,
 ) -> Option<Value> {
-    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let org_policy =
+        super::exec_policy::resolve_policy_for_agent(core, agent_id).unwrap_or_default();
     let taint = core.space().taint().state(agent_id);
     if taint.external_chat.is_some() || (taint.read_personal_vault && taint.read_untrusted) {
         return Some(json!({
@@ -1856,8 +1877,8 @@ fn check_egress_taint_in_project(
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
-                let org_policy =
-                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
+                    .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 let (vault_domains, vault_secret_tokens) =
                     resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
@@ -1929,8 +1950,8 @@ fn check_egress_taint_in_project(
         }
         "browser.evaluate" | "browser.drive" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
-                let org_policy =
-                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let org_policy = super::exec_policy::resolve_policy_for_agent(core, agent_id)
+                    .unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
                 let tab_id = params.get("tabId").and_then(Value::as_str);
@@ -1991,6 +2012,16 @@ fn check_egress_taint_in_project(
                 .taint()
                 .check_egress(agent_id, "external_request_create")?;
         }
+        "request.reply" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_reply")?;
+        }
+        "request.status" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_status")?;
+        }
         "microsoft.calendar.create" => {
             core.space()
                 .taint()
@@ -2045,6 +2076,35 @@ fn check_egress_taint_in_project(
     Ok(())
 }
 
+fn check_org_viewer_harness_policy(core: &Core, request: &HarnessRequest) -> Result<(), String> {
+    match request.method.as_str() {
+        "git.commit" => {
+            if let Some((project_name, link)) = super::caller::read_only_org_project(core, request)
+            {
+                return Err(super::caller::read_only_org_project_error(
+                    &project_name,
+                    &link,
+                    "`git_commit` (commit, sync, push, land, force)",
+                    None,
+                ));
+            }
+        }
+        "plugins.call" => {
+            if let Some(tool) = request
+                .params
+                .get("tool")
+                .or_else(|| request.params.get("name"))
+                .and_then(Value::as_str)
+            {
+                let args = request.params.get("arguments").unwrap_or(&Value::Null);
+                super::plugins::check_org_viewer_git_pr_write(core, request, tool, args)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn is_tab_list_only(value: &Value) -> bool {
     let Some(map) = value.as_object() else {
         return false;
@@ -2090,6 +2150,14 @@ fn is_pending_approval_envelope(value: &Value) -> bool {
             || text.contains("has been sent for approval");
     }
     value.get("bundled").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_needs_sign_in_envelope(value: &Value) -> bool {
+    value.get("needsSignIn").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_deferred_outcome_envelope(value: &Value) -> bool {
+    is_pending_approval_envelope(value) || is_needs_sign_in_envelope(value)
 }
 
 fn is_local_browser_outcome(value: &Value) -> bool {
@@ -2170,7 +2238,7 @@ fn record_taint_with_tool(
         }
         "plugins.call" => {
             if plugin_tool.is_some_and(is_first_party_ops_plugin)
-                || outcome.is_some_and(is_pending_approval_envelope)
+                || outcome.is_some_and(is_deferred_outcome_envelope)
             {
                 return;
             }
@@ -2195,49 +2263,43 @@ fn record_taint_with_tool(
     }
 }
 
-/// The agents a start or a message reached take the asks it names, and those of the caller's turn
-/// when it hands them on as work.
-pub(super) fn handing(
+fn parse_task_param(params: &Value) -> Option<u64> {
+    params.get("task").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .map(|text| text.trim().trim_start_matches('#'))
+                .and_then(|text| text.parse::<u64>().ok())
+        })
+    })
+}
+
+fn is_reached_entry(entry: &Value) -> bool {
+    !matches!(
+        entry.get("delivery").and_then(Value::as_str),
+        Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_handing(
     core: &Core,
     request: &HarnessRequest,
-    answer: Result<Value, String>,
-) -> Result<Value, String> {
-    let (Ok(value), Some(from)) = (&answer, &request.agent_id) else {
-        return answer;
-    };
-    let reached: Vec<String> = std::iter::once(value)
-        .chain(value["sent"].as_array().into_iter().flatten())
-        .filter(|entry| {
-            !matches!(
-                entry.get("delivery").and_then(Value::as_str),
-                Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
-            )
-        })
-        .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
-        .collect();
+    from: &str,
+    reached: &[String],
+    task_id: Option<u64>,
+    title: Option<&str>,
+    work: Option<bool>,
+    spawn: bool,
+) {
     if reached.is_empty() {
-        return answer;
+        return;
     }
-    let named: Vec<u64> = request
-        .params
-        .get("task")
-        .and_then(|value| {
-            value.as_u64().or_else(|| {
-                value
-                    .as_str()
-                    .map(|text| text.trim().trim_start_matches('#'))
-                    .and_then(|text| text.parse::<u64>().ok())
-            })
-        })
-        .into_iter()
-        .collect();
-    let title = request.params.get("title").and_then(Value::as_str);
-    let work = request.params.get("work").and_then(Value::as_bool);
-    let spawn = request.method == "agent.spawn";
+    let named: Vec<u64> = task_id.into_iter().collect();
     super::now::asks::handed(
         core,
         from,
-        &reached,
+        reached,
         &named,
         title,
         work == Some(true),
@@ -2248,36 +2310,107 @@ pub(super) fn handing(
         let (root_id, max_usd) =
             super::board::verifier::work_budget_target(core, &project, task_id)
                 .unwrap_or((task_id, None));
-        for agent in &reached {
+        for agent in reached {
             super::swarm_safety::bind_agent_work(core, agent, &project, root_id, max_usd);
         }
     } else if spawn {
         if let Some((project, work_id)) = super::swarm_safety::work_of_agent(core, from) {
-            for agent in &reached {
+            for agent in reached {
                 super::swarm_safety::bind_agent_work(core, agent, &project, work_id, None);
             }
         }
     }
     if spawn {
         if let Some(thread_id) = super::swarm_safety::a2a_thread_of_agent(core, from) {
-            for agent in &reached {
+            for agent in reached {
                 super::swarm_safety::bind_a2a_thread(core, agent, &thread_id);
             }
         }
     }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
-        for agent in &reached {
+        for agent in reached {
             core.names().mark_for_person(agent, mark);
         }
     }
     // Propagate active untrusted taint and external A2A ChatTaint to any child spawned or messaged
     // during a tainted turn so an agent cannot launder untrusted input via cross-project consults
     // or worker delegation.
-    for agent in &reached {
+    for agent in reached {
         core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
         core.space().taint().inherit_summary_only(from, agent);
+    }
+}
+
+/// The agents a start or a message reached take the asks it names, and those of the caller's turn
+/// when it hands them on as work.
+pub(super) fn handing(
+    core: &Core,
+    request: &HarnessRequest,
+    answer: Result<Value, String>,
+) -> Result<Value, String> {
+    let (Ok(value), Some(from)) = (&answer, &request.agent_id) else {
+        return answer;
+    };
+    let top_task = parse_task_param(&request.params);
+    let top_title = request.params.get("title").and_then(Value::as_str);
+    let top_work = request.params.get("work").and_then(Value::as_bool);
+    let spawn = request.method == "agent.spawn";
+
+    let direct_reached: Vec<String> = std::iter::once(value)
+        .chain(value["sent"].as_array().into_iter().flatten())
+        .filter(|entry| is_reached_entry(entry))
+        .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
+        .collect();
+    if !direct_reached.is_empty() {
+        apply_handing(
+            core,
+            request,
+            from,
+            &direct_reached,
+            top_task,
+            top_title,
+            top_work,
+            spawn,
+        );
+    }
+
+    if let Some(spawned) = value.get("spawned").and_then(Value::as_array) {
+        let task_items = request.params.get("tasks").and_then(Value::as_array);
+        for (pos, entry) in spawned.iter().enumerate() {
+            if !is_reached_entry(entry) {
+                continue;
+            }
+            let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
+                continue;
+            };
+            let idx = entry
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|idx| idx as usize)
+                .unwrap_or(pos);
+            let item = task_items.and_then(|items| items.get(idx));
+            let task_id = item.and_then(parse_task_param).or(top_task);
+            let title = item
+                .and_then(|item| item.get("title"))
+                .and_then(Value::as_str)
+                .or(top_title);
+            let work = item
+                .and_then(|item| item.get("work"))
+                .and_then(Value::as_bool)
+                .or(top_work);
+            apply_handing(
+                core,
+                request,
+                from,
+                &[agent_id.to_owned()],
+                task_id,
+                title,
+                work,
+                spawn,
+            );
+        }
     }
     answer
 }
@@ -2308,11 +2441,13 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
             json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
         ));
     };
-    Ok(with_fields(
-        core,
-        &run,
-        page_fields(read_output(core, pty_id, query).await?),
-    ))
+    let page = read_output(core, pty_id, query).await?;
+    let output_text = String::from_utf8_lossy(&page.bytes).into_owned();
+    let mut fields = page_fields(page);
+    if let Some(hint) = loopback_eperm_note_for_output(core, pty_id, &output_text) {
+        set_param(&mut fields, "note", hint.into());
+    }
+    Ok(with_fields(core, &run, fields))
 }
 
 /// Reads a terminal the person let this agent read, its last lines unless asked for others.

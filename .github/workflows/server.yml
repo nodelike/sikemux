@@ -6,6 +6,13 @@ on:
     paths: &paths
       - "server/**"
       - "crates/sikemux-accounts/**"
+      - "crates/sikemux-crypto/**"
+      - "crates/sikemux-remote/src/server/account/orgs.rs"
+      - "crates/sikemux-remote/src/server/cloud_state/blob.rs"
+      - "crates/sikemux-remote/src/server/dead_drop.rs"
+      - "crates/sikemux-remote/src/server/vault/org.rs"
+      - "crates/sikemux-core/src/server/org_catalog/shed_auth.rs"
+      - "crates/sikemux-core/src/server/shares.rs"
       - "crates/sikemux-wire/src/accounts/**"
       # A shared chat's page draws with shared/ and its fonts, the core's themes and markdown, and the mark.
       - "shared/**"
@@ -64,30 +71,51 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Check committed SQL migrations are immutable
         working-directory: .
         env:
+          EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
-          base="${PR_BASE:-}"
-          if [ -z "$base" ] && [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+          base=""
+          if [ "$EVENT" = "pull_request" ]; then
+            if [ -z "${PR_BASE:-}" ]; then
+              echo "Migration immutability check failed: PR base commit is missing." >&2
+              exit 1
+            fi
+            if ! git rev-parse --verify "${PR_BASE}^{commit}" >/dev/null 2>&1; then
+              if ! git fetch -q --no-tags --filter=blob:none origin "$PR_BASE"; then
+                echo "Migration immutability check failed: unable to fetch PR base commit $PR_BASE." >&2
+                exit 1
+              fi
+            fi
+            base="$(git merge-base "$PR_BASE" HEAD)" || {
+              echo "Migration immutability check failed: merge-base with PR base $PR_BASE unavailable." >&2
+              exit 1
+            }
+            if [ -z "$base" ]; then
+              echo "Migration immutability check failed: merge-base with PR base $PR_BASE unavailable." >&2
+              exit 1
+            fi
+          elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            if ! git rev-parse --verify "${PUSH_BEFORE}^{commit}" >/dev/null 2>&1; then
+              git fetch -q --no-tags --filter=blob:none origin "$PUSH_BEFORE" 2>/dev/null || {
+                echo "Skipping migration immutability check: base commit $PUSH_BEFORE unavailable."
+                exit 0
+              }
+            fi
             base="$PUSH_BEFORE"
-          fi
-          if [ -z "$base" ]; then
+          else
             if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               base="HEAD~1"
             else
               echo "Skipping migration immutability check: shallow checkout without a base commit."
               exit 0
             fi
-          fi
-          if ! git rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
-            git fetch -q --no-tags --depth=1 origin "$base" 2>/dev/null || {
-              echo "Skipping migration immutability check: base commit $base unavailable."
-              exit 0
-            }
           fi
           changed="$(git diff --no-renames --name-status --diff-filter=MDT "$base" HEAD -- 'server/api/migrations/*.sql')"
           if [ -n "$changed" ]; then

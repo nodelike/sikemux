@@ -23,13 +23,13 @@ use super::rebind::Outcome;
 use super::{Chat, ChatCommand};
 
 pub use claude::{chosen_compact_window, saved_window, terminal_cache_env};
-pub use process::{kill_and_reap, kill_group, AgentRecord, Released};
-#[cfg(any(test, feature = "testing"))]
-pub use session::complete_turn_for_test;
+pub use process::{kill_and_reap, kill_group, wait_owned_tree, AgentRecord, Released};
 #[cfg(unix)]
 pub use session::Adopted;
 #[cfg(test)]
 pub(crate) use session::NetworkRetryPolicy;
+#[cfg(any(test, feature = "testing"))]
+pub use session::{complete_turn_for_test, run as run_for_test};
 pub use session::{Begin, Handed, SessionState, Steered};
 
 /// Why a session ended, so the chat can tell a stop it asked for from an agent

@@ -378,12 +378,12 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
             _ => board.radar.push(shown),
         }
     }
-    board.needs_you.sort_by(|one, other| {
+    sikemux_base::sort::by(&mut board.needs_you, |one, other| {
         (other.production)
             .cmp(&one.production)
             .then(one.since.cmp(&other.since))
     });
-    board.radar.sort_by(|one, other| {
+    sikemux_base::sort::by(&mut board.radar, |one, other| {
         (one.state.sort_rank())
             .cmp(&other.state.sort_rank())
             .then(other.since.cmp(&one.since))
@@ -638,7 +638,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
             }
         })
         .collect();
-    items.sort_by_key(|item| item.snoozed_until.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut items, |item| item.snoozed_until.unwrap_or(u64::MAX));
     items
 }
 

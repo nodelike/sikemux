@@ -1,10 +1,36 @@
-import type { LivePush, PushResult } from "@sikemux/protocol";
+import type {
+  ApnsEnvironment,
+  LivePush,
+  PushPlatform,
+  PushResult,
+} from "@sikemux/protocol";
 import { sql, type Kysely } from "kysely";
 
 import type { Tables } from "../db.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { Logger } from "../log.ts";
-import type { Delivery, PushProviders } from "./provider.ts";
+import type {
+  Delivery,
+  PushMessage,
+  PushProvider,
+  PushProviders,
+} from "./provider.ts";
+
+export interface SystemAlertPush {
+  userId: string;
+  collapseId: string;
+  title: string;
+  body: string;
+  ttlSeconds?: number;
+  giveUpMs?: number;
+}
+
+export interface UserAlertResult {
+  attempted: number;
+  sent: number;
+  failed: number;
+  noToken: number;
+}
 
 interface PushLimits {
   /** Pushes a minute from one host to one phone. */
@@ -226,10 +252,9 @@ export class Pusher {
     if (!provider) return finish("not_set_up", { platform });
 
     const giveUpAt = Math.min(expiresAt, started + this.limits.giveUpMs);
-    let delivery: Delivery;
-    let attempt = 0;
-    for (;;) {
-      delivery = await provider.send({
+    const { delivery, attempts } = await this.sendWithRetries(
+      provider,
+      () => ({
         token,
         kind: push.kind,
         sentAt: started,
@@ -239,7 +264,158 @@ export class Pusher {
         ...(target.apns_environment
           ? { apnsEnvironment: target.apns_environment }
           : {}),
-      });
+      }),
+      giveUpAt,
+    );
+
+    const detail = {
+      platform,
+      attempts,
+      ...(delivery.outcome === "sent" ? {} : { why: delivery.reason }),
+    };
+    if (apnsActivity)
+      return finish(
+        delivery.outcome === "sent"
+          ? "sent"
+          : delivery.outcome === "dead"
+            ? "no_token"
+            : "failed",
+        detail,
+      );
+    const outcome = await this.recordDeliveryOutcome(push.to, token, delivery);
+    return finish(outcome.result, {
+      ...detail,
+      ...(outcome.forgot ? { forgot: true } : {}),
+    });
+  }
+
+  /**
+   * Sends a server-originated plaintext alert (such as an offline push reminder) to all
+   * registered mobile client devices of `alert.userId`, reusing platform retry & token hygiene.
+   */
+  async sendUserAlert(alert: SystemAlertPush): Promise<UserAlertResult> {
+    const started = this.now();
+    const ttlSeconds = Math.max(1, Math.floor(alert.ttlSeconds ?? 3600));
+    const expiresAt = started + ttlSeconds * 1000;
+    const giveUpMs = Math.max(1, alert.giveUpMs ?? this.limits.giveUpMs);
+    const targets = await this.db
+      .selectFrom("devices as phone")
+      .innerJoin("users", "users.id", "phone.user_id")
+      .innerJoin("push_tokens", "push_tokens.device_key", "phone.key")
+      .select([
+        "phone.key as deviceKey",
+        "push_tokens.platform",
+        "push_tokens.token",
+        "push_tokens.apns_environment",
+      ])
+      .where("phone.user_id", "=", alert.userId)
+      .where("phone.role", "=", "client")
+      .where("users.deleted_at", "is", null)
+      .where("users.frozen_at", "is", null)
+      .execute();
+
+    if (targets.length === 0) {
+      return { attempted: 0, sent: 0, failed: 0, noToken: 0 };
+    }
+
+    let sent = 0;
+    let failed = 0;
+    let noToken = 0;
+
+    await Promise.all(
+      targets.map(
+        async (target: {
+          deviceKey: string;
+          platform: PushPlatform;
+          token: string;
+          apns_environment: ApnsEnvironment | null;
+        }) => {
+          if (
+            !this.limiter.allow(
+              `push-phone:${target.deviceKey}`,
+              this.limits.perPhone,
+            )
+          ) {
+            failed += 1;
+            this.log.info(
+              {
+                to: target.deviceKey.slice(0, 8),
+                platform: target.platform,
+                result: "throttled",
+                systemAlert: true,
+              },
+              "pushed reminder",
+            );
+            return;
+          }
+          const provider = this.providers[target.platform];
+          if (!provider) {
+            failed += 1;
+            this.log.info(
+              {
+                to: target.deviceKey.slice(0, 8),
+                platform: target.platform,
+                result: "not_set_up",
+                systemAlert: true,
+              },
+              "pushed reminder",
+            );
+            return;
+          }
+          const giveUpAt = Math.min(expiresAt, started + giveUpMs);
+          const { delivery, attempts } = await this.sendWithRetries(
+            provider,
+            () => ({
+              token: target.token,
+              kind: "alert",
+              sentAt: started,
+              collapseId: alert.collapseId,
+              blob: "",
+              alert: { title: alert.title, body: alert.body },
+              ttlSeconds: Math.max(1, (expiresAt - this.now()) / 1000),
+              ...(target.apns_environment
+                ? { apnsEnvironment: target.apns_environment }
+                : {}),
+            }),
+            giveUpAt,
+          );
+          const outcome = await this.recordDeliveryOutcome(
+            target.deviceKey,
+            target.token,
+            delivery,
+          );
+          if (outcome.result === "sent") sent += 1;
+          else if (outcome.result === "no_token") noToken += 1;
+          else failed += 1;
+          this.log.info(
+            {
+              to: target.deviceKey.slice(0, 8),
+              platform: target.platform,
+              attempts,
+              result: outcome.result,
+              ...(outcome.forgot ? { forgot: true } : {}),
+              ...(delivery.outcome === "sent" ? {} : { why: delivery.reason }),
+              ms: this.now() - started,
+              systemAlert: true,
+            },
+            "pushed reminder",
+          );
+        },
+      ),
+    );
+
+    return { attempted: targets.length, sent, failed, noToken };
+  }
+
+  private async sendWithRetries(
+    provider: PushProvider,
+    buildMessage: () => PushMessage,
+    giveUpAt: number,
+  ): Promise<{ delivery: Delivery; attempts: number }> {
+    let delivery: Delivery;
+    let attempt = 0;
+    for (;;) {
+      delivery = await provider.send(buildMessage());
       if (delivery.outcome !== "retry") break;
       const wait =
         delivery.afterMs ?? this.limits.retryDelaysMs[attempt] ?? Infinity;
@@ -252,38 +428,31 @@ export class Pusher {
       attempt += 1;
       await this.sleep(wait);
     }
+    return { delivery, attempts: attempt + 1 };
+  }
 
-    const detail = {
-      platform,
-      attempts: attempt + 1,
-      ...(delivery.outcome === "sent" ? {} : { why: delivery.reason }),
-    };
-    if (apnsActivity)
-      return finish(
-        delivery.outcome === "sent"
-          ? "sent"
-          : delivery.outcome === "dead"
-            ? "no_token"
-            : "failed",
-        detail,
-      );
+  private async recordDeliveryOutcome(
+    deviceKey: string,
+    token: string,
+    delivery: Delivery,
+  ): Promise<{ result: PushResult; forgot?: boolean }> {
     switch (delivery.outcome) {
       case "sent":
-        this.queueOk(push.to, token);
-        return finish("sent", detail);
+        this.queueOk(deviceKey, token);
+        return { result: "sent" };
       case "dead":
-        this.pendingOk.delete(`${push.to}\0${token}`);
+        this.pendingOk.delete(`${deviceKey}\0${token}`);
         await this.db
           .deleteFrom("push_tokens")
-          .where("device_key", "=", push.to)
+          .where("device_key", "=", deviceKey)
           .where("token", "=", token)
           .execute();
-        return finish("no_token", { ...detail, forgot: true });
+        return { result: "no_token", forgot: true };
       case "retry":
       case "failed":
-        this.pendingOk.delete(`${push.to}\0${token}`);
-        await this.countFailure(push.to, token);
-        return finish("failed", detail);
+        this.pendingOk.delete(`${deviceKey}\0${token}`);
+        await this.countFailure(deviceKey, token);
+        return { result: "failed" };
     }
   }
 

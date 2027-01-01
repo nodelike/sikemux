@@ -11,7 +11,7 @@
     {"name": "browser", "description": "Signed-in WebKit desk tabs (browser_drive JS, handoff)."},
     {"name": "sim", "description": "The simulator or Android device you attach, live on your desk."},
     {"name": "process", "description": "Managed servers, builds, tests (ports, readyWhen, wake)."},
-    {"name": "agent", "description": "Agents, capability/host spawn, agent_read, teammates, resume."},
+    {"name": "agent", "description": "Agents, spawn, read, teammates (work_request via call agent_teammate)."},
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
     {"name": "doc", "description": "Read/write Office (.xlsx, .docx) and extract PDF text/metadata."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
@@ -391,6 +391,7 @@
           "for {url}",
           "for {urlGone} to go",
           "for {stable} to settle",
+          "for {script}",
           "{ms}"
         ]
       },
@@ -768,6 +769,10 @@
         "needs": {
           "type": "array",
           "items": {"type": "string"}
+        },
+        "uncontained": {
+          "description": "Ask the person for a one-time unsandboxed launch (never saved)",
+          "type": "boolean"
         }
       },
       "required": [],
@@ -855,7 +860,7 @@
         "verb": "read",
         "kind": "read",
         "icon": "puzzle",
-        "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]
+        "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}", "{collection}/{id}", "{collection}"]
       },
       "method": "mod.read",
       "description": "Read mod collections or documents.",
@@ -911,7 +916,7 @@
     },
     {
       "name": "page_show",
-      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}"]},
+      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}", "{paths}", "page {id}"]},
       "method": "page.show",
       "description": "Show a .md/HTML artifact or deliverable file(s).",
       "properties": {
@@ -972,6 +977,11 @@
         },
         "shareId": {"type": "string", "minLength": 22, "maxLength": 22},
         "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "access": {
+          "description": "Who may view the link: 'org' (default on org projects and self-hosted servers) or 'public' (anyone with the link).",
+          "type": "string",
+          "enum": ["org", "public"]
+        },
         "stop": {"type": "boolean"}
       },
       "required": [],
@@ -1073,6 +1083,7 @@
         "to": {"description": "Name/id (comma-separated), team, or teammate#@Chief for active A2A", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
+        "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
         "runOn": {"type": "string", "minLength": 1, "maxLength": 200}
       },
@@ -1091,41 +1102,50 @@
       "description": "Start an agent.",
       "properties": {
         "task": {"description": "Task #", "type": "integer", "minimum": 1},
+        "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "cli": {"description": "claude, codex; omit for helper", "type": "string", "minLength": 1, "maxLength": 64},
+        "cli": {"description": "claude, codex", "type": "string", "minLength": 1, "maxLength": 64},
         "role": {
-          "description": "Capability tier (deep, visual, verify, fast) or org focus",
+          "description": "deep, visual, verify, fast, leaf, or focus",
           "type": "string",
           "minLength": 1,
           "maxLength": 64
         },
         "title": {"description": "Short title", "type": "string", "minLength": 1, "maxLength": 80},
         "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "tasks": {
+          "description": "Batch 1-32 [{title, prompt, ...}]",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {"type": "object"}
+        },
         "model": {"type": "string", "minLength": 1, "maxLength": 200},
         "effort": {"type": "string", "minLength": 1, "maxLength": 32},
         "provider": {"description": "Model provider", "type": "string", "minLength": 1, "maxLength": 64},
+        "readOnly": {"description": "Read-only", "type": "boolean"},
         "report": {"description": "false: silent", "type": "boolean"},
         "mode": {"type": "string", "enum": ["chat", "terminal"]},
-        "checkout": {"description": "own: isolated worktree", "type": "string", "enum": ["own", "shared"]},
-        "branch": {"description": "Own checkout branch", "type": "string", "minLength": 1, "maxLength": 200},
-        "repo": {"description": "Repo to branch from", "type": "string", "minLength": 1, "maxLength": 4096},
-        "project": {"description": "Target project (Space @Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
-        "resume": {"description": "sessionId or closed remote worker", "type": "string", "minLength": 1, "maxLength": 4096},
+        "checkout": {"description": "own: worktree", "type": "string", "enum": ["own", "shared"]},
+        "branch": {"description": "Branch", "type": "string", "minLength": 1, "maxLength": 200},
+        "repo": {"description": "Repo", "type": "string", "minLength": 1, "maxLength": 4096},
+        "project": {"description": "Project (@Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
+        "resume": {"description": "Session id", "type": "string", "minLength": 1, "maxLength": 4096},
         "host": {"description": "Host, auto, or os/arch", "type": "string", "minLength": 1, "maxLength": 200},
-        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"},
+        "uncommitted": {"description": "Carry dirty files", "type": "boolean"},
         "group": {
-          "description": "Completion barrier group id linking sibling workers",
+          "description": "Barrier group id",
           "type": "string",
           "minLength": 1,
           "maxLength": 128
         },
         "groupPolicy": {
-          "description": "best_effort (default) or first_fail",
+          "description": "default: best_effort",
           "type": "string",
           "enum": ["best_effort", "first_fail"]
         },
         "groupTimeoutMs": {
-          "description": "Barrier timeout ms (default 600000)",
+          "description": "Timeout ms",
           "type": "integer",
           "minimum": 1000,
           "maximum": 3600000
@@ -1287,7 +1307,7 @@
       "name": "agent_teammate",
       "row": {"verb": "send", "kind": "edit", "icon": "share", "target": ["to {to}"], "detail": ["{kind}", "{title}"]},
       "method": "agent.teammate",
-      "description": "Send work request, artifact, status to teammate.",
+      "description": "Send typed Story Deck work_request (with pages/files), artifact, or status to teammate.",
       "properties": {
         "to": {"type": "string", "minLength": 1, "maxLength": 120},
         "kind": {"type": "string", "enum": ["work_request", "artifact", "status"]},
@@ -1299,6 +1319,11 @@
           "maxItems": 4,
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
         },
+        "files": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "minLength": 1, "maxLength": 240}
+        },
         "requestId": {"type": "string", "minLength": 32, "maxLength": 32},
         "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
         "taskId": {"type": "integer", "minimum": 1}
@@ -1308,7 +1333,7 @@
     },
     {
       "name": "sign_in",
-      "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
+      "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}", "{why}"]},
       "method": "plugins.signin",
       "description": "Sign-in card: atlassian, aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
@@ -1334,7 +1359,7 @@
     },
     {
       "name": "ask",
-      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}"]},
+      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}", "{title}", "{edit}"]},
       "method": "agent.ask",
       "description": "Ask lead/person/teammate.",
       "properties": {
@@ -1381,6 +1406,7 @@
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
         },
         "edit": {"description": "Open questionId to edit", "type": "string", "minLength": 1, "maxLength": 64},
+        "updating": {"description": "With edit: hold open ask while revising it yourself", "type": "boolean"},
         "withdraw": {"description": "With edit: cancel call", "type": "boolean"},
         "task": {"description": "Task # to attach (required for @Chief / multi-task asks)", "type": "integer", "minimum": 1},
         "workId": {"description": "Work id (e.g. #7) to attach", "type": "string", "minLength": 1, "maxLength": 64}
@@ -1461,7 +1487,7 @@
     },
     {
       "name": "decide",
-      "row": {"verb": "decide", "kind": "edit", "icon": "board", "target": ["decision #{decision}", "{text}"]},
+      "row": {"verb": "decide", "kind": "edit", "icon": "board", "target": ["decision #{decision}", "{text}", "{why}"]},
       "method": "decision.keep",
       "description": "Keep project decisions.",
       "properties": {
@@ -1635,7 +1661,15 @@
         "verb": "trigger",
         "kind": "edit",
         "icon": "bolt",
-        "target": ["{title}"],
+        "target": [
+          "{title}",
+          "after CI on {ci}",
+          "after Rundeck run {rundeck}",
+          "for {process}",
+          "for {agent}",
+          "daily at {daily}",
+          "{prompt}"
+        ],
         "detail": [
           "after CI on {ci}",
           "after Rundeck run {rundeck}",
@@ -1696,7 +1730,7 @@
     {
       "name": "git_commit",
       "alwaysLoad": true,
-      "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}"]},
+      "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}", "{paths}"]},
       "method": "git.commit",
       "description": "Commit only the lines you wrote.",
       "properties": {
@@ -1942,7 +1976,7 @@
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "desktop.drive",
       "answer": "image",
-      "description": "Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill).",
+      "description": "Drive native desktop apps (QuickJS AX snapshots, 1-shot verbs, clipboard/image paste, Vault fill).",
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
         "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
@@ -2130,9 +2164,10 @@
         "recipientLabel": {"type": "string", "maxLength": 120},
         "allowedActions": {
           "type": "array",
-          "maxItems": 4,
-          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward"]}
+          "maxItems": 5,
+          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward", "reply"]}
         },
+        "pageRevision": {"type": "string", "maxLength": 64},
         "responsePolicy": {"type": "string", "enum": ["single_use", "multi_response"]},
         "ttlSeconds": {"type": "integer", "minimum": 60, "maximum": 7776000},
         "passcode": {"description": "Optional recipient passcode/PIN (4-64 chars; never echoed in cards or stored raw)", "type": "string", "minLength": 4, "maxLength": 64},
@@ -2163,6 +2198,62 @@
         "triggerId": {"type": "integer", "minimum": 1},
         "cascade": {"type": "boolean"},
         "reason": {"type": "string", "maxLength": 500}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_reply",
+      "row": {"verb": "reply", "kind": "edit", "icon": "share", "target": ["request {id}", "external thread"]},
+      "method": "request.reply",
+      "description": "Post an E2EE sender follow-up message, revised artifact, or file attachments into an active external approval thread.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "kind": {"type": "string", "enum": ["reply", "revise"]},
+        "text": {"type": "string", "maxLength": 8192},
+        "actorName": {"type": "string", "maxLength": 120},
+        "isAgent": {"type": "boolean"},
+        "fileUpdateLabel": {"type": "string", "maxLength": 240},
+        "pageId": {"description": "32-char local artifact id (re-shared under the same #key) or 22-char shared page id", "type": "string", "maxLength": 64},
+        "pageRevision": {"type": "string", "maxLength": 64},
+        "files": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {"type": "string", "maxLength": 1024}
+        },
+        "agentStatus": {"type": "string", "enum": ["idle", "working"]},
+        "statusLabel": {"type": "string", "maxLength": 240}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_status",
+      "row": {"verb": "update", "kind": "edit", "icon": "share", "target": ["request {id}", "external status"]},
+      "method": "request.status",
+      "description": "Update live agent status (idle or working) and optional page revision on an active external approval thread.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "state": {"type": "string", "enum": ["idle", "working"]},
+        "actorName": {"type": "string", "maxLength": 120},
+        "label": {"type": "string", "maxLength": 240},
+        "pageRevision": {"type": "string", "maxLength": 64}
+      },
+      "required": ["state"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_read",
+      "row": {"verb": "read", "kind": "read", "icon": "share", "target": ["request {id}", "external thread"]},
+      "method": "request.read",
+      "description": "Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "downloadUploadId": {"type": "string", "maxLength": 64},
+        "saveToPath": {"type": "string", "maxLength": 1024}
       },
       "required": [],
       "gatewayOnly": true
@@ -2338,9 +2429,9 @@
       "row": {"verb": "list", "kind": "read", "icon": "folder", "target": ["{orgId}", "projects"]},
       "method": "project.list",
       "offered": "space_chief",
-      "description": "List Space/org projects with RBAC capabilities, activity, and grouping hints.",
+      "description": "List Space/org projects, RBAC, activity, grouping hints.",
       "properties": {
-        "refreshCatalog": {"type": "boolean", "description": "Conditional ETag catalog refresh"},
+        "refreshCatalog": {"type": "boolean", "description": "Conditional ETag refresh"},
         "includeArchived": {"type": "boolean"},
         "includeGroupingHints": {"type": "boolean"},
         "orgId": {"type": "string", "minLength": 1, "maxLength": 128}
@@ -2352,7 +2443,7 @@
       "row": {"verb": "plan", "kind": "read", "icon": "folder", "target": ["{summary}", "project changes"]},
       "method": "project.plan",
       "offered": "space_chief",
-      "description": "Dry-run, validate RBAC/boundaries, order operations, and preview diffs.",
+      "description": "Dry-run, validate RBAC, order ops, preview diffs.",
       "properties": {
         "summary": {"type": "string", "maxLength": 200},
         "operations": {
@@ -2397,6 +2488,7 @@
               "slug": {"type": "string", "minLength": 1, "maxLength": 80},
               "description": {"type": "string", "maxLength": 500},
               "defaultAccess": {"type": "string", "enum": ["all_members", "assigned_only"]},
+              "defaultProjectRole": {"type": "string", "enum": ["viewer", "contributor"]},
               "discoverable": {"type": "boolean"},
               "folder": {"type": "string", "maxLength": 4096},
               "initGit": {"type": "boolean"},
@@ -2444,7 +2536,7 @@
       "row": {"verb": "apply", "kind": "edit", "icon": "folder", "target": ["{planId}", "project plan"]},
       "method": "project.apply",
       "offered": "space_chief",
-      "description": "Apply a validated planId (blocks on human approval for bulk, merge, or org writes).",
+      "description": "Apply a planId (approval gate for bulk/merge/org writes).",
       "properties": {
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
         "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
@@ -2456,7 +2548,7 @@
       "row": {"verb": "undo", "kind": "edit", "icon": "folder", "target": ["{batchUndoToken}", "project changes"]},
       "method": "project.undo",
       "offered": "space_chief",
-      "description": "Roll back reversible local ops from a batchUndoToken in reverse order.",
+      "description": "Roll back reversible local ops via batchUndoToken.",
       "properties": {
         "batchUndoToken": {"type": "string", "minLength": 1, "maxLength": 128}
       },
@@ -2566,7 +2658,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 32,
-          "description": "Org ops (group_*, grant_*, *_request_*, invite_*, member_*, project_break_glass, shed_*, lease_takeover, device_*, repo_rule_*, git_connection_delete, federation_*)",
+          "description": "Ops array (supports group_create ref -> $ref groupId chaining). Call guide(tool: \"org_plan\") for exact op names & fields.",
           "items": {"type": "object"}
         }
       },

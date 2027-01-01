@@ -2,6 +2,9 @@ import type {
   Account,
   Channel,
   DeviceRole,
+  ErrorCode,
+  LiveRole,
+  PageAccessLevel,
   Platform,
   TeamAccess,
 } from "@sikemux/protocol";
@@ -25,6 +28,14 @@ export interface AuthProviderContext {
   db: Kysely<Tables>;
   log: Logger;
   standingCache: StandingCache;
+  /** Wakes local and cross-pod /v1/live sockets and invalidates standing caches for `userId`. */
+  notifyAccount?: (userId: string) => Promise<void>;
+}
+
+export interface SessionStandingInput {
+  userId: string;
+  sessionId: string;
+  role: LiveRole;
 }
 
 export interface DeviceRegistrationEvent {
@@ -140,6 +151,138 @@ export interface CloudStateScopeExtension {
   ) => Promise<void>;
 }
 
+export type { PageAccessLevel };
+
+export type PagePublishPhase = "put" | "upload_start" | "upload_commit";
+
+export interface PagePublishAuthzInput {
+  pageId: string;
+  userId: string;
+  accessLevel: PageAccessLevel;
+  /** Explicit access level sent by the client, or null when omitted. */
+  requestedAccessLevel: PageAccessLevel | null;
+  orgId: string | null;
+  projectId: string | null;
+  isUpdate: boolean;
+  currentAccessLevel: PageAccessLevel | null;
+  currentOrgId: string | null;
+  currentProjectId: string | null;
+  /**
+   * Distinguishes pre-flight upload session setup (`"upload_start"`, which does not mutate
+   * `pages`) from actual `pages` mutations (`"put"` and `"upload_commit"`).
+   */
+  phase?: PagePublishPhase;
+}
+
+export interface PageAccessPublishDecision {
+  allowed: boolean;
+  /** Resolved access level after applying org policy / single-tenant OIDC defaults. */
+  accessLevel?: PageAccessLevel;
+  /** Resolved org ID (e.g. auto-bound tenant org on self-hosted OIDC). */
+  orgId?: string | null;
+  /** Resolved project ID (optional). */
+  projectId?: string | null;
+  status?: 400 | 401 | 403 | 404;
+  code?: ErrorCode;
+  message?: string;
+}
+
+export interface PageAccessViewDecision {
+  allowed: boolean;
+  status?: 401 | 403;
+  code?: "org_sign_in_required" | "org_access_denied";
+  message?: string;
+  /** Safe org branding shown on the sign-in / access-denied gate (only after X-Page-Proof passes). */
+  org?: { id: string; name: string };
+}
+
+export interface PageAccessExtension {
+  /**
+   * Authorizes publishing (or updating) a shared page and resolves its effective access scope
+   * (enforcing org policy such as `allowPublicLinks`, `defaultLinkAccess`, and single-tenant
+   * OIDC org auto-binding).
+   */
+  authorizePublish?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: PagePublishAuthzInput,
+  ) => Promise<PageAccessPublishDecision>;
+  /**
+   * Authorizes viewing a non-public shared page after `X-Page-Proof` has been verified.
+   * Must enforce live membership (never trusting stale JWT claims).
+   */
+  authorizeView?: (
+    db: Kysely<Tables>,
+    params: {
+      pageId: string;
+      ownerUserId: string;
+      accessLevel: Exclude<PageAccessLevel, "public">;
+      orgId: string | null;
+      projectId: string | null;
+      viewerUserId: string | null;
+    },
+  ) => Promise<PageAccessViewDecision>;
+  /**
+   * Authorizes in-place access scope switching via `PATCH /v1/pages/:id/access`
+   * (creator/owner or org admin) and enforces org link-sharing policy.
+   */
+  authorizeChangeAccess?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: {
+      pageId: string;
+      actorUserId: string;
+      ownerUserId: string;
+      currentAccessLevel: PageAccessLevel;
+      currentOrgId: string | null;
+      currentProjectId: string | null;
+      nextAccessLevel: PageAccessLevel;
+      nextOrgId: string | null;
+      nextProjectId: string | null;
+    },
+  ) => Promise<PageAccessPublishDecision>;
+}
+
+export type AskInboxAction =
+  | "create"
+  | "read"
+  | "add_keys"
+  | "answer"
+  | "snooze"
+  | "unsnooze"
+  | "withdraw"
+  | "edit";
+
+export interface AskInboxAccessInput {
+  userId: string;
+  deviceKey: string | null;
+  via: Identity["via"];
+  action: AskInboxAction;
+  askId?: string;
+  originHostId?: string;
+  orgId?: string | null;
+  recipientDeviceIds?: readonly string[];
+  requestedDeviceId?: string | null;
+}
+
+export interface AskInboxAccessDecision {
+  allowed: boolean;
+  status?: 401 | 403 | 404;
+  code?: ErrorCode;
+  message?: string;
+}
+
+export interface AskInboxAccessExtension {
+  /**
+   * Authorizes a person-scoped Ask Inbox operation before reading, creating, wrapping keys,
+   * or transitioning asks. Omitting this hook (or returning `{ allowed: true }`) defaults to
+   * allow for MIT personal/Cloud accounts; extensions (e.g. sikemux-ee) can enforce org
+   * membership, standing, device approval, and org policy here.
+   */
+  authorize?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: AskInboxAccessInput,
+  ) => Promise<AskInboxAccessDecision>;
+}
+
 /**
  * Additive composition seam for extensions built on top of the MIT solo server.
  * Every hook is optional and falls back to solo behavior when omitted.
@@ -154,6 +297,10 @@ export interface ServerExtension {
   extraCorsHeaders?: readonly string[];
   /** Optional Cloud State scope authorization and membership provider (e.g. EE project grants). */
   cloudStateScope?: CloudStateScopeExtension;
+  /** Optional shared-page access policy and live org-membership gate (e.g. EE org-only links). */
+  pageAccess?: PageAccessExtension;
+  /** Optional access policy hook for E2EE Person-Scoped Ask Inbox (e.g. EE org/standing/policy checks). */
+  inboxAccess?: AskInboxAccessExtension;
   /** Mounted before the per-IP rate limiter (for external webhooks with their own limits). */
   registerPreLimitRoutes?: (app: Hono<Env>, services: Services) => void;
   /** Optional middleware hook mounted after CORS and before /v1 routes (e.g. license entitlement & seat-cap guards). */
@@ -250,6 +397,15 @@ export interface ServerExtension {
     db: Kysely<Tables>,
     params: { userId: string; key: string; role: DeviceRole },
   ) => Promise<DeviceStandingResult>;
+  /**
+   * Optional standing check for an authenticated session (e.g. OIDC web/mobile session revocation)
+   * invoked on /v1/live handshakes, token renewals, and wakes. Returning `false` rejects or closes
+   * the connection immediately.
+   */
+  isSessionStanding?: (
+    db: Kysely<Tables>,
+    input: SessionStandingInput,
+  ) => Promise<boolean>;
   /** Optional org autonomy / YOLO policy extension hook. */
   orgAutonomyPolicy?: OrgAutonomyPolicyExtension;
 

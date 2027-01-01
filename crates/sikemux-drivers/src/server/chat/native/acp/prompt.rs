@@ -5,12 +5,14 @@ use agent_client_protocol::schema::v1::{CancelNotification, PromptRequest, AGENT
 use serde::Serialize;
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
+use sikemux_view::chat::StopReason;
 
 use crate::acp::air;
 use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 use crate::server::chat::prompt::{command_parts, prompt_blocks};
 use crate::sessions;
 
+use super::super::super::states;
 use super::super::antigravity;
 use super::super::pending::Purpose;
 use super::super::rpc::{error_text, Rpc, Sent};
@@ -47,6 +49,28 @@ pub(super) struct PromptTarget {
 }
 
 impl Driver {
+    pub(super) fn finish_turn(&self, turn: u64, end: TurnEnd) {
+        if self.antigravity {
+            let state = match &end {
+                TurnEnd::Completed(response) | TurnEnd::CompletedAndRebind(response) => {
+                    if response.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
+                        states::Task::Stopped
+                    } else {
+                        states::Task::Completed
+                    }
+                }
+                TurnEnd::Broken(_) => states::Task::Stopped,
+                TurnEnd::Failed { .. }
+                | TurnEnd::FailedAndRebind { .. }
+                | TurnEnd::Refused(_)
+                | TurnEnd::RestartSession { .. }
+                | TurnEnd::PoisonedSession { .. } => states::Task::Failed,
+            };
+            self.finish_background_commands(state);
+        }
+        self.sink.end_turn(turn, end);
+    }
+
     pub(super) async fn call(
         &self,
         method: &str,
@@ -81,6 +105,7 @@ impl Driver {
         )?;
         let blocks = with_pictures(blocks, images);
         let request = params(PromptRequest::new(session_id.clone(), blocks))?;
+        self.finish_background_commands(states::Task::Stopped);
         let (compact_done, defer) = {
             let mut turns = self.turns.locked();
             turns.prompted = turn;
@@ -116,7 +141,7 @@ impl Driver {
             return self.send_prompt(turn, request);
         }
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             driver
                 .dispatch_prompt(
                     turn,
@@ -144,7 +169,7 @@ impl Driver {
             turns.gone
         };
         if !gone {
-            self.sink.end_turn(
+            self.finish_turn(
                 turn,
                 TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
             );
@@ -164,7 +189,7 @@ impl Driver {
             turns.gone
         };
         if !gone {
-            self.sink.end_turn(turn, TurnEnd::Refused(error));
+            self.finish_turn(turn, TurnEnd::Refused(error));
         }
     }
 
@@ -234,19 +259,30 @@ impl Driver {
                 let compact_settled = {
                     let mut turns = self.turns.locked();
                     let was = std::mem::take(&mut turns.compacting);
+                    let acted = std::mem::take(&mut turns.compact_acted);
+                    let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
                     if was {
-                        turns.start_post_compact_drain();
+                        if !acted {
+                            turns.start_post_compact_drain();
+                        }
                         turns.compact_done.notify_waiters();
-                        Some(turns.prompt_settled.clone().notified_owned())
+                        Some((
+                            turns.prompt_settled.clone().notified_owned(),
+                            ended_unprompted,
+                        ))
                     } else {
                         None
                     }
                 };
-                if let Some(compact_settled) = compact_settled {
+                if let Some((compact_settled, ended_unprompted)) = compact_settled {
                     if let Ok(cancel) = params(CancelNotification::new(session_id.clone())) {
                         let _ = self.rpc.notify(AGENT_METHOD_NAMES.session_cancel, cancel);
                     }
                     self.sink.compaction_over();
+                    if ended_unprompted {
+                        self.finish_background_commands(states::Task::Stopped);
+                        self.sink.work_ended(StopReason::Cancelled);
+                    }
                     let _ = tokio::time::timeout(COMPACT_CANCEL_SETTLE, compact_settled).await;
                 }
             }
@@ -264,10 +300,11 @@ impl Driver {
         }
         let log = if self.antigravity {
             let lookup = session_id.clone();
-            let last =
-                tokio::task::spawn_blocking(move || sessions::antigravity::last_step(&lookup))
-                    .await
-                    .unwrap_or(-1);
+            let last = sikemux_base::runtime::spawn_blocking(move || {
+                sessions::antigravity::last_step(&lookup)
+            })
+            .await
+            .unwrap_or(-1);
             Some((session_id.clone(), last))
         } else {
             None
@@ -353,7 +390,7 @@ impl Driver {
             )
             .map_err(|error| describe(&error))?;
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             driver.drive_prompt(turn, request, sent).await;
         });
         Ok(())
@@ -470,7 +507,7 @@ impl Driver {
                 .and_then(|request| self.send_prompt(turn, request));
             if let Err(error) = sent {
                 self.turns.locked().unanswered = 0;
-                self.sink.end_turn(turn, TurnEnd::Refused(error));
+                self.finish_turn(turn, TurnEnd::Refused(error));
             }
         } else {
             self.finish_answered(turn, answer);
@@ -536,8 +573,8 @@ impl Driver {
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
                     let driver = self.clone();
                     let was_manual_compact = manual_compact.is_some();
-                    tokio::spawn(async move {
-                        let log = tokio::task::spawn_blocking(move || {
+                    sikemux_base::runtime::spawn_task(async move {
+                        let log = sikemux_base::runtime::spawn_blocking(move || {
                             let log = sessions::antigravity::turn_log(&session, before)?;
                             Some((log, session))
                         })
@@ -669,7 +706,7 @@ impl Driver {
                 }
             }
         };
-        self.sink.end_turn(turn, end);
+        self.finish_turn(turn, end);
     }
 
     pub(super) fn note_antigravity_mid_turn_compaction(
@@ -818,7 +855,7 @@ impl Driver {
                 }
             }
         };
-        self.sink.end_turn(turn, end);
+        self.finish_turn(turn, end);
     }
 
     /// Retries an Antigravity turn once when a step dropped or paused before tool calls ran.

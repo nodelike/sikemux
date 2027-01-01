@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use tokio_websockets::{CloseCode, Message, ServerBuilder, WebSocketStream};
 
 use super::*;
-use crate::socket::OVER_LIMIT_WAIT;
+use crate::socket::{OVER_LIMIT_WAIT, PENDING_APPROVAL_WAIT};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -19,6 +19,7 @@ struct Fake {
     applied: Mutex<Vec<i64>>,
     links: Mutex<Vec<Link>>,
     removed: Mutex<Option<Option<RevokeReason>>>,
+    pending_approval: Mutex<Vec<Option<String>>>,
     pushed: Mutex<Vec<(Push, PushResult)>>,
 }
 
@@ -31,6 +32,7 @@ impl Fake {
             applied: Mutex::new(Vec::new()),
             links: Mutex::new(Vec::new()),
             removed: Mutex::new(None),
+            pending_approval: Mutex::new(Vec::new()),
             pushed: Mutex::new(Vec::new()),
         })
     }
@@ -85,6 +87,14 @@ impl Account for Fake {
     fn removed(&self, reason: Option<RevokeReason>) {
         *self.removed.lock().unwrap() = Some(reason);
         *self.want.lock().unwrap() = Want::Stop;
+    }
+
+    fn pending_approval(&self, reason: Option<String>) {
+        self.pending_approval.lock().unwrap().push(reason);
+    }
+
+    fn is_pending_approval(&self) -> bool {
+        !self.pending_approval.lock().unwrap().is_empty()
     }
 
     fn pushed(&self, push: Push, result: PushResult) {
@@ -175,10 +185,17 @@ impl Peer {
             .await;
     }
 
-    async fn close(mut self, code: u16) {
+    async fn close(self, code: u16) {
+        self.close_with_reason(code, "").await;
+    }
+
+    async fn close_with_reason(mut self, code: u16, reason: &str) {
         let _ = self
             .socket
-            .send(Message::close(Some(CloseCode::try_from(code).unwrap()), ""))
+            .send(Message::close(
+                Some(CloseCode::try_from(code).unwrap()),
+                reason,
+            ))
             .await;
         let _ = tokio::time::timeout(WAIT, self.socket.next()).await;
     }
@@ -574,4 +591,76 @@ async fn a_burst_of_pushes_stays_under_the_servers_message_limit() {
     *account.want.lock().unwrap() = Want::Stop;
     changed.send(()).unwrap();
     finished(task).await;
+}
+
+#[tokio::test]
+async fn a_host_pending_approval_waits_without_signing_out() {
+    let server = Server::new().await;
+    let account = Fake::new(Want::Stay);
+    let (_changed, mut watching) = watch::channel(());
+    let app = LiveApp {
+        platform: crate::protocol::Platform::Macos,
+        version: "0.0.0-test".into(),
+    };
+    let url = url(&server.base());
+    let outbox = Outbox::default();
+    let ended = session(&*account, &url, None, &app, &outbox, &mut watching);
+    let pending = async {
+        server
+            .greet(&account)
+            .await
+            .close_with_reason(4423, "Awaiting organization admin device approval")
+            .await;
+    };
+    let (ended, ()) = tokio::join!(ended, pending);
+    let Ended::Retry { hint, .. } = ended else {
+        panic!("pending approval must retry cleanly instead of stopping");
+    };
+    assert!(hint.is_some_and(|wait| wait >= PENDING_APPROVAL_WAIT));
+    assert_eq!(
+        *account.removed.lock().unwrap(),
+        None,
+        "pending approval must NEVER call removed / sign the host out"
+    );
+    assert_eq!(
+        account.pending_approval.lock().unwrap().as_slice(),
+        &[Some(
+            "Awaiting organization admin device approval".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_previously_pending_host_rejected_with_4401_fails_closed() {
+    let server = Server::new().await;
+    let account = Fake::new(Want::Stay);
+    // Simulate a host that was previously flagged as pending approval.
+    account.pending_approval(Some("Awaiting org admin approval".into()));
+    assert!(account.is_pending_approval());
+
+    let (_changed, mut watching) = watch::channel(());
+    let app = LiveApp {
+        platform: crate::protocol::Platform::Macos,
+        version: "0.0.0-test".into(),
+    };
+    let url = url(&server.base());
+    let outbox = Outbox::default();
+    let ended = session(&*account, &url, None, &app, &outbox, &mut watching);
+    let rejected = async {
+        server
+            .greet(&account)
+            .await
+            .close_with_reason(4401, "device not permitted")
+            .await;
+    };
+    let (ended, ()) = tokio::join!(ended, rejected);
+    assert!(
+        matches!(ended, Ended::Done),
+        "rejected/revoked device receiving 4401 must fail closed with Ended::Done"
+    );
+    assert_eq!(
+        *account.removed.lock().unwrap(),
+        Some(None),
+        "4401 rejection must call account.removed(None)"
+    );
 }

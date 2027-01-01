@@ -1,15 +1,4 @@
 /* The universal reader: files rail, viewers and the Ledger and deck looks. */
-.rd .sh-brand .sh-brand-wide {
-  width: 87px;
-  height: 18px;
-}
-
-.rd .sh-brand .sh-brand-mark {
-  display: none;
-  width: 20px;
-  height: 20px;
-}
-
 .rd-name {
   display: flex;
   align-items: center;
@@ -56,6 +45,7 @@
 }
 
 .rd-view {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -341,6 +331,34 @@
   margin-top: 14px;
   border: 0;
   cursor: pointer;
+}
+
+/* Clears a workbook's sheet tabs. */
+.sh-btn.rd-float {
+  position: absolute;
+  right: 16px;
+  bottom: 40px;
+  z-index: 5;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+
+/* Room for the corner button, so no cell, slide or picture ends up under it. */
+.rd-view:has(> .rd-float) .ld-scroll {
+  padding: 0 60px 56px 0;
+}
+
+.rd-view:has(> .rd-float) .rd-image,
+.dk-stage:has(> .rd-float) {
+  border-right: 44px solid var(--surface-sunken);
+}
+
+.dk-stage > .rd-float {
+  right: -28px;
+  bottom: 16px;
 }
 
 .rd-toast {
@@ -668,6 +686,12 @@
   box-shadow: 0 10px 40px rgb(0 0 0 / 0.5);
 }
 
+.theme-light .dk-shown {
+  box-shadow:
+    0 0 0 1px var(--border),
+    0 8px 28px rgb(0 0 0 / 0.1);
+}
+
 .dk-slide {
   position: relative;
   overflow: hidden;
@@ -750,82 +774,78 @@
   height: 100%;
 }
 
+/* Files in a strip over the view, for a phone or beside an open thread. */
+.rd.stacked .rd-body {
+  flex-direction: column;
+}
+
+.rd.stacked .rd-rail {
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  padding: 8px 8px 8px 12px;
+  border-right: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.rd.stacked .rd-rail-head {
+  margin: 0;
+  padding: 0;
+}
+
+.rd.stacked .rd-rail-head .rd-label,
+.rd.stacked .rd-rail-head .rd-hair {
+  display: none;
+}
+
+.rd.stacked .rd-rows {
+  flex: 1;
+  min-width: 0;
+  flex-direction: row;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+.rd.stacked .rd-row {
+  padding: 5px 10px 5px 5px;
+}
+
+.rd.stacked .rd-row .tl {
+  width: 48px;
+  height: 30px;
+}
+
+.rd.stacked .rd-row .tl-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.rd.stacked .rd-row-meta {
+  display: none;
+}
+
+.rd.stacked .rd-row-name {
+  max-width: 140px;
+}
+
 @media (max-width: 700px) {
   .rd .sh-bar {
     padding: 0 16px;
   }
 
-  .rd .sh-brand .sh-brand-wide {
-    display: none;
-  }
-
-  .rd .sh-brand .sh-brand-mark {
-    display: block;
-  }
-
-  .rd.set .rd-name {
-    display: none;
-  }
-
-  .rd-body {
-    flex-direction: column;
-  }
-
-  .rd-rail {
-    flex-direction: row-reverse;
-    align-items: center;
-    gap: 6px;
-    width: auto;
-    padding: 8px 8px 8px 12px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .rd-rail-head {
-    margin: 0;
-    padding: 0;
-  }
-
-  .rd-rail-head .rd-label,
-  .rd-rail-head .rd-hair {
-    display: none;
-  }
-
-  .rd-rows {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .rd-rows {
-    flex-direction: row;
-    gap: 4px;
-    overflow-x: auto;
-  }
-
-  .rd-row {
-    padding: 5px 10px 5px 5px;
-  }
-
-  .rd-row .tl {
-    width: 48px;
-    height: 30px;
-  }
-
-  .rd-row .tl-icon {
-    width: 16px;
-    height: 16px;
-  }
-
-  .rd-row-meta {
-    display: none;
-  }
-
-  .rd-row-name {
-    max-width: 140px;
-  }
-
   .dk-body {
     flex-direction: column-reverse;
+  }
+
+  .dk-stage:has(> .rd-float) {
+    border-right: 0;
+    border-bottom: 44px solid var(--surface-sunken);
+  }
+
+  .dk-stage > .rd-float {
+    right: 12px;
+    bottom: -32px;
   }
 
   .dk-film {

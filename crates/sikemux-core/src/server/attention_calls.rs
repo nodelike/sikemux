@@ -11,7 +11,7 @@ use sikemux_repo::server::repo_state::RepoParts;
 use sikemux_view::attention::{
     AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionStateView,
 };
-use sikemux_view::calls::{AnswerCallParams, CallState, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, PersonCall};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::connection::blocking;
@@ -95,8 +95,7 @@ pub(crate) async fn flush_deck(
     let deck_calls: Vec<PersonCall> = calls
         .into_iter()
         .filter(|call| {
-            call.state == CallState::Open
-                && call.snoozed_until.is_none()
+            call.waits_on_person()
                 && call.lane == AttentionLane::DecisionDeck
                 && params
                     .project
@@ -148,13 +147,29 @@ pub(crate) async fn release_bundle(
             "that bundled outbound send is already being released",
         ));
     };
+    let raw_agent_id =
+        (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str());
+    plugins::check_org_viewer_git_pr_write_for_context(
+        core,
+        raw_agent_id,
+        &bundle.shown.project,
+        &bundle.shown.tool,
+        &bundle.arguments,
+    )
+    .map_err(CoreError::from)?;
     let caller = Caller {
         agent: bundle.caller_agent.clone(),
         ..Default::default()
     };
     as_caller(
         caller,
-        plugins::run_agent_tool(core, &bundle.shown.tool, bundle.arguments.clone()),
+        plugins::run_agent_tool(
+            core,
+            raw_agent_id,
+            &bundle.shown.project,
+            &bundle.shown.tool,
+            bundle.arguments.clone(),
+        ),
     )
     .await
     .map_err(CoreError::from)?;
@@ -237,17 +252,40 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
     let now = epoch_ms();
     let due = core.attention().due_bundles(now);
     let mut flushed = 0usize;
+    let mut changed = false;
     for bundle in due {
         let Some(_guard) = InFlightBundleGuard::try_acquire(&bundle.shown.id) else {
             continue;
         };
+        let raw_agent_id =
+            (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str());
+        if plugins::check_org_viewer_git_pr_write_for_context(
+            core,
+            raw_agent_id,
+            &bundle.shown.project,
+            &bundle.shown.tool,
+            &bundle.arguments,
+        )
+        .is_err()
+        {
+            if core.attention().remove_bundle(&bundle.shown.id).is_some() {
+                changed = true;
+            }
+            continue;
+        }
         let caller = Caller {
             agent: bundle.caller_agent.clone(),
             ..Default::default()
         };
         match as_caller(
             caller,
-            plugins::run_agent_tool(core, &bundle.shown.tool, bundle.arguments.clone()),
+            plugins::run_agent_tool(
+                core,
+                raw_agent_id,
+                &bundle.shown.project,
+                &bundle.shown.tool,
+                bundle.arguments.clone(),
+            ),
         )
         .await
         {
@@ -263,6 +301,7 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
                         project: bundle.shown.project,
                     });
                     flushed += 1;
+                    changed = true;
                 }
             }
             Err(_) => {
@@ -273,7 +312,7 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
             }
         }
     }
-    if flushed > 0 {
+    if changed {
         core.changed(What::View);
     }
     flushed
@@ -288,11 +327,7 @@ fn build_state(core: &Core) -> AttentionStateView {
     let outbound = core.attention().outbound_summary(now);
     let deck_calls = calls
         .into_iter()
-        .filter(|call| {
-            call.state == CallState::Open
-                && call.snoozed_until.is_none()
-                && call.lane == AttentionLane::DecisionDeck
-        })
+        .filter(|call| call.waits_on_person() && call.lane == AttentionLane::DecisionDeck)
         .collect();
     AttentionStateView {
         snapshot: snap,

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sikemux_accounts::protocol::{StashItem, StashKind};
@@ -55,9 +55,12 @@ pub(super) struct StashState {
 }
 
 impl StashState {
-    pub(super) fn shared() -> &'static Mutex<Self> {
-        static STATE: OnceLock<Mutex<StashState>> = OnceLock::new();
-        STATE.get_or_init(Default::default)
+    pub(super) fn for_server(server_id: &str) -> Arc<Mutex<Self>> {
+        static STATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<StashState>>>>> = OnceLock::new();
+        let mut map = STATES.get_or_init(Default::default).locked();
+        map.entry(server_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(StashState::default())))
+            .clone()
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -156,6 +159,25 @@ pub(super) fn cache_dir(attachment_dir: &Path) -> PathBuf {
     attachment_dir.join(STASH_CACHE_DIR)
 }
 
+fn cache_dir_for_server(attachment_dir: &Path, server_id: &str) -> PathBuf {
+    let base = cache_dir(attachment_dir);
+    if server_id == "cloud" {
+        return base;
+    }
+    let safe: String = server_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    base.join(format!("srv-{safe}"))
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -164,11 +186,21 @@ fn valid_id(id: &str) -> bool {
             .all(|char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_'))
 }
 
+#[cfg(test)]
 pub(super) fn read_cached_file(attachment_dir: &Path, id: &str, most: u64) -> Option<Vec<u8>> {
+    read_cached_file_on(attachment_dir, "cloud", id, most)
+}
+
+pub(super) fn read_cached_file_on(
+    attachment_dir: &Path,
+    server_id: &str,
+    id: &str,
+    most: u64,
+) -> Option<Vec<u8>> {
     if !valid_id(id) {
         return None;
     }
-    let path = cache_dir(attachment_dir).join(id);
+    let path = cache_dir_for_server(attachment_dir, server_id).join(id);
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > most {
         return None;
@@ -176,11 +208,16 @@ pub(super) fn read_cached_file(attachment_dir: &Path, id: &str, most: u64) -> Op
     fs::read(&path).ok()
 }
 
+#[cfg(test)]
 pub(super) fn write_cached_file(attachment_dir: &Path, id: &str, bytes: &[u8]) {
+    write_cached_file_on(attachment_dir, "cloud", id, bytes);
+}
+
+pub(super) fn write_cached_file_on(attachment_dir: &Path, server_id: &str, id: &str, bytes: &[u8]) {
     if !valid_id(id) || bytes.len() as u64 > MAX_DISK_CACHE_BYTES {
         return;
     }
-    let dir = cache_dir(attachment_dir);
+    let dir = cache_dir_for_server(attachment_dir, server_id);
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -196,8 +233,13 @@ pub(super) fn write_cached_file(attachment_dir: &Path, id: &str, bytes: &[u8]) {
     sweep_cache_dir(&dir, MAX_DISK_CACHE_BYTES);
 }
 
+#[cfg(test)]
 pub(super) fn remove_cached_files(attachment_dir: &Path, ids: &[String]) {
-    let dir = cache_dir(attachment_dir);
+    remove_cached_files_on(attachment_dir, "cloud", ids);
+}
+
+pub(super) fn remove_cached_files_on(attachment_dir: &Path, server_id: &str, ids: &[String]) {
+    let dir = cache_dir_for_server(attachment_dir, server_id);
     for id in ids {
         if valid_id(id) {
             let _ = fs::remove_file(dir.join(id));
@@ -227,7 +269,7 @@ fn sweep_cache_dir(dir: &Path, max_bytes: u64) {
     if total <= max_bytes {
         return;
     }
-    files.sort_by_key(|(modified, _, _)| *modified);
+    sikemux_base::sort::by_key(&mut files, |(modified, _, _)| *modified);
     for (_, len, path) in files {
         if total <= max_bytes {
             break;

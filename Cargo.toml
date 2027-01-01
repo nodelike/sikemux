@@ -15,7 +15,7 @@ exclude = ["patches/rustls-platform-verifier"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.10"
+version = "0.6.2"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -130,8 +130,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
-[profile.release.package.serde_json]
-opt-level = 3
 [profile.release.package.ryu]
 opt-level = 3
 [profile.release.package.zmij]
@@ -176,12 +174,16 @@ opt-level = 3
 opt-level = 3
 
 # Git, SQLite, diffs, syntax highlighting, and heavily monomorphized generic/async
-# crates stay at "s" (fast without O3 loop-unroll and monomorphization bloat).
+# crates stay at "s" (fast without O3 loop-unroll and monomorphization bloat;
+# serde_json stays within ~1% of O3 while its inner primitives ryu/zmij/itoa/memchr
+# remain at O3).
 [profile.release.package.tokio]
 opt-level = "s"
 [profile.release.package.serde]
 opt-level = "s"
 [profile.release.package.serde_core]
+opt-level = "s"
+[profile.release.package.serde_json]
 opt-level = "s"
 [profile.release.package.hashbrown]
 opt-level = "s"
@@ -232,13 +234,14 @@ gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6
 gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
 gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
 gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-# GPUI Kit with section-scoped small menu icons, the pointing hand on every click, a find field that keeps
-# the first typed character, and toasts above dialogs; all its crates come from the one commit, so they share types.
-gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
-gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
-gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
-gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
-gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "03b284413b01316eeceaf855d98df61a6ad6db42" }
+# GPUI Kit with section-scoped small menu icons, menu rows that shorten with an ellipsis, the pointing hand on every
+# click, a find field that keeps the first typed character, and toasts above dialogs; all its crates come from the one
+# commit, so they share types.
+gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
+gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
+gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
+gpui-kit = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
+gpui-kit-assets = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
 # crash-handler 0.7 with 0.8.1's fix for crashing child processes, until minidumper-child takes 0.8.
 crash-handler = { git = "https://github.com/sikemux/crash-handling", rev = "7443679fda95eb546cd4ec33100a13d3c6674aab" }
 # irosashi with C Oniguruma and Shiki's injection rules, until frostybee/irosashi takes them.

@@ -65,7 +65,7 @@ impl ShedEnrollmentConfig {
 
     pub fn load(data_dir: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(Self::path(data_dir)).ok()?;
-        serde_json::from_str(&raw).ok()
+        sikemux_base::json::from_str(&raw).ok()
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<PathBuf, String> {
@@ -73,7 +73,7 @@ impl ShedEnrollmentConfig {
             .map_err(|error| format!("create shed data dir failed: {error}"))?;
         let target = Self::path(data_dir);
         let temp = data_dir.join(format!("{SHED_CONFIG_FILE}.tmp.{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(self)
+        let bytes = sikemux_base::json::to_vec_pretty(self)
             .map_err(|error| format!("serialize shed config failed: {error}"))?;
         let mut file = std::fs::File::create(&temp)
             .map_err(|error| format!("create temp shed config failed: {error}"))?;

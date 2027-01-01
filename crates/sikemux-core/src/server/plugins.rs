@@ -32,7 +32,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::plugins::Listed;
 
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
-pub(crate) use super::plugged::{call, explain, manifest, manifests, plugins};
+pub(crate) use super::plugged::{call, explain, is_signed_out, manifest, manifests, plugins};
 pub use super::plugged::{
     Answer, ConnectedM365Account, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins,
     Provided, Sink, StreamEvent,
@@ -343,7 +343,7 @@ pub(crate) fn stream(
     } = call;
     let stream = core.streams().open(connection, id)?;
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let items = stream.clone();
         let sink: Sink = Box::new(move |value| items.push(value));
         let ended = match plugins(&core, &plugin) {
@@ -366,7 +366,7 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
         return Ok(Value::Array(Vec::new()));
     };
     let project = PathBuf::from(project);
-    let remotes = tokio::task::spawn_blocking(move || remote_urls(&project))
+    let remotes = sikemux_base::runtime::spawn_blocking(move || remote_urls(&project))
         .await
         .map_err(|error| error.to_string())?;
     let tools = plugins.agent_tools(&remotes).await;
@@ -403,6 +403,7 @@ pub(crate) async fn call_agent_tool_with_mandate(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    check_org_viewer_git_pr_write(core, request, name, &arguments)?;
     if name == "db_query" {
         if let Some(map) = arguments.as_object_mut() {
             map.remove("forceReadOnly");
@@ -510,11 +511,6 @@ pub(crate) async fn call_agent_tool_with_mandate(
                 | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
             }
         }
-        let scope = if is_external_publish_tool(core, name, &arguments) {
-            sikemux_drivers::policy::ActionScope::ExternalOrProduction
-        } else {
-            sikemux_drivers::policy::ActionScope::Internal
-        };
         let mandate_requires_approval = if let Some(eval) = pre_evaluated_mandate {
             eval.effect == Some(super::action_mandate::MandateEffect::RequireApproval)
         } else if core.action_mandates().has_any_rules() {
@@ -533,8 +529,8 @@ pub(crate) async fn call_agent_tool_with_mandate(
         } else {
             false
         };
-        let yolo = !mandate_requires_approval
-            && agent_bypasses(core, request.agent_id.as_deref(), scope);
+        let yolo =
+            !mandate_requires_approval && agent_bypasses(core, request.agent_id.as_deref());
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -600,16 +596,31 @@ pub(crate) async fn call_agent_tool_with_mandate(
                 candidate.as_ref(),
             );
         }
-        let result = match bypassed_gate {
-            Some(gated) => {
-                let answer = plugins
-                    .call(&gated.plugin, &gated.method, arguments)
-                    .await
-                    .map_err(|failure| explain(&failure))?;
+        let outcome = match bypassed_gate {
+            Some(gated) => plugins.call(&gated.plugin, &gated.method, arguments).await,
+            None => plugins.call_agent_tool(name, arguments).await,
+        };
+        let result = match outcome {
+            Ok(answer) => {
                 tool_ran(core, name);
                 answer
             }
-            None => run_agent_tool(core, name, arguments).await?,
+            Err(failure) => {
+                if is_signed_out(&failure) {
+                    if let Some(agent_id) = request.agent_id.as_deref() {
+                        if let Some(card_reply) = super::sign_in_asks::emit_connector_auth_card(
+                            core,
+                            agent_id,
+                            &failure.plugin,
+                            name,
+                            &failure,
+                        ) {
+                            return Ok(card_reply);
+                        }
+                    }
+                }
+                return Err(explain(&failure));
+            }
         };
         if let Some(cand) = &candidate {
             super::outbound_budget::record_completed(core, cand);
@@ -620,11 +631,7 @@ pub(crate) async fn call_agent_tool_with_mandate(
     .await
 }
 
-pub(crate) fn agent_bypasses(
-    core: &Core,
-    agent_id: Option<&str>,
-    scope: sikemux_drivers::policy::ActionScope,
-) -> bool {
+pub(crate) fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
@@ -636,7 +643,6 @@ pub(crate) fn agent_bypasses(
             .map(|run| run.permission_mode),
     };
     mode == Some(PermissionMode::Bypass)
-        && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
 }
 
 fn collect_json_strings_bounded(
@@ -746,12 +752,16 @@ async fn with_project_repo(
     Ok(arguments)
 }
 
-/// Runs a tool call that may go.
+/// Runs a tool call that may go. `agent_id` must be the raw agent id (never the display name
+/// from `vault::Caller`), and `project` may be empty when only `agent_id` is known.
 pub(crate) async fn run_agent_tool(
     core: &Arc<Core>,
+    agent_id: Option<&str>,
+    project: &str,
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
+    check_org_viewer_git_pr_write_for_context(core, agent_id, project, name, &arguments)?;
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
     };
@@ -789,6 +799,7 @@ pub(crate) fn manifest_tool_origin(core: &Core, tool: &str) -> Option<(String, S
 #[derive(Clone, Debug)]
 struct RemoteToolMeta {
     plugin: String,
+    server_slug: Option<String>,
     raw_tool: String,
     action: String,
     read_only: bool,
@@ -948,6 +959,7 @@ fn record_remote_tools(core: &Core, tools: &[Value]) {
             name.to_owned(),
             RemoteToolMeta {
                 plugin: plugin.to_owned(),
+                server_slug: family_name.map(str::to_owned),
                 raw_tool: raw_tool.to_owned(),
                 action,
                 read_only,
@@ -1108,7 +1120,7 @@ fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteT
         .is_none_or(|entry| entry.modified != modified || entry.len != len);
     if needs_reload {
         let bytes = std::fs::read(&config_path).ok()?;
-        let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+        let parsed: RemoteMcpConfigFile = sikemux_base::json::from_slice(&bytes).ok()?;
         cache.insert(
             config_path.clone(),
             CachedRemoteMcpDisk {
@@ -1138,6 +1150,7 @@ fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteT
                     && tool.annotations.destructive_hint != Some(true);
                 return Some(RemoteToolMeta {
                     plugin: server.id.clone(),
+                    server_slug: (!server.slug.is_empty()).then(|| server.slug.clone()),
                     raw_tool: tool.name.clone(),
                     action,
                     read_only,
@@ -1170,7 +1183,7 @@ fn read_remote_mcp_servers_fresh(core: &Core) -> Option<BTreeMap<String, RemoteM
     let data_dir = core.config().data_dir.as_ref()?;
     let config_path = data_dir.join("plugins").join("remote_mcp.json");
     let bytes = std::fs::read(&config_path).ok()?;
-    let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+    let parsed: RemoteMcpConfigFile = sikemux_base::json::from_slice(&bytes).ok()?;
     Some(parsed.servers)
 }
 
@@ -1429,6 +1442,325 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
             .is_some_and(is_read_only_sql);
     }
     is_read_only_tool(core, tool)
+}
+
+fn is_git_pr_connector_slug(slug: &str) -> bool {
+    let lower = slug.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "bitbucket" | "github" | "gitlab" | "forgejo" | "gitea" | "codeberg" | "azuredevops"
+        )
+    }) || tokens.windows(2).any(|pair| pair == ["azure", "devops"])
+}
+
+fn is_git_pr_server_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    const CODE_HOST_DOMAINS: &[&str] = &[
+        "github.com",
+        "githubcopilot.com",
+        "bitbucket.org",
+        "gitlab.com",
+        "codeberg.org",
+        "gitea.com",
+        "dev.azure.com",
+    ];
+    CODE_HOST_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn split_git_pr_tool_name(tool: &str) -> Option<(&str, &str)> {
+    let stripped = tool
+        .strip_prefix("mcp_")
+        .or_else(|| tool.strip_prefix("mcp."))
+        .unwrap_or(tool);
+    for provider in [
+        "bitbucket",
+        "github",
+        "gitlab",
+        "forgejo",
+        "gitea",
+        "codeberg",
+        "azure_devops",
+    ] {
+        if let Some(rest) = stripped
+            .strip_prefix(provider)
+            .and_then(|rest| rest.strip_prefix('_').or_else(|| rest.strip_prefix('.')))
+        {
+            if !rest.is_empty() {
+                return Some((provider, rest));
+            }
+        }
+    }
+    None
+}
+
+fn is_read_only_git_pr_action_name(action: &str) -> bool {
+    let action_lower = action.trim().to_ascii_lowercase();
+    const READ_ONLY_EXACT: &[&str] = &[
+        "pulls",
+        "pull",
+        "pull_files",
+        "pull_commits",
+        "pull_reviews",
+        "commit_pulls",
+        "commit_authors",
+        "review_feedback",
+        "comments",
+        "issues",
+        "issue",
+        "pipelines",
+        "pipeline",
+        "step_log",
+        "merge_requests",
+        "mr_files",
+        "job_log",
+        "runs",
+        "run",
+        "run_attempt",
+        "run_timing",
+        "workflows",
+        "workflow_file",
+        "workflow_file_at",
+        "annotations",
+        "job_summary",
+        "checks",
+        "artifacts",
+        "pending_approvals",
+        "releases",
+        "branches",
+        "commits",
+        "files",
+        "diff",
+        "timeline",
+        "status",
+        "inbox",
+        "my_repos",
+        "repos",
+        "repositories",
+        "tags",
+        "labels",
+        "milestones",
+        "pull_counts",
+        "issue_counts",
+    ];
+    if READ_ONLY_EXACT.contains(&action_lower.as_str()) {
+        return true;
+    }
+    const READ_PREFIXES: &[&str] = &[
+        "get_",
+        "list_",
+        "read_",
+        "search_",
+        "view_",
+        "show_",
+        "inspect_",
+        "fetch_",
+        "describe_",
+        "find_",
+        "check_",
+        "count_",
+        "download_",
+        "diff_",
+    ];
+    const COMPOUND_WRITE_MARKERS: &[&str] = &[
+        "_or_create",
+        "_or_update",
+        "_or_edit",
+        "_or_delete",
+        "_or_merge",
+        "_and_create",
+        "_and_update",
+        "_and_edit",
+        "_and_delete",
+        "_and_merge",
+        "_and_close",
+        "_and_push",
+        "_and_write",
+    ];
+    READ_PREFIXES
+        .iter()
+        .any(|prefix| action_lower.starts_with(prefix))
+        && !COMPOUND_WRITE_MARKERS
+            .iter()
+            .any(|marker| action_lower.contains(marker))
+}
+
+/// Returns `true` when `tool` is a write-mode Git/PR connector action (built-in code host
+/// plugins such as Bitbucket/GitHub/GitLab/Forgejo, Remote MCP Git/PR servers matched by
+/// slug tokens or code-host URL, or prefix-matched Git/PR tools when manifests are unavailable).
+/// Read-only inspection actions return `false`.
+pub(crate) fn is_git_pr_connector_write(core: &Core, tool: &str, arguments: &Value) -> bool {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((is_code_host, method, row_kind)) =
+        manifests(core).into_iter().find_map(|manifest| {
+            let found = manifest
+                .tools
+                .iter()
+                .find(|each| each.name.eq_ignore_ascii_case(trimmed))?;
+            let kind = found
+                .row
+                .as_ref()
+                .and_then(|row| row.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((manifest.code_host.is_some(), found.method.clone(), kind))
+        })
+    {
+        if !is_code_host {
+            return false;
+        }
+        return sikemux_plugin_api::codehost::writes(&method)
+            || !matches!(row_kind.as_deref(), Some("read" | "search"));
+    }
+    if let Some(meta) = remote_tool_info(core, trimmed) {
+        let slug = sikemux_repo::server::attention::plugin_slug(&meta.plugin);
+        let is_git_pr = is_git_pr_connector_slug(slug)
+            || meta
+                .server_slug
+                .as_deref()
+                .is_some_and(is_git_pr_connector_slug)
+            || meta.server_url.as_deref().is_some_and(is_git_pr_server_url);
+        if !is_git_pr {
+            return false;
+        }
+        return !meta.read_only || !is_read_only_git_pr_action_name(&meta.action);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, action)) = split_git_pr_tool_name(&lower) {
+        return !is_read_only_git_pr_action_name(action);
+    }
+    if is_git_pr_connector_slug(&lower) {
+        return !arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(is_read_only_git_pr_action_name);
+    }
+    false
+}
+
+/// Refuses write-mode Git/PR connector calls when any project binding for `(agent_id, project)`
+/// is read-only (`viewer` / `!can_write` / inactive). Read-only connector actions remain allowed,
+/// and non-org or active contributor/lead org projects are unaffected.
+pub(crate) fn check_org_viewer_git_pr_write_for_context(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    if !is_git_pr_connector_write(core, tool, arguments) {
+        return Ok(());
+    }
+    let req = HarnessRequest {
+        id: String::new(),
+        project: project.to_owned(),
+        agent_id: agent_id.map(str::to_owned),
+        method: "plugins.call".into(),
+        params: Value::Null,
+    };
+    if let Some((project_name, link)) = super::caller::read_only_org_project(core, &req) {
+        return Err(super::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            &format!("Write-mode Git/PR connector action `{tool}`"),
+            Some("(read-only connector actions remain available)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses write-mode direct `(plugin, method)` Git/PR calls when the caller's org project is
+/// read-only (e.g., if a user was downgraded to `viewer` while an approval card was pending).
+pub(crate) fn check_org_viewer_git_pr_direct_call(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    plugin: &str,
+    method: &str,
+) -> Result<(), String> {
+    let is_write = if let Some(raw_tool) = method.strip_prefix("run:") {
+        let slug = sikemux_repo::server::attention::plugin_slug(plugin);
+        let disk_server = read_remote_mcp_servers_fresh(core)
+            .and_then(|servers| servers.into_values().find(|srv| srv.id == plugin));
+        let is_git_pr = is_git_pr_connector_slug(slug)
+            || disk_server.as_ref().is_some_and(|srv| {
+                is_git_pr_connector_slug(&srv.slug) || is_git_pr_server_url(&srv.url)
+            });
+        if !is_git_pr {
+            false
+        } else {
+            let read_only_hint = disk_server.as_ref().is_some_and(|srv| {
+                srv.tools.iter().any(|t| {
+                    t.name == raw_tool
+                        && t.annotations.read_only_hint == Some(true)
+                        && t.annotations.destructive_hint != Some(true)
+                })
+            });
+            !read_only_hint || !is_read_only_git_pr_action_name(raw_tool)
+        }
+    } else if let Some(manifest) = manifests(core).into_iter().find(|m| m.id == plugin) {
+        manifest.code_host.is_some() && sikemux_plugin_api::codehost::writes(method)
+    } else {
+        let slug = sikemux_repo::server::attention::plugin_slug(plugin);
+        is_git_pr_connector_slug(slug)
+            && (sikemux_plugin_api::codehost::writes(method)
+                || !is_read_only_git_pr_action_name(method))
+    };
+    if !is_write {
+        return Ok(());
+    }
+    let req = HarnessRequest {
+        id: String::new(),
+        project: project.to_owned(),
+        agent_id: agent_id.map(str::to_owned),
+        method: "plugins.call".into(),
+        params: Value::Null,
+    };
+    if let Some((project_name, link)) = super::caller::read_only_org_project(core, &req) {
+        return Err(super::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            &format!("Write-mode Git/PR connector action `{plugin}:{method}`"),
+            Some("(read-only connector actions remain available)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses write-mode Git/PR connector calls when the active org project is read-only
+/// (`viewer` / `!can_write` / inactive). Read-only connector actions remain allowed, and
+/// non-org or active contributor/lead org projects are unaffected.
+pub(crate) fn check_org_viewer_git_pr_write(
+    core: &Core,
+    request: &HarnessRequest,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    check_org_viewer_git_pr_write_for_context(
+        core,
+        request.agent_id.as_deref(),
+        &request.project,
+        tool,
+        arguments,
+    )
 }
 
 /// Explicit allowlist of audited first-party read-only inspection plugin tools permitted during

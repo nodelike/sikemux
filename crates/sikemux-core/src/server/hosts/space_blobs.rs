@@ -43,7 +43,7 @@ pub(crate) struct PullSpaceBlobParams {
 
 /// Pushes a blob just stored here to the team's lead host and the project's home host, if any.
 pub(crate) async fn sync_put(core: &Arc<Core>, agent_id: Option<&str>, project: &str, id: &str) {
-    if core.remote().links().is_empty() || !blobs::is_sha256(id) {
+    if core.servers().all_links().is_empty() || !blobs::is_sha256(id) {
         return;
     }
     let targets = sync_targets(core, agent_id, project);
@@ -129,8 +129,8 @@ pub(crate) async fn fetch_from_linked_hosts(core: &Arc<Core>, id: &str) -> bool 
         return false;
     }
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -215,7 +215,7 @@ fn sync_targets(core: &Core, agent_id: Option<&str>, project: &str) -> Vec<Strin
     }
     targets
         .into_iter()
-        .filter(|host| core.remote().link(host).is_some())
+        .filter(|host| core.servers().find_link(host).is_some())
         .collect()
 }
 

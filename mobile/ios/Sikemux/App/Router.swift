@@ -1,67 +1,6 @@
 import Foundation
 import Observation
 
-/// Every screen the app opens, named as the Android app's routes are. Links and notifications name them by path:
-/// `/device/<core>?tab=calls`, `/device/<core>/chat/<agent>`, `/device/<core>/new?project=…`.
-enum Route: Hashable {
-    enum DeviceTab: String {
-        case agents, recent, calls, artifacts
-    }
-
-    case device(core: String, tab: DeviceTab? = nil)
-    case chat(core: String, agent: String)
-    case terminal(core: String, session: UInt64, title: String)
-    /// Every call waiting on the person, scrolled to call `call`.
-    case call(core: String, call: String)
-    case artifact(core: String, id: String, title: String? = nil)
-    case newChat(core: String, project: String? = nil, launcher: String? = nil)
-    case pairing(core: String)
-    case hostSignIn
-    case deleteAccount
-    case share(id: String, key: String?, serverOrigin: String? = nil)
-    case servers
-    case signIn(email: String? = nil)
-
-    /// The route a link names, from its path and query, without the scheme.
-    init?(url: URL) {
-        let parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        // `sikemux://device/x` puts the first word in the host.
-        let words = ([url.host].compactMap { $0 } + url.pathComponents.filter { $0 != "/" })
-        var query: [String: String] = [:]
-        for item in parts?.queryItems ?? [] { query[item.name] = item.value }
-        switch words.first {
-        case "device":
-            guard words.count >= 2 else { return nil }
-            let core = words[1]
-            switch words.count > 2 ? words[2] : nil {
-            case nil: self = .device(core: core, tab: query["tab"].flatMap(DeviceTab.init))
-            case "chat" where words.count > 3:
-                self = .chat(core: core, agent: words[3])
-            case "call" where words.count > 3:
-                self = .call(core: core, call: words[3])
-            case "artifact" where words.count > 3, "page" where words.count > 3:
-                self = .artifact(core: core, id: words[3])
-            case "new": self = .newChat(core: core, project: query["project"], launcher: query["launcher"])
-            case "pairing": self = .pairing(core: core)
-            default: return nil
-            }
-        case "host-sign-in": self = .hostSignIn
-        case "delete-account": self = .deleteAccount
-        case "share":
-            guard words.count >= 2 else { return nil }
-            // A shared chat's key rides in the link's fragment, which never reaches a server.
-            let serverOrigin = query["server"].flatMap { ServerId.canonicalOrigin($0) }
-            self = .share(id: words[1], key: query["key"] ?? parts?.fragment, serverOrigin: serverOrigin)
-        case "servers": self = .servers
-        case "sign-in", "signin": self = .signIn(email: query["email"])
-        default: return nil
-        }
-    }
-
-    /// The screens a link to this one opens over; Home sits at the root underneath.
-    var under: [Route] { [] }
-}
-
 /// The stack of screens over Home.
 @MainActor @Observable
 final class Router {

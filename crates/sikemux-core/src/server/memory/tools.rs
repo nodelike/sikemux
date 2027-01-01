@@ -140,11 +140,12 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 pinned,
                 supersedes,
             } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
+                let store = scope.store();
+                super::mutate::check_agent_memory_write(&core, &agent, &project, store)?;
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
                 });
-                let store = scope.store();
                 let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
                 let said = text.clone();
                 let id = add(
@@ -187,11 +188,12 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 pinned,
                 supersedes,
             } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
+                let store = scope.store();
+                super::mutate::check_agent_memory_write(&core, &agent, &project, store)?;
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
                 });
-                let store = scope.store();
                 let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
                 let said = text.clone();
                 let id = add(
@@ -365,6 +367,12 @@ pub(super) fn words_match_person_turn(said: &[String], rule: &str) -> bool {
         return false;
     }
     let joined = said.join("\n");
+    if super::agent_id_tokens(rule)
+        .into_iter()
+        .any(|token| !super::contains_id_token(&joined, token))
+    {
+        return false;
+    }
     let (said_long, rule_long) = (long_words(&joined), long_words(rule));
     let held_long = rule_long
         .iter()
@@ -1075,9 +1083,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
         if want_rules {
             if query_ref.is_some() {
-                rules.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut rules, |a, b| {
+                    a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+                });
             } else {
-                rules.sort_by_key(|a| std::cmp::Reverse(a.1));
+                sikemux_base::sort::by_key(&mut rules, |a| std::cmp::Reverse(a.1));
             }
             let rules_limit = explicit_limit.unwrap_or(DEFAULT_RULES_LIMIT);
             if let Some(total) = trim_with_limit(&mut rules, Some(rules_limit), false) {
@@ -1115,9 +1125,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         }
         if want_knowledge {
             if query_ref.is_some() {
-                knowledge.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut knowledge, |a, b| {
+                    a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+                });
             } else {
-                knowledge.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut knowledge, |a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
             }
             let knowledge_limit = explicit_limit.unwrap_or(DEFAULT_KNOWLEDGE_LIMIT);
             if let Some(total) = trim_with_limit(&mut knowledge, Some(knowledge_limit), false) {
@@ -1260,9 +1272,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             })
             .collect();
         if query_ref.is_some() {
-            decisions.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+            sikemux_base::sort::by(&mut decisions, |a, b| {
+                a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+            });
         } else {
-            decisions.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            sikemux_base::sort::by(&mut decisions, |a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
         }
         let mut decisions: Vec<Value> = decisions.into_iter().map(|(_, _, _, v)| v).collect();
         let decisions_limit = explicit_limit.unwrap_or(DEFAULT_DECISIONS_LIMIT);

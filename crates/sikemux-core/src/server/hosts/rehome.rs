@@ -27,14 +27,23 @@ use sikemux_process::clock::epoch_ms;
 
 /// Moves the chiefs that lived on `removed`, called `removed_name`, to their new homes. Runs
 /// before this host forgets what `removed` told it.
-pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
-    let me = core.remote().core_id().unwrap_or_default();
+pub(super) fn host_removed(
+    core: &Core,
+    server: &super::super::registry::ServerContext,
+    removed: &str,
+    removed_name: &str,
+) {
+    let me = server
+        .remote
+        .core_id()
+        .or_else(|| core.servers().any_core_id())
+        .unwrap_or_default();
     let gone = "was removed from the account";
     for (identity, lead, count) in core.hosts().copies.chiefs_on(removed) {
         let here = (core.workspaces().projects().into_iter())
             .find(|project| project.identity.as_deref() == Some(identity.as_str()));
         let mut holders = core.hosts().copies.holders(&identity);
-        holders.retain(|host| host != removed && core.remote().link(host).is_some());
+        holders.retain(|host| host != removed && core.servers().find_link(host).is_some());
         holders.extend(here.as_ref().map(|_| me.clone()));
         let mut with_copy = core.hosts().copies.with_copy(&identity);
         with_copy.extend(super::copies::holds_copy(core, &identity).then(|| me.clone()));
@@ -44,7 +53,7 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
         let Some(home) = copied.or_else(|| holders.iter().min()).cloned() else {
             continue;
         };
-        if home == me {
+        if core.servers().is_own_host_id(&home) || home == me {
             let (Some(project), Some(core)) =
                 (here.filter(|project| project.chief.is_none()), core.arc())
             else {
@@ -54,7 +63,7 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
             let written = record::sent_to(&core, removed, &identity);
             core.hosts().team.remove(&lead);
             let removed_name = removed_name.to_owned();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 match taken_up(&core, project, &lead, count, &removed_name, gone, None).await {
                     Ok(_) => {
                         record::send_to(&core, &home, written);
@@ -188,13 +197,19 @@ pub(crate) async fn take_over_here(
         live_standing,
     )
     .await?;
+    let own_home = core
+        .servers()
+        .for_link(&home.host)
+        .and_then(|server| server.remote.core_id())
+        .or_else(|| core.servers().any_core_id())
+        .unwrap_or_default();
     move_workers(
         core,
         &home.host,
         &home.host_name,
         gone,
         &home.agent_id,
-        &core.remote().core_id().unwrap_or_default(),
+        &own_home,
         &identity,
     );
     Ok(chief::OpenedChief { agent_id })
@@ -232,7 +247,7 @@ async fn taken_up(
     gone: &str,
     live_standing: Option<(Vec<ChatContext>, u64)>,
 ) -> CoreResult<String> {
-    if let Some(why) = crate::server::yolo_policy::kept_elsewhere(core, &project.path) {
+    if let Some(why) = crate::server::exec_policy::kept_elsewhere(core, &project.path) {
         return Err(why.into());
     }
     core.workspaces().set_chief(&project.id, lead, count + 1)?;
@@ -330,8 +345,9 @@ fn send_on(
         workers,
         posts: waiting,
     } = waiting;
-    let me = core.remote().core_id().unwrap_or_default();
-    if home == me {
+    let is_self = core.servers().is_own_host_id(home)
+        || (home.is_empty() && core.servers().any_core_id().is_none());
+    if is_self {
         core.hosts().team.remove(lead);
         deliver_here(core, waiting);
         for worker in workers {
@@ -379,7 +395,7 @@ fn deliver_here(core: &Core, waiting: Vec<super::outbox::Post>) {
         .filter(|post| post.method == "deliver")
         .filter_map(|post| serde_json::from_value(post.params).ok())
         .collect();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for carried in carried {
             if let Err(error) = messages::from_host(&core, None, carried, None).await {
                 eprintln!(

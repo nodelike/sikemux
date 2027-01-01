@@ -1048,3 +1048,133 @@ async fn document_ready_unmasks_tab_while_subresources_keep_loading_true() {
     assert!(!snap.tabs[0].loading);
     assert!(snap.tabs[0].document_ready);
 }
+
+#[tokio::test]
+async fn open_artifact_and_reload_tab_at_navigate_on_url_change_and_reload_from_origin_on_same_url()
+{
+    use super::artifacts::SameDocRefresh;
+
+    let manager = BrowserManager::new(Arc::new(StubHost));
+    let agent = "agent-chief";
+    let dir = tempfile::tempdir().unwrap();
+    let page_file = dir.path().join("44cc51e298c84e87b06f23baaac7f481.html");
+    std::fs::write(&page_file, "<!doctype html><p>v1</p>").unwrap();
+    let page_file = sikemux_process::files::real_path(&page_file).unwrap();
+    let canonical_url = manager.local_page_url(&page_file, None, None).unwrap();
+    let stale_url = "http://127.0.0.1:40001/stale-token/44cc51e298c84e87b06f23baaac7f481.html";
+
+    {
+        let mut agents = manager.agents.locked();
+        let entry = agents.entry(agent.to_owned()).or_default();
+        entry.strip.insert(
+            "tab-art".into(),
+            TabPage {
+                title: "Spec".into(),
+                url: stale_url.to_owned(),
+                preview: true,
+                artifact_file: Some(page_file.clone()),
+                ..TabPage::default()
+            },
+        );
+    }
+
+    // 1. open_artifact matching the same artifact_file with a new URL must Navigate and update page.url.
+    let outcome = manager
+        .open_artifact(
+            agent,
+            ArtifactOpen {
+                url: &canonical_url,
+                title: "Spec",
+                group: None,
+                front: false,
+                pin: false,
+                update_existing_only: true,
+                reuse_preview: false,
+                preserve_tab_id: None,
+                into_tab: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ArtifactOutcome::Shown {
+            tab_id: "tab-art".into(),
+            replaced: true,
+        }
+    );
+    assert_eq!(manager.page(agent, "tab-art").unwrap().url, canonical_url);
+
+    // 2. open_artifact with the same URL must use ReloadFromOrigin.
+    manager
+        .open_artifact(
+            agent,
+            ArtifactOpen {
+                url: &canonical_url,
+                title: "Spec",
+                group: None,
+                front: false,
+                pin: false,
+                update_existing_only: true,
+                reuse_preview: false,
+                preserve_tab_id: None,
+                into_tab: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3. reload_tab_at with same URL (or None) uses ReloadFromOrigin; with a different URL it Navigates.
+    manager.reload_tab_at(agent, "tab-art", Some(&canonical_url));
+    manager.reload_tab(agent, "tab-art");
+    let shifted_url = format!("{canonical_url}?v=2");
+    manager.reload_tab_at(agent, "tab-art", Some(&shifted_url));
+    assert_eq!(manager.page(agent, "tab-art").unwrap().url, shifted_url);
+
+    let recorded = manager.recorded_refreshes.locked().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            (
+                "tab-art".to_owned(),
+                SameDocRefresh::Navigate,
+                canonical_url.clone(),
+            ),
+            (
+                "tab-art".to_owned(),
+                SameDocRefresh::ReloadFromOrigin,
+                canonical_url.clone(),
+            ),
+            (
+                "tab-art".to_owned(),
+                SameDocRefresh::ReloadFromOrigin,
+                canonical_url.clone(),
+            ),
+            (
+                "tab-art".to_owned(),
+                SameDocRefresh::ReloadFromOrigin,
+                canonical_url.clone(),
+            ),
+            ("tab-art".to_owned(), SameDocRefresh::Navigate, shifted_url,),
+        ]
+    );
+
+    // 4. Document URL drift check distinguishes hash anchors from pushState / port drift.
+    assert!(crate::tab::same_document_url(
+        Some(&canonical_url),
+        &canonical_url
+    ));
+    assert!(crate::tab::same_document_url(
+        Some(&format!("{canonical_url}#section-2")),
+        &canonical_url
+    ));
+    assert!(!crate::tab::same_document_url(
+        Some("http://127.0.0.1:40001/token/pushed-route"),
+        &canonical_url
+    ));
+    assert!(!crate::tab::same_document_url(
+        Some(&format!("{canonical_url}?pushed=1")),
+        &canonical_url
+    ));
+    assert!(!crate::tab::same_document_url(None, &canonical_url));
+}

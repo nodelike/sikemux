@@ -255,7 +255,7 @@ impl BrowserManager {
 
     async fn picture_in(
         &self,
-        picturer: &tokio::sync::Mutex<Option<crate::preview::Preview>>,
+        slot: &crate::preview::PicturerSlot,
         private: bool,
         agent_id: &str,
         url: &str,
@@ -264,20 +264,22 @@ impl BrowserManager {
     ) -> Result<Vec<u8>, String> {
         let user_agent = fixed.user_agent().unwrap_or_else(crate::user_agent);
         let size = (f64::from(fixed.width), f64::from(fixed.height));
-        let mut picturer = picturer.lock().await;
-        let view = match picturer.as_mut() {
-            Some(view) => {
+        let mut guard = slot.lock().await;
+        // Take ownership out of the slot across `.await` so future cancellation drops `view`
+        // (closing any active or hung preview) instead of stranding it unparked in the slot.
+        let mut view = match guard.take() {
+            Some(mut view) => {
                 view.load(url, size, user_agent);
                 view
             }
-            None => picturer.insert(crate::preview::Preview::open(
+            None => crate::preview::Preview::open(
                 self.host(),
                 agent_id,
                 url,
                 size,
                 user_agent,
                 private,
-            )?),
+            )?,
         };
         let taken = async {
             view.loaded(LOAD_TIMEOUT).await?;
@@ -298,7 +300,23 @@ impl BrowserManager {
             screenshot(view.view(), None, Some(crate::pins::with_room(&area, size))).await
         }
         .await;
-        view.view().hide();
+        if taken.is_ok() {
+            let stamp = slot.return_idle(&mut guard, view);
+            drop(guard);
+            if let Some(manager) = self.this() {
+                crate::spawn(async move {
+                    tokio::time::sleep(crate::preview::PICTURER_IDLE_LINGER).await;
+                    if private {
+                        manager.private_picturer.reap_if_idle(stamp);
+                    } else {
+                        manager.picturer.reap_if_idle(stamp);
+                    }
+                });
+            }
+        } else {
+            drop(view);
+            drop(guard);
+        }
         taken
     }
 

@@ -61,6 +61,7 @@ impl Chat {
                         let looks = Drawn {
                             looks: &looks,
                             reading,
+                            window: None,
                         };
                         row(rows, ix, pen, &looks, window, cx)
                     })

@@ -301,7 +301,11 @@ impl ModelProxy {
             #[cfg(unix)]
             fd: listener.as_raw_fd(),
         };
-        tokio::spawn(accept(Arc::downgrade(core), self.grants.clone(), listener));
+        sikemux_base::runtime::spawn_task(accept(
+            Arc::downgrade(core),
+            self.grants.clone(),
+            listener,
+        ));
         Ok(serving)
     }
 
@@ -337,7 +341,7 @@ async fn accept(core: Weak<Core>, grants: Arc<Grants>, listener: TcpListener) {
             tokio::time::sleep(ACCEPT_RETRY).await;
             continue;
         };
-        tokio::spawn(connection(stream, core.clone(), grants.clone()));
+        sikemux_base::runtime::spawn_task(connection(stream, core.clone(), grants.clone()));
     }
 }
 
@@ -568,7 +572,7 @@ async fn provider_and_key(
     id: String,
     cwd: PathBuf,
 ) -> Result<(Arc<Provider>, Option<String>), Refused> {
-    let found = tokio::task::spawn_blocking(move || {
+    let found = sikemux_base::runtime::spawn_blocking(move || {
         let providers: &Providers = core.workspaces().providers()?;
         let provider = providers.find(&id)?;
         if let Some(org) = &provider.org {

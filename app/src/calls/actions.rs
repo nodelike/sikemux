@@ -231,7 +231,7 @@ impl Workbench {
                     .map(move |call| (place.clone(), call))
             })
             .collect();
-        open.sort_by_key(|(_, call)| std::cmp::Reverse(call.raised_at));
+        sikemux_base::sort::by_key(&mut open, |(_, call)| std::cmp::Reverse(call.raised_at));
         open
     }
 
@@ -246,7 +246,9 @@ impl Workbench {
                     .map(move |call| (place.clone(), call))
             })
             .collect();
-        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
+        sikemux_base::sort::by_key(&mut snoozed, |(_, call)| {
+            (call.snoozed_until, std::cmp::Reverse(call.raised_at))
+        });
         snoozed
     }
 
@@ -255,8 +257,17 @@ impl Workbench {
         let cards = self.calls.read(cx);
         (self.reached_views())
             .flat_map(|(_, view)| &view.calls)
+            .filter(|call| call.waits_on_person() && !cards.is_answered_optimistically(&call.id))
+            .count()
+    }
+
+    /// How many calls an agent is updating on every core this window reaches.
+    pub(super) fn updating_count_everywhere(&self, cx: &App) -> usize {
+        let cards = self.calls.read(cx);
+        (self.reached_views())
+            .flat_map(|(_, view)| &view.calls)
             .filter(|call| {
-                call.state == CallState::Open
+                call.is_updating()
                     && !call.snoozed()
                     && !call.is_forwarded()
                     && !cards.is_answered_optimistically(&call.id)
@@ -357,7 +368,7 @@ impl Workbench {
         }
         of.open
             .sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-        of.settled.sort_by_key(settled_at);
+        sikemux_base::sort::by_key(&mut of.settled, settled_at);
         of
     }
 
@@ -372,6 +383,7 @@ impl Workbench {
                 && !call.snoozed()
                 && !call.is_forwarded()
                 && !cards.is_answered_optimistically(&call.id)
+                && !cards.waits_for_update(call)
                 && waits(call, agent)
         });
         answered_in_chat(open, opened.as_deref())

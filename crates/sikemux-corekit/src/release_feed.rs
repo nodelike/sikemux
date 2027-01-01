@@ -35,10 +35,67 @@ pub struct Feed {
     pub platforms: HashMap<String, Asset>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AssetFile {
+    pub signature: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Asset {
     pub signature: String,
     pub url: String,
+    #[serde(default)]
+    pub zst: Option<AssetFile>,
+}
+
+impl Asset {
+    pub fn zst_asset(&self) -> Option<Self> {
+        self.zst.as_ref().map(|zst| Self {
+            signature: zst.signature.clone(),
+            url: zst.url.clone(),
+            zst: None,
+        })
+    }
+}
+
+/// Validates that an update download URL points to HTTPS on GitHub Releases (or its
+/// GitHub-hosted asset CDN) without embedded credentials.
+pub fn validate_asset_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw).map_err(|error| format!("invalid update URL: {error}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("update URL must not contain credentials".into());
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!("update URL must use https: {}", parsed.scheme()));
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if host == "github.com" {
+        if parsed.path().starts_with("/nodelike/sikemux/releases/") {
+            return Ok(parsed);
+        }
+        return Err(format!(
+            "update URL on github.com must point to nodelike/sikemux releases: {}",
+            parsed.path()
+        ));
+    }
+    if host.ends_with(".githubusercontent.com") {
+        return Ok(parsed);
+    }
+    Err(format!("update URL host is not allowed: {host}"))
+}
+
+fn validate_loopback_test_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw).map_err(|error| format!("invalid update URL: {error}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("update URL must not contain credentials".into());
+    }
+    if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")) {
+        return Ok(());
+    }
+    Err(format!(
+        "loopback test fetch only accepts http://127.0.0.1 or http://[::1]: {raw}"
+    ))
 }
 
 /// A feed's newest release, and the feed as it was, which carries the
@@ -92,6 +149,12 @@ async fn read_feed(url: &'static str) -> Result<Newest, String> {
         .await
         .map_err(|error| error.to_string())?;
     let feed: Feed = serde_json::from_value(raw.clone()).map_err(|error| error.to_string())?;
+    for asset in feed.platforms.values() {
+        validate_asset_url(&asset.url)?;
+        if let Some(zst) = &asset.zst {
+            validate_asset_url(&zst.url)?;
+        }
+    }
     let version = Version::parse(feed.version.trim_start_matches('v'))
         .map_err(|error| format!("the feed's version: {error}"))?;
     Ok(Newest { version, feed, raw })
@@ -102,7 +165,7 @@ async fn read_feed(url: &'static str) -> Result<Newest, String> {
 pub async fn newest(channel: UpdateChannel) -> Result<Newest, String> {
     let reads: Vec<_> = feeds(channel)
         .iter()
-        .map(|url| tokio::spawn(read_feed(url)))
+        .map(|url| sikemux_base::runtime::spawn_task_value(read_feed(url)))
         .collect();
     let mut newest: Option<Newest> = None;
     let mut failure = None;
@@ -160,6 +223,31 @@ pub async fn fetch_verified(
     asset: &Asset,
     key: &PublicKey,
     to: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    validate_asset_url(&asset.url)?;
+    fetch_verified_inner(update, asset, key, to, progress).await
+}
+
+/// Integration-test helper for local loopback HTTP signature fixtures (`tests/update_signatures.rs`).
+/// Production callers must use [`fetch_verified`], which enforces strict HTTPS GitHub Release URLs.
+#[doc(hidden)]
+pub async fn fetch_verified_loopback_for_test(
+    update: &Update,
+    asset: &Asset,
+    key: &PublicKey,
+    to: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    validate_loopback_test_url(&asset.url)?;
+    fetch_verified_inner(update, asset, key, to, progress).await
+}
+
+async fn fetch_verified_inner(
+    update: &Update,
+    asset: &Asset,
+    key: &PublicKey,
+    to: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
     let signature = update.signature(&asset.signature)?;
@@ -191,4 +279,94 @@ pub async fn fetch_verified(
     }
     file.flush().map_err(|error| error.to_string())?;
     check.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_publish_manifest_parses_zst_and_remains_backwards_compatible() {
+        let json = serde_json::json!({
+            "version": "0.6.11-nightly.200",
+            "notes": "Test release",
+            "pub_date": "2026-12-30T00:00:00Z",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "gz-sig",
+                    "url": "https://github.com/nodelike/sikemux/releases/download/v0.6.11-nightly.200/Sikemux.app.tar.gz",
+                    "zst": {
+                        "signature": "zst-sig",
+                        "url": "https://github.com/nodelike/sikemux/releases/download/v0.6.11-nightly.200/Sikemux.app.tar.zst"
+                    }
+                }
+            }
+        });
+
+        let feed: Feed = serde_json::from_value(json.clone()).unwrap();
+        let mac = feed.platforms.get("darwin-aarch64").unwrap();
+        assert_eq!(mac.signature, "gz-sig");
+        assert!(mac.url.ends_with("Sikemux.app.tar.gz"));
+        let zst = mac.zst_asset().unwrap();
+        assert_eq!(zst.signature, "zst-sig");
+        assert!(zst.url.ends_with("Sikemux.app.tar.zst"));
+        assert!(zst.zst.is_none());
+
+        // Older installed clients only know `signature` + `url` and must ignore `zst`.
+        #[derive(Deserialize)]
+        struct LegacyAsset {
+            signature: String,
+            url: String,
+        }
+        #[derive(Deserialize)]
+        struct LegacyFeed {
+            platforms: HashMap<String, LegacyAsset>,
+        }
+        let legacy: LegacyFeed = serde_json::from_value(json).unwrap();
+        let legacy_mac = legacy.platforms.get("darwin-aarch64").unwrap();
+        assert_eq!(legacy_mac.signature, "gz-sig");
+        assert!(legacy_mac.url.ends_with("Sikemux.app.tar.gz"));
+    }
+
+    #[test]
+    fn manifest_without_zst_falls_back_cleanly() {
+        let json = serde_json::json!({
+            "version": "0.6.10",
+            "platforms": {
+                "darwin-aarch64": {
+                    "signature": "gz-sig",
+                    "url": "https://github.com/nodelike/sikemux/releases/download/v0.6.10/Sikemux.app.tar.gz"
+                }
+            }
+        });
+        let feed: Feed = serde_json::from_value(json).unwrap();
+        let mac = feed.platforms.get("darwin-aarch64").unwrap();
+        assert!(mac.zst.is_none());
+        assert!(mac.zst_asset().is_none());
+    }
+
+    #[test]
+    fn asset_url_validation_applies_strictly_to_gz_and_zst() {
+        for good in [
+            "https://github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.gz",
+            "https://github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.zst",
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com/asset.tar.zst",
+        ] {
+            assert!(validate_asset_url(good).is_ok(), "should allow {good}");
+        }
+        for bad in [
+            "http://github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.zst",
+            "file:///tmp/Sikemux.app.tar.zst",
+            "https://evil.example/Sikemux.app.tar.zst",
+            "https://evilgithub.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.zst",
+            "https://evilgithubusercontent.com/asset.tar.zst",
+            "https://github.com/other/repo/releases/download/v0.6.11/Sikemux.app.tar.zst",
+            "https://github.com/nodelike/sikemux/releases/../../other/repo/Sikemux.app.tar.zst",
+            "https://user:pass@github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.zst",
+            "not-a-url",
+        ] {
+            assert!(validate_asset_url(bad).is_err(), "should reject {bad}");
+        }
+    }
 }

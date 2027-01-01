@@ -100,7 +100,12 @@ impl Window {
     /// Registers the standalone headless Linux browser daemon in its dedicated slot so
     /// [`Self::is_open`] stays `false` and Browser Mesh / desktop checks remain accurate.
     pub fn register_headless_browser(&self, client: Arc<ClientConn>) {
-        self.inner.locked().headless_browser = Some(client);
+        let mut inner = self.inner.locked();
+        if client.is_closed() {
+            return;
+        }
+        inner.headless_browser = Some(client);
+        drop(inner);
         self.headless_ready.notify_waiters();
     }
 
@@ -160,6 +165,9 @@ impl Window {
     pub fn register(&self, client: Arc<ClientConn>) {
         let focus = {
             let mut inner = self.inner.locked();
+            if client.is_closed() {
+                return;
+            }
             if inner
                 .clients
                 .last()
@@ -403,5 +411,20 @@ mod tests {
             .expect("answer channel")
             .expect_err("pending call failed");
         assert!(err.contains("headless browser"));
+    }
+
+    #[test]
+    fn closed_client_cannot_register_window_or_headless_browser() {
+        let window = Window::new(1);
+        let (client, _rx) = test_client(99);
+        client.close();
+
+        window.register(client.clone());
+        assert!(!window.is_open());
+        assert_eq!(window.client_id(), None);
+
+        window.register_headless_browser(client);
+        assert!(!window.has_headless_browser());
+        assert_eq!(window.headless_browser_client_id(), None);
     }
 }

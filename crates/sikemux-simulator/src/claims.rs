@@ -57,7 +57,7 @@ impl Claims {
     /// The live claim on a device. One whose program has gone is removed.
     pub fn holder(&self, udid: &str) -> Option<Claim> {
         let path = self.path(udid)?;
-        let claim: Claim = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        let claim: Claim = sikemux_base::json::from_slice(&std::fs::read(&path).ok()?).ok()?;
         if claim.pid != self.pid && !running(claim.pid, &claim.process) {
             let _ = std::fs::remove_file(&path);
             return None;

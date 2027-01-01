@@ -173,7 +173,8 @@ pub fn read(dir: &Path) -> Vec<KeptChat> {
         let read = std::fs::read(&path)
             .map_err(|error| error.to_string())
             .and_then(|bytes| {
-                serde_json::from_slice::<KeptChat>(&bytes).map_err(|error| error.to_string())
+                sikemux_base::json::from_slice::<KeptChat>(&bytes)
+                    .map_err(|error| error.to_string())
             });
         match read {
             Ok(chat) if chats.len() < MAX_KEPT => chats.push(chat),
@@ -243,7 +244,7 @@ impl Keeper {
     pub fn new(dir: Option<&Path>, feed: &str) -> Self {
         let (notes, read) = watch::channel(Note::Nothing);
         if let Some(dir) = dir {
-            tokio::spawn(write(path(dir, feed), read));
+            sikemux_base::runtime::spawn_task(write(path(dir, feed), read));
         }
         Self { notes }
     }
@@ -272,7 +273,7 @@ async fn write(path: PathBuf, mut notes: watch::Receiver<Note>) {
     while notes.changed().await.is_ok() {
         let note = notes.borrow_and_update().clone();
         let path = path.clone();
-        let goes_on = tokio::task::spawn_blocking(move || match note {
+        let goes_on = sikemux_base::runtime::spawn_blocking(move || match note {
             Note::Nothing => true,
             Note::Keep(mut chat) => {
                 chat.seal();

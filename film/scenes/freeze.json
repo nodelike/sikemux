@@ -1,0 +1,48 @@
+[
+  {
+    "when": "order emails",
+    "steps": [
+      {
+        "say": "Reading how the receipt adds its total up.",
+        "perSecond": 80
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "node --test --watch",
+          "description": "Watch the tests"
+        },
+        "result": "# tests 8\n# pass 8\n# fail 0",
+        "ms": 900000
+      }
+    ]
+  },
+  {
+    "when": "refund totals",
+    "steps": [
+      {
+        "say": "Going through every refund path to list where it rounds.",
+        "perSecond": 80
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "node --test --watch",
+          "description": "Watch the tests"
+        },
+        "result": "# tests 8\n# pass 8\n# fail 0",
+        "ms": 900000
+      }
+    ]
+  },
+  {
+    "when": "cart totals",
+    "steps": [
+      {
+        "say": "The total now takes the discount off first and rounds once.",
+        "perSecond": 80
+      },
+      { "cost": 52.4 }
+    ]
+  }
+]

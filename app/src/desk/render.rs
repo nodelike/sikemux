@@ -146,13 +146,19 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
         .into_any_element()
 }
 
-/// Where the keys go in the agent's desk while it shows a page or its Work.
+/// Where the keys go in the agent's desk while it shows a page, a mod, or its Work.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
     match bench.desk_kind(agent, cx) {
         DeskKind::Pages => desks
             .page(bench.window_id, agent)
             .map(|page| page.focus.clone()),
+        DeskKind::Mods => desks
+            .mod_shown(agent)
+            .and_then(|id| bench.mod_panes.get(id))
+            .map(|pane| pane.read(cx))
+            .filter(|pane| pane.shows_on(agent))
+            .map(crate::mod_pane::ModPane::focus_handle),
         DeskKind::Tasks => {
             (desks.work_pages.get(agent)).map(|page| crate::work::focus_of(page, cx))
         }
@@ -624,7 +630,7 @@ fn head(
         )));
         tabs.push((arrival(SIM_TAB), shown, tab.into_any_element()));
     }
-    tabs.sort_by_key(|(arrived, ..)| *arrived);
+    sikemux_base::sort::by_key(&mut tabs, |(arrived, ..)| *arrived);
     let front = tabs.iter().position(|(_, shown, _)| *shown);
     let row = (tabs.into_iter()).fold(tab_row(bench, agent, cx), |row, (.., tab)| row.child(tab));
     let has_switch = !bench.is_child_agent(agent);

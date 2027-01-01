@@ -117,7 +117,8 @@ fn a_file_behind_the_secret_store_stays_trusted_until_it_is_written() {
     let before = std::fs::read(&path).unwrap();
     let core = Core::new(sikemux_wire::protocol::BuildIdentity::default(), None).unwrap();
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.path = Some(path.clone());
         inner.keeper = Some(Keeper::new(&socket, false).unwrap());
         inner.secret = Some(key.secret.clone());
@@ -126,7 +127,9 @@ fn a_file_behind_the_secret_store_stays_trusted_until_it_is_written() {
         inner.written = written;
         inner.stored = stored;
     }
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .change(|stored| {
             stored.links.clear();
             Ok(())
@@ -268,7 +271,8 @@ fn event(id: i64, kind: &str, key: Option<&str>, role: &str, reason: &str) -> Ac
 fn signed_in(dir: &Path, phones: &[&DeviceInfo]) -> Arc<Core> {
     let core = Core::new(sikemux_wire::protocol::BuildIdentity::default(), None).unwrap();
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.path = Some(dir.join("core.sock.remote.json"));
         inner.direct_only = true;
         inner.secret = Some(SecretKey::generate());
@@ -279,7 +283,9 @@ fn signed_in(dir: &Path, phones: &[&DeviceInfo]) -> Arc<Core> {
 }
 
 fn devices(core: &Core) -> Vec<String> {
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .status()
         .devices
         .into_iter()
@@ -292,7 +298,7 @@ async fn a_phone_the_account_revoked_is_forgotten_and_its_request_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let (kept, gone) = (phone("Kept"), phone("Gone"));
     let core = signed_in(dir.path(), &[&kept, &gone]);
-    let _waiting = core.remote().ask(
+    let _waiting = core.servers().primary().remote.ask(
         PendingDevice {
             id: "request-1".into(),
             device_id: gone.id.clone(),
@@ -313,8 +319,11 @@ async fn a_phone_the_account_revoked_is_forgotten_and_its_request_dropped() {
     apply_events(&core, &events);
 
     assert_eq!(devices(&core), vec!["Kept"]);
-    assert!(core.remote().status().pending.is_empty());
-    assert_eq!(core.remote().status().owner.as_deref(), Some("user_2abc"));
+    assert!(core.servers().primary().remote.status().pending.is_empty());
+    assert_eq!(
+        core.servers().primary().remote.status().owner.as_deref(),
+        Some("user_2abc")
+    );
     let saved = read_stored(&dir.path().join("core.sock.remote.json")).unwrap();
     assert_eq!(saved.account_event_id, 6);
     assert_eq!(saved.devices, vec![kept]);
@@ -322,11 +331,13 @@ async fn a_phone_the_account_revoked_is_forgotten_and_its_request_dropped() {
 
 fn ticket_for(core: &Core, phone: &str, issued_at: u64) -> JoinTicket {
     let vector = crate::join::vector::vector();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .trust_join_key(&vector.ticket.key_id, vector.public);
     vector.signed(|ticket| {
         ticket.account = "user_2abc".into();
-        ticket.host = core.remote().core_id().unwrap();
+        ticket.host = core.servers().primary().remote.core_id().unwrap();
         ticket.phone = phone.into();
         ticket.issued_at = issued_at as i64;
         ticket.expires_at = issued_at as i64 + 600;
@@ -346,18 +357,27 @@ async fn a_join_ticket_issued_before_the_account_revoked_the_phone_is_refused() 
     let phone = SecretKey::generate().public().to_string();
     let issued = epoch_secs() - 30;
     let ticket = ticket_for(&core, &phone, issued);
-    assert_eq!(core.remote().check_join(&ticket, &phone), Ok(None));
+    assert_eq!(
+        core.servers().primary().remote.check_join(&ticket, &phone),
+        Ok(None)
+    );
 
     apply_events(&core, &[revoked_at(1, &phone, issued * 1000 + 10_000)]);
     assert_eq!(
-        core.remote().check_join(&ticket, &phone),
+        core.servers().primary().remote.check_join(&ticket, &phone),
         Err(Refusal::Revoked)
     );
     let saved = read_stored(&dir.path().join("core.sock.remote.json")).unwrap();
     assert_eq!(saved.revoked.get(&phone), Some(&(issued * 1000 + 10_000)));
 
     let reissued = ticket_for(&core, &phone, issued + 20);
-    assert_eq!(core.remote().check_join(&reissued, &phone), Ok(None));
+    assert_eq!(
+        core.servers()
+            .primary()
+            .remote
+            .check_join(&reissued, &phone),
+        Ok(None)
+    );
 }
 
 #[tokio::test]
@@ -377,7 +397,9 @@ async fn revocations_too_old_to_matter_are_not_kept() {
         ],
     );
     let kept: Vec<String> = core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .inner
         .locked()
         .stored
@@ -394,9 +416,9 @@ async fn a_signed_out_host_refuses_every_join_ticket() {
     let core = signed_in(dir.path(), &[]);
     let phone = SecretKey::generate().public().to_string();
     let ticket = ticket_for(&core, &phone, epoch_secs());
-    core.remote().inner.locked().stored.owner = None;
+    core.servers().primary().remote.inner.locked().stored.owner = None;
     assert_eq!(
-        core.remote().check_join(&ticket, &phone),
+        core.servers().primary().remote.check_join(&ticket, &phone),
         Err(Refusal::SignedOut)
     );
 }
@@ -409,7 +431,10 @@ async fn a_paired_phone_with_a_ticket_keeps_the_access_it_has() {
     let core = signed_in(dir.path(), &[&paired]);
     let ticket = ticket_for(&core, &paired.id, epoch_secs());
     assert_eq!(
-        core.remote().check_join(&ticket, &paired.id),
+        core.servers()
+            .primary()
+            .remote
+            .check_join(&ticket, &paired.id),
         Ok(Some(DeviceAccess::Watch))
     );
 }
@@ -419,13 +444,13 @@ async fn the_account_letting_go_of_this_host_signs_it_out_and_keeps_its_phones()
     let dir = tempfile::tempdir().unwrap();
     let kept = phone("Kept");
     let core = signed_in(dir.path(), &[&kept]);
-    let own = core.remote().core_id().unwrap();
+    let own = core.servers().primary().remote.core_id().unwrap();
     apply_events(
         &core,
         &[event(9, "device.revoked", Some(&own), "host", "removed")],
     );
 
-    let status = core.remote().status();
+    let status = core.servers().primary().remote.status();
     assert_eq!(status.owner, None);
     assert_eq!(devices(&core), vec!["Kept"]);
     let account = status.account.unwrap();
@@ -433,7 +458,7 @@ async fn the_account_letting_go_of_this_host_signs_it_out_and_keeps_its_phones()
     assert_eq!(account.reason, Some(RevokeReason::Removed));
 
     apply_events(&core, &[event(10, "account.deleted", None, "", "")]);
-    let account = core.remote().status().account.unwrap();
+    let account = core.servers().primary().remote.status().account.unwrap();
     assert_eq!(account.reason, Some(RevokeReason::Removed));
 }
 
@@ -442,7 +467,7 @@ async fn a_deleted_account_signs_the_host_out() {
     let dir = tempfile::tempdir().unwrap();
     let core = signed_in(dir.path(), &[]);
     apply_events(&core, &[event(3, "account.deleted", None, "", "")]);
-    let status = core.remote().status();
+    let status = core.servers().primary().remote.status();
     assert_eq!(status.owner, None);
     assert_eq!(
         status.account.unwrap().reason,
@@ -470,7 +495,9 @@ async fn orgs_changed_with_fold_id_updates_shown_account() {
     let mut settled = false;
     for _ in 0..40 {
         if core
-            .account()
+            .servers()
+            .primary()
+            .account
             .shown()
             .and_then(|account| account.last_fold_id)
             .as_deref()
@@ -496,7 +523,7 @@ async fn the_live_connection_revokes_phones_and_signing_out_leaves() {
     let dir = tempfile::tempdir().unwrap();
     let (kept, gone) = (phone("Kept"), phone("Gone"));
     let core = signed_in(dir.path(), &[&kept, &gone]);
-    core.remote().inner.locked().accounts_api = Some(base);
+    core.servers().primary().remote.inner.locked().accounts_api = Some(base);
     ensure_live(&core);
 
     let (stream, _) = listener.accept().await.unwrap();
@@ -509,7 +536,10 @@ async fn the_live_connection_revokes_phones_and_signing_out_leaves() {
         .unwrap();
     let hello = socket.next().await.unwrap().unwrap();
     let hello: serde_json::Value = serde_json::from_str(hello.as_text().unwrap()).unwrap();
-    assert_eq!(hello["key"], core.remote().core_id().unwrap());
+    assert_eq!(
+        hello["key"],
+        core.servers().primary().remote.core_id().unwrap()
+    );
     socket
         .send(send(
             serde_json::json!({ "type": "ready", "latest": 1, "heartbeatMs": 25000 }),
@@ -526,7 +556,13 @@ async fn the_live_connection_revokes_phones_and_signing_out_leaves() {
     assert_eq!(ack.as_text(), Some(r#"{"type":"ack","id":1}"#));
     assert_eq!(devices(&core), vec!["Kept"]);
     assert_eq!(
-        core.remote().status().account.unwrap().state,
+        core.servers()
+            .primary()
+            .remote
+            .status()
+            .account
+            .unwrap()
+            .state,
         AccountLinkState::Live
     );
 
@@ -549,13 +585,22 @@ async fn the_live_connection_revokes_phones_and_signing_out_leaves() {
         .unwrap();
     assert_eq!(status.owner, None);
     tokio::time::timeout(Duration::from_secs(30), async {
-        while core.remote().inner.locked().stored.pending_leave.is_some() {
+        while core
+            .servers()
+            .primary()
+            .remote
+            .inner
+            .locked()
+            .stored
+            .pending_leave
+            .is_some()
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the account lets the host go");
-    assert_eq!(core.remote().status().account, None);
+    assert_eq!(core.servers().primary().remote.status().account, None);
     assert_eq!(devices(&core), vec!["Kept"]);
 }
 
@@ -603,7 +648,7 @@ async fn a_key_moved_out_of_the_file_leaves_the_account() {
     let file = std::fs::read_to_string(file_path(&socket_path)).unwrap();
     assert!(!file.contains("secretKey"));
     assert_ne!(
-        offline.remote().core_id().unwrap(),
+        offline.servers().primary().remote.core_id().unwrap(),
         old.public().to_string()
     );
 
@@ -642,14 +687,21 @@ async fn a_key_moved_out_of_the_file_leaves_the_account() {
     })
     .await
     .expect("the retired key is forgotten once the account lets it go");
-    assert!(core.remote().inner.locked().retired.is_none());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .retired
+        .is_none());
 }
 
 #[tokio::test]
 async fn signing_out_offline_keeps_the_leave_for_the_next_connection() {
     let dir = tempfile::tempdir().unwrap();
     let core = signed_in(dir.path(), &[]);
-    core.remote().inner.locked().accounts_api = Some("http://127.0.0.1:9".into());
+    core.servers().primary().remote.inner.locked().accounts_api = Some("http://127.0.0.1:9".into());
     let status = set_owner(&core, None, &Peer::App).await.unwrap();
     assert_eq!(status.owner, None);
     let saved = read_stored(&dir.path().join("core.sock.remote.json")).unwrap();
@@ -687,7 +739,8 @@ async fn a_build_older_than_the_server_allows_stays_off_until_it_is_allowed_agai
     };
     let core = Core::new(build, None).unwrap();
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.path = Some(dir.path().join("core.sock.remote.json"));
         inner.secret = Some(SecretKey::generate());
         inner.direct_only = true;
@@ -696,10 +749,17 @@ async fn a_build_older_than_the_server_allows_stays_off_until_it_is_allowed_agai
     }
     set_enabled(&core, true).await.unwrap();
     ensure_live(&core);
-    assert!(core.remote().inner.locked().live.is_some());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .live
+        .is_some());
 
     apply_network(&core, network_allowing("0.5.0-nightly.2")).await;
-    let status = core.remote().status();
+    let status = core.servers().primary().remote.status();
     assert_eq!(
         status.update_required,
         Some(UpdateRequired {
@@ -708,25 +768,63 @@ async fn a_build_older_than_the_server_allows_stays_off_until_it_is_allowed_agai
         })
     );
     assert!(status.enabled, "the switch stays on for after the update");
-    assert!(core.remote().inner.locked().running.is_none());
-    assert!(core.remote().inner.locked().live.is_none());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .running
+        .is_none());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .live
+        .is_none());
     assert!(set_enabled(&core, true).await.is_err());
     ensure_live(&core);
-    assert!(core.remote().inner.locked().live.is_none());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .live
+        .is_none());
     let saved = read_stored(&dir.path().join("core.sock.remote.json")).unwrap();
     assert_eq!(
         saved.network.unwrap().relays[0].url,
         "https://relay.example/"
     );
     assert_eq!(
-        core.remote().inner.locked().relays[0].url,
+        core.servers().primary().remote.inner.locked().relays[0].url,
         "https://relay.example/"
     );
 
     apply_network(&core, network_allowing("0.4.0")).await;
-    assert_eq!(core.remote().status().update_required, None);
-    assert!(core.remote().inner.locked().running.is_some());
-    assert!(core.remote().inner.locked().live.is_some());
+    assert_eq!(
+        core.servers().primary().remote.status().update_required,
+        None
+    );
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .running
+        .is_some());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .live
+        .is_some());
     stop(&core).await;
     stop_live(&core);
 }
@@ -735,20 +833,34 @@ async fn a_build_older_than_the_server_allows_stays_off_until_it_is_allowed_agai
 async fn remote_access_follows_the_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let core = signed_in(dir.path(), &[]);
-    core.remote().inner.locked().stored.owner = None;
+    core.servers().primary().remote.inner.locked().stored.owner = None;
     let refused = set_enabled(&core, true).await.unwrap_err();
     assert_eq!(refused.to_string(), SIGNED_OUT);
-    assert!(!core.remote().is_enabled());
+    assert!(!core.servers().primary().remote.is_enabled());
 
     let status = set_owner(&core, Some("user_2abc".into()), &Peer::App)
         .await
         .unwrap();
     assert!(status.enabled, "signing in turns remote access on");
-    assert!(core.remote().inner.locked().running.is_some());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .running
+        .is_some());
 
     let status = set_owner(&core, None, &Peer::App).await.unwrap();
     assert!(!status.enabled, "signing out turns remote access off");
-    assert!(core.remote().inner.locked().running.is_none());
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .running
+        .is_none());
     let saved = read_stored(&dir.path().join("core.sock.remote.json")).unwrap();
     assert!(!saved.enabled);
 }
@@ -758,13 +870,20 @@ async fn the_account_letting_go_of_this_host_turns_remote_access_off() {
     let dir = tempfile::tempdir().unwrap();
     let core = signed_in(dir.path(), &[]);
     set_enabled(&core, true).await.unwrap();
-    let own = core.remote().core_id().unwrap();
+    let own = core.servers().primary().remote.core_id().unwrap();
     apply_events(
         &core,
         &[event(1, "device.revoked", Some(&own), "host", "removed")],
     );
-    assert!(!core.remote().status().enabled);
-    assert!(core.remote().inner.locked().running.is_none());
+    assert!(!core.servers().primary().remote.status().enabled);
+    assert!(core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .running
+        .is_none());
 }
 
 #[test]

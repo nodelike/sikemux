@@ -164,7 +164,7 @@ fn merge_in(
         .optional()
         .map_err(failed)?;
     let ours: Document = match &stored {
-        Some(stamped) => serde_json::from_str(stamped)?,
+        Some(stamped) => sikemux_base::json::from_str(stamped)?,
         None => Document::default(),
     };
     let theirs = merge(Document::default(), theirs);
@@ -784,7 +784,7 @@ impl Store {
                     continue;
                 }
                 outgoing.push(Outgoing {
-                    document: serde_json::from_str(&stamped)?,
+                    document: sikemux_base::json::from_str(&stamped)?,
                     module,
                     sid,
                     collection,

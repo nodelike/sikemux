@@ -25,6 +25,8 @@ pub struct WindowsSandboxPlan {
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_all_network: bool,
     pub loopback_proxy_ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_localhost_except: Option<Vec<u16>>,
 }
 
 impl WindowsSandboxPlan {
@@ -35,10 +37,22 @@ impl WindowsSandboxPlan {
             writable_roots.push(policy.workspace_root.clone());
             writable_roots.extend(policy.extra_writable_roots.iter().cloned());
         }
-        let (deny_all_network, loopback_proxy_ports) = match &policy.network {
-            NetworkPolicy::Unrestricted => (false, Vec::new()),
-            NetworkPolicy::DenyAll => (true, Vec::new()),
-            NetworkPolicy::LoopbackProxyOnly { allowed_ports } => (false, allowed_ports.clone()),
+        let (deny_all_network, loopback_proxy_ports, allow_localhost_except) = match &policy.network
+        {
+            NetworkPolicy::Unrestricted => (false, Vec::new(), None),
+            NetworkPolicy::DenyAll => (true, Vec::new(), None),
+            NetworkPolicy::LoopbackProxyOnly {
+                allowed_ports,
+                allow_localhost_except,
+            } => (
+                false,
+                allowed_ports.clone(),
+                if policy.mode == SandboxMode::WorkspaceWrite {
+                    allow_localhost_except.clone()
+                } else {
+                    None
+                },
+            ),
         };
         Self {
             kill_on_job_close: true,
@@ -50,6 +64,7 @@ impl WindowsSandboxPlan {
             deny_write_paths: policy.deny_write_paths.clone(),
             deny_all_network,
             loopback_proxy_ports,
+            allow_localhost_except,
         }
     }
 }

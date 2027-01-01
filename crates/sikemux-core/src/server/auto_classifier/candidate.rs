@@ -113,8 +113,6 @@ pub(crate) struct AuthSnapshot {
     pub(crate) taint_epoch: u64,
     pub(crate) permission_mode: PermissionMode,
     pub(crate) freeze_all: bool,
-    #[serde(default)]
-    pub(crate) org_fail_closed: bool,
 }
 
 impl AuthSnapshot {
@@ -124,7 +122,6 @@ impl AuthSnapshot {
             && self.taint_epoch == current.taint_epoch
             && self.permission_mode == current.permission_mode
             && self.freeze_all == current.freeze_all
-            && self.org_fail_closed == current.org_fail_closed
     }
 }
 
@@ -396,19 +393,24 @@ impl ActionCandidate {
                 taint: TaintSnapshot::from_state(taint),
                 auth_snapshot,
             }),
-            "request.create" => Some(Self {
+            "request.create" | "request.reply" | "request.status" => Some(Self {
                 agent_id: agent_id.to_owned(),
                 work_id,
                 surface: ActionSurface::Cloud,
-                action: "request.create".to_owned(),
+                action: method.to_owned(),
                 scope: ActionScope::Production,
                 target: params
                     .get("recipientLabel")
                     .or_else(|| params.get("title"))
+                    .or_else(|| params.get("id"))
                     .and_then(Value::as_str)
                     .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
                     .unwrap_or_else(|| "external_request".to_owned()),
-                reversible: Reversibility::Irreversible,
+                reversible: if method == "request.status" {
+                    Reversibility::Reversible
+                } else {
+                    Reversibility::Irreversible
+                },
                 summary: redact_summary(params),
                 taint: TaintSnapshot::from_state(taint),
                 auth_snapshot,

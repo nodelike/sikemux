@@ -30,7 +30,49 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENT_BACKLOG: usize = 64 * 1024 * 1024;
 const WRITE_BATCH_BYTES: usize = 64 * 1024;
 const WRITE_BATCH_FRAMES: usize = 64;
+const MAX_PENDING_REQUESTS: usize = 1024;
 pub const SHUTDOWN_FLUSH: Duration = Duration::from_secs(1);
+
+/// One request read from a client connection, tagged with its monotonic arrival sequence.
+pub struct QueuedRequest {
+    pub seq: u64,
+    pub request_id: RequestId,
+    pub request: Request,
+    pub received_at: Instant,
+}
+
+/// Split control and data-plane request queues for a single client connection.
+pub struct RequestQueues {
+    pub control: mpsc::Receiver<QueuedRequest>,
+    pub data: mpsc::Receiver<QueuedRequest>,
+}
+
+/// Lightweight control and recovery RPCs routed to the dedicated control queue so they
+/// bypass data-plane saturation.
+///
+/// `Detach` and `AcpDetach` intentionally remain on the data plane so `Attach`/`Detach`
+/// and `AcpAttach`/`AcpDetach` stay strictly FIFO.
+pub fn is_control_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::SetForeground(_)
+            | Request::WatchView
+            | Request::AcpCancel(_)
+            | Request::AcpStop(_)
+            | Request::AcpStopTask(_)
+            | Request::AcpPermissionReply(_)
+            | Request::Shutdown(_)
+            | Request::Unpair
+    )
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub struct ClientConn {
     pub id: ClientId,
@@ -38,6 +80,10 @@ pub struct ClientConn {
     /// The process on the other end, for a client on this host.
     pub pid: Option<u32>,
     frames: mpsc::UnboundedSender<Arc<[u8]>>,
+    /// Coalesced latest `DeviceView` snapshot so periodic view pushes cannot pile up into the
+    /// backlog limit if writes stall briefly.
+    latest_view: Mutex<Option<Arc<[u8]>>>,
+    view_ready: Notify,
     queued: AtomicUsize,
     closed: AtomicBool,
     kick: Notify,
@@ -61,6 +107,8 @@ impl ClientConn {
             peer,
             pid,
             frames,
+            latest_view: Mutex::new(None),
+            view_ready: Notify::new(),
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             kick: Notify::new(),
@@ -94,6 +142,8 @@ impl ClientConn {
             peer,
             pid: None,
             frames,
+            latest_view: Mutex::new(None),
+            view_ready: Notify::new(),
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             kick: Notify::new(),
@@ -139,7 +189,13 @@ impl ClientConn {
         }
         let queued = self.queued.fetch_add(frame.len(), Ordering::AcqRel) + frame.len();
         if queued > MAX_CLIENT_BACKLOG {
-            self.close();
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "sikemux core: closing client {} ({:?}, pid={:?}) after backlog reached {} bytes",
+                    self.id, self.peer, self.pid, queued
+                );
+            }
+            self.kick.notify_one();
             return false;
         }
         if self.frames.send(frame).is_err() {
@@ -147,6 +203,26 @@ impl ClientConn {
             return false;
         }
         true
+    }
+
+    pub fn send_device_view(&self, frame: Arc<[u8]>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !fits(&frame) {
+            eprintln!(
+                "sikemux core: a device view of {} bytes is too large to send",
+                frame.len()
+            );
+            return false;
+        }
+        *self.latest_view.locked() = Some(frame);
+        self.view_ready.notify_one();
+        true
+    }
+
+    fn take_device_view(&self) -> Option<Arc<[u8]>> {
+        self.latest_view.locked().take()
     }
 
     pub fn close(&self) {
@@ -207,8 +283,13 @@ impl ClientConn {
         self.respond(request_id, result.map(A::reply));
     }
 
-    pub fn note_stream(&self, stream: StreamId, id: SessionId) {
-        self.streams.locked().insert(stream, id);
+    pub fn note_stream(&self, stream: StreamId, id: SessionId) -> bool {
+        let mut streams = self.streams.locked();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        streams.insert(stream, id);
+        true
     }
 
     pub fn forget_stream(&self, stream: StreamId) {
@@ -221,7 +302,9 @@ impl ClientConn {
 
     pub async fn wait_flushed(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
-        while self.queued.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        while (self.queued.load(Ordering::Acquire) > 0 || self.latest_view.locked().is_some())
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -367,19 +450,77 @@ async fn serve_client_with_auth(
     if !client.peer.is_local() {
         let send = core.above().send_device_view;
         let (core, client) = (core.clone(), client.clone());
-        let _ = sikemux_process::lanes::run(
+        sikemux_process::lanes::spawn(
             sikemux_process::lanes::Lane::View,
             "connection.device_view",
             move || send(&core, &client),
-        )
-        .await;
+        );
     }
-    let (work, work_queue) = mpsc::unbounded_channel();
-    tokio::select! {
-        _ = read_requests(&core, &client, &mut reader, work, compression) => {}
-        _ = write_frames(&mut writer, queue, &client, version, compression) => {}
-        _ = (core.above().run_requests)(&core, &client, work_queue) => {}
-        _ = client.kick.notified() => {}
+    let (control_work, control_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let (data_work, data_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let request_queues = RequestQueues {
+        control: control_queue,
+        data: data_queue,
+    };
+    let mut reader_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let (core, client) = (core.clone(), client.clone());
+        async move {
+            read_requests(
+                &core,
+                &client,
+                &mut reader,
+                control_work,
+                data_work,
+                compression,
+            )
+            .await;
+        }
+    }));
+    let mut writer_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let client = client.clone();
+        async move {
+            if let Err(error) =
+                write_frames(&mut writer, queue, &client, version, compression).await
+            {
+                if !client.is_closed() {
+                    eprintln!(
+                        "sikemux core: closing client {} ({:?}, pid={:?}) after write error: {error}",
+                        client.id, client.peer, client.pid
+                    );
+                }
+            }
+        }
+    }));
+    let mut requests_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let (core, client) = (core.clone(), client.clone());
+        async move {
+            (core.above().run_requests)(&core, &client, request_queues).await;
+        }
+    }));
+    enum Stopped {
+        Reader,
+        Writer,
+        Requests,
+        Kicked,
+    }
+    let stopped = tokio::select! {
+        _ = &mut reader_task.0 => Stopped::Reader,
+        _ = &mut writer_task.0 => Stopped::Writer,
+        _ = &mut requests_task.0 => Stopped::Requests,
+        _ = client.kick.notified() => Stopped::Kicked,
+    };
+    client.close();
+    if !matches!(stopped, Stopped::Reader) {
+        reader_task.0.abort();
+        let _ = (&mut reader_task.0).await;
+    }
+    if !matches!(stopped, Stopped::Writer) {
+        writer_task.0.abort();
+        let _ = (&mut writer_task.0).await;
+    }
+    if !matches!(stopped, Stopped::Requests) {
+        requests_task.0.abort();
+        let _ = (&mut requests_task.0).await;
     }
     core.unregister_client(&client);
 }
@@ -392,18 +533,39 @@ async fn write_frames(
     compression: FrameCompression,
 ) -> std::io::Result<()> {
     let compat = older_phones::compat(version);
-    while let Some(frame) = queue.recv().await {
+    loop {
+        let first = tokio::select! {
+            frame = queue.recv() => match frame {
+                Some(frame) => Some((frame, true)),
+                None => break,
+            },
+            _ = client.view_ready.notified() => {
+                client.take_device_view().map(|frame| (frame, false))
+            }
+        };
+        let Some((frame, counted)) = first else {
+            continue;
+        };
         let mut written = frame.len();
+        let mut counted_written = if counted { frame.len() } else { 0 };
         let mut frames = 1usize;
         let fitted = older_phones::fit(compat, &frame);
         writer
             .write_all(&compress_frame(compression, &fitted))
             .await?;
         while written < WRITE_BATCH_BYTES && frames < WRITE_BATCH_FRAMES {
-            let Ok(frame) = queue.try_recv() else {
+            let next = if let Ok(frame) = queue.try_recv() {
+                Some((frame, true))
+            } else {
+                client.take_device_view().map(|frame| (frame, false))
+            };
+            let Some((frame, is_counted)) = next else {
                 break;
             };
             written += frame.len();
+            if is_counted {
+                counted_written += frame.len();
+            }
             frames += 1;
             let fitted = older_phones::fit(compat, &frame);
             writer
@@ -411,7 +573,9 @@ async fn write_frames(
                 .await?;
         }
         writer.flush().await?;
-        client.queued.fetch_sub(written, Ordering::AcqRel);
+        if counted_written > 0 {
+            client.queued.fetch_sub(counted_written, Ordering::AcqRel);
+        }
     }
     Ok(())
 }
@@ -420,10 +584,25 @@ async fn read_requests(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
     reader: &mut FrameReader,
-    work: mpsc::UnboundedSender<(RequestId, Request)>,
+    control_work: mpsc::Sender<QueuedRequest>,
+    data_work: mpsc::Sender<QueuedRequest>,
     compression: FrameCompression,
 ) {
-    while let Ok(Some(frame)) = read_frame_with(reader, compression).await {
+    let mut next_seq: u64 = 0;
+    loop {
+        let frame = match read_frame_with(reader, compression).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(error) => {
+                if !client.is_closed() {
+                    eprintln!(
+                        "sikemux core: closing client {} ({:?}, pid={:?}) after read error: {error}",
+                        client.id, client.peer, client.pid
+                    );
+                }
+                return;
+            }
+        };
         match frame.kind {
             FrameKind::Control => match serde_json::from_slice::<ClientMessage>(&frame.payload) {
                 Ok(ClientMessage::Ack { stream, frame }) => {
@@ -438,7 +617,19 @@ async fn read_requests(
                     request_id,
                     request,
                 }) => {
-                    if work.send((request_id, request)).is_err() {
+                    next_seq = next_seq.wrapping_add(1);
+                    let queued = QueuedRequest {
+                        seq: next_seq,
+                        request_id,
+                        request,
+                        received_at: Instant::now(),
+                    };
+                    let send = if is_control_request(&queued.request) {
+                        control_work.send(queued).await
+                    } else {
+                        data_work.send(queued).await
+                    };
+                    if send.is_err() {
                         return;
                     }
                 }

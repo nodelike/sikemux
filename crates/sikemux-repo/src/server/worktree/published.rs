@@ -29,7 +29,7 @@ pub fn branch_of(tree: &Path) -> Option<String> {
 /// background.
 pub fn clear_landed(core: &Arc<Core>, repo: &Path, branch: &str) {
     let (core, repo, branch) = (core.clone(), repo.to_owned(), branch.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         match try_clear(&core, repo, branch.clone()).await {
             Ok(true) => {
                 eprintln!("sikemux core: deleted {REMOTE}/{branch}, as all its work is landed")

@@ -28,8 +28,8 @@ pub(crate) trait ActivityCore {
     /// it ended.
     fn note_ending(self: &Arc<Self>, agent_id: &str, ending: Ending);
 
-    /// A lead on a linked host ended a turn, so what it was handed goes on to the person.
-    fn note_linked_turn_ended(&self, agent_id: &str);
+    /// An agent on a linked host ended a turn; when it is a lead, what it was handed moves on.
+    fn note_linked_turn_ended(&self, agent_id: &str, stopped_or_failed: bool, remote_lead: bool);
 
     /// The agent stopped running, whether it ended by itself or was closed.
     fn note_agent_gone(&self, agent_id: &str);
@@ -69,6 +69,7 @@ impl ActivityCore for Core {
                 self.boards().wake.now();
                 let open = self.person_calls().open_questions();
                 self.harness().questions.turn_started(agent_id, &open);
+                self.harness().mailbox.turn_started(agent_id);
                 self.notify().send(Signal::TurnStarted {
                     agent_id: agent_id.to_owned(),
                 });
@@ -88,6 +89,7 @@ impl ActivityCore for Core {
                 );
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
+                super::questions::updating_turn_ended(self, agent_id, cancelled);
                 super::pins::turn_ended(self, agent_id, !cancelled);
                 super::board::on_agent_turn_ended(self, agent_id, cancelled.then_some("Stopped"));
                 super::hosts::copies::chief_rested(self, agent_id);
@@ -151,6 +153,7 @@ impl ActivityCore for Core {
                 super::settling::needs_person(self, agent_id);
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
+                super::questions::updating_turn_ended(self, agent_id, true);
                 super::pins::turn_ended(self, agent_id, false);
                 super::board::on_agent_turn_ended(self, agent_id, Some(message));
                 self.seen().wants_a_look(agent_id);
@@ -171,6 +174,7 @@ impl ActivityCore for Core {
     fn came_to_rest(&self, agent_id: &str) {
         self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
+        self.harness().mailbox.turn_ended(agent_id);
         super::swarm_safety::recheck(self);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);
@@ -181,15 +185,17 @@ impl ActivityCore for Core {
         super::spawn::report_to_lead(self, agent_id, ending);
     }
 
-    fn note_linked_turn_ended(&self, agent_id: &str) {
+    fn note_linked_turn_ended(&self, agent_id: &str, stopped_or_failed: bool, remote_lead: bool) {
         super::questions::turn_ended(self, agent_id);
-        if self.harness().mailbox.remote_lead_ended(agent_id) {
+        super::questions::updating_turn_ended(self, agent_id, stopped_or_failed);
+        if remote_lead && self.harness().mailbox.remote_lead_ended(agent_id) {
             super::finished::moved(self);
         }
     }
 
     fn note_agent_gone(&self, agent_id: &str) {
         self.journal_agent(agent_id, Happened::Gone);
+        super::questions::updating_turn_ended(self, agent_id, true);
         super::swarm_safety::forget_agent(self, agent_id);
         super::messages::recheck_calm_for_child(self, agent_id);
         super::pictures::tidy(self, true);
@@ -204,6 +210,7 @@ impl ActivityCore for Core {
 
     fn note_agent_asleep(&self, agent_id: &str) {
         self.journal_here(agent_id, Happened::Gone);
+        super::questions::updating_turn_ended(self, agent_id, true);
         super::swarm_safety::recheck(self);
         super::worktree::build_output::slept(self, agent_id);
         super::hosts::route::asleep(self, agent_id);

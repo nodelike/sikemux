@@ -238,6 +238,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             } else if p.id == "proj-b" {
                 p.org_project = Some(OrgProjectLink {
@@ -259,6 +260,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
         }
@@ -390,6 +392,7 @@ async fn plan_enforces_rbac_ceilings_canonical_ordering_and_active_org_merge_blo
                 last_synced_at: Some(epoch_ms()),
                 paused: false,
                 discoverable: false,
+                pending_server_move: None,
             });
         }
         Ok(())
@@ -1203,6 +1206,7 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())
@@ -2937,6 +2941,7 @@ async fn keep_local_plan_and_apply_detaches_org_project_and_exits_org_space() {
                 last_synced_at: Some(1),
                 discoverable: true,
                 paused: false,
+                pending_server_move: None,
             });
             Ok(())
         })
@@ -3091,6 +3096,7 @@ async fn space_chief_roster_and_spawn_resolve_by_org_slug_and_id_and_surface_org
                 last_synced_at: Some(1),
                 discoverable: true,
                 paused: false,
+                pending_server_move: None,
             });
             Ok(())
         })
@@ -3415,6 +3421,7 @@ async fn org_space_chief_discovers_and_adopts_personal_projects_with_approval_an
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())
@@ -3817,13 +3824,13 @@ async fn org_space_chief_publish_org_and_create_org_connect_org_ref_end_to_end()
         Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
 
     let (base_url, mock_projects) = spawn_mock_ee_catalog_server("org_nodelike", Vec::new()).await;
-    core.remote().stand_in(
+    core.servers().primary().remote.stand_in(
         iroh::SecretKey::generate(),
         Some("member-kishore"),
         Vec::new(),
     );
-    core.remote().set_accounts_api(&base_url);
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().remote.set_accounts_api(&base_url);
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -4498,4 +4505,689 @@ async fn refused_ref_producer_prunes_dependent_consumers_from_ordered_ops_and_di
         .filter_map(|r| r["code"].as_str())
         .collect();
     assert_eq!(rbac_codes, vec!["rbac_denied", "ref_producer_refused"]);
+}
+
+#[tokio::test]
+async fn revoked_org_projects_in_space_are_listed_and_relinkable_without_cross_org_hijack() {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_view::device::{AccountInfo, AccountOrg};
+    use sikemux_view::org_catalog::OrgMatchHint;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+
+    let new_org = "org_new_co";
+    let old_org = "org_old_revoked";
+    let other_org = "org_other_active";
+
+    let new_alpha = sample_org_project(
+        new_org,
+        "op-shared-id",
+        "Alpha",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    let new_beta = sample_org_project(
+        new_org,
+        "op-new-beta",
+        "Beta",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    let new_gamma = sample_org_project(
+        new_org,
+        "op-new-gamma",
+        "Gamma",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+
+    let (base_url, _mock_projects) = spawn_mock_ee_catalog_server(
+        new_org,
+        vec![new_alpha.clone(), new_beta.clone(), new_gamma.clone()],
+    )
+    .await;
+    core.servers().primary().remote.stand_in(
+        iroh::SecretKey::generate(),
+        Some("member-1"),
+        Vec::new(),
+    );
+    core.servers().primary().remote.set_accounts_api(&base_url);
+    core.servers().primary().account.stand_in(AccountInfo {
+        name: Some("Tester".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: new_org.into(),
+            name: "NewCo".into(),
+            role: OrgRole::Admin,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+    setup_space_chief(&core, "space-new", "NewCo", Some(new_org), "chief-new");
+    setup_space_chief(
+        &core,
+        "space-other",
+        "OtherCo",
+        Some(other_org),
+        "chief-other",
+    );
+    seed_org_catalog(
+        &core,
+        new_org,
+        OrgRole::Admin,
+        true,
+        vec![new_alpha, new_beta, new_gamma],
+    );
+
+    let make_link = |org_id: &str, op_id: &str, slug: &str, state: OrgSyncState| OrgProjectLink {
+        org_id: canonical_org_key(org_id),
+        org_name: Some(org_id.to_owned()),
+        org_logo: None,
+        org_project_id: op_id.to_owned(),
+        slug: slug.to_owned(),
+        role: ProjectRole::Lead,
+        can_write: true,
+        can_manage: true,
+        can_approve_production: true,
+        git_permission: GitPermission::Write,
+        org_sync_state: state,
+        execution_policy: Some(ProjectExecutionPolicy::Any),
+        access_source: Some(ProjectAccessSource::Direct),
+        via_break_glass: false,
+        vault_epoch: Some(1),
+        last_synced_at: Some(epoch_ms()),
+        paused: false,
+        discoverable: false,
+        pending_server_move: None,
+    };
+
+    // 1. Two local projects inside `space-new` still linked to the old revoked org.
+    //    `proj-revoked-alpha` intentionally reuses `op-shared-id` from the old org to verify it
+    //    never suppresses `new_org`'s `op-shared-id` from `unlinkedOrgProjects` or resolves org ops.
+    let alpha_dir = make_git_dir_with_remote(
+        dir.path(),
+        "alpha",
+        Some("https://github.com/newco/alpha.git"),
+    );
+    let beta_dir = make_git_dir_with_remote(
+        dir.path(),
+        "beta",
+        Some("https://github.com/newco/beta.git"),
+    );
+    // 2. Unassigned revoked project with `orgMatchHint` for `new_org` (eligible) vs without hint (excluded).
+    let gamma_dir = make_git_dir_with_remote(
+        dir.path(),
+        "gamma",
+        Some("https://github.com/newco/gamma.git"),
+    );
+    let unhinted_dir = make_git_dir(dir.path(), "orphan-unhinted");
+    // 3. Cross-org isolation guards: active/archived foreign-org links in `space-new`, and a
+    //    revoked project sitting inside `space-other`.
+    let active_other_dir = make_git_dir(dir.path(), "other-active");
+    let archived_other_dir = make_git_dir(dir.path(), "other-archived");
+    let revoked_in_other_space_dir = make_git_dir(dir.path(), "other-space-revoked");
+
+    for (id, name, path, space) in [
+        (
+            "proj-revoked-alpha",
+            "Alpha",
+            alpha_dir.clone(),
+            Some("space-new"),
+        ),
+        (
+            "proj-revoked-beta",
+            "Beta",
+            beta_dir.clone(),
+            Some("space-new"),
+        ),
+        (
+            "proj-revoked-gamma-hinted",
+            "Gamma",
+            gamma_dir.clone(),
+            None,
+        ),
+        ("proj-revoked-unhinted", "Orphan", unhinted_dir, None),
+        (
+            "proj-other-active",
+            "OtherActive",
+            active_other_dir,
+            Some("space-new"),
+        ),
+        (
+            "proj-other-archived",
+            "OtherArchived",
+            archived_other_dir,
+            Some("space-new"),
+        ),
+        (
+            "proj-other-space-revoked",
+            "OtherSpaceRevoked",
+            revoked_in_other_space_dir,
+            Some("space-other"),
+        ),
+    ] {
+        workspace::add_project(
+            &core,
+            AddProjectParams {
+                path,
+                name: Some(name.into()),
+                id: Some(id.into()),
+                space: space.map(ToOwned::to_owned),
+            },
+        )
+        .await
+        .expect("add project");
+    }
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                match p.id.as_str() {
+                    "proj-revoked-alpha" => {
+                        p.org_project = Some(make_link(
+                            old_org,
+                            "op-shared-id",
+                            "alpha",
+                            OrgSyncState::Revoked,
+                        ));
+                        p.org_match_hint = Some(OrgMatchHint {
+                            org_id: canonical_org_key(new_org),
+                            org_project_id: "op-shared-id".into(),
+                            org_project_name: "Alpha".into(),
+                            org_project_slug: "alpha".into(),
+                            matched_repo_identity: Some("github.com/newco/alpha".into()),
+                        });
+                    }
+                    "proj-revoked-beta" => {
+                        p.org_project = Some(make_link(
+                            old_org,
+                            "op-old-beta",
+                            "beta",
+                            OrgSyncState::Revoked,
+                        ));
+                        p.org_match_hint = Some(OrgMatchHint {
+                            org_id: canonical_org_key(new_org),
+                            org_project_id: "op-new-beta".into(),
+                            org_project_name: "Beta".into(),
+                            org_project_slug: "beta".into(),
+                            matched_repo_identity: Some("github.com/newco/beta".into()),
+                        });
+                    }
+                    "proj-revoked-gamma-hinted" => {
+                        p.org_project = Some(make_link(
+                            old_org,
+                            "op-old-gamma",
+                            "gamma",
+                            OrgSyncState::Revoked,
+                        ));
+                        p.org_match_hint = Some(OrgMatchHint {
+                            org_id: canonical_org_key(new_org),
+                            org_project_id: "op-new-gamma".into(),
+                            org_project_name: "Gamma".into(),
+                            org_project_slug: "gamma".into(),
+                            matched_repo_identity: Some("github.com/newco/gamma".into()),
+                        });
+                    }
+                    "proj-revoked-unhinted" => {
+                        p.org_project = Some(make_link(
+                            old_org,
+                            "op-old-orphan",
+                            "orphan",
+                            OrgSyncState::Revoked,
+                        ));
+                    }
+                    "proj-other-active" => {
+                        p.org_project = Some(make_link(
+                            other_org,
+                            "op-other-active",
+                            "other-active",
+                            OrgSyncState::Active,
+                        ));
+                        p.org_match_hint = Some(OrgMatchHint {
+                            org_id: canonical_org_key(new_org),
+                            org_project_id: "op-shared-id".into(),
+                            org_project_name: "Alpha".into(),
+                            org_project_slug: "alpha".into(),
+                            matched_repo_identity: None,
+                        });
+                    }
+                    "proj-other-archived" => {
+                        p.org_project = Some(make_link(
+                            other_org,
+                            "op-other-archived",
+                            "other-archived",
+                            OrgSyncState::Archived,
+                        ));
+                    }
+                    "proj-other-space-revoked" => {
+                        p.org_project = Some(make_link(
+                            old_org,
+                            "op-other-space",
+                            "other-space-revoked",
+                            OrgSyncState::Revoked,
+                        ));
+                        p.org_match_hint = Some(OrgMatchHint {
+                            org_id: canonical_org_key(new_org),
+                            org_project_id: "op-new-beta".into(),
+                            org_project_name: "Beta".into(),
+                            org_project_slug: "beta".into(),
+                            matched_repo_identity: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .expect("seed org links");
+
+    insert_ready_test_chat(&core, "chat-alpha-relink", &alpha_dir);
+
+    // `project.list` for `space-new` returns the two revoked projects in the Space plus the
+    // unassigned revoked project hinted to `new_org`, exposing `orgMatchHint` and `orgProject`,
+    // while strictly hiding active/archived/other-Space/unhinted foreign-org projects.
+    let list = tool_list(
+        &core,
+        &make_request(
+            "chief-new",
+            "project.list",
+            json!({ "refreshCatalog": false, "includeArchived": true }),
+        ),
+    )
+    .await
+    .expect("list for space-new");
+    let listed_ids: BTreeSet<&str> = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(
+        listed_ids,
+        BTreeSet::from([
+            "proj-revoked-alpha",
+            "proj-revoked-beta",
+            "proj-revoked-gamma-hinted",
+        ]),
+        "unexpected listed projects: {list}"
+    );
+    let alpha_row = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "proj-revoked-alpha")
+        .expect("alpha row");
+    assert_eq!(alpha_row["orgMatchHint"]["orgProjectId"], "op-shared-id");
+    assert_eq!(alpha_row["orgProject"]["orgSyncState"], "revoked");
+    assert_eq!(alpha_row["capabilities"]["canManageOrg"], false);
+    assert_eq!(alpha_row["capabilities"]["canPublishOrg"], false);
+
+    // Colliding old orgProjectId (`op-shared-id`) must NOT hide `new_org`'s unlinked catalog project.
+    let unlinked_ids: BTreeSet<&str> = list["unlinkedOrgProjects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["orgProjectId"].as_str())
+        .collect();
+    assert_eq!(
+        unlinked_ids,
+        BTreeSet::from(["op-shared-id", "op-new-beta", "op-new-gamma"]),
+        "unlinkedOrgProjects={}",
+        list["unlinkedOrgProjects"]
+    );
+
+    // Personal Space still never sees any org-linked projects (including revoked ones).
+    let personal_list = tool_list(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.list",
+            json!({ "refreshCatalog": false, "includeArchived": true }),
+        ),
+    )
+    .await
+    .expect("personal list");
+    assert!(
+        personal_list["projects"].as_array().unwrap().is_empty(),
+        "personal Space leaked org projects: {personal_list}"
+    );
+
+    // Org-scoped mutations passing a revoked old-org `projectId` must NOT resolve its old
+    // `org_project_id` against `new_org` (even when the ID collides!).
+    let bad_org_ops = tool_plan(
+        &core,
+        &make_request(
+            "chief-new",
+            "project.plan",
+            json!({
+                "summary": "Should not mutate new_org via old revoked link",
+                "operations": [
+                    { "op": "org_update", "projectId": "proj-revoked-alpha", "name": "Hijack" },
+                    { "op": "org_archive", "projectId": "proj-revoked-alpha" },
+                    { "op": "org_restore", "projectId": "proj-revoked-alpha" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("bad org ops plan");
+    assert_eq!(bad_org_ops["valid"], false, "bad_org_ops={bad_org_ops}");
+    let bad_codes: Vec<&str> = bad_org_ops["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["code"].as_str())
+        .collect();
+    assert_eq!(bad_codes, vec!["not_found", "not_found", "missing_field"]);
+
+    // Cross-org isolation: `connect_org` on active, archived, other-Space, or unhinted foreign
+    // projects stays strictly refused with `not_in_space`.
+    for forbidden_id in [
+        "proj-other-active",
+        "proj-other-archived",
+        "proj-other-space-revoked",
+        "proj-revoked-unhinted",
+    ] {
+        let refused = tool_plan(
+            &core,
+            &make_request(
+                "chief-new",
+                "project.plan",
+                json!({
+                    "summary": "Attempt forbidden relink",
+                    "operations": [{
+                        "op": "connect_org",
+                        "projectId": forbidden_id,
+                        "orgProjectId": "op-shared-id"
+                    }]
+                }),
+            ),
+        )
+        .await
+        .expect("refused connect_org");
+        assert_eq!(
+            refused["valid"], false,
+            "expected refusal for {forbidden_id}"
+        );
+        assert_eq!(refused["refusals"][0]["code"], "not_in_space");
+    }
+
+    // `project.plan` with `connect_org` for both revoked projects in `space-new` returns a valid
+    // Tier 2 planId, and approving `project.apply` relinks both in place to `new_org`.
+    let relink_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-new",
+            "project.plan",
+            json!({
+                "summary": "Relink revoked projects to NewCo",
+                "operations": [
+                    {
+                        "op": "connect_org",
+                        "projectId": "proj-revoked-alpha",
+                        "orgProjectId": "op-shared-id"
+                    },
+                    {
+                        "op": "connect_org",
+                        "projectId": "proj-revoked-beta",
+                        "orgProjectId": "op-new-beta"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("relink plan");
+    assert_eq!(relink_plan["valid"], true, "relink_plan={relink_plan}");
+    assert_eq!(relink_plan["tier"], 2);
+    assert_eq!(relink_plan["requiresApproval"], true);
+    let plan_id = relink_plan["planId"].as_str().expect("planId");
+
+    let pending = tool_apply(
+        &core,
+        &make_request("chief-new", "project.apply", json!({ "planId": plan_id })),
+    )
+    .await
+    .expect("apply relink pending approval");
+    assert!(
+        pending
+            .as_str()
+            .is_some_and(|s| s.contains("sent for approval")),
+        "expected Tier 2 approval gate, got {pending}"
+    );
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("open approval card");
+    let settled = approvals::settle(&core, &approval, Some(0))
+        .await
+        .expect("settle relink approval");
+    assert!(settled.contains("proj-revoked-alpha"), "settled={settled}");
+    assert!(settled.contains("proj-revoked-beta"), "settled={settled}");
+
+    for (local_id, expected_op_id) in [
+        ("proj-revoked-alpha", "op-shared-id"),
+        ("proj-revoked-beta", "op-new-beta"),
+    ] {
+        let project = core
+            .workspaces()
+            .project_info(local_id)
+            .expect("relinked project remains in place");
+        let link = project.org_project.expect("org_project linked");
+        assert_eq!(canonical_org_key(&link.org_id), canonical_org_key(new_org));
+        assert_eq!(link.org_project_id, expected_op_id);
+        assert_eq!(link.org_sync_state, OrgSyncState::Active);
+        assert!(project.org_match_hint.is_none());
+        assert_eq!(project.space.as_deref(), Some("space-new"));
+    }
+    assert!(
+        core.chats().get("chat-alpha-relink").is_some(),
+        "relinking must preserve existing chats"
+    );
+}
+
+#[tokio::test]
+async fn org_update_diff_shows_exact_field_changes_and_validates_default_project_role() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    let org_id = "org-swishx";
+    let proj_uuid = "11111111-2222-3333-4444-555555555555";
+
+    setup_space_chief(
+        &core,
+        "space-swishx",
+        "SwishX",
+        Some(org_id),
+        "chief-swishx",
+    );
+    let mut studio = sample_org_project(
+        org_id,
+        proj_uuid,
+        "Studio",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    studio.discoverable = true;
+    seed_org_catalog(&core, org_id, OrgRole::Owner, true, vec![studio]);
+
+    // 1. org_update changing defaultAccess, defaultProjectRole, and discoverable renders exact
+    //    before -> after field changes in the plan diff.
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "summary": "Tighten Studio access defaults",
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": "assigned_only",
+                        "defaultProjectRole": "viewer",
+                        "discoverable": false
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("org_update plan");
+    assert_eq!(plan["valid"], true, "refusals: {:?}", plan["refusals"]);
+    let diff = plan["diff"][0].as_str().expect("diff line");
+    assert!(
+        diff.contains("defaultAccess: all_members -> assigned_only"),
+        "expected defaultAccess before -> after in diff, got: {diff}"
+    );
+    assert!(
+        diff.contains("defaultProjectRole: contributor -> viewer"),
+        "expected defaultProjectRole before -> after in diff, got: {diff}"
+    );
+    assert!(
+        diff.contains("discoverable: true -> false"),
+        "expected discoverable before -> after in diff, got: {diff}"
+    );
+
+    // 2. org_update with ONLY defaultProjectRole is accepted (not refused as missing_field).
+    let role_only = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "viewer"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("role_only plan");
+    assert_eq!(
+        role_only["valid"], true,
+        "refusals: {:?}",
+        role_only["refusals"]
+    );
+    assert!(
+        role_only["diff"][0]
+            .as_str()
+            .is_some_and(|d| d.contains("defaultProjectRole: contributor -> viewer")),
+        "unexpected role_only diff: {}",
+        role_only["diff"]
+    );
+
+    // 3. create (scope: org) accepts defaultAccess + defaultProjectRole and surfaces them in diff.
+    let create_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "create",
+                        "scope": "org",
+                        "name": "Viewer Portal",
+                        "defaultAccess": "all_members",
+                        "defaultProjectRole": "viewer"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("org create plan");
+    assert_eq!(
+        create_plan["valid"], true,
+        "refusals: {:?}",
+        create_plan["refusals"]
+    );
+    let create_diff = create_plan["diff"][0].as_str().expect("create diff");
+    assert!(
+        create_diff.contains("defaultAccess: all_members")
+            && create_diff.contains("defaultProjectRole: viewer"),
+        "expected defaultAccess and defaultProjectRole in org create diff: {create_diff}"
+    );
+
+    // 4. Invalid defaultProjectRole (including "lead" and blank) and invalid/blank defaultAccess
+    //    are refused during planning.
+    let invalid = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "superuser"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "lead"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "   "
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": "public"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": ""
+                    },
+                    {
+                        "op": "create",
+                        "scope": "org",
+                        "name": "Bad Default Lead",
+                        "defaultAccess": "all_members",
+                        "defaultProjectRole": "lead"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("invalid plan");
+    assert_eq!(invalid["valid"], false);
+    let refusals = invalid["refusals"].as_array().expect("refusals");
+    assert_eq!(refusals.len(), 6, "refusals: {refusals:?}");
+    assert!(refusals
+        .iter()
+        .all(|r| r["code"] == json!("invalid_argument")));
 }

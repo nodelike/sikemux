@@ -2,15 +2,19 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::rc::{self, Rc};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use futures::channel::mpsc;
 use futures::StreamExt;
 use gpui::{App, Bounds, FocusHandle, Pixels, Subscription, WeakFocusHandle, Window};
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{define_class, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSView, NSWindow, NSWindowOrderingMode};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{define_class, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode,
+};
 use objc2_foundation::{
     ns_string, NSDictionary, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObject,
     NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -30,7 +34,12 @@ impl OwnedView {
     /// Adds `view` to the window, out of sight until an element places it.
     pub fn new(view: Retained<NSView>, window: &Window) -> Option<Self> {
         let parent = window_view(window)?;
-        let clip = NSView::initWithFrame(MainThreadMarker::from(&*parent).alloc(), NSRect::ZERO);
+        Self::in_view(view, &parent)
+    }
+
+    /// Adds `view` to `parent`, out of sight until an element places it.
+    pub fn in_view(view: Retained<NSView>, parent: &NSView) -> Option<Self> {
+        let clip = NSView::initWithFrame(MainThreadMarker::from(parent).alloc(), NSRect::ZERO);
         clip.setWantsLayer(true);
         clip.layer()?.setMasksToBounds(true);
         clip.setHidden(true);
@@ -41,6 +50,10 @@ impl OwnedView {
 
     pub fn view(&self) -> &NSView {
         &self.view
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        !self.clip.isHidden()
     }
 }
 
@@ -124,12 +137,49 @@ pub fn window_view(window: &Window) -> Option<Retained<NSView>> {
     own.or_else(|| STAND_IN.with(|stand_in| stand_in.borrow().clone()))
 }
 
+const DIAGNOSTIC_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Installs the macOS keyboard reclaim monitor and `GPUIView` key guards eagerly at
+/// window startup so clicks and keys work even before any `NativeView` has painted.
+pub fn install_keyboard_guards() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    reclaim_keyboard_on_click();
+    keep_keys_with_native_views();
+}
+
+/// Returns `NSWindow.firstResponder` to `window`'s `GPUIView` unless this call runs
+/// while forwarding a click on a visible native subview to GPUI.
+pub fn reclaim_keyboard_for_window(window: &Window) {
+    if MainThreadMarker::new().is_none() || FORWARDING_NATIVE_PRESS.get() {
+        return;
+    }
+    let Some(gpui_view) = window_view(window) else {
+        return;
+    };
+    let Some(ns_window) = gpui_view.window() else {
+        return;
+    };
+    let _ = reclaim_first_responder(&ns_window, &gpui_view);
+}
+
+/// Whether a visible native subview inside `window`'s `GPUIView` currently holds
+/// the window's keyboard.
+pub fn native_view_holds_keyboard(window: &Window) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    window_view(window).is_some_and(|gpui_view| native_holds_keyboard(&gpui_view))
+}
+
 /// Gives GPUI the keyboard back when the person clicks something GPUI draws, or
 /// types while no view they can see holds it. AppKit hands the keyboard to a
 /// clicked native view and, once that view is hidden or removed, to the window
 /// itself, and never back to GPUI, so every key after that would beep.
 pub(crate) fn reclaim_keyboard_on_click() {
-    if CLICK_MONITOR.with(|monitor| monitor.borrow().is_some()) {
+    if MainThreadMarker::new().is_none() || CLICK_MONITOR.with(|monitor| monitor.borrow().is_some())
+    {
         return;
     }
     let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
@@ -138,10 +188,52 @@ pub(crate) fn reclaim_keyboard_on_click() {
         event.as_ptr()
     });
     let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::KeyDown;
-    // SAFETY: main thread, as every element's prepaint is. AppKit copies the block, and
-    // the monitor it returns is kept in CLICK_MONITOR so it stays installed.
+    // SAFETY: main thread (checked above). AppKit copies the block, and the monitor
+    // it returns is kept in CLICK_MONITOR so it stays installed.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     CLICK_MONITOR.with(|slot| *slot.borrow_mut() = monitor);
+}
+
+fn log_rate_limited(
+    last: &'static std::thread::LocalKey<Cell<Option<Instant>>>,
+    emit: impl FnOnce(),
+) {
+    let now = Instant::now();
+    let should_log = last.with(|slot| {
+        if slot
+            .get()
+            .is_some_and(|prev| now.duration_since(prev) < DIAGNOSTIC_LOG_INTERVAL)
+        {
+            return false;
+        }
+        slot.set(Some(now));
+        true
+    });
+    if should_log {
+        emit();
+    }
+}
+
+fn reclaim_first_responder(window: &NSWindow, gpui_view: &NSView) -> bool {
+    let holds_keyboard = window
+        .firstResponder()
+        .is_some_and(|responder| std::ptr::eq(&*responder, gpui_view.as_ref()));
+    if holds_keyboard {
+        return true;
+    }
+    let reclaimed = window.makeFirstResponder(Some(gpui_view));
+    if !reclaimed {
+        log_rate_limited(&LAST_RECLAIM_FAIL_LOG, || {
+            let stubborn = window
+                .firstResponder()
+                .map(|responder| responder.class().name().to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<none>".to_owned());
+            eprintln!(
+                "sikemux: failed to reclaim firstResponder to GPUIView (stubborn responder: {stubborn})"
+            );
+        });
+    }
+    reclaimed
 }
 
 fn reclaim_keyboard(event: &NSEvent) {
@@ -168,11 +260,20 @@ fn reclaim_keyboard(event: &NSEvent) {
     let Some(gpui_view) = gpui_view else {
         return;
     };
-    let holds_keyboard = window
-        .firstResponder()
-        .is_some_and(|responder| std::ptr::eq(&*responder, gpui_view.as_ref()));
-    if !holds_keyboard {
-        window.makeFirstResponder(Some(&gpui_view));
+    let _ = reclaim_first_responder(&window, &gpui_view);
+}
+
+struct ForwardingNativePress(bool);
+
+impl ForwardingNativePress {
+    fn enter() -> Self {
+        Self(FORWARDING_NATIVE_PRESS.replace(true))
+    }
+}
+
+impl Drop for ForwardingNativePress {
+    fn drop(&mut self) {
+        FORWARDING_NATIVE_PRESS.set(self.0);
     }
 }
 
@@ -182,6 +283,7 @@ fn tell_gpui_of_press(content: Retained<NSView>, event: &NSEvent) {
     let Some(gpui_view) = gpui_view_in(content) else {
         return;
     };
+    let _forwarding = ForwardingNativePress::enter();
     if event.r#type() == NSEventType::RightMouseDown {
         gpui_view.rightMouseDown(event);
     } else {
@@ -189,11 +291,70 @@ fn tell_gpui_of_press(content: Retained<NSView>, event: &NSEvent) {
     }
 }
 
-/// Whether the window's keyboard is with a view of this window that is on show.
+fn rects_intersect(a: NSRect, b: NSRect) -> bool {
+    if a.size.width <= 0.0 || a.size.height <= 0.0 || b.size.width <= 0.0 || b.size.height <= 0.0 {
+        return false;
+    }
+    let left = a.origin.x.max(b.origin.x);
+    let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let bottom = a.origin.y.max(b.origin.y);
+    let top = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    right > left && top > bottom
+}
+
+/// Whether `view` is unhidden inside `container` and both `view` and every ancestor up to
+/// `container` overlap `container`'s bounds (rejecting offscreen or zero-sized parked views).
+fn view_is_visible_in(view: &NSView, container: &NSView) -> bool {
+    if view.isHiddenOrHasHiddenAncestor() || !view.isDescendantOf(container) {
+        return false;
+    }
+    let container_bounds = container.bounds();
+    if container_bounds.size.width <= 0.0 || container_bounds.size.height <= 0.0 {
+        return false;
+    }
+    let mut current = Some(view.retain());
+    while let Some(node) = current {
+        let rect = node.convertRect_toView(node.bounds(), Some(container));
+        if !rects_intersect(rect, container_bounds) {
+            return false;
+        }
+        if std::ptr::eq(&*node, container) {
+            break;
+        }
+        // SAFETY: main thread, and `node` is retained.
+        current = unsafe { node.superview() };
+    }
+    true
+}
+
+/// Whether the window's keyboard is with a visible, on-screen view of this window.
 fn keyboard_is_seen(window: &NSWindow) -> bool {
+    let Some(content) = window.contentView() else {
+        return false;
+    };
     first_responder_view(window).is_some_and(|view| {
-        view.window().as_deref() == Some(window) && !view.isHiddenOrHasHiddenAncestor()
+        view.window().as_deref() == Some(window) && view_is_visible_in(&view, &content)
     })
+}
+
+#[doc(hidden)]
+pub fn has_click_monitor() -> bool {
+    CLICK_MONITOR.with(|monitor| monitor.borrow().is_some())
+}
+
+#[doc(hidden)]
+pub fn keyboard_is_seen_in_window(window: &NSWindow) -> bool {
+    keyboard_is_seen(window)
+}
+
+#[doc(hidden)]
+pub fn native_holds_keyboard_in_view(host: &NSView) -> bool {
+    native_holds_keyboard(host)
+}
+
+#[doc(hidden)]
+pub fn reclaim_keyboard_in_host(window: &NSWindow, host: &NSView) -> bool {
+    reclaim_first_responder(window, host)
 }
 
 fn first_responder_view(window: &NSWindow) -> Option<Retained<NSView>> {
@@ -267,7 +428,310 @@ pub(crate) fn keep_cursor_rects_off_native_views() {
 type AddCursorRect =
     unsafe extern "C-unwind" fn(&NSView, objc2::runtime::Sel, NSRect, *mut AnyObject);
 
-static ADD_CURSOR_RECT: std::sync::OnceLock<objc2::runtime::Imp> = std::sync::OnceLock::new();
+static ADD_CURSOR_RECT: OnceLock<Imp> = OnceLock::new();
+
+type PerformKeyEquivalent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject) -> Bool;
+type KeyEvent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject);
+type DoCommand = unsafe extern "C-unwind" fn(&NSView, Sel, Sel);
+type InputContext = unsafe extern "C-unwind" fn(&NSView, Sel) -> *mut AnyObject;
+
+#[derive(Clone, Copy)]
+struct OriginalImps {
+    perform_key_equivalent: Option<Imp>,
+    key_down: Option<Imp>,
+    key_up: Option<Imp>,
+    do_command: Option<Imp>,
+    input_context: Option<Imp>,
+}
+
+static GUARDED_CLASSES: RwLock<Vec<(usize, OriginalImps)>> = RwLock::new(Vec::new());
+
+thread_local! {
+    static SUPPRESS_INPUT_CONTEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SuppressInputContext(bool);
+
+impl SuppressInputContext {
+    fn enter() -> Self {
+        Self(SUPPRESS_INPUT_CONTEXT.replace(true))
+    }
+}
+
+impl Drop for SuppressInputContext {
+    fn drop(&mut self) {
+        SUPPRESS_INPUT_CONTEXT.set(self.0);
+    }
+}
+
+/// Keeps GPUI from intercepting keys meant for a focused native subview (such as a `WKWebView`).
+/// macOS routes arrow and function keys through `performKeyEquivalent:` before `keyDown:` because
+/// they carry `NSEventModifierFlags::Function`, and `GPUIView` does not check first responder:
+/// running its `NSTextInputContext` there injects `U+001C..U+001F` into the active web view and
+/// dispatches arrow keys to GPUI. Unhandled `keyDown:`/`keyUp:`/`doCommandBySelector:` calls also
+/// bubble up the responder chain from native subviews to `GPUIView`.
+pub(crate) fn keep_keys_with_native_views() {
+    let Some(gpui_class) = AnyClass::get(c"GPUIView") else {
+        return;
+    };
+    install_key_guards_on(gpui_class);
+}
+
+#[doc(hidden)]
+pub fn install_key_guards_on_class(class: &AnyClass) {
+    install_key_guards_on(class);
+}
+
+/// Installs `replacement` on `class` for `selector` without mutating any superclass method.
+/// Returns the original `Imp` to forward to, or `None` if `class` does not respond to `selector`
+/// or already points to `replacement`.
+// SAFETY: caller ensures `replacement` matches the ObjC ABI and signature of `selector`.
+unsafe fn install_guard_method(class: &AnyClass, selector: Sel, replacement: Imp) -> Option<Imp> {
+    let method = class.instance_method(selector)?;
+    let original = method.implementation();
+    if std::ptr::fn_addr_eq(original, replacement) {
+        return None;
+    }
+    let types = objc2::ffi::method_getTypeEncoding(method);
+    let added = objc2::ffi::class_addMethod(
+        std::ptr::from_ref(class).cast_mut(),
+        selector,
+        replacement,
+        types,
+    );
+    if !added.as_bool() {
+        method.set_implementation(replacement);
+    }
+    Some(original)
+}
+
+fn install_key_guards_on(class: &AnyClass) {
+    let key = std::ptr::from_ref(class) as usize;
+    let Ok(mut classes) = GUARDED_CLASSES.write() else {
+        return;
+    };
+    if classes.iter().any(|(guarded, _)| *guarded == key) {
+        return;
+    }
+    // SAFETY: each replacement matches the exact signature of its corresponding
+    // `NSView`/`NSResponder` method, adds directly on `class` when inherited so no superclass
+    // method is mutated, and forwards to the original `Imp` stored in `GUARDED_CLASSES`.
+    let imps = unsafe {
+        OriginalImps {
+            perform_key_equivalent: install_guard_method(
+                class,
+                sel!(performKeyEquivalent:),
+                std::mem::transmute::<PerformKeyEquivalent, Imp>(guard_perform_key_equivalent),
+            ),
+            key_down: install_guard_method(
+                class,
+                sel!(keyDown:),
+                std::mem::transmute::<KeyEvent, Imp>(guard_key_down),
+            ),
+            key_up: install_guard_method(
+                class,
+                sel!(keyUp:),
+                std::mem::transmute::<KeyEvent, Imp>(guard_key_up),
+            ),
+            do_command: install_guard_method(
+                class,
+                sel!(doCommandBySelector:),
+                std::mem::transmute::<DoCommand, Imp>(guard_do_command_by_selector),
+            ),
+            input_context: install_guard_method(
+                class,
+                sel!(inputContext),
+                std::mem::transmute::<InputContext, Imp>(guard_input_context),
+            ),
+        }
+    };
+    classes.push((key, imps));
+}
+
+fn original_imps_for(view: &NSView) -> Option<OriginalImps> {
+    let classes = GUARDED_CLASSES.read().ok()?;
+    let mut current = Some(view.class());
+    while let Some(class) = current {
+        let key = std::ptr::from_ref(class) as usize;
+        if let Some((_, imps)) = classes.iter().find(|(guarded, _)| *guarded == key) {
+            return Some(*imps);
+        }
+        current = class.superclass();
+    }
+    None
+}
+
+/// Whether a visible native subview inside `gpui_view` currently holds the window's keyboard.
+fn native_holds_keyboard(gpui_view: &NSView) -> bool {
+    let Some(responder) = first_responder(gpui_view) else {
+        return false;
+    };
+    !std::ptr::eq(&*responder, gpui_view)
+        && responder.isDescendantOf(gpui_view)
+        && drawn_by_gpui(responder.clone()).is_none()
+        && view_is_visible_in(&responder, gpui_view)
+}
+
+/// Mac hardware key code for F6 (`window.nextArea` / `window.previousArea`).
+const F6_KEY: u16 = 97;
+
+/// Mac hardware key codes for arrow, Home/End, and delete keys used in text editing.
+fn is_text_navigation_or_delete_key(key_code: u16) -> bool {
+    matches!(key_code, 51 | 115 | 117 | 119 | 123 | 124 | 125 | 126)
+}
+
+/// Standard macOS Edit shortcuts (`Cmd+C/V/X/A/Z` and `Cmd+Shift+Z`) that belong to the
+/// focused native view via AppKit's Edit menu / `keyDown:`, not ancestor GPUI views.
+fn is_native_edit_shortcut(flags: NSEventModifierFlags, chars: Option<&str>) -> bool {
+    let command = flags.contains(NSEventModifierFlags::Command);
+    let shift = flags.contains(NSEventModifierFlags::Shift);
+    let option = flags.contains(NSEventModifierFlags::Option);
+    let control = flags.contains(NSEventModifierFlags::Control);
+    if !command || option || control {
+        return false;
+    }
+    let Some(chars) = chars else {
+        return false;
+    };
+    if shift {
+        chars.eq_ignore_ascii_case("z")
+    } else {
+        matches!(
+            chars.as_bytes(),
+            [b'c' | b'C' | b'v' | b'V' | b'x' | b'X' | b'a' | b'A' | b'z' | b'Z']
+        )
+    }
+}
+
+/// Whether `performKeyEquivalent:` may reach GPUI while a native subview holds the keyboard.
+/// Only app shortcut chords (`Command` or `Control`, excluding plain `Command` text-navigation,
+/// delete, and standard Edit chords) plus `F6` / `Shift+F6` area-cycling keys pass.
+fn forwards_key_equivalent_from_native(
+    flags: NSEventModifierFlags,
+    key_code: u16,
+    chars_ignoring_modifiers: Option<&str>,
+) -> bool {
+    let command = flags.contains(NSEventModifierFlags::Command);
+    let control = flags.contains(NSEventModifierFlags::Control);
+    let option = flags.contains(NSEventModifierFlags::Option);
+    if key_code == F6_KEY && !command && !control && !option {
+        return true;
+    }
+    if !command && !control {
+        return false;
+    }
+    if command && !option && !control && is_text_navigation_or_delete_key(key_code) {
+        return false;
+    }
+    if is_native_edit_shortcut(flags, chars_ignoring_modifiers) {
+        return false;
+    }
+    true
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSView performKeyEquivalent:]`'s arguments.
+unsafe extern "C-unwind" fn guard_perform_key_equivalent(
+    view: &NSView,
+    selector: Sel,
+    raw_event: *mut AnyObject,
+) -> Bool {
+    let native_focused = native_holds_keyboard(view);
+    if native_focused {
+        // SAFETY: AppKit passes a live `NSEvent` to `performKeyEquivalent:`.
+        let forward = unsafe { raw_event.cast::<NSEvent>().as_ref() }.is_some_and(|event| {
+            if !matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp) {
+                return false;
+            }
+            let flags = event.modifierFlags();
+            let key_code = event.keyCode();
+            let chars = flags
+                .contains(NSEventModifierFlags::Command)
+                .then(|| event.charactersIgnoringModifiers().map(|s| s.to_string()))
+                .flatten();
+            forwards_key_equivalent_from_native(flags, key_code, chars.as_deref())
+        });
+        if !forward {
+            return Bool::NO;
+        }
+    }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.perform_key_equivalent)
+    else {
+        return Bool::NO;
+    };
+    let _suppress = native_focused.then(SuppressInputContext::enter);
+    // SAFETY: `original` is the replaced/inherited `performKeyEquivalent:` implementation.
+    unsafe { std::mem::transmute::<Imp, PerformKeyEquivalent>(original)(view, selector, raw_event) }
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSView inputContext]`'s arguments.
+unsafe extern "C-unwind" fn guard_input_context(view: &NSView, selector: Sel) -> *mut AnyObject {
+    // Prevent GPUI's unhandled `performKeyEquivalent:` fallback (e.g. `F6` while a modal is open)
+    // from invoking `-[NSTextInputContext handleEvent:]` while a native view still holds focus.
+    if SUPPRESS_INPUT_CONTEXT.get() && native_holds_keyboard(view) {
+        return std::ptr::null_mut();
+    }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.input_context) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `original` is the replaced/inherited `inputContext` implementation.
+    unsafe { std::mem::transmute::<Imp, InputContext>(original)(view, selector) }
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder keyDown:]`'s arguments.
+unsafe extern "C-unwind" fn guard_key_down(
+    view: &NSView,
+    selector: Sel,
+    raw_event: *mut AnyObject,
+) {
+    if native_holds_keyboard(view) {
+        if let Some(responder) = first_responder(view) {
+            let visible = responder.visibleRect();
+            if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
+                log_rate_limited(&LAST_DROPPED_KEY_LOG, || {
+                    let class = responder.class().name().to_string_lossy();
+                    let frame = responder.frame();
+                    eprintln!(
+                        "sikemux: dropped KeyDown while clipped/zero-visibleRect responder {class} held focus (frame={frame:?})"
+                    );
+                });
+            }
+        }
+        return;
+    }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.key_down) else {
+        return;
+    };
+    // SAFETY: `original` is the replaced/inherited `keyDown:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(original)(view, selector, raw_event) };
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder keyUp:]`'s arguments.
+unsafe extern "C-unwind" fn guard_key_up(view: &NSView, selector: Sel, raw_event: *mut AnyObject) {
+    if native_holds_keyboard(view) {
+        return;
+    }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.key_up) else {
+        return;
+    };
+    // SAFETY: `original` is the replaced/inherited `keyUp:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(original)(view, selector, raw_event) };
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSResponder doCommandBySelector:]`'s arguments.
+unsafe extern "C-unwind" fn guard_do_command_by_selector(
+    view: &NSView,
+    selector: Sel,
+    command: Sel,
+) {
+    if native_holds_keyboard(view) {
+        return;
+    }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.do_command) else {
+        return;
+    };
+    // SAFETY: `original` is the replaced/inherited `doCommandBySelector:` implementation.
+    unsafe { std::mem::transmute::<Imp, DoCommand>(original)(view, selector, command) };
+}
 
 unsafe extern "C-unwind" fn add_cursor_rect_around_native_views(
     view: &NSView,
@@ -364,6 +828,9 @@ thread_local! {
     static CLICK_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static POINTER_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static OVER_NATIVE: Cell<bool> = const { Cell::new(false) };
+    static FORWARDING_NATIVE_PRESS: Cell<bool> = const { Cell::new(false) };
+    static LAST_DROPPED_KEY_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_RECLAIM_FAIL_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 impl Keyboard {
@@ -497,14 +964,19 @@ fn watch_first_responder(gpui_view: &NSView, window: &mut Window, cx: &mut App) 
 }
 
 fn follow_native_focus(window: &mut Window, cx: &mut App) {
-    let Some(responder) = window_view(window).and_then(|view| first_responder(&view)) else {
+    let Some(gpui_view) = window_view(window) else {
         return;
     };
+    let Some(responder) = first_responder(&gpui_view) else {
+        return;
+    };
+    if !view_is_visible_in(&responder, &gpui_view) {
+        return;
+    }
     let focus = FOLLOWERS.with(|followers| {
         followers.borrow().iter().find_map(|follower| {
             let shown = follower.surface.upgrade()?.surface.responder()?;
-            responder
-                .isDescendantOf(&shown)
+            (responder.isDescendantOf(&shown) && view_is_visible_in(&shown, &gpui_view))
                 .then(|| follower.focus.upgrade())
                 .flatten()
         })
@@ -546,5 +1018,164 @@ impl FirstResponderObserver {
         let observer = mtm.alloc::<Self>().set_ivars(changed);
         // SAFETY: NSObject's `init` takes nothing and returns the object it was sent to.
         unsafe { objc2::msg_send![super(observer), init] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_keeps_arrow_function_and_text_edit_keys() {
+        let arrow_flags = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+        for key_code in [123, 124, 125, 126] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::empty(),
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Shift,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Option,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Option | NSEventModifierFlags::Shift,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                key_code,
+                None,
+            ));
+        }
+
+        // Backspace, Home, ForwardDelete, End (bare, Function, and plain Command).
+        for key_code in [51, 115, 117, 119] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Function,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Command,
+                key_code,
+                None,
+            ));
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+                key_code,
+                None,
+            ));
+        }
+
+        // Standard macOS Edit chords stay with the native view (layout-independent).
+        for (key_code, ch) in [(8, "c"), (34, "c"), (9, "v"), (7, "x"), (0, "a"), (6, "z")] {
+            assert!(!forwards_key_equivalent_from_native(
+                NSEventModifierFlags::Command,
+                key_code,
+                Some(ch),
+            ));
+        }
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            6,
+            Some("Z"),
+        ));
+
+        // Function keys other than F6 (e.g. F5, Option+F6) stay with the native view.
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function,
+            96,
+            None,
+        ));
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+            96,
+            None,
+        ));
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Option,
+            F6_KEY,
+            None,
+        ));
+    }
+
+    #[test]
+    fn app_shortcut_chords_still_forward_from_native() {
+        let arrow_flags = NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad;
+        // Cmd+Option+Arrow (pane focus) and Cmd+Ctrl+Arrow (pane resize).
+        for key_code in [123, 124, 125, 126] {
+            assert!(forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+                key_code,
+                None,
+            ));
+            assert!(forwards_key_equivalent_from_native(
+                arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Control,
+                key_code,
+                None,
+            ));
+        }
+
+        // F6 and Shift+F6 (window.nextArea / window.previousArea).
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function,
+            F6_KEY,
+            None,
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+            F6_KEY,
+            None,
+        ));
+
+        // Cmd+K, Cmd+Shift+P, Cmd+Shift+X, Cmd+1, Ctrl+Tab, Ctrl+`.
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command,
+            40,
+            Some("k"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            35,
+            Some("P"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            7,
+            Some("X"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command,
+            18,
+            Some("1"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Control,
+            48,
+            Some("\t"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Control,
+            50,
+            Some("`"),
+        ));
     }
 }

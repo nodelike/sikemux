@@ -71,7 +71,12 @@ fun ShareChatScreen(
     apiUrl: String = AppConfig.apiUrl,
     modifier: Modifier = Modifier,
     chatDetail: ChatDetailStore? = null,
+    unregisteredProblem: String? = null,
 ) {
+    if (unregisteredProblem != null) {
+        InvalidShareLinkScreen(onBack = onBack, modifier = modifier, icon = PhoneIcons.User, text = unregisteredProblem)
+        return
+    }
     val link = remember(shareId, key) { SharedChatLink.parse(shareId, key) }
     if (link == null) {
         InvalidShareLinkScreen(onBack = onBack, modifier = modifier)
@@ -95,6 +100,8 @@ fun ShareChatScreen(
 private fun InvalidShareLinkScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: ImageVector = PhoneIcons.Unlink,
+    text: String = "This link is incomplete. Copy the whole link.",
 ) {
     val palette = SikemuxTheme.palette
     Column(
@@ -107,11 +114,7 @@ private fun InvalidShareLinkScreen(
     ) {
         ShareHeaderBar(provider = "agent", title = "Shared chat", onBack = onBack)
         Hairline(color = palette.border.copy(alpha = 0.7f))
-        ShareProblemView(
-            icon = PhoneIcons.Unlink,
-            text = "This link is incomplete. Copy the whole link.",
-            modifier = Modifier.weight(1f),
-        )
+        ShareProblemView(icon = icon, text = text, modifier = Modifier.weight(1f))
     }
 }
 

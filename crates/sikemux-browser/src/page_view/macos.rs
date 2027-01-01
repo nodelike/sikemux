@@ -271,7 +271,7 @@ impl PageView {
                 super(PageWebView::alloc(mtm).set_ivars(WebIvars {
                     fills: Cell::new(fills),
                     takes_keys: fills || matches!(room, Room::App),
-                    events: matches!(room, Room::App).then(|| events.clone()),
+                    events: matches!(room, Room::App | Room::Fills(_)).then(|| events.clone()),
                     vertical: Cell::new(false),
                 })),
                 initWithFrame: frame,
@@ -371,12 +371,25 @@ impl PageView {
 
 impl Drop for PageView {
     fn drop(&mut self) {
-        // SAFETY: main thread; the controller holds its handler strongly, so it lets go here.
+        // SAFETY: main thread; `self.view` is a dedicated non-persistent WKWebView owned by
+        // this `PageView`. Clear delegates and handlers in both worlds, then terminate its
+        // WebContent process before `_close` so hung scripts cannot outlive the view.
         unsafe {
-            self.view
-                .configuration()
-                .userContentController()
-                .removeAllScriptMessageHandlers();
+            self.view.setNavigationDelegate(None);
+            self.view.stopLoading();
+            let controller = self.view.configuration().userContentController();
+            controller.removeAllScriptMessageHandlers();
+            if let Some(mtm) = MainThreadMarker::new() {
+                let world =
+                    WKContentWorld::worldWithName(&NSString::from_str(PERSON_LINKS_WORLD), mtm);
+                controller.removeScriptMessageHandlerForName_contentWorld(
+                    &NSString::from_str(PERSON_LINKS),
+                    &world,
+                );
+            }
+            controller.removeAllUserScripts();
+            crate::macos::terminate_and_close_webview(&self.view, true);
+            self.view.removeFromSuperview();
         }
     }
 }

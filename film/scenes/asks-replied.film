@@ -1,0 +1,29 @@
+# An ask the person wrote back to: its bar says the agent has the reply, and the choices stay open.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-updating.json
+project storefront shop
+chat Wren
+title "Import the prices"
+say "Ask me when prices import."
+settle 6
+front Wren
+settle 2
+click 1087,69
+settle 2
+click 738,62
+move 900,560 0.3
+settle 2
+snap asks-replied-desk
+click 900,140
+settle 2
+snap asks-replied-open
+click 900,810
+type "Count the slow hours first"
+settle 1
+click 942,849
+move 900,560 0.3
+settle 4
+snap asks-replied-sent

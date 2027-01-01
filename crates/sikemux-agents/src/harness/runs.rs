@@ -36,6 +36,8 @@ pub struct RunRecord {
     pub agent_id: Option<String>,
     pub launch_spec: Option<CommandLaunch>,
     pub launch: Launch,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncontained: bool,
 }
 
 impl From<&Run> for RunRecord {
@@ -59,6 +61,7 @@ impl From<&Run> for RunRecord {
             agent_id: run.agent_id,
             launch_spec: run.launch_spec,
             launch: run.launch,
+            uncontained: run.uncontained,
         }
     }
 }
@@ -83,6 +86,7 @@ impl From<RunRecord> for Run {
             agent_id: record.agent_id,
             launch_spec: record.launch_spec,
             launch: record.launch,
+            uncontained: record.uncontained,
         }
     }
 }

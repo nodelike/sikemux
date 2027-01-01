@@ -134,17 +134,25 @@ pub enum ChatNews {
     Refused {
         error: String,
         text: String,
+        transient: bool,
     },
     Replied {
         request: String,
         error: Option<String>,
+        transient: bool,
     },
     TaskStopped {
         task: String,
         error: Option<String>,
+        transient: bool,
     },
     MoveFailed {
         error: String,
+    },
+    ModeSettled {
+        generation: u64,
+        mode: PermissionMode,
+        error: Option<String>,
     },
 }
 
@@ -503,6 +511,7 @@ pub enum ChatAsk {
     Mode {
         agent: String,
         mode: PermissionMode,
+        generation: u64,
     },
     Config {
         agent: String,
@@ -546,6 +555,18 @@ impl ChatAsk {
             | ChatAsk::StopTask { agent, .. }
             | ChatAsk::Detail { agent, .. }
             | ChatAsk::LeftOut { agent, .. } => agent,
+        }
+    }
+
+    /// Agent id whose pending permission-mode switch must settle before this request hits the wire.
+    pub(super) fn mode_barrier_agent(&self) -> Option<&str> {
+        match self {
+            ChatAsk::Prompt { agent, .. }
+            | ChatAsk::Edit { agent, .. }
+            | ChatAsk::Steer { agent, .. }
+            | ChatAsk::Restart { agent, .. }
+            | ChatAsk::Move { agent, .. } => Some(agent.as_str()),
+            _ => None,
         }
     }
 }

@@ -5,7 +5,7 @@ mod streams;
 mod target;
 mod types;
 
-pub(crate) use home::logs_dir;
+pub(crate) use home::{data_dir, logs_dir};
 pub use home::{force_next_core_update, utc_offset_minutes, Home};
 pub use hosts::NAME;
 pub use sikemux_hostkit::login_item::IDENTIFIER;
@@ -32,7 +32,7 @@ use sikemux_view::device::HostInfo;
 use sikemux_wire::protocol::{ask, Event, LaunchIdentity, NetworkChange, SessionId, SpawnTarget};
 use tokio::sync::{mpsc, oneshot};
 
-use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning};
+use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning, ModeQueues};
 use self::home::{forced_update_marker, start_at_login};
 use self::hosts::{
     call_linked, follow_links, heard_from, reach_hosts_later, read, read_device_view, read_on,
@@ -171,11 +171,29 @@ async fn run(
                 }
                 let client = Arc::new(client);
                 let _ = updates.send(Update::Connected(client.hello().build.version.clone()));
-                if let Err(error) = client.ask(ask::WatchView).await {
-                    if !expected_disconnect(&handing_over, &stopping) {
-                        let _ = updates.send(Update::Lost(error.to_string()));
+                struct AbortOnDrop(tokio::task::JoinHandle<()>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
                     }
                 }
+                let watch_view_task = {
+                    let client = client.clone();
+                    let handing_over = handing_over.clone();
+                    let stopping = stopping.clone();
+                    let updates = updates.clone();
+                    AbortOnDrop(sikemux_base::runtime::spawn_task(async move {
+                        match client.ask(ask::WatchView).await {
+                            Ok(()) | Err(ClientError::Disconnected) => {}
+                            Err(error) => {
+                                if !expected_disconnect(&handing_over, &stopping) {
+                                    eprintln!("sikemux: WatchView failed: {error}");
+                                    let _ = updates.send(Update::Lost(error.to_string()));
+                                }
+                            }
+                        }
+                    }))
+                };
                 let mut remote_on: Option<bool> = None;
                 let (remote_init_tx, remote_init_rx) =
                     mpsc::unbounded_channel::<sikemux_wire::protocol::RemoteStatus>();
@@ -231,6 +249,7 @@ async fn run(
                     mpsc::unbounded_channel::<(String, Arc<CoreClient>)>();
                 let mut streamed: HashMap<u64, mpsc::UnboundedSender<Part>> = HashMap::new();
                 let mut beginnings: Vec<Beginning> = Vec::new();
+                let mut mode_queues = ModeQueues::default();
                 loop {
                     tokio::select! {
                         status = async {
@@ -480,8 +499,14 @@ async fn run(
                                     });
                                 }
                                 Ask::Call(method) => {
+                                    let mode_barrier = method
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     sikemux_base::runtime::spawn_task(async move {
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         if let Err(error) = call_linked(&linked, &host, method.name, method.params).await {
                                             let _ = updates.send(Update::Failed(error.into()));
                                         }
@@ -499,8 +524,14 @@ async fn run(
                                     });
                                 }
                                 Ask::Request(method, reply) => {
+                                    let mode_barrier = method
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let linked = linked.clone();
                                     sikemux_base::runtime::spawn_task(async move {
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         let _ = reply.send(call_linked(&linked, &host, method.name, method.params).await);
                                     });
                                 }
@@ -533,7 +564,24 @@ async fn run(
                                         }
                                     });
                                 }
+                                Ask::Chat(ChatAsk::Mode {
+                                    agent,
+                                    mode,
+                                    generation,
+                                }) => {
+                                    mode_queues.enqueue_remote(
+                                        linked.clone(),
+                                        host,
+                                        updates.clone(),
+                                        agent,
+                                        mode,
+                                        generation,
+                                    );
+                                }
                                 Ask::Chat(ask) => {
+                                    let mode_barrier = ask
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     sikemux_base::runtime::spawn_task(async move {
                                         let Some(client) = (match &linked {
@@ -548,6 +596,9 @@ async fn run(
                                             );
                                             return;
                                         };
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         let (told, mut heard) = mpsc::unbounded_channel();
                                         let forward = sikemux_base::runtime::spawn_task(async move {
                                             while let Some(update) = heard.recv().await {
@@ -572,8 +623,14 @@ async fn run(
                                 });
                             }
                             Some(Ask::Request(method, reply)) => {
+                                let mode_barrier = method
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let client = client.clone();
                                 sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
                                     let answer = client.call(method.name, method.params).await;
                                     let _ = reply.send(answer.map_err(CallError::from));
                                 });
@@ -590,11 +647,35 @@ async fn run(
                                     let _ = reply.send(answer.map_err(|error| error.to_string()));
                                 });
                             }
+                            Some(Ask::Chat(ChatAsk::Mode {
+                                agent,
+                                mode,
+                                generation,
+                            })) => {
+                                mode_queues.enqueue_local(
+                                    client.clone(),
+                                    updates.clone(),
+                                    agent,
+                                    mode,
+                                    generation,
+                                );
+                            }
                             Some(Ask::Chat(ask)) => {
+                                let mode_barrier = ask
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let (client, updates) = (client.clone(), updates.clone());
-                                sikemux_base::runtime::spawn_task(async move { chat(&client, ask, &updates).await });
+                                sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
+                                    chat(&client, ask, &updates).await;
+                                });
                             }
                             Some(Ask::Call(method)) => {
+                                let mode_barrier = method
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let (client, updates, handing_over, stopping) = (
                                     client.clone(),
                                     updates.clone(),
@@ -602,6 +683,9 @@ async fn run(
                                     stopping.clone(),
                                 );
                                 sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
                                     if let Err(error) = client.call(method.name, method.params).await {
                                         if should_report_call_error(
                                             &error,
@@ -625,7 +709,10 @@ async fn run(
                                 let answered = tokio::time::timeout(SHUT_DOWN_ANSWER, client.ask(ask::Shutdown { stop_all: true })).await;
                                 if !matches!(answered, Ok(Ok(()))) {
                                     let (socket, pid) = (home.socket.clone(), client.hello().pid);
-                                    let _ = tokio::task::spawn_blocking(move || core_start::end(&socket, pid)).await;
+                                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                                        core_start::end(&socket, pid);
+                                    })
+                                    .await;
                                 }
                                 let _ = updates.send(Update::ShutDown);
                             }
@@ -666,6 +753,7 @@ async fn run(
                         },
                     }
                 }
+                drop(watch_view_task);
                 if stopping.load(Ordering::Acquire) {
                     let _ = updates.send(Update::Stopped);
                     if matches!(
@@ -679,14 +767,18 @@ async fn run(
                 }
                 if handing_over.expected() {
                     let socket = home.socket.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
+                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                        let _ = sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT);
                     })
                     .await;
                     reconnect.reset();
                     continue;
                 }
                 if !crate::updates::is_restarting() {
+                    eprintln!(
+                        "sikemux: the core closed the connection after {}s",
+                        connected.elapsed().as_secs()
+                    );
                     let _ = updates.send(Update::Lost("the core closed the connection".into()));
                     if connected.elapsed() >= HELD {
                         reconnect.reset();
@@ -696,7 +788,7 @@ async fn run(
             Err(error) => {
                 if deferred_handover {
                     let socket = home.socket.clone();
-                    if tokio::task::spawn_blocking(move || {
+                    if sikemux_base::runtime::spawn_blocking(move || {
                         sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
                     })
                     .await
@@ -709,10 +801,11 @@ async fn run(
                 if !crate::updates::is_restarting() {
                     eprintln!("sikemux: no core answers: {error}");
                     let socket = home.socket.clone();
-                    let stuck = tokio::task::spawn_blocking(move || core_start::stuck(&socket))
-                        .await
-                        .ok()
-                        .flatten();
+                    let stuck =
+                        sikemux_base::runtime::spawn_blocking(move || core_start::stuck(&socket))
+                            .await
+                            .ok()
+                            .flatten();
                     let Some(pid) = stuck else {
                         let _ = updates.send(Update::Lost(error.to_string()));
                         tokio::time::sleep(reconnect.next()).await;
@@ -754,7 +847,7 @@ async fn handle_stuck(
                 let _ = updates.send(Update::Restarting(pid, RestartPhase::Stopping));
                 let socket = home.socket.clone();
                 let phase_updates = updates.clone();
-                let ended = tokio::task::spawn_blocking(move || {
+                let ended = sikemux_base::runtime::spawn_blocking(move || {
                     core_start::end_with_progress(&socket, pid, |phase| {
                         let mapped = match phase {
                             StopPhase::Stopping => RestartPhase::Stopping,
@@ -808,7 +901,7 @@ async fn wait_to_start_every(
 ) -> WaitOutcome {
     let mut look = tokio::time::interval_at(tokio::time::Instant::now() + look_every, look_every);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut probe_task: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut probe_task: Option<sikemux_base::runtime::TaskJoin<bool>> = None;
     loop {
         tokio::select! {
             biased;
@@ -858,7 +951,9 @@ async fn wait_to_start_every(
             }
             _ = look.tick() => {
                 if probe_task.is_none() && home.socket.exists() {
-                    probe_task = Some(tokio::spawn(probe_socket(home.socket.clone())));
+                    probe_task = Some(sikemux_base::runtime::spawn_task_value(probe_socket(
+                        home.socket.clone(),
+                    )));
                 }
             }
         }
@@ -1046,8 +1141,16 @@ mod tests {
         let mut attach_failed = Vec::new();
         while let Ok(update) = updates_rx.try_recv() {
             match update {
-                Update::Chat(agent, ChatNews::Refused { error, text }) => {
+                Update::Chat(
+                    agent,
+                    ChatNews::Refused {
+                        error,
+                        text,
+                        transient,
+                    },
+                ) => {
                     assert!(!error.is_empty());
+                    assert!(transient);
                     refused.push((agent, text));
                 }
                 Update::Chat(agent, ChatNews::AttachFailed) => attach_failed.push(agent),

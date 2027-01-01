@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::ready;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 use sikemux_process::paths::home;
@@ -705,8 +706,14 @@ async fn oauth_field(
             let mut cmd = sikemux_process::command::Command::into_async(
                 sikemux_process::user_environment::command("/usr/bin/security"),
             );
-            cmd.args(["find-generic-password", "-w", "-s", "gemini", "-a", account]);
-            if let Ok(output) = cmd.output().await {
+            cmd.args(["find-generic-password", "-w", "-s", "gemini", "-a", account])
+                .kill_on_drop(true)
+                .stdin(sikemux_process::command::Stdio::null())
+                .stdout(sikemux_process::command::Stdio::piped())
+                .stderr(sikemux_process::command::Stdio::null());
+            if let Ok(Ok(output)) =
+                tokio::time::timeout(LOAD_CODE_ASSIST_TIMEOUT, cmd.output()).await
+            {
                 if output.status.success() {
                     if let Ok(raw) = String::from_utf8(output.stdout) {
                         if let Some(decoded) = decode_go_keyring_secret(&raw) {
@@ -739,45 +746,214 @@ const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 /// How long a sign-in Google gave no name for is not asked about again.
 const NAMELESS_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// The name Google gives for the account signed in as `email`, asked once with the sign-in agy
-/// saved in its folder. A sign-in kept in the Keychain is left alone, so it has no name here.
-pub(crate) async fn account_name(config_path: Option<&str>, email: &str) -> Option<String> {
-    let base = match config_path.map(str::trim).filter(|path| !path.is_empty()) {
-        Some(folder) => sikemux_process::paths::account_dir(folder),
-        None => home()?.join(".gemini"),
-    };
-    let token = tokio::task::spawn_blocking(move || oauth_field_in(&base, token_from_json))
-        .await
+const MAX_KEPT_NAMES: usize = 64;
+
+enum KeptName {
+    Name(String),
+    Nameless([u8; 32], std::time::Instant),
+}
+
+#[derive(Default)]
+struct KeptNames {
+    file: Option<PathBuf>,
+    by_email: BTreeMap<String, KeptName>,
+}
+
+impl KeptNames {
+    fn persisted(&self) -> BTreeMap<String, String> {
+        self.by_email
+            .iter()
+            .filter_map(|(email, kept)| match kept {
+                KeptName::Name(name) => Some((email.clone(), name.clone())),
+                KeptName::Nameless(..) => None,
+            })
+            .collect()
+    }
+
+    fn insert(&mut self, key: String, kept: KeptName) {
+        if !self.by_email.contains_key(&key) && self.by_email.len() >= MAX_KEPT_NAMES {
+            self.by_email
+                .retain(|_, value| matches!(value, KeptName::Name(_)));
+            if self.by_email.len() >= MAX_KEPT_NAMES {
+                if let Some(oldest) = self.by_email.keys().next().cloned() {
+                    self.by_email.remove(&oldest);
+                }
+            }
+        }
+        self.by_email.insert(key, kept);
+    }
+}
+
+#[derive(Default)]
+struct NameStore {
+    names: std::sync::Mutex<KeptNames>,
+    /// Serializes disk reads/writes; always acquired before `names` (never while holding `names`).
+    write: std::sync::Mutex<()>,
+}
+
+fn kept_names() -> &'static Arc<NameStore> {
+    static NAMES: std::sync::OnceLock<Arc<NameStore>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(Default::default)
+}
+
+fn normalized_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+fn read_kept_names(file: &Path) -> BTreeMap<String, String> {
+    let raw: BTreeMap<String, String> = std::fs::read(file)
         .ok()
-        .flatten()?;
-    kept_name_at(USERINFO_URL, &token, email).await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    raw.into_iter()
+        .filter_map(|(email, name)| {
+            let email = valid_account_email(&email)?.to_ascii_lowercase();
+            let name = advertised_name(&name)?;
+            Some((email, name))
+        })
+        .take(MAX_KEPT_NAMES)
+        .collect()
+}
+
+fn write_kept_names(file: &Path, persisted: &BTreeMap<String, String>) {
+    let written = serde_json::to_vec(persisted)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| sikemux_process::files::write_atomic(file, &bytes, true));
+    if let Err(error) = written {
+        eprintln!("sikemux core: could not keep Antigravity account names: {error}");
+    }
+}
+
+fn persist_kept_names(store: &NameStore) {
+    let _write = store.write.locked();
+    let snapshot = {
+        let names = store.names.locked();
+        names.file.clone().map(|file| (file, names.persisted()))
+    };
+    if let Some((file, persisted)) = snapshot {
+        write_kept_names(&file, &persisted);
+    }
+}
+
+fn load_names_in(store: &NameStore, file: PathBuf) {
+    let _write = store.write.locked();
+    let disk = read_kept_names(&file);
+    let save_after = {
+        let mut names = store.names.locked();
+        let had_in_memory = names
+            .by_email
+            .values()
+            .any(|kept| matches!(kept, KeptName::Name(_)));
+        let mut merged = BTreeMap::new();
+        for (email, name) in disk {
+            merged.insert(email, KeptName::Name(name));
+        }
+        for (email, kept) in std::mem::take(&mut names.by_email) {
+            match kept {
+                KeptName::Name(name) => {
+                    merged.insert(email, KeptName::Name(name));
+                }
+                KeptName::Nameless(hash, at) => {
+                    merged.entry(email).or_insert(KeptName::Nameless(hash, at));
+                }
+            }
+        }
+        names.file = Some(file.clone());
+        names.by_email = merged;
+        had_in_memory.then(|| names.persisted())
+    };
+    if let Some(persisted) = save_after {
+        write_kept_names(&file, &persisted);
+    }
+}
+
+/// Keeps resolved Antigravity display names in `file` keyed by email, loading what an earlier
+/// core saved so restarts show names immediately without touching the Keychain or network.
+pub fn keep_names_in(file: PathBuf) {
+    load_names_in(kept_names(), file);
+}
+
+fn cached_name_in(store: &NameStore, email: &str) -> Option<String> {
+    let key = normalized_email(email);
+    match store.names.locked().by_email.get(&key) {
+        Some(KeptName::Name(name)) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// The last display name Google reported for `email`, if already cached in memory or loaded from
+/// disk. Never reads credentials or makes network calls.
+pub(crate) fn cached_name(email: &str) -> Option<String> {
+    cached_name_in(kept_names(), email)
+}
+
+async fn account_name_with<F, Fut>(
+    store: &Arc<NameStore>,
+    endpoint: &str,
+    email: &str,
+    read_token: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if let Some(name) = cached_name_in(store, email) {
+        return Some(name);
+    }
+    let token = read_token().await?;
+    kept_name_in(store, endpoint, &token, email).await
+}
+
+/// The name Google gives for the account signed in as `email`, cached by email across restarts.
+/// Only reads the local token store (or macOS Keychain for the default account) when no name is
+/// cached yet.
+pub(crate) async fn account_name(config_path: Option<&str>, email: &str) -> Option<String> {
+    account_name_with(kept_names(), USERINFO_URL, email, || {
+        oauth_access_token(config_path)
+    })
+    .await
 }
 
 /// `userinfo_name_at`, asked once for a name, and again for a missing one only after a while or
 /// with a new token.
+#[cfg(test)]
 async fn kept_name_at(endpoint: &str, token: &str, email: &str) -> Option<String> {
+    kept_name_in(kept_names(), endpoint, token, email).await
+}
+
+async fn kept_name_in(
+    store: &Arc<NameStore>,
+    endpoint: &str,
+    token: &str,
+    email: &str,
+) -> Option<String> {
     use sha2::{Digest as _, Sha256};
 
-    enum Kept {
-        Name(String),
-        Nameless([u8; 32], std::time::Instant),
-    }
-    static NAMES: std::sync::Mutex<BTreeMap<String, Kept>> = std::sync::Mutex::new(BTreeMap::new());
-
+    let key = normalized_email(email);
     let asked_with: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match NAMES.locked().get(email) {
-        Some(Kept::Name(name)) => return Some(name.clone()),
-        Some(Kept::Nameless(token, at)) if *token == asked_with && at.elapsed() < NAMELESS_FOR => {
+    match store.names.locked().by_email.get(&key) {
+        Some(KeptName::Name(name)) => return Some(name.clone()),
+        Some(KeptName::Nameless(token, at))
+            if *token == asked_with && at.elapsed() < NAMELESS_FOR =>
+        {
             return None;
         }
         _ => {}
     }
     let name = userinfo_name_at(endpoint, token, email).await;
-    let kept = match &name {
-        Some(name) => Kept::Name(name.clone()),
-        None => Kept::Nameless(asked_with, std::time::Instant::now()),
+    let should_persist = {
+        let mut names = store.names.locked();
+        let kept = match &name {
+            Some(name) => KeptName::Name(name.clone()),
+            None => KeptName::Nameless(asked_with, std::time::Instant::now()),
+        };
+        names.insert(key, kept);
+        name.is_some() && names.file.is_some()
     };
-    NAMES.locked().insert(email.to_owned(), kept);
+    if should_persist {
+        let store = Arc::clone(store);
+        let _ = tokio::task::spawn_blocking(move || persist_kept_names(&store)).await;
+    }
     name
 }
 
@@ -792,7 +968,10 @@ async fn userinfo_name_at(endpoint: &str, token: &str, email: &str) -> Option<St
     (reply.get("email")?.as_str()?)
         .eq_ignore_ascii_case(email)
         .then_some(())?;
-    advertised_name(reply.get("name")?.as_str()?)
+    ["name", "given_name"]
+        .into_iter()
+        .filter_map(|field| reply.get(field).and_then(serde_json::Value::as_str))
+        .find_map(advertised_name)
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {

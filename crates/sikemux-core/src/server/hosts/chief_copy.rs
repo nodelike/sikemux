@@ -43,7 +43,7 @@ pub(crate) fn send(core: &Core, agent_id: &str) {
         return;
     };
     let mut holders = core.hosts().copies.holders(&identity);
-    holders.retain(|host| core.remote().link(host).is_some());
+    holders.retain(|host| core.servers().find_link(host).is_some());
     let (Some(core), Ok(chat), false) = (
         core.arc(),
         core.chats().running(agent_id),
@@ -60,7 +60,7 @@ pub(crate) fn send(core: &Core, agent_id: &str) {
     });
     for host in holders {
         let (core, params) = (core.clone(), params.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = ask(
                 &core,
                 &host,
@@ -101,7 +101,7 @@ pub(super) fn heard(core: &Core, copy: ChiefCopy) -> Answer {
 /// fresh session's first message, and when its home sent it.
 pub(super) fn kept(core: &Core, identity: &str, chief: &str) -> Option<(Vec<ChatContext>, u64)> {
     let text = std::fs::read(file(core, identity)?).ok()?;
-    let copy: ChiefCopy = serde_json::from_slice(&text).ok()?;
+    let copy: ChiefCopy = sikemux_base::json::from_slice(&text).ok()?;
     if copy.chief != chief {
         return None;
     }

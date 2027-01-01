@@ -4,6 +4,22 @@ import AppKit
 // they need from the person, and a composer to start another. Sikemux starts
 // this helper; it reads the same view of the core that paired phones get.
 
+enum NotchLog {
+    private static let formatter: Date.ISO8601FormatStyle = .iso8601
+        .year()
+        .month()
+        .day()
+        .time(includingFractionalSeconds: true)
+
+    static func write(_ message: String) {
+        let stamp = Date().formatted(formatter)
+        let line = "\(stamp) sikemux-notch[pid=\(getpid())]: \(message)\n"
+        _ = line.withCString { pointer in
+            Darwin.write(STDERR_FILENO, pointer, strlen(pointer))
+        }
+    }
+}
+
 public func runNotch(_ arguments: [String]) -> Never {
     guard let options = Options.parse(arguments) else {
         FileHandle.standardError.write(Data("""
@@ -24,19 +40,31 @@ public func runNotch(_ arguments: [String]) -> Never {
     let delegate = AppDelegate(options: options)
     app.delegate = delegate
     app.run()
-    leave()
+    leave(reason: "app run loop ended")
 }
 
-private func leave() -> Never {
+private let leavingLock = NSLock()
+private var didLeave = false
+
+private func finishLeaving(reason: String) {
+    leavingLock.lock()
+    defer { leavingLock.unlock() }
+    guard !didLeave else { return }
+    didLeave = true
+    NotchLog.write("exiting: \(reason)")
     CrashReports.stop()
+}
+
+private func leave(reason: String) -> Never {
+    finishLeaving(reason: reason)
     exit(0)
 }
 
 /// Ends this helper when the dev app that started it ends.
 private func exitWith(_ pid: pid_t) {
-    guard kill(pid, 0) == 0 else { leave() }
+    guard kill(pid, 0) == 0 else { leave(reason: "app pid \(pid) already gone") }
     let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
-    source.setEventHandler { leave() }
+    source.setEventHandler { leave(reason: "app pid \(pid) exited") }
     source.resume()
     appWatch = source
 }
@@ -48,7 +76,7 @@ private var appWatch: DispatchSourceProcess?
 private func exitOnTerminate() {
     signal(SIGTERM, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-    source.setEventHandler { leave() }
+    source.setEventHandler { leave(reason: "received SIGTERM") }
     source.resume()
     terminateWatch = source
 }
@@ -67,5 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         panels = Panels(store: store)
         store.connect()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        finishLeaving(reason: "applicationWillTerminate")
     }
 }

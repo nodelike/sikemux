@@ -12,7 +12,9 @@ pub(crate) fn chat_fold(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let Some(newest) = calls.iter().max_by_key(|call| call.raised_at) else {
+    let waits = (calls.iter()).filter(|call| !call.is_updating()).count();
+    let newest = (calls.iter()).max_by_key(|call| (!call.is_updating(), call.raised_at));
+    let Some(newest) = newest else {
         return div().into_any_element();
     };
     let one_asker = (calls.iter()).all(|call| call.asker.agent_id == newest.asker.agent_id);
@@ -33,7 +35,6 @@ pub(crate) fn chat_fold(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .line_height(relative(ui::LABEL_LINE))
                 .text_color(t.text_secondary)
                 .child(t!(
                     "Newest: {question}",
@@ -44,7 +45,10 @@ pub(crate) fn chat_fold(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(prose::age(newest))
+                .child(match updating::working(newest, t) {
+                    Some(dots) => dots,
+                    None => prose::age(newest).into_any_element(),
+                })
                 .into_any_element(),
         ]
     });
@@ -58,7 +62,11 @@ pub(crate) fn chat_fold(
         (asker.into_iter().flatten()).chain([div().flex_1().into_any_element()])
     });
     let hover = t.surface_hover;
-    let count = t!("{count} asks", count = calls.len());
+    let count = match waits {
+        1 => t!("1 ask").to_owned(),
+        2.. => t!("{count} asks", count = waits),
+        0 => t!("{count} asks being updated", count = calls.len()),
+    };
     let head = BaseButton::new("call-chat-fold")
         .accessibility_label(count.clone())
         .w_full()
@@ -69,6 +77,7 @@ pub(crate) fn chat_fold(
         .items_center()
         .gap(px(9.))
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| toggle(cx))
@@ -146,30 +155,46 @@ pub(crate) fn chat_row(
         .text_color(t.text_secondary)
         .opacity(0.)
         .group_hover(CHAT_ROW, |style| style.opacity(1.));
+    let tag = updating::row_tag(call, t);
+    let tagged = tag.is_some();
     let age = div()
-        .absolute()
-        .right_0()
-        .top_0()
-        .bottom_0()
+        .when(!tagged, |age| age.absolute().right_0().top_0().bottom_0())
         .flex()
         .items_center()
         .text_size(theme::ui_text(11.5))
         .font_features(theme::tabular())
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
-        .child(prose::age(call));
+        .child(match (tag, updating::working(call, t)) {
+            (Some(tag), _) => tag.into_any_element(),
+            (None, Some(dots)) => dots,
+            (None, None) => prose::age(call).into_any_element(),
+        });
     let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
     let asker = (frame != RowFrame::Unnamed)
         .then(|| list::asker_pill(call, through.target, through.bench, cx));
     let bell = alone.then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
+    let face = PillFace::on_raised(11.5);
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
             Some((profile, action)) => (profile, Some(action)),
             None => (None, None),
         };
+    let work = super::work_tag(call, true, t);
+    let between = (work.into_iter().chain(tab_profile))
+        .map(IntoElement::into_any_element)
+        .collect();
+    let words = updating::row_words(
+        call,
+        div().child(headline.clone()),
+        between,
+        9.,
+        |_| updating::pill(call, through.target, face, through.bench, cx),
+        t,
+    );
     BaseButton::new(SharedString::from(format!("call-chat-row-{}", call.id)))
-        .accessibility_label(SharedString::from(headline.clone()))
+        .accessibility_label(SharedString::from(headline))
         .group(CHAT_ROW)
         .w_full()
         .h(px(36.))
@@ -188,6 +213,7 @@ pub(crate) fn chat_row(
                 .bg(t.surface_raised)
         })
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
@@ -197,18 +223,11 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .children(asker)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .child(headline),
-        )
-        .children(super::work_tag(call, true, t))
-        .children(tab_profile)
+        .children(words)
         .map(|row| match tab_action {
-            Some(action) => row.child(div().flex_none().child(action)),
+            Some(action) => row
+                .child(div().flex_none().child(action))
+                .children(updating::working(call, t)),
             None => row.child(
                 div()
                     .relative()
@@ -218,7 +237,7 @@ pub(crate) fn chat_row(
                     .items_center()
                     .justify_end()
                     .min_w(px(48.))
-                    .child(room_for_label)
+                    .children((!tagged).then_some(room_for_label))
                     .child(age)
                     .child(open_in_calls),
             ),

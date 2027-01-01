@@ -564,6 +564,11 @@ export const IconArrowDown = makeSvgIcon(
         <path d="m19 12-7 7-7-7" />
     </>,
 );
+export const IconPaperclip = makeSvgIcon(
+    <>
+        <path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551" />
+    </>,
+);
 /** The arrow of a download, landing on the floor it saves to. */
 export const IconDownload = makeSvgIcon(
     <>
@@ -1242,9 +1247,6 @@ export const IconHourglass = makeSvgIcon(
         <path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22" />
         <path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
     </>,
-);
-export const IconFlame = makeSvgIcon(
-    <path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z" />,
 );
 export const IconSnowflake = makeSvgIcon(
     <>

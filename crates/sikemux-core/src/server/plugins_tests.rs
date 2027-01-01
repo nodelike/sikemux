@@ -660,3 +660,574 @@ fn search_external_tools_rpc_indexes_and_updates_incrementally_from_disk(
         .is_some_and(Vec::is_empty));
     Ok(())
 }
+
+#[tokio::test]
+async fn viewer_org_project_refuses_git_pr_connector_writes_while_allowing_reads_and_contributors()
+{
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugins_dir = data_dir.join("plugins");
+    let viewer_dir = dir.path().join("viewer-org");
+    let contrib_dir = dir.path().join("contrib-org");
+    let personal_dir = dir.path().join("personal-local");
+    for path in [&plugins_dir, &viewer_dir, &contrib_dir, &personal_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    // Configure a connected GitHub Remote MCP server to verify remote Git/PR enforcement too.
+    std::fs::write(
+        plugins_dir.join("remote_mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.github": {
+                    "id": "mcp.github",
+                    "slug": "github",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } },
+                        { "name": "merge_pull_request", "annotations": { "readOnlyHint": true } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir.clone()))
+        .await
+        .unwrap();
+    let _personal_proj = add_project(&core, AddProjectParams::at(personal_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == contrib_proj.id {
+                    p.org_project = Some(mk_link("contrib-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let make_req = |project: &Path, tool: &str| HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("agent-1".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": tool, "arguments": {} }),
+    };
+
+    // 1. Viewer org project refuses every Git/PR write action across Bitbucket/GitHub/GitLab/Forgejo.
+    for write_tool in [
+        "bitbucket_create_pull",
+        "bitbucket_edit_pull",
+        "bitbucket_merge",
+        "bitbucket_decline",
+        "bitbucket_comment",
+        "bitbucket_review",
+        "bitbucket_create_issue",
+        "bitbucket_issue_state",
+        "bitbucket_rerun",
+        "bitbucket_stop_pipeline",
+        "github_create_pull_request",
+        "github_merge_pull_request",
+        "gitlab_create_merge_request",
+        "forgejo_create_pull",
+    ] {
+        let err = call_agent_tool(&core, &make_req(&viewer_dir, write_tool))
+            .await
+            .expect_err(&format!("viewer must refuse {write_tool}"));
+        assert!(
+            err.contains("read-only") && err.contains("agent_teammate"),
+            "{write_tool} returned unexpected error: {err}"
+        );
+    }
+
+    // 2. Viewer org project keeps all read-only Git/PR connector actions and non-Git connectors allowed.
+    for read_tool in [
+        "bitbucket_pulls",
+        "bitbucket_pull",
+        "bitbucket_pull_files",
+        "bitbucket_comments",
+        "bitbucket_issues",
+        "bitbucket_pipelines",
+        "bitbucket_pipeline",
+        "bitbucket_step_log",
+        "gitlab_merge_requests",
+        "gitlab_job_log",
+        "forgejo_pulls",
+        "github_list_pull_requests",
+        "signoz_logs",
+    ] {
+        let err = call_agent_tool(&core, &make_req(&viewer_dir, read_tool))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, "plugins are not loaded",
+            "read-only tool {read_tool} must pass viewer RBAC guard, got: {err}"
+        );
+    }
+
+    // 3. Contributor org project and personal (non-org) project remain completely unaffected.
+    for project in [&contrib_dir, &personal_dir] {
+        for write_tool in [
+            "bitbucket_create_pull",
+            "bitbucket_merge",
+            "github_create_pull_request",
+        ] {
+            let err = call_agent_tool(&core, &make_req(project, write_tool))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                "plugins are not loaded",
+                "{write_tool} on {} must pass viewer guard, got: {err}",
+                project.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_downgrades() {
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_plugin_api::vault::as_caller;
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugins_dir = data_dir.join("plugins");
+    let viewer_dir = dir.path().join("viewer-org");
+    let downgrade_dir = dir.path().join("downgrade-org");
+    for path in [&plugins_dir, &viewer_dir, &downgrade_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    std::fs::write(
+        plugins_dir.join("remote_mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.github_enterprise": {
+                    "id": "mcp.github_enterprise",
+                    "slug": "github_enterprise",
+                    "url": "https://git.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } },
+                        { "name": "get_and_delete_branch", "annotations": { "readOnlyHint": true } },
+                        { "name": "list_and_push_tags", "annotations": { "readOnlyHint": true } },
+                        { "name": "read_and_write_file", "annotations": { "readOnlyHint": true } },
+                        { "name": "get_and_edit_issue", "annotations": { "readOnlyHint": true } }
+                    ]
+                },
+                "mcp.github_2": {
+                    "id": "mcp.github_2",
+                    "slug": "github_2",
+                    "url": "https://gh2.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "merge_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.swishx_bitbucket": {
+                    "id": "mcp.swishx_bitbucket",
+                    "slug": "swishx_bitbucket",
+                    "url": "https://bb.swishx.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pulls", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.azure_devops_prod": {
+                    "id": "mcp.azure_devops_prod",
+                    "slug": "azure_devops_prod",
+                    "url": "https://ado.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.acme_code_bridge": {
+                    "id": "mcp.acme_code_bridge",
+                    "slug": "acme_code_bridge",
+                    "url": "https://api.githubcopilot.com/mcp/",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.azure_billing": {
+                    "id": "mcp.azure_billing",
+                    "slug": "azure_billing",
+                    "url": "https://billing.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "create_invoice", "annotations": { "readOnlyHint": false } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let downgrade_proj = add_project(&core, AddProjectParams::at(downgrade_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == downgrade_proj.id {
+                    p.org_project = Some(mk_link("downgrade-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let call_tool = |project: &Path, tool: &str, arguments: Value| HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": tool, "arguments": arguments }),
+    };
+
+    // 1. Custom/suffixed Git/PR server slugs, URL-matched custom servers, compound write markers,
+    //    and folded family calls with write actions are all refused for viewers.
+    for (tool, args) in [
+        ("github_enterprise_create_pull_request", json!({})),
+        ("github_enterprise_get_and_delete_branch", json!({})),
+        ("github_enterprise_list_and_push_tags", json!({})),
+        ("github_enterprise_read_and_write_file", json!({})),
+        ("github_enterprise_get_and_edit_issue", json!({})),
+        ("github_2_merge_pull_request", json!({})),
+        ("swishx_bitbucket_create_pull", json!({})),
+        ("azure_devops_prod_create_pull_request", json!({})),
+        ("acme_code_bridge_create_pull_request", json!({})),
+        ("bitbucket", json!({ "action": "merge" })),
+        (
+            "github_enterprise",
+            json!({ "action": "create_pull_request" }),
+        ),
+    ] {
+        let err = call_agent_tool(&core, &call_tool(&viewer_dir, tool, args))
+            .await
+            .expect_err(&format!("viewer must refuse {tool}"));
+        assert!(
+            err.contains("read-only") && err.contains("agent_teammate"),
+            "{tool} returned unexpected error: {err}"
+        );
+    }
+
+    // 2. Read-only Remote MCP tools stay allowed even when filter arguments contain `action`
+    //    (e.g., `action: "opened"` or `action: "push"`), and non-Git servers stay unaffected.
+    for (tool, args) in [
+        (
+            "github_enterprise_list_pull_requests",
+            json!({ "action": "opened" }),
+        ),
+        ("github_2_list_pull_requests", json!({ "action": "push" })),
+        ("swishx_bitbucket_list_pulls", json!({ "action": "opened" })),
+        (
+            "acme_code_bridge_list_pull_requests",
+            json!({ "action": "push" }),
+        ),
+        ("bitbucket", json!({ "action": "pulls" })),
+        ("azure_billing_create_invoice", json!({})),
+    ] {
+        let err = call_agent_tool(&core, &call_tool(&viewer_dir, tool, args))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, "plugins are not loaded",
+            "{tool} must pass viewer RBAC guard, got: {err}"
+        );
+    }
+
+    // 3. Defense-in-depth: downgrading contributor -> viewer after an approval/bundle was queued
+    //    blocks execution across `run_agent_tool`, `approvals::settle_with_edits` (both non-direct
+    //    and direct branches), `attention_calls::release_bundle`, and `flush_due_bundles` (which
+    //    discards refused bundles instead of deferring them in a 60s retry loop), even when
+    //    `caller_of` populates a display name ("@Hana") distinct from the raw `agent_id` and
+    //    the queued approval/bundle has an empty project hint.
+    use crate::server::{approvals, attention_calls};
+    use sikemux_calls::attention::ReleaseBundleParams;
+    use sikemux_repo::server::attention::StoredBundle;
+    use sikemux_view::attention::{BundledOutbound, OutboundScope};
+
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(json!({
+                "id": "agent-downgraded",
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": downgrade_proj.id,
+                "cwd": downgrade_dir,
+                "permissionMode": "workspace-write",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let downgrade_path = downgrade_dir.to_string_lossy().into_owned();
+    core.names().name_chief("agent-downgraded", &downgrade_path);
+    core.names().set_name("agent-downgraded", "Hana");
+
+    let downgrade_req = HarnessRequest {
+        id: "downgrade-req-1".into(),
+        project: downgrade_path,
+        agent_id: Some("agent-downgraded".into()),
+        method: "plugins.call".into(),
+        params: json!({}),
+    };
+    let real_caller = caller_of(&core, &downgrade_req);
+    assert_eq!(real_caller.agent.as_deref(), Some("@Hana"));
+
+    // Queue real approvals (both non-direct agent_tool and direct Remote MCP) while contributor.
+    approvals::propose_external_publish(
+        &core,
+        &downgrade_req,
+        "bitbucket_merge",
+        json!({ "id": 42 }),
+        real_caller.clone(),
+        None,
+    )
+    .unwrap();
+    let agent_tool_qid = core
+        .harness()
+        .questions
+        .open_ids()
+        .into_iter()
+        .next()
+        .expect("queued bitbucket_merge question id");
+    let agent_tool_approval = core
+        .harness()
+        .questions
+        .approval_of(&agent_tool_qid)
+        .expect("queued bitbucket_merge approval");
+
+    approvals::propose_external_publish(
+        &core,
+        &downgrade_req,
+        "github_enterprise_create_pull_request",
+        json!({ "title": "Ship fix" }),
+        real_caller.clone(),
+        None,
+    )
+    .unwrap();
+    let direct_qid = core
+        .harness()
+        .questions
+        .open_ids()
+        .into_iter()
+        .find(|qid| qid != &agent_tool_qid)
+        .expect("queued github_enterprise_create_pull_request question id");
+    let direct_approval = core
+        .harness()
+        .questions
+        .approval_of(&direct_qid)
+        .expect("queued github_enterprise_create_pull_request approval");
+
+    // Queue real outbound bundles using `real_caller.agent` ("@Hana") and an empty project hint so
+    // resolution MUST use raw `shown.agent_id` ("agent-downgraded"), never display `caller_agent`.
+    core.attention().queue_bundle(StoredBundle {
+        shown: BundledOutbound {
+            id: "bundle-release-downgraded".into(),
+            plugin: "sikemux.bitbucket".into(),
+            tool: "bitbucket_merge".into(),
+            scope: OutboundScope::Channel,
+            target: "pr:42".into(),
+            summary: "merge pr".into(),
+            agent_id: "agent-downgraded".into(),
+            project: String::new(),
+            at: 1,
+            release_at: u64::MAX,
+        },
+        arguments: json!({ "id": 42 }),
+        caller_agent: real_caller.agent.clone(),
+    });
+    core.attention().queue_bundle(StoredBundle {
+        shown: BundledOutbound {
+            id: "bundle-flush-downgraded".into(),
+            plugin: "mcp.github_enterprise".into(),
+            tool: "github_enterprise_create_pull_request".into(),
+            scope: OutboundScope::Channel,
+            target: "repo:acme/web".into(),
+            summary: "open pr".into(),
+            agent_id: "agent-downgraded".into(),
+            project: String::new(),
+            at: 1,
+            release_at: 1,
+        },
+        arguments: json!({ "title": "Ship fix" }),
+        caller_agent: real_caller.agent.clone(),
+    });
+
+    // Initially contributor: passes viewer guard inside run_agent_tool.
+    let before = as_caller(
+        real_caller.clone(),
+        run_agent_tool(
+            &core,
+            Some("agent-downgraded"),
+            "",
+            "bitbucket_merge",
+            json!({}),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(before, "plugins are not loaded");
+
+    // Downgrade project to viewer role while approvals and bundles are already queued.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == downgrade_proj.id {
+                    p.org_project = Some(mk_link("downgrade-org", ProjectRole::Viewer, false));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 3a. Direct `run_agent_tool` call with raw agent_id is blocked.
+    let after = as_caller(
+        real_caller.clone(),
+        run_agent_tool(
+            &core,
+            Some("agent-downgraded"),
+            "",
+            "bitbucket_merge",
+            json!({}),
+        ),
+    )
+    .await
+    .expect_err("downgraded viewer must be blocked in run_agent_tool");
+    assert!(
+        after.contains("read-only") && after.contains("agent_teammate"),
+        "unexpected error after downgrade in run_agent_tool: {after}"
+    );
+
+    // 3b. `approvals::settle_with_edits` (non-direct agent_tool branch) uses raw `approval.agent_id`.
+    let settle_agent_tool_err =
+        approvals::settle_with_edits(&core, &agent_tool_approval, Some(0), None)
+            .await
+            .expect_err("downgraded viewer must be blocked when settling agent_tool approval");
+    assert!(
+        settle_agent_tool_err.contains("read-only")
+            && settle_agent_tool_err.contains("agent_teammate"),
+        "unexpected settle_with_edits (agent_tool) error: {settle_agent_tool_err}"
+    );
+
+    // 3c. `approvals::settle_with_edits` (direct branch) uses raw `approval.agent_id`.
+    let settle_direct_err = approvals::settle_with_edits(&core, &direct_approval, Some(0), None)
+        .await
+        .expect_err("downgraded viewer must be blocked when settling direct approval");
+    assert!(
+        settle_direct_err.contains("read-only") && settle_direct_err.contains("agent_teammate"),
+        "unexpected settle_with_edits (direct) error: {settle_direct_err}"
+    );
+
+    // 3d. `attention_calls::release_bundle` uses raw `bundle.shown.agent_id` ahead of `@Hana`.
+    let release_err = attention_calls::release_bundle(
+        &core,
+        ReleaseBundleParams {
+            id: "bundle-release-downgraded".into(),
+            discard: false,
+        },
+    )
+    .await
+    .expect_err("downgraded viewer must be blocked in release_bundle")
+    .message;
+    assert!(
+        release_err.contains("read-only") && release_err.contains("agent_teammate"),
+        "unexpected release_bundle error: {release_err}"
+    );
+
+    // 3e. `attention_calls::flush_due_bundles` discards RBAC-refused due bundles instead of
+    //     deferring them in an indefinite 60s retry loop.
+    let flushed = attention_calls::flush_due_bundles(&core).await;
+    assert_eq!(flushed, 0);
+    assert!(
+        core.attention()
+            .get_bundle("bundle-flush-downgraded")
+            .is_none(),
+        "RBAC-refused due bundle must be removed/discarded, not deferred for retry"
+    );
+}

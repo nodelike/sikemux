@@ -71,7 +71,8 @@ pub async fn steer_chat(
 /// at once, in the order it came.
 pub fn must_wake(core: &Core, params: &PromptChatParams) -> bool {
     !core.workspaces().in_terminal(&params.agent_id)
-        && (super::stopped(core, &params.agent_id) || super::mentions::wakes(core, &params.context))
+        && (super::stopped(core, &params.agent_id)
+            || super::mentions::wakes(core, &params.agent_id, &params.context))
 }
 
 /// Sends the person's message to an agent nothing need wake: a chat, or one in a terminal, where
@@ -90,6 +91,7 @@ pub fn prompt_awake(core: &Arc<Core>, params: PromptChatParams) -> CoreResult<()
         .person_wrote(core.workspaces().is_chief(&agent_id));
     (core.chat_above().chief_person_wrote)(core, &agent_id);
     if core.workspaces().in_terminal(&agent_id) {
+        (core.chat_above().person_calls_replied)(core, &agent_id, &context);
         super::mentions::fill(core, &agent_id, &mut context);
         let told = context.into_iter().map(|item| item.text);
         let said: Vec<String> = std::iter::once(text)

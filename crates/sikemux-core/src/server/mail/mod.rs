@@ -91,7 +91,9 @@ impl Mail {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let loaded = data_dir
             .and_then(|dir| std::fs::read(dir.join(TAINTED_ATTACHMENTS_FILE)).ok())
-            .and_then(|bytes| serde_json::from_slice::<TaintedAttachmentStoreFile>(&bytes).ok())
+            .and_then(|bytes| {
+                sikemux_base::json::from_slice::<TaintedAttachmentStoreFile>(&bytes).ok()
+            })
             .map(|store| store.records)
             .unwrap_or_default();
         Self {
@@ -274,17 +276,20 @@ pub(crate) async fn dispatch_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    match request.method.as_str() {
-        "mail.accounts" => tool_accounts(core),
-        "mail.search" => tool_search(core, request).await,
-        "mail.thread" => tool_thread(core, request).await,
-        "mail.message" => tool_message(core, request).await,
-        "mail.attachment" => tool_attachment(core, request).await,
-        "mail.draft" => tool_draft(core, request).await,
-        "mail.label" => tool_label(core, request).await,
-        "mail.send" => tool_send(core, request).await,
-        other => Err(format!("unknown mail tool method `{other}`")),
-    }
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>,
+    > = match request.method.as_str() {
+        "mail.accounts" => return tool_accounts(core),
+        "mail.search" => Box::pin(tool_search(core, request)),
+        "mail.thread" => Box::pin(tool_thread(core, request)),
+        "mail.message" => Box::pin(tool_message(core, request)),
+        "mail.attachment" => Box::pin(tool_attachment(core, request)),
+        "mail.draft" => Box::pin(tool_draft(core, request)),
+        "mail.label" => Box::pin(tool_label(core, request)),
+        "mail.send" => Box::pin(tool_send(core, request)),
+        other => return Err(format!("unknown mail tool method `{other}`")),
+    };
+    fut.await
 }
 
 fn tool_accounts(core: &Core) -> Result<Value, String> {
@@ -309,7 +314,7 @@ fn check_mail_egress(
         .map(|id| core.space().taint().state(id))
         .unwrap_or_default();
     let org_policy = agent_id
-        .and_then(|id| crate::server::yolo_policy::resolve_for_agent(core, id))
+        .and_then(|id| crate::server::exec_policy::resolve_policy_for_agent(core, id))
         .unwrap_or_default();
     check_mail_egress_with_policy(
         backend,

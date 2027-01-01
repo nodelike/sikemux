@@ -198,6 +198,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          MAC_ROUTE: ${{ needs.plan.outputs.mac_route }}
+          RELEASE_ORCHESTRATOR_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
           CI_CONCLUSION: ${{ steps.wait.outputs.conclusion }}
           CI_RUN_ID: ${{ steps.wait.outputs.run_id }}
           CI_RUN_ATTEMPT: ${{ steps.wait.outputs.run_attempt }}
@@ -241,6 +243,26 @@ jobs:
                 esac
               done < <(scripts/inspect-ci-run.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" 2>/dev/null || true)
               msg="CI run $CI_RUN_ID (attempt $CI_RUN_ATTEMPT) ended $CI_CONCLUSION only from unacquired runners (linux_passed=$linux_passed, macos_passed=$macos_passed, need_gpui=$need_gpui, need_helpers=$need_helpers, need_simulator=$need_simulator)"
+              echo "$msg"
+              echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [[ "$MAC_ROUTE" == "orchestrator" && "$macos_passed" != "true" && ("$GITHUB_EVENT_NAME" == "push" || "$runner_shortage" == "true") ]]; then
+            matched_runs=""
+            while IFS='=' read -r key val; do
+              case "$key" in
+                macos_passed) macos_passed="$val" ;;
+                need_gpui) need_gpui="$val" ;;
+                need_backdrop) need_backdrop="$val" ;;
+                need_helpers) need_helpers="$val" ;;
+                need_simulator) need_simulator="$val" ;;
+                matched_runs) matched_runs="$val" ;;
+              esac
+            done < <(GH_TOKEN="$RELEASE_ORCHESTRATOR_TOKEN" scripts/check-orchestrator-macos.sh \
+              "$RELEASE_SHA" "$need_gpui" "$need_backdrop" "$need_helpers" "$need_simulator" 2>/dev/null || true)
+            if [[ -n "$matched_runs" ]]; then
+              msg="Recognized green sikemux/sikemux-release Checks macOS for $RELEASE_SHA ($matched_runs) -> macos_passed=$macos_passed, need_gpui=$need_gpui, need_backdrop=$need_backdrop, need_helpers=$need_helpers, need_simulator=$need_simulator"
               echo "$msg"
               echo "$msg" >>"$GITHUB_STEP_SUMMARY"
             fi
@@ -323,15 +345,15 @@ jobs:
       ref: ${{ inputs.sha || github.sha }}
       skip_macos: ${{ needs.plan.outputs.mac_route == 'orchestrator' }}
 
-  # Runs after mac-orchestrate so sikemux-mac-host finishes building without slot contention
-  # and immediately reuses its warm target/ and local sccache for macOS checks.
+  # Dispatches remaining macOS checks immediately once pushed-checks resolves (in parallel
+  # with mac-orchestrate). Reuses sikemux-mac-host if idle or routes straight to Blacksmith
+  # if own Mac is busy building the release.
   mac-checks:
     name: macOS checks (sikemux-release)
-    needs: [plan, pushed-checks, mac-orchestrate]
+    needs: [plan, pushed-checks]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.mac_route == 'orchestrator' &&
-      needs.mac-orchestrate.result == 'success' &&
       (github.event_name == 'push' || needs.pushed-checks.outputs.runner_shortage == 'true') &&
       needs.pushed-checks.outputs.passed != 'true' &&
       needs.pushed-checks.outputs.promotion_fast != 'true' &&
@@ -344,6 +366,7 @@ jobs:
       - name: Checkout orchestrator helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          sparse-checkout: scripts
           persist-credentials: false
 
       - name: Run macOS checks on sikemux/sikemux-release
@@ -401,7 +424,17 @@ jobs:
 
       - name: Give the commit of main its nightly version and notes
         if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/stamp-nightly.sh
+
+      - name: Bundle release history and contributors for stable release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          node scripts/release-history.mjs "$version" HEAD --stable >RELEASE_CHANGES.md
 
       - name: Resolve version, channel, and notes
         id: plan
@@ -431,10 +464,6 @@ jobs:
           case "${version%%+*}" in
             *-nightly.*)
               channel=nightly
-              if [[ "$(grep '^## ' RELEASE_CHANGES.md | tail -n 1)" != "## v$version · "* ]]; then
-                echo "::error::RELEASE_CHANGES.md does not end with v$version, so What's new would wait on GitHub"
-                exit 1
-              fi
               ;;
             *-*)
               echo "::error::v$version is neither a nightly nor a stable version"
@@ -442,6 +471,14 @@ jobs:
               ;;
             *) channel=stable ;;
           esac
+          if [[ "$(grep '^## ' RELEASE_CHANGES.md | tail -n 1)" != "## v$version · "* ]]; then
+            echo "::error::RELEASE_CHANGES.md does not end with v$version, so What's new would wait on GitHub"
+            exit 1
+          fi
+          if ! grep -Fq '<!-- sikemux-release-manifest' RELEASE_CHANGES.md; then
+            echo "::error::RELEASE_CHANGES.md is missing its bundled release manifest"
+            exit 1
+          fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "channel=$channel" >>"$GITHUB_OUTPUT"
           echo "Releasing $channel v$version from $RELEASE_SHA" >>"$GITHUB_STEP_SUMMARY"
@@ -881,6 +918,13 @@ jobs:
           restore-keys: |
             notch-build-v1-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install libdeflate and zstd for exact pre-upload updater size checks
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v libdeflate-gzip >/dev/null || brew install libdeflate
+          command -v zstd >/dev/null || brew install zstd
+
       - name: Pack the app around the core and the signed helpers
         env:
           PREBUILT_CORE: ${{ runner.temp }}/core/sikemux-host
@@ -954,10 +998,12 @@ jobs:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
           password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
-      - name: Install libdeflate, which packs the updater archive
+      - name: Install libdeflate and zstd, which pack the updater archives
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: command -v libdeflate-gzip >/dev/null || brew install libdeflate
+        run: |
+          command -v libdeflate-gzip >/dev/null || brew install libdeflate
+          command -v zstd >/dev/null || brew install zstd
 
       - name: Sign, notarize and pack the app
         env:
@@ -1007,6 +1053,8 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.app.tar.gz
             target/release/bundle/macos/*.app.tar.gz.sig
+            target/release/bundle/macos/*.app.tar.zst
+            target/release/bundle/macos/*.app.tar.zst.sig
             target/release/bundle/latest.json
             packaging/binaries/*
             latest.json

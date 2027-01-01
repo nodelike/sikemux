@@ -166,7 +166,7 @@ fn attribute(
         }
     }
     let mut found: Vec<_> = best.into_values().collect();
-    found.sort_by_key(|(listener, _)| listener.port);
+    sikemux_base::sort::by_key(&mut found, |(listener, _)| listener.port);
     found
 }
 
@@ -266,6 +266,24 @@ pub fn listening_now(_core: &Core) -> Vec<ListeningPort> {
     Vec::new()
 }
 
+/// TCP ports bound directly by this Sikemux core process (tool endpoint, proxies, remote
+/// listener, etc.) so OS sandbox containment never exposes core-owned sockets.
+/// Returns `None` when OS socket enumeration fails so callers fail closed.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub fn own_ports() -> Option<HashSet<u16>> {
+    Some(
+        system::try_listeners_of(std::process::id())?
+            .into_iter()
+            .map(|listener| listener.port)
+            .collect(),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn own_ports() -> Option<HashSet<u16>> {
+    None
+}
+
 /// Looks again and tells clients when what listens changed.
 fn look(core: &Core) -> Vec<ListeningPort> {
     let found = listening_now(core);
@@ -297,7 +315,7 @@ pub fn settle(core: &Arc<Core>) {
         return;
     }
     let looking = core.clone();
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         look(&looking);
         if anything_runs(&looking) {
             looking.ports().wake.at(epoch_ms() + LOOK_AGAIN_MS);
@@ -367,7 +385,7 @@ pub fn for_project(core: &Core, found: Vec<ListeningPort>, project: &Path) -> Ve
         .filter(|port| belongs_to_project(core, port, &project_text))
         .map(|listening| project_port(core, listening, preview.as_deref()))
         .collect();
-    ports.sort_by_key(|port| (!port.preview, port.listening.port));
+    sikemux_base::sort::by_key(&mut ports, |port| (!port.preview, port.listening.port));
     ports
 }
 
@@ -556,5 +574,14 @@ mod tests {
             |_| None,
         );
         assert!(found.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn own_ports_reports_sockets_bound_by_current_process() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = socket.local_addr().expect("local_addr").port();
+        let ports = own_ports().expect("own_ports should succeed for current process");
+        assert!(ports.contains(&port), "{ports:?} should contain {port}");
     }
 }

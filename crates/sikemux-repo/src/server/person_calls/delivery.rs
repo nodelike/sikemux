@@ -4,8 +4,10 @@ use std::time::Duration;
 use sikemux_calls::questions::{AnswerParams, ALREADY_ANSWERED};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{AnswerCallParams, CallAnswer, CallClient, CallResult, PersonCall};
-use sikemux_wire::protocol::ErrorKind;
+use sikemux_view::calls::{
+    AnswerCallParams, CallAnswer, CallClient, CallResult, CallUpdateState, PersonCall,
+};
+use sikemux_wire::protocol::{AgentStatus, ErrorKind};
 
 use super::{
     attached, client_of, gone, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
@@ -128,9 +130,31 @@ async fn answer_inner(
         core.person_calls().changed_now(core);
         return Err(CoreError::of(ErrorKind::NotPending, ALREADY_ANSWERED));
     }
+    let updating_agent = call
+        .updating
+        .as_ref()
+        .filter(|updating| updating.state == CallUpdateState::Updating)
+        .map(|updating| updating.agent.agent_id.clone())
+        .filter(|agent_id| {
+            !agent_id.is_empty()
+                && *agent_id != call.asker.agent_id
+                && !call
+                    .joined
+                    .iter()
+                    .any(|joined| joined.agent_id == *agent_id)
+        });
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));
+    }
+    if let Some(updater_id) = updating_agent {
+        let core_stop = core.clone();
+        let ask_name = call.name().to_owned();
+        sikemux_base::runtime::spawn_task(async move {
+            let note = format!("The person already answered \"{ask_name}\". Stop updating it.");
+            let _ =
+                (core_stop.repo_above().messages_from_sikemux)(&core_stop, updater_id, note).await;
+        });
     }
     let work_id = call
         .work_id
@@ -196,11 +220,11 @@ async fn answer_inner(
     if await_delivery {
         return deliver_call.await;
     }
-    let mut delivering = tokio::spawn(deliver_call);
+    let mut delivering = sikemux_base::runtime::spawn_task_value(deliver_call);
     match tokio::time::timeout(REPLY_WAITS_FOR_DELIVERY, &mut delivering).await {
         Ok(reached) => reached.unwrap_or(Ok(())),
         Err(_) => {
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 if let Ok(Err(error)) = delivering.await {
                     eprintln!(
                         "sikemux core: an answered call did not reach its asker, so it is open again: {error}"
@@ -390,6 +414,31 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     }
     for id in left.undelivered {
         redeliver(core, &id).await;
+    }
+    if !left.updating.is_empty() {
+        let listed = (core.repo_above().roster_listed)(core);
+        let (any_changed, stopped_from_updating) = core
+            .person_calls()
+            .recover_updating_after_restart(|agent_id| {
+                let local_running = listed.iter().any(|agent| {
+                    agent.agent_id == agent_id
+                        && matches!(
+                            agent.reach,
+                            crate::server::listed::Reach::Chat
+                                | crate::server::listed::Reach::Terminal
+                                | crate::server::listed::Reach::Remote
+                        )
+                        && matches!(agent.status, AgentStatus::Working | AgentStatus::Starting)
+                });
+                local_running
+                    || matches!(
+                        (core.repo_above().foreign_status)(core, agent_id),
+                        Some(AgentStatus::Working | AgentStatus::Starting)
+                    )
+            });
+        if any_changed {
+            (core.repo_above().person_calls_updating_recovered)(core, stopped_from_updating);
+        }
     }
     core.person_calls().changed(core);
 }

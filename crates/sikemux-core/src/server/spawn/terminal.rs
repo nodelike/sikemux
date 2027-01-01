@@ -83,7 +83,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let provider = explicit_cli
         .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
         .ok_or("cli or role must name the agent to start, such as claude or engineering")?;
-    if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &cwd, &provider) {
+    if let Some(reason) = crate::server::exec_policy::refuses_agent(core, &cwd, &provider) {
         return Err(reason);
     }
     if crate::agent_catalog::agent(&provider).is_none() {
@@ -94,13 +94,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let model =
         explicit_model.or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
     let same = lead.provider == provider;
-    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
-    let (permission_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(&project),
-        &cwd,
-        wanted_mode,
-    );
+    let permission_mode = core.workspaces().worker_permission_mode(&lead, &provider);
     let model = model.or_else(|| {
         lead.launch
             .as_ref()
@@ -198,6 +192,7 @@ pub(super) async fn spawn_terminal(
     core: &Arc<Core>,
     request: &HarnessRequest,
     prompt: String,
+    mut batch_slot: Option<messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     let opening = {
         let (core, request) = (core.clone(), request.clone());
@@ -216,12 +211,13 @@ pub(super) async fn spawn_terminal(
     }
     if opening.reports {
         if let Some(spec) = &opening.group {
-            messages::group::register_member(
+            messages::group::register_member_with_slot(
                 core,
                 &opening.lead_id,
                 &opening.agent_id,
                 &opening.name,
                 spec,
+                batch_slot.take(),
             );
         }
     }
@@ -241,7 +237,7 @@ pub(super) async fn spawn_terminal(
         opening.name.clone(),
         opening.lead_id.clone(),
     );
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(TERMINAL_READY_WAIT).await;
         if messages::is_waiting(&watcher, &agent_id, messages::TASK)
             && watcher.agent_session(&agent_id).is_some()

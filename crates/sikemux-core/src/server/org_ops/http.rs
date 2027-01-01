@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use sikemux_accounts::{CanonicalOrgId, RawOrgId};
 use sikemux_remote::server::account::api::{
     host_send_any_on_with_headers, AgentAuditHeaders, Upload,
 };
@@ -16,8 +17,8 @@ use crate::server::Core;
 
 pub(crate) struct OrgHttp {
     server: Arc<ServerContext>,
-    raw_org: String,
-    canonical_org: String,
+    raw_org: RawOrgId,
+    canonical_org: CanonicalOrgId,
     headers: Vec<(&'static str, String)>,
 }
 
@@ -34,11 +35,11 @@ impl OrgHttp {
     }
 
     pub(crate) fn raw_org(&self) -> &str {
-        &self.raw_org
+        self.raw_org.as_str()
     }
 
     pub(crate) fn canonical_org(&self) -> &str {
-        &self.canonical_org
+        self.canonical_org.as_str()
     }
 
     pub(crate) fn segment(name: &str, value: &str) -> Result<String, String> {
@@ -47,6 +48,13 @@ impl OrgHttp {
 
     pub(crate) async fn get(&self, path: &str) -> Result<Value, String> {
         self.request(Method::GET, path, None).await
+    }
+
+    pub(crate) async fn get_optional(&self, path: &str) -> Result<Option<Value>, String> {
+        match self.request_with_status(Method::GET, path, None).await? {
+            (StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED, _) => Ok(None),
+            (status, text) => Self::parse_response(status, path, &text).map(Some),
+        }
     }
 
     pub(crate) async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -67,6 +75,16 @@ impl OrgHttp {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        let (status, text) = self.request_with_status(method, path, body).await?;
+        Self::parse_response(status, path, &text)
+    }
+
+    async fn request_with_status(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, String), String> {
         let upload = body
             .map(|value| {
                 serde_json::to_vec(&value)
@@ -87,8 +105,12 @@ impl OrgHttp {
             .text()
             .await
             .map_err(|e| format!("could not read org server response from {path}: {e}"))?;
+        Ok((status, text))
+    }
+
+    fn parse_response(status: StatusCode, path: &str, text: &str) -> Result<Value, String> {
         if !status.is_success() {
-            return Err(format_org_http_error(status, path, &text));
+            return Err(format_org_http_error(status, path, text));
         }
         let trimmed = text.trim();
         if status == StatusCode::NO_CONTENT || trimmed.is_empty() {

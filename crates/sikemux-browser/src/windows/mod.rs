@@ -498,12 +498,66 @@ impl Tab {
         });
     }
 
+    pub fn reload_from_origin(&self) {
+        self.held.with(|page| {
+            crate::windows::devtools(
+                page,
+                "Page.reload",
+                &serde_json::json!({ "ignoreCache": true }),
+                |_| {},
+            );
+        });
+    }
+
+    pub fn reload_from_origin_at(&self, expected_url: &str) {
+        let expected = expected_url.to_owned();
+        self.held.with(move |page| {
+            let mut url = PWSTR::null();
+            // SAFETY: on the window's thread, with the page's live webview.
+            let current = unsafe { page.webview.Source(&mut url) }
+                .ok()
+                .map(|()| take_pwstr(url));
+            if crate::tab::same_document_url(current.as_deref(), &expected) {
+                crate::windows::devtools(
+                    page,
+                    "Page.reload",
+                    &serde_json::json!({ "ignoreCache": true }),
+                    |_| {},
+                );
+            } else {
+                let url = HSTRING::from(expected);
+                // SAFETY: on the window's thread, with the page's live webview.
+                let _ = unsafe { page.webview.Navigate(&url) };
+            }
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         let url = HSTRING::from(url);
         self.held.with(move |page| {
             // SAFETY: on the window's thread, with the page's live webview.
             let _ = unsafe { page.webview.Navigate(&url) };
         });
+    }
+
+    pub(crate) fn navigate_after(
+        &self,
+        url: &str,
+        on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
+        let url = HSTRING::from(url);
+        self.held.with(move |page| {
+            // SAFETY: on the window's thread, with the page's live webview.
+            unsafe {
+                let _ = page.webview.Stop();
+                on_started(None);
+                let _ = page.webview.Navigate(&url);
+            }
+        });
+    }
+
+    pub(crate) fn set_user_agent(&self, agent: &'static str) {
+        self.run(move |page| page::introduce_as(page, agent));
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window, with `sides`
@@ -958,11 +1012,9 @@ pub(crate) fn devtools(
     let handler =
         CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
             if let Some(done) = done.take() {
-                done(
-                    result.map_err(|error| error.message()).and_then(|()| {
-                        serde_json::from_str(&json).map_err(|error| error.to_string())
-                    }),
-                );
+                done(result.map_err(|error| error.message()).and_then(|()| {
+                    sikemux_base::json::from_str(&json).map_err(|error| error.to_string())
+                }));
             }
             Ok(())
         }));

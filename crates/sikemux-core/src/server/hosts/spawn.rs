@@ -27,13 +27,12 @@ use super::super::follow::Happened;
 use super::super::names::{Adopted, Worker};
 use super::super::remote::StoredLink;
 use super::super::spawn::{self as local, ForHost};
-use super::super::worktree;
 use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
 use super::code::{self, Checked, Code, CodeMode, Packed};
 use super::link::{Received, Refusal};
 use super::route::pin;
-use super::team::{Foreign, Role, Tree};
+use super::team::{Foreign, RemoteOrgPolicy, Role, Tree, WorkerSpec};
 use super::workspace_sync;
 use super::{call, find, name_of, post, Failed, Sending, Stands};
 
@@ -47,6 +46,107 @@ const PENDING_AGAIN: Duration = Duration::from_secs(20);
 pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_RESEARCH_CATCHUP_CARDS: usize = 32;
 const MAX_RESEARCH_CATCHUP_BYTES: usize = 128 * 1024;
+const MAX_PROPAGATED_LINEAGE: usize = 256;
+
+pub(crate) fn collect_lead_lineage(
+    core: &Core,
+    lead_id: &str,
+) -> Vec<crate::server::names::LineageEntry> {
+    let mut active = core.open_agents();
+    for foreign in core.hosts().team.all() {
+        if core.hosts().connected(&foreign.host).is_some() {
+            active.insert(foreign.agent_id);
+        }
+    }
+    let mut entries = core
+        .names()
+        .lineage_for_lead(lead_id, &active, MAX_PROPAGATED_LINEAGE);
+    if entries.len() < MAX_PROPAGATED_LINEAGE {
+        let mut seen: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.agent_id.clone()).collect();
+        for extra in core.hosts().team.lineage_entries(
+            lead_id,
+            |host| core.hosts().connected(host).is_some(),
+            MAX_PROPAGATED_LINEAGE,
+        ) {
+            if entries.len() >= MAX_PROPAGATED_LINEAGE {
+                break;
+            }
+            if seen.insert(extra.agent_id.clone()) {
+                entries.push(extra);
+            }
+        }
+    }
+    entries
+}
+
+pub(crate) fn apply_lead_lineage(
+    core: &Core,
+    lead_id: &str,
+    entries: Vec<crate::server::names::LineageEntry>,
+) {
+    if !is_tool_agent_id(lead_id) || entries.is_empty() {
+        return;
+    }
+    // Deduplicate by agent_id before building the parent map, reject `lead_id` itself,
+    // and require every propagated entry to have a valid non-self parent.
+    let mut seen_ids = std::collections::HashSet::new();
+    let valid: Vec<_> = entries
+        .into_iter()
+        .take(MAX_PROPAGATED_LINEAGE)
+        .filter(|entry| {
+            let Some(parent) = entry.lead.as_deref() else {
+                return false;
+            };
+            is_tool_agent_id(&entry.agent_id)
+                && entry.agent_id != lead_id
+                && is_tool_agent_id(parent)
+                && parent != entry.agent_id
+                && seen_ids.insert(entry.agent_id.clone())
+        })
+        .collect();
+    let parents: std::collections::HashMap<&str, &str> = valid
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .lead
+                .as_deref()
+                .map(|parent| (entry.agent_id.as_str(), parent))
+        })
+        .collect();
+    let open = core.open_agents();
+    let owned_outside_lead = |id: &str| -> bool {
+        id != lead_id
+            && (open.contains(id)
+                || core.hosts().team.knows(id)
+                || core.names().is_owned_outside_lead(id, lead_id))
+    };
+    // Every accepted entry and every intermediate parent strictly below `lead_id` must
+    // chain cleanly to `lead_id` without touching any locally known agent outside `lead_id`.
+    let under_lead = |start: &str| -> bool {
+        if start == lead_id || owned_outside_lead(start) {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::from([start]);
+        let mut current = start;
+        while let Some(&parent) = parents.get(current) {
+            if parent == lead_id {
+                return true;
+            }
+            if owned_outside_lead(parent) || !seen.insert(parent) {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    };
+    let filtered: Vec<_> = valid
+        .iter()
+        .filter(|entry| under_lead(&entry.agent_id))
+        .cloned()
+        .collect();
+    core.names().record_lineages(lead_id, filtered);
+}
 
 /// Lightweight Iroh delta catchup carried on `hosts/spawn` so remote workers (`temple` / Org
 /// Sheds) materialize fresh Living Topic Cards into their own OS-local disposable Markdown mirror
@@ -68,15 +168,30 @@ pub(crate) fn collect_research_delta_catchup(
     if scopes.is_empty() {
         return None;
     }
-    let store_keys: Vec<String> = scopes.into_iter().map(|(k, _)| k).collect();
+    let store_keys: Vec<String> = scopes
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| !crate::server::memory::mirror::is_restricted_billing_store_key(k))
+        .collect();
     let project_store_key = core.memory().project_store_key(project);
     let db = core.memory().db().locked();
-    let topic_cards = crate::server::memory::research::collect_recent_topic_cards_conn(
+    let topic_cards: Vec<_> = crate::server::memory::research::collect_recent_topic_cards_conn(
         db.connection(),
         &store_keys,
         MAX_RESEARCH_CATCHUP_CARDS,
         MAX_RESEARCH_CATCHUP_BYTES,
-    );
+    )
+    .into_iter()
+    .filter(|card| {
+        !crate::server::memory::mirror::is_restricted_for_general_org_surface(
+            db.connection(),
+            "topic_card",
+            &card.card_id,
+            &card.store_key,
+            card.org_id.as_deref(),
+        )
+    })
+    .collect();
     if topic_cards.is_empty() {
         return None;
     }
@@ -110,6 +225,9 @@ pub(crate) fn apply_research_delta_catchup(
         let db = core.memory().db().locked();
         let conn = db.connection();
         for card in delta.topic_cards.iter().take(MAX_RESEARCH_CATCHUP_CARDS) {
+            if crate::server::memory::mirror::is_restricted_billing_store_key(&card.store_key) {
+                continue;
+            }
             let mut remapped = card.clone();
             let direct_scope_permitted = local_scopes
                 .iter()
@@ -165,12 +283,13 @@ pub(crate) async fn spawn(
     request: &HarnessRequest,
     host: &str,
     prompt: String,
+    batch_slot: Option<crate::server::messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     if let Some(wanted) = text(&request.params, "resume") {
         return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
     }
     let link = find(core, host)?;
-    spawn_on(core, request, link, prompt, None, None).await
+    spawn_on(core, request, link, prompt, None, None, batch_slot).await
 }
 
 pub(crate) async fn spawn_on(
@@ -180,6 +299,7 @@ pub(crate) async fn spawn_on(
     prompt: String,
     placed_because: Option<String>,
     chosen: Option<super::place::ChosenCli>,
+    mut batch_slot: Option<crate::server::messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     let lead_id = request
         .agent_id
@@ -199,6 +319,9 @@ pub(crate) async fn spawn_on(
     let role_param = text(params, "role").map(str::to_owned);
     let reports = !matches!(params.get("report"), Some(Value::Bool(false)));
     let uncommitted = matches!(params.get("uncommitted"), Some(Value::Bool(true)));
+    let own_requested = matches!(params.get("checkout"), Some(Value::String(c)) if c == "own");
+    let read_only = !uncommitted && local::is_read_only_worker(params, own_requested);
+    let group_spec = crate::server::messages::group::parse_group_spec(params)?;
     let agent_id = crate::server::names::new_agent_id();
     let task = text(params, "title").map(str::to_owned);
     struct ReadySetup<L, N> {
@@ -274,7 +397,7 @@ pub(crate) async fn spawn_on(
                         .and_then(|status| {
                             plan.candidates.iter().find(|candidate| {
                                 candidate.provider.is_none()
-                                    && crate::server::yolo_policy::allows_cli_provider(
+                                    && crate::server::exec_policy::allows_cli_provider(
                                         &core,
                                         &cwd,
                                         &candidate.cli,
@@ -284,14 +407,19 @@ pub(crate) async fn spawn_on(
                         })
                         .or_else(|| {
                             plan.candidates.iter().find(|candidate| {
-                                crate::server::yolo_policy::allows_cli_provider(
-                                    &core,
-                                    &cwd,
-                                    &candidate.cli,
-                                )
+                                candidate.provider.is_none()
+                                    && crate::server::exec_policy::allows_cli_provider(
+                                        &core,
+                                        &cwd,
+                                        &candidate.cli,
+                                    )
                             })
                         })
-                        .or_else(|| plan.candidates.first())
+                        .or_else(|| {
+                            plan.candidates
+                                .iter()
+                                .find(|candidate| candidate.provider.is_none())
+                        })
                         .ok_or("cli must name the agent to start, such as claude or codex")?;
                     (
                         picked.cli.clone(),
@@ -307,7 +435,7 @@ pub(crate) async fn spawn_on(
                 }
             };
             if let Some(reason) =
-                crate::server::yolo_policy::check_cli_provider(&core, &cwd, &provider)
+                crate::server::exec_policy::check_cli_provider(&core, &cwd, &provider)
                     .denied_reason()
             {
                 return Err(reason.to_owned().into());
@@ -374,6 +502,18 @@ pub(crate) async fn spawn_on(
         ),
     };
     let lead_id = request.agent_id.clone().unwrap_or_default();
+    if reports {
+        if let Some(spec) = &group_spec {
+            crate::server::messages::group::register_member_with_slot(
+                core,
+                &lead_id,
+                &agent_id,
+                &named.name,
+                spec,
+                batch_slot.take(),
+            );
+        }
+    }
     crate::server::spawn::rename_in(core, &lead_id);
     let owning_project = code::project_for_cwd(core, &cwd);
     let requested_repo = text(params, "repo").map(str::to_owned);
@@ -387,8 +527,11 @@ pub(crate) async fn spawn_on(
                 if let Some(attached) =
                     code::resolve_uncloned_target_repo(proj, &cwd, requested_repo.as_deref())
                 {
-                    return code::package_for_remote_repo(&proj.name, attached, &cwd)
-                        .map_err(Into::into);
+                    let mut packed = code::package_for_remote_repo(&proj.name, attached, &cwd)?;
+                    if read_only {
+                        packed.code.read_only = true;
+                    }
+                    return Ok(packed);
                 }
                 if let Some(req) = requested_repo.as_deref() {
                     if let Ok(attached) = proj.resolve_repo(req) {
@@ -397,30 +540,39 @@ pub(crate) async fn spawn_on(
                             .as_ref()
                             .filter(|p| p.is_dir() && crate::git::is_git_repo(p))
                         {
-                            return code::package_for_with_workspace(
-                                path,
-                                uncommitted,
-                                workspace_id,
-                            )
-                            .map_err(Into::into);
+                            return if read_only {
+                                code::package_for_read_only(path, workspace_id).map_err(Into::into)
+                            } else {
+                                code::package_for_with_workspace(path, uncommitted, workspace_id)
+                                    .map_err(Into::into)
+                            };
                         }
                     }
                 }
             }
-            code::package_for_with_workspace(&cwd, uncommitted, workspace_id).map_err(Into::into)
+            if read_only {
+                code::package_for_read_only(&cwd, workspace_id).map_err(Into::into)
+            } else {
+                code::package_for_with_workspace(&cwd, uncommitted, workspace_id)
+                    .map_err(Into::into)
+            }
         })
         .await
     };
     let packed = match packed {
         Ok(packed) => packed,
         Err(error) => {
+            crate::server::messages::group::unregister_member_and_notify(core, &agent_id);
             core.names().forget(&agent_id);
             return Err(error.to_string());
         }
     };
     let is_remote_only = packed.code.remote_only;
+    let is_read_only = packed.code.read_only;
     let is_workspace = packed.code.mode == CodeMode::WorkspaceSnapshot;
-    let started_from = if packed.code.remote_only {
+    let started_from = if is_read_only {
+        format!("{}'s read-only view (no git bundle)", link.name)
+    } else if packed.code.remote_only {
         let label = packed
             .code
             .repo_alias
@@ -488,13 +640,13 @@ pub(crate) async fn spawn_on(
     } else {
         named.project.as_str()
     };
-    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
-    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(project_key),
-        &cwd,
-        wanted_mode,
-    );
+    let clamped_mode = remote_worker_permission_mode(core, &lead, &provider);
+    let (org_id, org_policy) =
+        crate::server::exec_policy::resolve_org_and_policy_for_project_or_cwd(
+            core,
+            Some(project_key),
+            &cwd,
+        );
     let Handed {
         name,
         answer,
@@ -525,12 +677,15 @@ pub(crate) async fn spawn_on(
             // applies `research_delta`, syncs its own OS-local mirror, and builds its own tail.
             dynamic_tail: None,
             research_delta,
+            org_id,
+            org_policy,
         },
     )
     .await
     {
         Ok(handed) => handed,
         Err(error) => {
+            crate::server::messages::group::unregister_member_and_notify(core, &agent_id);
             if let Some(card) =
                 maybe_emit_remote_auth_card(core, &lead_for_card, &link, &cli_for_card, &error)
                     .await
@@ -557,6 +712,13 @@ pub(crate) async fn spawn_on(
                     fields.insert("failoverFrom".into(), from.clone().into());
                 }
             }
+            if let Some(spec) = &group_spec {
+                if reports {
+                    fields.insert("group".into(), spec.id.clone().into());
+                    fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+                    fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
+                }
+            }
             if let Some(reason) = placed_because {
                 fields.insert("placedBecause".into(), reason.into());
             }
@@ -568,7 +730,9 @@ pub(crate) async fn spawn_on(
         .get("branch")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let completion_note = if is_remote_only {
+    let completion_note = if is_read_only {
+        "Read-only worker: no git bundle or commit return"
+    } else if is_remote_only {
         "Because this host has no local checkout of that repository, its commits stay on its remote branch (push or open a PR from there rather than landing into a local checkout)"
     } else {
         "Each time its turn ends, its new commits come back to a branch in your checkout"
@@ -581,9 +745,15 @@ pub(crate) async fn spawn_on(
         "model": answer.get("model"),
         "reportsBack": reports,
         "note": format!(
-            "{handle} is starting on {} in a checkout of its own{}, from {started_from}, and gets your prompt once it is ready. {completion_note}{}.",
+            "{handle} is starting on {} in {}, from {started_from}, and gets your prompt once it is ready. {completion_note}{}.",
             link.name,
-            if branch.is_empty() { String::new() } else { format!(" on its branch {branch}") },
+            if is_read_only {
+                "a read-only checkout".to_owned()
+            } else if branch.is_empty() {
+                "a checkout of its own".to_owned()
+            } else {
+                format!("a checkout of its own on its branch {branch}")
+            },
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
         ),
     });
@@ -593,6 +763,13 @@ pub(crate) async fn spawn_on(
             fields.insert("routedBecause".into(), role.routed_because.clone().into());
             if let Some(from) = &role.failover_from {
                 fields.insert("failoverFrom".into(), from.clone().into());
+            }
+        }
+        if let Some(spec) = &group_spec {
+            if reports {
+                fields.insert("group".into(), spec.id.clone().into());
+                fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+                fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
             }
         }
         if let Some(reason) = placed_because {
@@ -620,6 +797,8 @@ pub(crate) struct Handing {
     pub wait: Duration,
     pub dynamic_tail: Option<String>,
     pub research_delta: Option<ResearchDeltaCatchup>,
+    pub org_id: Option<String>,
+    pub org_policy: Option<sikemux_drivers::policy::OrgAutonomyPolicy>,
 }
 
 pub(crate) struct Handed {
@@ -652,9 +831,19 @@ pub(crate) async fn hand_over(
         wait,
         dynamic_tail,
         research_delta,
+        org_id,
+        org_policy,
     } = handing;
     let id = super::call_id();
     let now = epoch_ms();
+    core.hosts().team.set_worker_spec(
+        &agent_id,
+        WorkerSpec {
+            model: model.clone(),
+            effort: effort.clone(),
+            read_only: packed.code.read_only,
+        },
+    );
     core.hosts().team.add(Foreign {
         agent_id: agent_id.clone(),
         host: link.id.clone(),
@@ -679,6 +868,7 @@ pub(crate) async fn hand_over(
             .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
     });
     pin(core);
+    let lead_lineage = collect_lead_lineage(core, &lead.agent_id);
     let spawn_params = SpawnParams {
         agent_id: agent_id.clone(),
         name: given.clone(),
@@ -693,6 +883,9 @@ pub(crate) async fn hand_over(
         code: packed.code.clone(),
         dynamic_tail,
         research_delta,
+        lead_lineage,
+        org_id,
+        org_policy,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -842,7 +1035,9 @@ pub(super) fn not_started(core: &Core, agent_id: &str) {
 /// Finds out in the background whether the worker `agent_id` started on `host`.
 pub(super) fn settle_later(core: &Arc<Core>, host: &str, agent_id: &str) {
     let (core, host, agent_id) = (core.clone(), host.to_owned(), agent_id.to_owned());
-    tokio::spawn(async move { settle_pending(&core, &host, &agent_id, PENDING_AGAIN).await });
+    sikemux_base::runtime::spawn_task(async move {
+        settle_pending(&core, &host, &agent_id, PENDING_AGAIN).await
+    });
 }
 
 /// Holds a worker's place among those whose start is asked after, until dropped.
@@ -879,7 +1074,7 @@ pub(crate) fn settle_pending_on(core: &Arc<Core>, host: &str) {
             continue;
         }
         let (core, host) = (core.clone(), host.to_owned());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             settle_pending(&core, &host, &worker.agent_id, Duration::ZERO).await
         });
     }
@@ -910,25 +1105,58 @@ async fn settle_pending(core: &Arc<Core>, host: &str, agent_id: &str, first: Dur
             }
             Ok(Stands::Done(Err(why))) => {
                 not_started(core, agent_id);
-                format!(
+                let msg = format!(
                     "{} did not start on {place}: {why}",
                     crate::server::names::at_name(&worker.name)
+                );
+                if crate::server::messages::group::fail_member(
+                    core,
+                    agent_id,
+                    format!("failed to start on {place}: {why}"),
+                    Some(msg.clone()),
                 )
+                .await
+                {
+                    return;
+                }
+                msg
             }
             Ok(Stands::Unknown) => {
                 not_started(core, agent_id);
-                format!(
+                let msg = format!(
                     "{} did not start on {place}: what started it never arrived there. Start it again if you still need it.",
                     crate::server::names::at_name(&worker.name)
+                );
+                if crate::server::messages::group::fail_member(
+                    core,
+                    agent_id,
+                    format!("start never arrived on {place}"),
+                    Some(msg.clone()),
                 )
+                .await
+                {
+                    return;
+                }
+                msg
             }
             Err(Failed::Refused(_)) => {
                 super::route::stop_worker(core, agent_id);
                 not_started(core, agent_id);
-                format!(
+                let msg = format!(
                     "{} may have started on {place}, but {place} runs an older Sikemux that cannot say, so Sikemux stopped it there. Start it again if you still need it.",
                     worker.name
+                );
+                if crate::server::messages::group::fail_member(
+                    core,
+                    agent_id,
+                    format!("peer {place} rejected start status check"),
+                    Some(msg.clone()),
                 )
+                .await
+                {
+                    return;
+                }
+                msg
             }
             Ok(Stands::Running) | Err(_) => {
                 if core.hosts().connected(host).is_none() {
@@ -974,6 +1202,12 @@ pub(super) struct SpawnParams {
     dynamic_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     research_delta: Option<ResearchDeltaCatchup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lead_lineage: Vec<crate::server::names::LineageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_policy: Option<sikemux_drivers::policy::OrgAutonomyPolicy>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -1001,6 +1235,7 @@ pub(super) async fn start_here(
     let _governor_permit = super::super::swarm_safety::admit_spawn(
         core,
         super::super::swarm_safety::SpawnTicketRequest {
+            agent_id: Some(params.agent_id.clone()),
             lead_id: Some(params.lead.agent_id.clone()),
             lead_name: Some(super::super::names::at_name(&params.lead.name)),
             project: params.code.project.clone(),
@@ -1010,6 +1245,7 @@ pub(super) async fn start_here(
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| params.name.clone()),
             cli: Some(params.cli.clone()),
+            read_only: params.code.read_only,
         },
     )
     .await?;
@@ -1071,11 +1307,22 @@ pub(super) async fn start_here(
     }
     let lead = &params.lead;
     take_lead(core, host, lead, &project);
+    apply_lead_lineage(core, &lead.agent_id, params.lead_lineage.clone());
     let _ = core
         .hosts()
         .outbox
         .take(host, |post| post.key.as_deref() == Some("team"));
     core.hosts().team.add_tree(tree.clone());
+    if params.org_id.is_some() || params.org_policy.is_some() {
+        core.hosts().team.set_remote_org_policy(
+            &params.agent_id,
+            RemoteOrgPolicy {
+                org_id: params.org_id.clone(),
+                policy: params.org_policy.clone(),
+                cwd: cwd.clone(),
+            },
+        );
+    }
     let plan = ForHost {
         agent_id: params.agent_id.clone(),
         name: params.name.clone(),
@@ -1111,6 +1358,9 @@ pub(super) async fn start_here(
     };
     match started {
         Ok(mut answer) => {
+            if tree.read_only {
+                super::super::swarm_safety::mark_read_only(core, &params.agent_id);
+            }
             if let Some(fields) = answer.as_object_mut() {
                 fields.insert("branch".into(), tree.branch.clone().into());
             }
@@ -1119,12 +1369,9 @@ pub(super) async fn start_here(
         }
         Err(error) => {
             core.hosts().team.remove_tree(&params.agent_id);
+            core.hosts().team.remove_remote_org_policy(&params.agent_id);
             let _ = blocking(move || {
-                if tree.workspace_sync {
-                    workspace_sync::remove_workspace_tree(&tree);
-                } else {
-                    worktree::remove(&tree.repo, &tree.path, &tree.branch);
-                }
+                super::route::remove_worker_tree(&tree);
                 Ok(())
             })
             .await;
@@ -1415,7 +1662,7 @@ pub(crate) async fn send_commits(core: &Arc<Core>, worker: &str) {
 }
 
 async fn send_commits_to(core: &Arc<Core>, worker: &str, tree: Tree, host: &str) {
-    if tree.remote_only {
+    if tree.read_only || tree.remote_only {
         return;
     }
     if tree.workspace_sync {
@@ -1857,6 +2104,16 @@ pub(crate) async fn hire_elsewhere(
     }))
 }
 
+/// Resolves the permission mode for a worker spawned on a linked host, inheriting the lead's
+/// mode while enforcing provider caps.
+fn remote_worker_permission_mode(
+    core: &Core,
+    lead: &crate::server::workspace::Lead,
+    provider: &str,
+) -> sikemux_wire::protocol::PermissionMode {
+    core.workspaces().worker_permission_mode(lead, provider)
+}
+
 /// A worker named for a spawn that never started, which frees its name.
 pub(crate) fn never_started(core: &Core, hired: &Hired) {
     match &hired.host {
@@ -1931,6 +2188,7 @@ mod remote_only_tests {
             base_manifest: None,
             remote_only: true,
             repo_alias: Some("terraform".into()),
+            read_only: false,
         };
 
         // 1. push: false keeps commits on remote branch without pushing or creating bundles.
@@ -1972,5 +2230,149 @@ mod remote_only_tests {
             bundle_count, 0,
             "remote_only must never create local bundles"
         );
+    }
+
+    fn init_git_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("repo dir");
+        Git::quick(path)
+            .trimmed(&["init", "--quiet"])
+            .expect("git init");
+        Git::quick(path)
+            .trimmed(&["config", "user.email", "test@sikemux.local"])
+            .expect("git email");
+        Git::quick(path)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("git name");
+        std::fs::write(path.join("README.md"), "hello\n").expect("write readme");
+        Git::quick(path).trimmed(&["add", "."]).expect("git add");
+        Git::quick(path)
+            .trimmed(&["commit", "--quiet", "-m", "init"])
+            .expect("git commit");
+    }
+
+    fn enable_test_launchers(core: &Core, dir: &std::path::Path) {
+        let stub = dir.join("stub-agent.sh");
+        std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+        let launchers: Vec<_> = core
+            .workspaces()
+            .offered()
+            .into_iter()
+            .filter(|l| matches!(l.agent.provider.as_str(), "antigravity" | "claude"))
+            .map(|mut l| {
+                l.program = Some(stub.clone());
+                l
+            })
+            .collect();
+        core.workspaces().set_launchers(launchers);
+    }
+
+    fn launched_permission_mode(
+        core: &Core,
+        agent_id: &str,
+    ) -> sikemux_wire::protocol::PermissionMode {
+        use crate::server::chat_state::ChatParts;
+        core.chats()
+            .get(agent_id)
+            .map(|chat| chat.current_launch().permission_mode)
+            .or_else(|| {
+                core.chats()
+                    .resting_snapshot(agent_id)
+                    .map(|(launch, _, _)| launch.permission_mode)
+            })
+            .expect("worker chat launched")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_readonly_worker_inherits_bypass_on_sender_and_receiver_with_isolation() {
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt, Lead};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let repo = tmp.path().join("sikemux-repo");
+        std::fs::create_dir_all(&data).expect("data dir");
+        init_git_repo(&repo);
+
+        let core = Core::new(Default::default(), Some(&data)).expect("core");
+        enable_test_launchers(&core, tmp.path());
+        let project = add_project(&core, AddProjectParams::at(repo.clone()))
+            .await
+            .expect("add project");
+
+        // Sender side: YOLO lead spawning a remote read_only worker preserves Bypass.
+        let yolo_lead = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: Some("claude".into()),
+            permission_mode: Some(PermissionMode::Bypass),
+        };
+        let sender_mode = remote_worker_permission_mode(&core, &yolo_lead, "antigravity");
+        assert_eq!(sender_mode, PermissionMode::Bypass);
+
+        // Receiver side: start_here with code.read_only=true and lead.mode=Some("bypass")
+        // starts in Bypass while cutting an isolated detached worktree and marking read_only.
+        let packed = code::package_for_read_only(&repo, project.identity.clone()).expect("pack");
+        assert!(packed.code.read_only);
+        let agent_id = "agent-ro-yolo-worker".to_owned();
+        let params = SpawnParams {
+            agent_id: agent_id.clone(),
+            name: "Yagami".into(),
+            lead: LeadParams {
+                agent_id: "agent-chief-lead".into(),
+                name: "Chief".into(),
+                cli: "claude".into(),
+                mode: Some(sender_mode.as_str().to_owned()),
+            },
+            cli: "antigravity".into(),
+            model: None,
+            effort: None,
+            title: Some("Inspect read-only".into()),
+            reports: true,
+            prompt: "Run ls and cargo --version".into(),
+            branch: None,
+            code: packed.code,
+            dynamic_tail: None,
+            research_delta: None,
+            lead_lineage: Vec::new(),
+            org_id: None,
+            org_policy: None,
+        };
+        start_here(&core, "host-lead", params, None)
+            .await
+            .expect("remote read_only worker must start in Bypass");
+
+        assert_eq!(
+            launched_permission_mode(&core, &agent_id),
+            PermissionMode::Bypass,
+            "remote read_only worker must inherit YOLO (Bypass), not downgrade to Safe"
+        );
+        let tree = core
+            .hosts()
+            .team
+            .tree(&agent_id)
+            .expect("read_only worker tree tracked");
+        assert!(tree.read_only, "tree must stay marked read_only");
+        assert_ne!(
+            tree.path, repo,
+            "read_only worker must run in an isolated detached worktree"
+        );
+        assert!(
+            tree.branch.is_empty(),
+            "detached read_only worktree must not create a named branch"
+        );
+        assert!(
+            crate::server::swarm_safety::is_read_only(&core, &agent_id),
+            "read_only worker must be marked in swarm_safety"
+        );
+        crate::server::chat_state::ChatParts::chats(&*core)
+            .stop_and_wait(&agent_id)
+            .await;
     }
 }

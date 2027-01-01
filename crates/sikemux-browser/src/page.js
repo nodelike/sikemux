@@ -903,13 +903,15 @@
         return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     };
     const selectContents = (element) => {
+        if (!element || isFrame(element)) return false;
         if (element.tagName === "INPUT" || element.tagName === "TEXTAREA") {
             element.select();
             return element.value.length > 0;
         }
         const range = element.ownerDocument.createRange();
         range.selectNodeContents(element);
-        const selection = element.ownerDocument.defaultView.getSelection();
+        const selection = element.ownerDocument.defaultView && element.ownerDocument.defaultView.getSelection();
+        if (!selection) return false;
         selection.removeAllRanges();
         selection.addRange(range);
         return compact(element.textContent).length > 0;

@@ -197,3 +197,100 @@ async fn a_grok_sign_in_in_a_terminal_reaches_its_chat() {
     let again = chat.chat_home(&tools, "agent-one", "grok", Some(&library), None);
     assert_eq!(login(again.unwrap().await.unwrap()), Some(elsewhere));
 }
+
+#[test]
+fn chat_server_for_workspace_passes_session_env_without_bleed() {
+    use sikemux_process::sync::Locked;
+
+    struct EnvRestore(&'static str, Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(prev) => std::env::set_var(self.0, prev),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    let _env_lock = crate::ENV_LOCK.locked();
+    let _restore_config = EnvRestore(vars::CONFIG_DIR, std::env::var(vars::CONFIG_DIR).ok());
+    let _restore_unrelated = EnvRestore(
+        "SIKEMUX_TEST_UNRELATED_SECRET",
+        std::env::var("SIKEMUX_TEST_UNRELATED_SECRET").ok(),
+    );
+    std::env::remove_var(vars::CONFIG_DIR);
+    std::env::set_var("SIKEMUX_TEST_UNRELATED_SECRET", "do-not-bleed");
+
+    #[cfg(unix)]
+    let executable = "/Apps/Sikemux.app/sikemux-host";
+    #[cfg(windows)]
+    let executable = r"C:\Apps\Sikemux\sikemux-host.exe";
+
+    let tools = Tools {
+        executable: executable.into(),
+        endpoint: "/tmp/sikemux/cli.json".into(),
+        data_dir: None,
+    };
+    let env_map = |server: &Value| -> BTreeMap<String, String> {
+        let items = server["env"].as_array().expect("env array");
+        let mut map = BTreeMap::new();
+        for item in items {
+            let name = item["name"].as_str().expect("env name").to_owned();
+            let value = item["value"].as_str().expect("env value").to_owned();
+            assert!(
+                map.insert(name.clone(), value).is_none(),
+                "duplicate env entry {name}"
+            );
+        }
+        map
+    };
+
+    let without_cwd = tools
+        .chat_server_for_workspace("agent-781", false, false, false, None)
+        .unwrap();
+    let map = env_map(&without_cwd);
+    assert_eq!(
+        map.get(vars::TOOLS_AGENT_ID).map(String::as_str),
+        Some("agent-781")
+    );
+    assert_eq!(
+        map.get(vars::AGENT_ID).map(String::as_str),
+        Some("agent-781")
+    );
+    assert_eq!(
+        map.get(vars::CLI_ENDPOINT).map(String::as_str),
+        Some("/tmp/sikemux/cli.json")
+    );
+    assert_eq!(map.get(vars::PROJECT_GIT).map(String::as_str), Some("0"));
+    assert!(!map.contains_key(vars::PROJECT));
+    assert!(!map.contains_key(vars::CONFIG_DIR));
+    assert!(!map.contains_key(vars::TOOLS_TOKEN));
+    assert!(!map.contains_key("SIKEMUX_TEST_UNRELATED_SECRET"));
+
+    std::env::set_var(vars::CONFIG_DIR, "/tmp/custom-sikemux-config");
+    let with_cwd = tools
+        .chat_server_for_workspace(
+            "agent-781",
+            false,
+            false,
+            true,
+            Some(Path::new("/work/repo")),
+        )
+        .unwrap();
+    let map = env_map(&with_cwd);
+    assert_eq!(
+        map.get(vars::AGENT_ID).map(String::as_str),
+        Some("agent-781")
+    );
+    assert_eq!(
+        map.get(vars::PROJECT).map(String::as_str),
+        Some("/work/repo")
+    );
+    assert_eq!(map.get(vars::PROJECT_GIT).map(String::as_str), Some("1"));
+    assert_eq!(
+        map.get(vars::CONFIG_DIR).map(String::as_str),
+        Some("/tmp/custom-sikemux-config")
+    );
+    assert!(!map.contains_key(vars::TOOLS_TOKEN));
+    assert!(!map.contains_key("SIKEMUX_TEST_UNRELATED_SECRET"));
+}

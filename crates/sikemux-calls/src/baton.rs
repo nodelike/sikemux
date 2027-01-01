@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sikemux_view::teammates::Teammate;
+use sikemux_wire::protocol::PermissionMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +55,12 @@ pub struct BatonPacket {
     pub source_provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_host: Option<String>,
     #[serde(default)]
@@ -124,6 +131,12 @@ pub struct ResumeBatonParams {
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

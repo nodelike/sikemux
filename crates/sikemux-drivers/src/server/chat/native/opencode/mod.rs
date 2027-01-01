@@ -131,7 +131,7 @@ impl Driver {
         let message: String = url::form_urlencoded::byte_serialize(told.as_bytes()).collect();
         let path = format!("/api/session/{session}/form/{form}?message={message}");
         let client = self.client.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = client.delete(&path).await {
                 eprintln!("sikemux core: OpenCode did not take the note on its question: {error}");
             }
@@ -146,7 +146,7 @@ impl Driver {
                 Some("always") => "always",
                 _ => "reject",
             };
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let path = format!(
                     "/api/session/{}/permission/{}/reply",
                     reply.session, reply.id
@@ -166,7 +166,7 @@ impl Driver {
 
     fn watch(&self, mut heard: mpsc::UnboundedReceiver<Value>) -> JoinHandle<()> {
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             loop {
                 while let Some(event) = heard.recv().await {
                     driver.handle(&event);
@@ -254,6 +254,77 @@ pub struct Opencode {
 
 fn refused(error: Refused) -> String {
     error.message
+}
+
+const UNABLE_TO_READ_ATTACHMENT: &str = "Unable to read attachment: ";
+const ATTACHMENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+async fn prompt_refused(error: Refused) -> String {
+    explain_unreadable_attachment(&error.message)
+        .await
+        .unwrap_or(error.message)
+}
+
+fn unreadable_attachment_path(message: &str) -> Option<std::path::PathBuf> {
+    let uri = message.strip_prefix(UNABLE_TO_READ_ATTACHMENT)?.trim();
+    let url = url::Url::parse(uri).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
+async fn explain_unreadable_attachment(message: &str) -> Option<String> {
+    let path = unreadable_attachment_path(message)?;
+    let probe_path = path.clone();
+    let error = tokio::time::timeout(
+        ATTACHMENT_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || probe_read_error(&probe_path)),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    explain_unreadable_path(&path, error)
+}
+
+fn probe_read_error(path: &std::path::Path) -> Option<std::io::Error> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path).err(),
+        Ok(meta) if meta.is_file() => std::fs::File::open(path).err(),
+        Ok(_) => None,
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() != Some(libc::EPERM) {
+                if let Some(parent_err) = path
+                    .parent()
+                    .and_then(|parent| std::fs::read_dir(parent).err())
+                    .filter(|err| err.raw_os_error() == Some(libc::EPERM))
+                {
+                    return Some(parent_err);
+                }
+            }
+            Some(error)
+        }
+    }
+}
+
+fn explain_unreadable_path(path: &std::path::Path, error: std::io::Error) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Some(format!(
+            "macOS does not let Sikemux read {}. Turn on Sikemux Core in System Settings > \
+             Privacy & Security > Files and Folders, or add it under Full Disk Access, then \
+             try again. If it is already on, run `sikemux restart` in a terminal.",
+            path.display()
+        ));
+    }
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Some(format!(
+            "The attached file could not be read because it no longer exists: {}",
+            path.display()
+        ));
+    }
+    None
 }
 
 /// The session's permission rules for a chat in `mode` on an agent whose own rules are `agent`.
@@ -439,8 +510,10 @@ impl Opencode {
                         json!({ "permissions": rules(mode, catalog.permissions(agent)) });
                     client.patch(&path, permissions).await.map_err(refused)?;
                     let (sink, launch, existing) = (sink.clone(), launch.clone(), existing.clone());
-                    let _ = tokio::task::spawn_blocking(move || replay(&sink, &launch, &existing))
-                        .await;
+                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                        replay(&sink, &launch, &existing)
+                    })
+                    .await;
                     return Ok(session);
                 }
                 Err(error) if error.status == Some(404) => {}
@@ -699,9 +772,10 @@ impl Backend for Opencode {
             .client
             .post(&self.driver.path(route), body)
             .await;
-        match sent.map_err(refused) {
+        match sent {
             Ok(sent) => self.driver.sent(&prompt, &sent),
-            Err(said) => {
+            Err(error) => {
+                let said = prompt_refused(error).await;
                 let effects = self.driver.session.locked().refused(turn, said);
                 self.driver.apply(effects);
             }
@@ -725,11 +799,10 @@ impl Backend for Opencode {
                 body.insert("delivery".to_owned(), json!("steer"));
                 body.insert("resume".to_owned(), json!(false));
             }
-            let sent = driver
-                .client
-                .post(&driver.path("/prompt"), body)
-                .await
-                .map_err(refused)?;
+            let sent = match driver.client.post(&driver.path("/prompt"), body).await {
+                Ok(sent) => sent,
+                Err(error) => return Err(prompt_refused(error).await),
+            };
             driver.sent(&prompt, &sent);
             driver
                 .sink
@@ -837,6 +910,10 @@ impl Backend for Opencode {
         self.process.pid()
     }
 
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.process.exit_watch())
+    }
+
     async fn stop(self) {
         let Self {
             process,
@@ -904,7 +981,7 @@ impl Backend for Opencode {
         };
         let (reading, _) = Reading::start(Quiet, lines);
         let follower = driver.clone();
-        let events = tokio::spawn(async move {
+        let events = sikemux_base::runtime::spawn_task(async move {
             let Some(mut heard) = follower.reconnect(&[0, 500, 1500]).await else {
                 follower
                     .sink
@@ -979,5 +1056,116 @@ mod tests {
             prompt_body(&said("hi"), shape).unwrap(),
             json!({ "text": "hi", "files": [] })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_body_encodes_spaces_percent_narrow_nbsp_and_non_ascii_paths() {
+        let paths = vec![
+            "/Users/alex/Desktop/Screenshot 2026-12-28 at 23.11.56.png".to_owned(),
+            "/Users/alex/Desktop/Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png".to_owned(),
+            "/Users/alex/Desktop/Screenshot%20literal.png".to_owned(),
+            "/Users/alex/Desktop/café #1 ?v=2.png".to_owned(),
+        ];
+        let prompt = Prompt {
+            paths: paths.clone(),
+            ..said("look")
+        };
+        let body = prompt_body(&prompt, Shape::Flat).unwrap();
+        let files = body["files"].as_array().unwrap();
+        assert_eq!(files.len(), paths.len());
+        assert_eq!(
+            files[0]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%202026-12-28%20at%2023.11.56.png"
+        );
+        assert_eq!(
+            files[1]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%202026-12-28%20at%2011.11.56%E2%80%AFPM.png"
+        );
+        assert_eq!(
+            files[2]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%2520literal.png"
+        );
+        for (file, raw) in files.iter().zip(&paths) {
+            let uri = file["uri"].as_str().unwrap();
+            let decoded = url::Url::parse(uri).unwrap().to_file_path().unwrap();
+            assert_eq!(decoded, std::path::PathBuf::from(raw));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explain_unreadable_attachment_decodes_missing_file_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "Screenshot 2026-12-28 at 23.11.56.png",
+            "Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png",
+            "Screenshot%20literal.png",
+            "café #1 ?v=2.png",
+        ] {
+            let missing = dir.path().join(name);
+            let uri = url::Url::from_file_path(&missing).unwrap();
+            let raw = format!("Unable to read attachment: {uri}");
+            let explained = explain_unreadable_attachment(&raw).await.unwrap();
+            assert!(
+                explained.contains(&missing.display().to_string()),
+                "expected decoded path {} in {explained}",
+                missing.display()
+            );
+            assert!(explained.contains("no longer exists"));
+        }
+        // Malformed file:// URIs carrying unencoded ? or # must not probe a truncated path.
+        let truncated = dir.path().join("truncated");
+        let base_uri = url::Url::from_file_path(&truncated).unwrap();
+        assert_eq!(
+            explain_unreadable_attachment(&format!("Unable to read attachment: {base_uri}?v=2"))
+                .await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment(&format!("Unable to read attachment: {base_uri}#1"))
+                .await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment("Some other error").await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment("Unable to read attachment: /raw/path.png").await,
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_read_error_skips_non_regular_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        assert!(probe_read_error(&fifo).is_none());
+        let uri = url::Url::from_file_path(&fifo).unwrap();
+        assert_eq!(
+            explain_unreadable_attachment(&format!("Unable to read attachment: {uri}")).await,
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explain_unreadable_path_guides_macos_tcc_on_eperm() {
+        let path =
+            std::path::Path::new("/Users/alex/Desktop/Screenshot 2026-12-28 at 23.11.56.png");
+        let explained =
+            explain_unreadable_path(path, std::io::Error::from_raw_os_error(libc::EPERM)).unwrap();
+        assert!(explained.contains("Sikemux Core"));
+        assert!(explained.contains("Files and Folders"));
+        assert!(explained.contains(&path.display().to_string()));
     }
 }

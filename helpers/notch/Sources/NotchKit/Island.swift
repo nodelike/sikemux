@@ -72,7 +72,9 @@ final class IslandModel {
     /// How far a two-finger swipe has pulled the island: positive down, negative up.
     var pull: CGFloat = 0
     /// Whether the agent list is taller than the island shows, so it scrolls instead of closing.
-    var listScrolls = false
+    @ObservationIgnored var listScrolls = false
+    /// The entry whose peek the island opened from, so its mark flies to its row.
+    @ObservationIgnored private(set) var peeked: String?
     /// The waiting calls are unfolded at the top of the agent list; they open folded to one line.
     var callsOpen = false
     /// Something is typed on the card on show, which keeps the island open when the pointer leaves.
@@ -121,6 +123,10 @@ final class IslandModel {
         guard self.mode != mode else { return }
         Debug.log("set \(mode)")
         callPeeked = false
+        switch self.mode {
+        case .peekAsk(let id), .peekDone(let id): peeked = id
+        default: peeked = nil
+        }
         withAnimation(animation ?? (mode == .closed ? Motion.close : Motion.open)) {
             self.mode = mode
             if mode != .open, menu != nil { menu = nil }

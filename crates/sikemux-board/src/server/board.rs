@@ -43,7 +43,6 @@ use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
 #[allow(clippy::too_many_arguments)]
 fn launch_own(
     core: &Core,
-    project_key: Option<&str>,
     launcher: Option<&str>,
     cwd: &Path,
     provider: Option<&str>,
@@ -61,10 +60,7 @@ fn launch_own(
     if let Some(mode) = permission_mode {
         launch.permission_mode = mode;
     }
-    let (clamped_mode, clamp_notice) =
-        (core.board_above().enforce_launch_mode)(core, project_key, cwd, launch.permission_mode);
-    launch.permission_mode = clamped_mode;
-    Ok((launch, launcher, clamp_notice.or(moved)))
+    Ok((launch, launcher, moved))
 }
 
 mod archive;
@@ -1026,6 +1022,18 @@ fn tell_clients(core: &Core) {
     }
     for project in dirty {
         core.changed(What::ReadIn(Topic::Boards, Some(&project), None));
+    }
+}
+
+impl Boards {
+    /// Reloads hydrated chat goals from `chat-goals.json` into live RAM without overwriting disk.
+    pub fn reload_chat_goals_from_disk(&self) -> usize {
+        self.chat_goals.reload_from_disk()
+    }
+
+    /// Returns a snapshot `(goal_text, updated_at_ms, status)` for an agent's active chat goal.
+    pub fn chat_goal_snapshot(&self, agent: &str) -> Option<(String, u64, String)> {
+        self.chat_goals.goal_snapshot(agent)
     }
 }
 

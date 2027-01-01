@@ -144,7 +144,7 @@ pub(super) fn opencode_sessions(cwd: &str) -> Vec<AgentSession> {
         };
         out.extend(opencode_sessions_from_conn(&conn, cwd));
     }
-    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    sikemux_base::sort::by_key(&mut out, |item| std::cmp::Reverse(item.mtime));
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(s.id.clone()));
     out.truncate(400);

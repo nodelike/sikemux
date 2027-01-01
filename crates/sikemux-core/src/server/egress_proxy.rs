@@ -190,15 +190,24 @@ impl EgressGrant {
 
     /// Environment variables routing child HTTP/HTTPS traffic through this loopback proxy.
     ///
-    /// When `allow_loopback_no_proxy` is true (e.g. an agent session also using `ModelProxy`),
-    /// `NO_PROXY` exempts loopback while Seatbelt restricts loopback strictly to the proxy ports.
+    /// When `allow_loopback_no_proxy` is true (e.g. macOS Seatbelt with per-port loopback rules),
+    /// `NO_PROXY` exempts loopback while Seatbelt restricts loopback strictly to allowed ports.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn env_vars(&self, allow_loopback_no_proxy: bool) -> Vec<(String, String)> {
-        let url = self.proxy_url();
         let no_proxy = if allow_loopback_no_proxy {
-            "localhost,127.0.0.1,::1".to_owned()
+            "localhost,127.0.0.1,::1"
         } else {
-            String::new()
+            ""
         };
+        self.env_vars_with_no_proxy(no_proxy)
+    }
+
+    /// Environment variables routing child HTTP/HTTPS traffic through this loopback proxy with an
+    /// explicit `NO_PROXY` list (avoiding wildcard localhost bypasses where kernel per-port
+    /// loopback enforcement is unavailable).
+    pub(crate) fn env_vars_with_no_proxy(&self, no_proxy: &str) -> Vec<(String, String)> {
+        let url = self.proxy_url();
+        let no_proxy = no_proxy.to_owned();
         vec![
             ("HTTP_PROXY".to_owned(), url.clone()),
             ("HTTPS_PROXY".to_owned(), url.clone()),
@@ -533,8 +542,8 @@ async fn handle_request(
     };
 
     let taint = core.space().taint().state(&scope.agent_id);
-    let org_policy = super::yolo_policy::resolve_for_agent(&core, &scope.agent_id)
-        .or_else(|| super::yolo_policy::resolve_for_cwd(&core, &scope.cwd))
+    let org_policy = super::exec_policy::resolve_policy_for_agent(&core, &scope.agent_id)
+        .or_else(|| super::exec_policy::resolve_policy_for_cwd(&core, &scope.cwd))
         .unwrap_or_default();
 
     if req.method() == Method::CONNECT {
@@ -2354,5 +2363,36 @@ mod tests {
         let mut buf = Vec::new();
         let _ = stream.read_to_end(&mut buf).await;
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn egress_grant_env_vars_omits_wildcard_loopback_no_proxy_when_unisolated() {
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = crate::server::Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let proxy = core.egress_proxy();
+        let grant = proxy
+            .issue_grant(&core, "agent-no-proxy", dir.path().to_path_buf())
+            .await
+            .expect("issue grant");
+
+        let unisolated: HashMap<String, String> = grant.env_vars(false).into_iter().collect();
+        assert_eq!(unisolated.get("NO_PROXY").map(String::as_str), Some(""));
+        assert_eq!(unisolated.get("no_proxy").map(String::as_str), Some(""));
+
+        let isolated: HashMap<String, String> = grant.env_vars(true).into_iter().collect();
+        assert_eq!(
+            isolated.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1,::1")
+        );
+        assert_eq!(
+            isolated.get("no_proxy").map(String::as_str),
+            Some("localhost,127.0.0.1,::1")
+        );
     }
 }

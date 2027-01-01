@@ -676,10 +676,97 @@ pub(crate) async fn tool_grants(core: &Core, request: &HarnessRequest) -> Result
     }
     if let Some(mid) = member_id {
         let seg = OrgHttp::segment("memberId", mid)?;
-        let path = http.ee_org_path(&format!("/members/{seg}/grants"));
-        return http.get(&path).await;
+        let grants_path = http.ee_org_path(&format!("/members/{seg}/grants"));
+        let grants_val = http.get(&grants_path).await?;
+        return Ok(normalize_member_grants_response(grants_val));
     }
     Err("Specify one of `projectId`, `groupId`, or `memberId` to inspect grants.".to_owned())
+}
+
+fn project_role_rank(role: Option<&str>) -> u8 {
+    match role.map(str::trim) {
+        Some("lead") => 3,
+        Some("contributor") => 2,
+        Some("viewer") => 1,
+        _ => 0,
+    }
+}
+
+/// Recomputes `canManage` (and `canWrite` if present) on every entry of a
+/// `GET /ee/v1/orgs/:orgId/members/:memberId/grants` payload from the inspected
+/// member's own effective project role (matching EE RBAC: `canManage` requires
+/// project `lead` with no org-admin override, and `canWrite` requires active
+/// project status + `contributor`/`lead`).
+fn normalize_member_grants_response(mut resp: Value) -> Value {
+    const GRANT_LIST_KEYS: &[&str] = &["direct", "inherited", "open", "effective", "grants"];
+
+    let Some(obj) = resp.as_object_mut() else {
+        return resp;
+    };
+
+    let mut project_max_rank: HashMap<String, u8> = HashMap::new();
+    for key in GRANT_LIST_KEYS {
+        if let Some(entries) = obj.get(*key).and_then(Value::as_array) {
+            for entry in entries {
+                let Some(item) = entry.as_object() else {
+                    continue;
+                };
+                let rank = project_role_rank(
+                    item.get("effectiveRole")
+                        .or_else(|| item.get("role"))
+                        .and_then(Value::as_str),
+                );
+                if let Some(pid) = item
+                    .get("projectId")
+                    .or_else(|| item.get("orgProjectId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let slot = project_max_rank.entry(pid.to_owned()).or_insert(0);
+                    *slot = (*slot).max(rank);
+                }
+            }
+        }
+    }
+
+    for key in GRANT_LIST_KEYS {
+        if let Some(entries) = obj.get_mut(*key).and_then(Value::as_array_mut) {
+            for entry in entries {
+                let Some(item) = entry.as_object_mut() else {
+                    continue;
+                };
+                let entry_rank = project_role_rank(
+                    item.get("effectiveRole")
+                        .or_else(|| item.get("role"))
+                        .and_then(Value::as_str),
+                );
+                let project_rank = item
+                    .get("projectId")
+                    .or_else(|| item.get("orgProjectId"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .and_then(|pid| project_max_rank.get(pid).copied())
+                    .unwrap_or(0);
+                let effective_rank = entry_rank.max(project_rank);
+                let is_active = item
+                    .get("status")
+                    .or_else(|| item.get("projectStatus"))
+                    .and_then(Value::as_str)
+                    != Some("archived");
+                let member_can_manage = effective_rank >= 3;
+                let member_can_write = is_active && effective_rank >= 2;
+                if item.contains_key("canManage") {
+                    item.insert("canManage".to_owned(), Value::Bool(member_can_manage));
+                }
+                if item.contains_key("canWrite") {
+                    item.insert("canWrite".to_owned(), Value::Bool(member_can_write));
+                }
+            }
+        }
+    }
+
+    resp
 }
 
 pub(crate) async fn tool_requests(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
@@ -1112,16 +1199,41 @@ pub(crate) async fn tool_policies(core: &Core, request: &HarnessRequest) -> Resu
         },
         async {
             if want("federations") {
-                Some(http.get(&fed_path).await)
+                Some(http.get_optional(&fed_path).await)
             } else {
                 None
             }
         },
     );
 
+    assemble_policies_response(
+        http.canonical_org(),
+        section,
+        policy_res,
+        rbac_res,
+        autonomy_res,
+        oidc_res,
+        repos_res,
+        git_res,
+        fed_res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_policies_response(
+    canonical_org: &str,
+    section: &str,
+    policy_res: Option<Result<Value, String>>,
+    rbac_res: Option<Result<Value, String>>,
+    autonomy_res: Option<Result<Value, String>>,
+    oidc_res: Option<Result<Value, String>>,
+    repos_res: Option<Result<Value, String>>,
+    git_res: Option<Result<Value, String>>,
+    fed_res: Option<Result<Option<Value>, String>>,
+) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
     let mut errors = serde_json::Map::new();
-    out.insert("orgId".to_owned(), json!(http.canonical_org()));
+    out.insert("orgId".to_owned(), json!(canonical_org));
     out.insert("section".to_owned(), json!(section));
 
     let mut record = |key: &str,
@@ -1153,7 +1265,28 @@ pub(crate) async fn tool_policies(core: &Core, request: &HarnessRequest) -> Resu
     record("oidcGroupMappings", "oidc", oidc_res, None)?;
     record("repoRules", "repos", repos_res, Some("rules"))?;
     record("gitConnections", "git", git_res, Some("connections"))?;
-    record("federations", "federations", fed_res, Some("federations"))?;
+    if let Some(fed) = fed_res {
+        match fed {
+            Ok(Some(val)) => {
+                let value = val.get("federations").cloned().unwrap_or(val);
+                out.insert("federations".to_owned(), sanitize_json_emails(&value));
+            }
+            Ok(None) => {
+                out.insert("federationsSupported".to_owned(), json!(false));
+                if section == "federations" {
+                    out.insert("federations".to_owned(), json!([]));
+                    out.insert(
+                        "note".to_owned(),
+                        json!("Org federations are not enabled on this server."),
+                    );
+                }
+            }
+            Err(err) if section != "all" => return Err(err),
+            Err(err) => {
+                errors.insert("federations".to_owned(), json!(err));
+            }
+        }
+    }
 
     if !errors.is_empty() {
         out.insert("errors".to_owned(), Value::Object(errors));
@@ -2236,7 +2369,6 @@ mod tests {
             taint_epoch: 0,
             permission_mode: PermissionMode::Auto,
             freeze_all: false,
-            org_fail_closed: false,
         };
         let clean_cand = ActionCandidate::from_harness_request(
             "agent-chief",
@@ -3039,5 +3171,150 @@ mod tests {
                 "expected taint block for contacts.{op}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn policies_degrades_cleanly_when_federations_endpoint_returns_404() {
+        // section: "all" with federations 404 (Ok(None)) must NOT emit errors.federations.
+        let all = assemble_policies_response(
+            "org-1",
+            "all",
+            Some(Ok(json!({ "ruleAdding": "admins_approve" }))),
+            Some(Ok(json!({ "projectCreationPolicy": "admins_only" }))),
+            Some(Ok(json!({ "mode": "balanced" }))),
+            Some(Ok(json!({ "mappings": [] }))),
+            Some(Ok(json!({ "rules": [] }))),
+            Some(Ok(json!({ "connections": [] }))),
+            Some(Ok(None)),
+        )
+        .expect("section all with unsupported federations");
+        assert!(
+            all.get("errors").is_none(),
+            "federations 404 must not produce noisy errors: {all}"
+        );
+        assert_eq!(all["federationsSupported"], json!(false));
+        assert!(all.get("federations").is_none());
+        assert_eq!(
+            all["rbacSettings"]["projectCreationPolicy"],
+            json!("admins_only")
+        );
+
+        // Explicit section: "federations" returns clean unsupported payload instead of 404 error.
+        let fed_only = assemble_policies_response(
+            "org-1",
+            "federations",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Ok(None)),
+        )
+        .expect("section federations unsupported");
+        assert_eq!(fed_only["federationsSupported"], json!(false));
+        assert_eq!(fed_only["federations"], json!([]));
+        assert!(fed_only["note"].as_str().is_some());
+
+        // Real non-404 errors (e.g. 500) still surface in errors.federations.
+        let real_err = assemble_policies_response(
+            "org-1",
+            "all",
+            Some(Ok(json!({}))),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Err(
+                "Org server answered 500 Internal Server Error".to_owned()
+            )),
+        )
+        .expect("section all with 500");
+        assert!(
+            real_err["errors"]["federations"]
+                .as_str()
+                .is_some_and(|s| s.contains("500")),
+            "expected real 500 error in errors.federations: {real_err}"
+        );
+    }
+
+    #[test]
+    fn member_grants_normalizes_can_manage_for_inspected_viewer_instead_of_caller() {
+        // Server returned caller's (org owner's) `canManage: true` on a viewer member's entries.
+        let raw_ee_payload = json!({
+            "memberId": "mem-viewer",
+            "direct": [],
+            "inherited": [
+                {
+                    "projectId": "proj-studio",
+                    "projectName": "Studio",
+                    "role": "viewer",
+                    "canManage": true,
+                    "canWrite": true
+                }
+            ],
+            "open": [
+                {
+                    "projectId": "proj-docs",
+                    "projectName": "Docs",
+                    "role": "viewer",
+                    "canManage": true,
+                    "canWrite": true
+                }
+            ]
+        });
+
+        let normalized = normalize_member_grants_response(raw_ee_payload);
+        assert_eq!(normalized["inherited"][0]["role"], json!("viewer"));
+        assert_eq!(
+            normalized["inherited"][0]["canManage"],
+            json!(false),
+            "viewer member must not inherit caller's canManage=true: {normalized}"
+        );
+        assert_eq!(normalized["inherited"][0]["canWrite"], json!(false));
+        assert_eq!(normalized["open"][0]["role"], json!("viewer"));
+        assert_eq!(
+            normalized["open"][0]["canManage"],
+            json!(false),
+            "viewer member open entry must report canManage=false: {normalized}"
+        );
+        assert_eq!(normalized["open"][0]["canWrite"], json!(false));
+
+        // Mixed roles on the same member: lead on proj-a (even with open viewer), contributor on
+        // proj-b, viewer on proj-c, plus archived contributor/lead projects where canWrite is false.
+        let mixed = normalize_member_grants_response(json!({
+            "direct": [
+                { "projectId": "proj-a", "role": "lead", "status": "active", "canManage": false, "canWrite": false },
+                { "projectId": "proj-b", "role": "contributor", "status": "active", "canManage": true, "canWrite": false },
+                { "projectId": "proj-arch-c", "role": "contributor", "status": "archived", "canManage": true, "canWrite": true },
+                { "projectId": "proj-arch-l", "role": "lead", "status": "archived", "canManage": false, "canWrite": true }
+            ],
+            "open": [
+                { "projectId": "proj-a", "role": "viewer", "status": "active", "canManage": false, "canWrite": false },
+                { "projectId": "proj-c", "role": "viewer", "status": "active", "canManage": true, "canWrite": true }
+            ]
+        }));
+        assert_eq!(mixed["direct"][0]["canManage"], json!(true));
+        assert_eq!(mixed["direct"][0]["canWrite"], json!(true));
+        assert_eq!(mixed["open"][0]["canManage"], json!(true));
+        assert_eq!(mixed["open"][0]["canWrite"], json!(true));
+        assert_eq!(mixed["direct"][1]["canManage"], json!(false));
+        assert_eq!(mixed["direct"][1]["canWrite"], json!(true));
+        assert_eq!(mixed["direct"][2]["canManage"], json!(false));
+        assert_eq!(mixed["direct"][2]["canWrite"], json!(false));
+        assert_eq!(mixed["direct"][3]["canManage"], json!(true));
+        assert_eq!(mixed["direct"][3]["canWrite"], json!(false));
+        assert_eq!(mixed["open"][1]["canManage"], json!(false));
+        assert_eq!(mixed["open"][1]["canWrite"], json!(false));
+
+        // Org admin/owner with only `open` viewer access does NOT get canManage=true (strictly
+        // requires project `lead`; org admins must use audited break-glass on EE).
+        let admin = normalize_member_grants_response(json!({
+            "member": { "id": "mem-admin", "orgRole": "admin" },
+            "open": [{ "projectId": "proj-c", "role": "viewer", "canManage": true, "canWrite": true }]
+        }));
+        assert_eq!(admin["open"][0]["canManage"], json!(false));
+        assert_eq!(admin["open"][0]["canWrite"], json!(false));
     }
 }

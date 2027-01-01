@@ -38,7 +38,7 @@ pub fn probe(socket: &Path, timeout: Duration) -> Result<CoreHello, ProbeError> 
     if frame.kind != FrameKind::Control {
         return Err(ProbeError::Unanswered("unexpected frame".into()));
     }
-    let message = serde_json::from_slice::<ServerMessage>(&frame.payload)
+    let message = sikemux_base::json::from_slice::<ServerMessage>(&frame.payload)
         .map_err(|error| unanswered(&error))?;
     match hello_reply(message) {
         Ok(hello) => Ok(hello),
@@ -81,7 +81,7 @@ fn read_frozen(stream: &mut SyncStream) -> Result<Option<FrozenReply>, ClientErr
             "the core answered with another kind of frame".into(),
         ));
     }
-    Ok(Some(serde_json::from_slice(&frame.payload)?))
+    Ok(Some(sikemux_base::json::from_slice(&frame.payload)?))
 }
 
 pub enum Restart {

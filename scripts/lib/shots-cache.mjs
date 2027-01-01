@@ -332,3 +332,29 @@ export function writeNodeModulesStamp(dir) {
   if (!digest || !existsSync(nm)) return;
   writeFileSync(join(nm, ".shots-lock-sha"), `${digest}\n`);
 }
+
+const TRANSIENT_RM_CODES = new Set(["ENOTEMPTY", "EBUSY", "EPERM"]);
+
+export function removeTempDir(
+  dir,
+  { warn = null, maxPasses = 3, maxRetries = 5, retryDelay = 100 } = {},
+) {
+  let lastErr = null;
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    try {
+      // Node's rmSync retries rmdir on ENOTEMPTY without re-reading the directory,
+      // so a fresh rmSync pass is needed to unlink files written mid-removal.
+      rmSync(dir, { recursive: true, force: true, maxRetries, retryDelay });
+      return true;
+    } catch (err) {
+      if (err?.code === "ENOENT") return true;
+      lastErr = err;
+      if (!TRANSIENT_RM_CODES.has(err?.code)) break;
+    }
+  }
+  if (lastErr && warn) {
+    const detail = lastErr.code ?? lastErr.message ?? String(lastErr);
+    warn(`warning: failed to remove temp dir ${dir} (${detail}); continuing`);
+  }
+  return false;
+}

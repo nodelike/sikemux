@@ -133,7 +133,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `agent stop` | Stop your agents' turns now. |
 | `agent account` | Move agents' chats to another account. |
 | `agent hire` | @Chief: create a standing-work owner. |
-| `agent teammate` | Send work request, artifact, status to teammate. |
+| `agent teammate` | Send typed Story Deck work_request (with pages/files), artifact, or status to teammate. |
 
 ## who
 
@@ -249,7 +249,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `desktop_drive` | Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill). |
+| `desktop_drive` | Drive native desktop apps (QuickJS AX snapshots, 1-shot verbs, clipboard/image paste, Vault fill). |
 
 ## mail
 
@@ -271,6 +271,9 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `external_request_create` | Create a zero-login /r/\<token> external magic approval link (always confirms with human; wakes with tainted callback). |
 | `external_request_list` | List active external magic approval link waits for this chat or project. |
 | `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
+| `external_request_reply` | Post an E2EE sender follow-up message, revised artifact, or file attachments into an active external approval thread. |
+| `external_request_status` | Update live agent status (idle or working) and optional page revision on an active external approval thread. |
+| `external_request_read` | Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present. |
 
 ## microsoft
 
@@ -311,10 +314,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `project list` | List Space/org projects with RBAC capabilities, activity, and grouping hints. |
-| `project plan` | Dry-run, validate RBAC/boundaries, order operations, and preview diffs. |
-| `project apply` | Apply a validated planId (blocks on human approval for bulk, merge, or org writes). |
-| `project undo` | Roll back reversible local ops from a batchUndoToken in reverse order. |
+| `project list` | List Space/org projects, RBAC, activity, grouping hints. |
+| `project plan` | Dry-run, validate RBAC, order ops, preview diffs. |
+| `project apply` | Apply a planId (approval gate for bulk/merge/org writes). |
+| `project undo` | Roll back reversible local ops via batchUndoToken. |
 
 ## org
 

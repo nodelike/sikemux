@@ -437,7 +437,7 @@ pub async fn executable(host: &dyn Host) -> SimResult<PathBuf> {
 
 /// Whether this Mac can run the simulator, and whether its helper is in place.
 pub async fn status(host: &dyn Host) -> SimStatus {
-    let reason = tokio::task::spawn_blocking(crate::unsupported_reason)
+    let reason = sikemux_base::runtime::spawn_blocking(crate::unsupported_reason)
         .await
         .unwrap_or_else(|error| Some(error.to_string()));
     SimStatus {
@@ -454,7 +454,7 @@ pub async fn prepare(host: &dyn Host) -> SimResult<()> {
 }
 
 pub(crate) async fn supported() -> SimResult<()> {
-    match tokio::task::spawn_blocking(crate::unsupported_reason).await {
+    match sikemux_base::runtime::spawn_blocking(crate::unsupported_reason).await {
         Ok(None) => Ok(()),
         Ok(Some(reason)) => Err(reason),
         Err(error) => Err(error.to_string()),
@@ -548,7 +548,7 @@ impl SimManager {
         let read = Arc::new(Progress::default());
         let mut watches = self.watches.locked();
         let manager = self.clone();
-        let task = tokio::spawn({
+        let task = sikemux_base::runtime::spawn_task({
             let read = Arc::clone(&read);
             async move {
                 let ended = forward_frames(port, token, read, on_frame).await;
@@ -586,7 +586,7 @@ impl SimManager {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let mut watches = self.watches.locked();
         let manager = self.clone();
-        let task = tokio::spawn(async move {
+        let task = sikemux_base::runtime::spawn_task(async move {
             let ended = stream.await;
             if manager.end_watch(id).is_none() {
                 return;

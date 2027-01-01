@@ -148,7 +148,7 @@ fn start(core: &Arc<Core>) -> WatchHandle {
         let _ = tx.try_send(event.paths.clone());
     });
     let core = Arc::downgrade(core);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         while let Some(first) = rx.recv().await {
             let mut moved: HashSet<PathBuf> = first.into_iter().collect();
             let settle = tokio::time::sleep(SETTLE);

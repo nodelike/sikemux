@@ -312,7 +312,7 @@ impl Workbench {
             .filter(|recent| recent.project == project)
             .chain(older)
             .collect();
-        chats.sort_by_key(|chat| std::cmp::Reverse(chat.active_at));
+        sikemux_base::sort::by_key(&mut chats, |chat| std::cmp::Reverse(chat.active_at));
         chats
     }
 

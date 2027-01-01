@@ -74,7 +74,7 @@ pub(crate) fn check_ssh_host(core: &Arc<Core>, params: AliasParams) -> CoreResul
 pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> CoreResult<Value> {
     let alias = spare::checked_address(&params.alias)?.to_owned();
     let signs_in = matches!(params.work, SetUpWork::Install | SetUpWork::SignIn);
-    if signs_in && core.remote().owner().is_none() {
+    if signs_in && core.servers().personal_default().remote.owner().is_none() {
         return Err(format!(
             "this host is not signed in to your Sikemux account, so it cannot add {alias} to it"
         )
@@ -129,14 +129,14 @@ pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> Cor
         params.work,
         terminal.as_ref().map(|(id, _)| *id),
     );
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let ended = set_up(&core, &alias, work, id).await;
         let should_smoke = ended.is_ok() && matches!(work, SetUpWork::Install | SetUpWork::SignIn);
         settle(&core, &alias, run, ended);
         probe::ask(&core, &alias, Why::Asked);
         if should_smoke {
             let alias = alias.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 log_remote_smoke(&alias).await;
             });
         }
@@ -328,7 +328,7 @@ async fn sign_in(core: &Arc<Core>, alias: &str) -> Done {
             }
             let read = line
                 .starts_with('{')
-                .then(|| serde_json::from_str::<LoginLine>(line).ok())
+                .then(|| sikemux_base::json::from_str::<LoginLine>(line).ok())
                 .flatten();
             let failed = match read {
                 None if line.contains(OLD_LOGIN_PROMPT) => Some(format!(
@@ -359,7 +359,10 @@ async fn sign_in(core: &Arc<Core>, alias: &str) -> Done {
                     ..
                 }) => {
                     outcome = Some(match account {
-                        Some(account) if Some(&account) != core.remote().owner().as_ref() => {
+                        Some(account)
+                            if Some(&account)
+                                != core.servers().personal_default().remote.owner().as_ref() =>
+                        {
                             Err(format!("{alias} is signed in to another Sikemux account"))
                         }
                         _ => Ok(()),

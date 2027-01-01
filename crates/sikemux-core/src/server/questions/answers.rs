@@ -112,13 +112,14 @@ pub(crate) async fn answer_from_client(
         let taken = take_answers(core, AnswersParams { answers: fallback })
             .map_err(crate::server::CoreError::from)?;
         let bg = core.clone();
-        let mut delivering = tokio::spawn(async move { deliver_taken(&bg, taken).await });
+        let mut delivering =
+            sikemux_base::runtime::spawn_task_value(async move { deliver_taken(&bg, taken).await });
         match tokio::time::timeout(ANSWER_WAITS_FOR_DELIVERY, &mut delivering).await {
             Ok(reached) => reached
                 .unwrap_or(Ok(()))
                 .map_err(crate::server::CoreError::from)?,
             Err(_) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     if let Ok(Err(error)) = delivering.await {
                         eprintln!(
                             "sikemux core: an answered question did not reach its asker, so it is open again: {error}"
@@ -299,6 +300,10 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
             continue;
         }
         if let Some(dialog) = &question.dialog {
+            let choice_label = given
+                .choice
+                .and_then(|idx| question.choices.get(idx))
+                .map(|choice| choice.label.clone());
             if let Some(chat) = core.chats().get(&question.agent_id) {
                 let _ = chat.send(ChatCommand::AnswerDialog {
                     id: dialog.clone(),
@@ -306,6 +311,12 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
                     choice: given.choice,
                 });
             }
+            crate::server::ask_inbox::on_local_answered(
+                core,
+                question.id.clone(),
+                choice_label,
+                Some(text.clone()),
+            );
             core.space().taint().clear_turn_taint(&question.agent_id);
             core.space()
                 .taint()
@@ -358,9 +369,14 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
         if let Some(teammate_name) = given.answered_by.as_deref() {
             text = format!("{teammate_name} answered (forwarded by you): {text}");
         }
+        let choice_label = given
+            .choice
+            .and_then(|idx| question.choices.get(idx))
+            .map(|choice| choice.label.clone());
         letters.push(Letter {
             question,
             text,
+            choice_label,
             done,
             paths: given.paths,
             settled_approval,
@@ -394,6 +410,7 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
                 let Letter {
                     question,
                     text,
+                    choice_label: _,
                     done,
                     paths,
                     settled_approval: _,
@@ -454,11 +471,17 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
             }
         }
         for letter in own {
+            crate::server::ask_inbox::on_local_answered(
+                core,
+                letter.question.id.clone(),
+                letter.choice_label.clone(),
+                Some(letter.text.clone()),
+            );
             if matches!(letter.question.stage, Stage::Person { lead: Some(_), .. }) {
                 let core = core.clone();
                 let question = letter.question.clone();
                 let text = letter.text.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     copy_to_lead(&core, &question, &text).await;
                 });
             }
@@ -475,6 +498,7 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
 struct Letter {
     question: Question,
     text: String,
+    choice_label: Option<String>,
     done: Option<String>,
     paths: Vec<String>,
     settled_approval: bool,

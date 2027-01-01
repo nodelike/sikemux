@@ -672,9 +672,12 @@ fn a_screenshot_comes_back_as_an_image() {
 fn a_file_saved_screenshot_previews_compactly_and_reports_dimensions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let png_path = dir.path().join("card.png");
-    let img = image::RgbImage::from_pixel(1600, 900, image::Rgb([16, 16, 20]));
-    img.save_with_format(&png_path, image::ImageFormat::Png)
-        .expect("write png");
+    let mut rgb = Vec::with_capacity(1600 * 900 * 3);
+    for _ in 0..(1600 * 900) {
+        rgb.extend_from_slice(&[16, 16, 20]);
+    }
+    let png_bytes = sikemux_host::raster::encode_png_rgb(1600, 900, &rgb).expect("encode png");
+    std::fs::write(&png_path, png_bytes).expect("write png");
     let bytes = std::fs::metadata(&png_path).expect("stat png").len();
     let path_str = png_path.to_str().expect("utf-8 path");
 
@@ -743,22 +746,20 @@ fn a_page_preview_without_picture_returns_only_compact_diagnostics() {
 #[test]
 fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
     use base64::Engine as _;
-    use image::codecs::jpeg::JpegEncoder;
-    use std::io::Cursor;
 
-    let img = image::RgbImage::from_fn(1120, 800, |x, y| {
-        let band = if (y / 24) % 2 == 0 { 24 } else { 36 };
-        let stripe = if (x % 17 == 0) || (y % 19 == 0) {
-            180
-        } else {
-            band
-        };
-        image::Rgb([stripe as u8, ((x + y) % 200) as u8, ((x * 3) % 220) as u8])
-    });
-    let mut raw_q82 = Vec::new();
-    JpegEncoder::new_with_quality(Cursor::new(&mut raw_q82), 82)
-        .encode_image(&img)
-        .unwrap();
+    let mut rgb = Vec::with_capacity(1120 * 800 * 3);
+    for y in 0..800u32 {
+        for x in 0..1120u32 {
+            let band = if (y / 24) % 2 == 0 { 24 } else { 36 };
+            let stripe = if (x % 17 == 0) || (y % 19 == 0) {
+                180
+            } else {
+                band
+            };
+            rgb.extend_from_slice(&[stripe as u8, ((x + y) % 200) as u8, ((x * 3) % 220) as u8]);
+        }
+    }
+    let raw_q82 = sikemux_host::raster::encode_jpeg_rgb(1120, 800, &rgb, 82).unwrap();
     let input_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_q82);
     let shrunk = shrink::for_model(&input_b64, "image/jpeg").unwrap();
     assert_eq!(shrunk.mime_type, "image/jpeg");
@@ -772,24 +773,22 @@ fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&shrunk.data)
         .unwrap();
-    let parsed = image::load_from_memory(&decoded).unwrap();
-    assert!(parsed.width().max(parsed.height()) <= shrink::LONGEST_SIDE);
+    let parsed = sikemux_host::raster::decode(&decoded).unwrap();
+    assert!(parsed.width.max(parsed.height) <= shrink::LONGEST_SIDE);
 }
 
 #[test]
 fn large_inline_screenshot_keeps_valid_base64_and_rejects_corrupted_base64() {
     use base64::Engine as _;
-    use image::codecs::jpeg::JpegEncoder;
-    use std::io::Cursor;
 
-    let img = image::RgbImage::from_fn(900, 900, |x, y| {
-        let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(73)) & 0xFF) as u8;
-        image::Rgb([v, v.wrapping_add(41), v.wrapping_mul(3)])
-    });
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 92)
-        .encode_image(&img)
-        .unwrap();
+    let mut rgb = Vec::with_capacity(900 * 900 * 3);
+    for y in 0..900u32 {
+        for x in 0..900u32 {
+            let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(73)) & 0xFF) as u8;
+            rgb.extend_from_slice(&[v, v.wrapping_add(41), v.wrapping_mul(3)]);
+        }
+    }
+    let jpeg = sikemux_host::raster::encode_jpeg_rgb(900, 900, &rgb, 92).unwrap();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     assert!(b64.len() > 66_442);
 
@@ -811,7 +810,7 @@ fn large_inline_screenshot_keeps_valid_base64_and_rejects_corrupted_base64() {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(out_b64)
         .expect("inline screenshot base64 must stay valid");
-    assert!(image::load_from_memory(&decoded).is_ok());
+    assert!(sikemux_host::raster::decode(&decoded).is_some());
 
     let mut corrupted = b64;
     corrupted.replace_range(66_442..66_445, "••••••••");
@@ -2231,11 +2230,11 @@ fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
     let checks = std::sync::atomic::AtomicUsize::new(0);
     assert!(offer.resolve_simulator(&|| {
         checks.fetch_add(1, Ordering::Relaxed);
-        true
+        Some(true)
     }));
     assert!(offer.resolve_simulator(&|| {
         checks.fetch_add(1, Ordering::Relaxed);
-        false
+        Some(false)
     }));
     assert_eq!(checks.load(Ordering::Relaxed), 1);
     assert!(
@@ -3387,4 +3386,309 @@ fn the_org_tool_is_scoped_to_org_space_chief_and_stays_under_2600_bytes() {
         schema_bytes <= 2600,
         "folded org schema exceeded 2,600 B budget: got {schema_bytes} B"
     );
+}
+
+#[test]
+fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
+    let repo_free = Manifest::load().offering(false).with_git(false);
+    let git_backed = Manifest::load().offering(false).with_git(true);
+
+    let free_instructions = repo_free.instructions();
+    for forbidden in [
+        "git_commit",
+        "git commit",
+        "hand staging",
+        "servers/builds/watchers",
+        "Agents & Git",
+    ] {
+        assert!(
+            !free_instructions.contains(forbidden),
+            "repo-free instructions must omit '{forbidden}': {free_instructions}"
+        );
+    }
+    assert!(free_instructions.contains("- Agents: reach agents via `agent`"));
+
+    let git_instructions = git_backed.instructions();
+    for required in ["git_commit", "Agents & Git", "servers/builds/watchers"] {
+        assert!(
+            git_instructions.contains(required),
+            "git-backed instructions must retain '{required}': {git_instructions}"
+        );
+    }
+
+    let free_gw = repo_free.gateway_instructions(&[], false);
+    assert!(!free_gw.contains("git_commit"));
+    assert!(!free_gw.contains("CI, "));
+    let git_gw = git_backed.gateway_instructions(&[], false);
+    assert!(git_gw.contains("git_commit"));
+    assert!(git_gw.contains("CI, "));
+
+    let prop_names = |manifest: &Manifest, tool_name: &str| -> Vec<String> {
+        let decl = manifest
+            .declarations(&[], false)
+            .into_iter()
+            .find(|tool| field(tool, "name") == tool_name)
+            .unwrap_or_else(|| panic!("{tool_name} should be declared"));
+        decl.pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+
+    let free_agent_props = prop_names(&repo_free, "agent");
+    for git_only in ["checkout", "branch", "repo", "uncommitted"] {
+        assert!(
+            !free_agent_props.iter().any(|p| p == git_only),
+            "repo-free agent schema must omit '{git_only}'"
+        );
+    }
+    let git_agent_props = prop_names(&git_backed, "agent");
+    for git_only in ["checkout", "branch", "repo", "uncommitted"] {
+        assert!(
+            git_agent_props.iter().any(|p| p == git_only),
+            "git-backed agent schema must retain '{git_only}'"
+        );
+    }
+
+    assert!(!prop_names(&repo_free, "trigger").iter().any(|p| p == "ci"));
+    assert!(prop_names(&git_backed, "trigger").iter().any(|p| p == "ci"));
+    assert!(!prop_names(&repo_free, "task").iter().any(|p| p == "commit"));
+    assert!(prop_names(&git_backed, "task")
+        .iter()
+        .any(|p| p == "commit"));
+
+    let raw_manifest: Value =
+        serde_json::from_str(sikemux_core::cli::manifest::TOOLS).expect("tools.json parses");
+    assert_eq!(
+        sikemux_core::cli::manifest::gateway_tool_list_for(
+            &raw_manifest,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        ),
+        repo_free.offered_summary(&[], false),
+        "corekit non-git gateway_tool_list_for drifted from Manifest::with_git(false)"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let non_git_dir = tmp.path().join("ops");
+    let git_dir = tmp.path().join("code");
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    std::fs::create_dir_all(git_dir.join(".git")).unwrap();
+    assert!(project_git_from_env(Some("1"), Some(&non_git_dir)));
+    assert!(!project_git_from_env(Some("0"), Some(&git_dir)));
+    assert!(!project_git_from_env(None, Some(&non_git_dir)));
+    assert!(project_git_from_env(None, Some(&git_dir)));
+}
+
+#[test]
+fn process_guide_omits_removed_loopback_ports_and_keeps_uncontained() {
+    let manifest = Manifest::load().offering(true);
+    let family_guide = manifest
+        .tool_schema_text(&[], false, "process")
+        .expect("process family guide");
+    assert!(
+        !family_guide.contains("loopbackPorts"),
+        "guide(tool: \"process\") must not expose removed loopbackPorts parameter: {family_guide}"
+    );
+    assert!(
+        family_guide.contains("uncontained"),
+        "guide(tool: \"process\") must keep uncontained parameter: {family_guide}"
+    );
+    let action_guide = manifest
+        .tool_schema_text(&[], false, "process_start")
+        .expect("process_start guide");
+    assert!(
+        !action_guide.contains("loopbackPorts"),
+        "guide(tool: \"process_start\") must not expose removed loopbackPorts parameter: {action_guide}"
+    );
+    assert!(
+        action_guide.contains("uncontained"),
+        "guide(tool: \"process_start\") must keep uncontained parameter: {action_guide}"
+    );
+}
+
+#[test]
+fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
+    let manifest = Manifest::load().offering(false);
+    let spawn = manifest.tool("agent_spawn").expect("agent_spawn");
+
+    assert!(
+        spawn
+            .validate(&json!({
+                "role": "leaf",
+                "tasks": [
+                    { "title": "Shard A", "prompt": "Check A" },
+                    { "title": "Shard B", "prompt": "Check B" }
+                ]
+            }))
+            .is_ok(),
+        "batch agent_spawn with tasks should not require top-level title/prompt"
+    );
+
+    let missing_err = spawn
+        .validate(&json!({ "role": "leaf" }))
+        .expect_err("single agent_spawn without tasks must require title/prompt");
+    assert!(
+        missing_err.contains("'title' is a required property"),
+        "unexpected validation error without tasks: {missing_err}"
+    );
+
+    for invalid in [
+        json!({ "role": "leaf", "tasks": null }),
+        json!({ "role": "leaf", "tasks": false }),
+        json!({ "role": "leaf", "tasks": [] }),
+    ] {
+        assert!(
+            spawn.validate(&invalid).is_err(),
+            "agent_spawn with invalid/empty tasks must fail validation when title/prompt are omitted: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn project_cwd_requires_absolute_path_and_canonicalizes_symlinks() {
+    let fallback = Some(PathBuf::from("/fallback/cwd"));
+
+    assert_eq!(project_cwd(None, fallback.clone()), fallback);
+    assert_eq!(project_cwd(Some("   "), fallback.clone()), fallback);
+    assert_eq!(
+        project_cwd(Some("relative/repo"), fallback.clone()),
+        fallback
+    );
+
+    #[cfg(unix)]
+    let missing_abs = "/nonexistent-sikemux-781-project";
+    #[cfg(windows)]
+    let missing_abs = r"C:\nonexistent-sikemux-781-project";
+    assert_eq!(
+        project_cwd(Some(&format!("  {missing_abs}  ")), fallback.clone()),
+        Some(PathBuf::from(missing_abs))
+    );
+
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).expect("create real dir");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let expected = sikemux_process::files::real_path(&real).expect("real_path real");
+        assert_eq!(
+            project_cwd(Some(&link.to_string_lossy()), fallback),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn org_and_project_get_antigravity_always_load_when_offered_and_guide_lists_exact_ops() {
+    // 1. Org Space @Chief gets antigravity/alwaysLoad on both `org` and `project`.
+    let org_manifest = Manifest::load()
+        .with_git(true)
+        .with_space_chief(true)
+        .with_org_space_chief(true)
+        .with_org_project_chief(false)
+        .offering(false);
+    let decls = org_manifest.declarations(&[], false);
+    for scoped in ["org", "project"] {
+        let decl = decls
+            .iter()
+            .find(|d| field(d, "name") == scoped)
+            .unwrap_or_else(|| panic!("expected {scoped} in org space chief declarations"));
+        assert_eq!(
+            decl.pointer("/_meta/antigravity~1alwaysLoad"),
+            Some(&json!(true)),
+            "{scoped} must be eagerly loaded on Antigravity when offered: {decl}"
+        );
+    }
+
+    // 2. guide(tool: "org_plan") lists exact op names & $ref chaining instead of wildcards.
+    let org_plan_doc = org_manifest
+        .tool_schema_text(&[], false, "org_plan")
+        .expect("guide(tool: org_plan)");
+    for required_token in [
+        "group_create",
+        "group_add_members",
+        "grant_set",
+        "grant_revoke",
+        "federation_create",
+        "\"$<ref>\"",
+    ] {
+        assert!(
+            org_plan_doc.contains(required_token),
+            "guide(tool: org_plan) missing `{required_token}`:\n{org_plan_doc}"
+        );
+    }
+    assert!(
+        !org_plan_doc.contains("group_*"),
+        "guide(tool: org_plan) should not rely on wildcard op hints:\n{org_plan_doc}"
+    );
+
+    // 3. guide(tool: "project_plan") includes org_update and defaultProjectRole.
+    let project_plan_doc = org_manifest
+        .tool_schema_text(&[], false, "project_plan")
+        .expect("guide(tool: project_plan)");
+    assert!(
+        project_plan_doc.contains("org_update") && project_plan_doc.contains("defaultProjectRole"),
+        "guide(tool: project_plan) missing org_update/defaultProjectRole:\n{project_plan_doc}"
+    );
+
+    // 4. Transient IPC timeout/error on org_offer must NOT permanently cache false.
+    let offer = Offer::new(None, None, None, None, false, true, false, true);
+    assert_eq!(offer.resolve_org_offer(&|| None), OrgOffer::default());
+    assert!(
+        !offer.manifest().is_offered(&[], false, "org"),
+        "before IPC responds, org stays unoffered"
+    );
+    let resolved = offer.resolve_org_offer(&|| {
+        Some(OrgOffer {
+            org_space_chief: true,
+            org_project_chief: false,
+        })
+    });
+    assert!(resolved.org_space_chief);
+    assert!(
+        offer.manifest().is_offered(&[], false, "org"),
+        "subsequent successful org_offer IPC must upgrade manifest to offer org"
+    );
+
+    // 5. Concurrent independent resolve_* probes must never lose an offer via stale rebuilds.
+    for _ in 0..8 {
+        let concurrent = Offer::new(None, None, None, None, false, true, false, true);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_simulator(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_advisor(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_space_chief(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_org_offer(&|| {
+                    Some(OrgOffer {
+                        org_space_chief: true,
+                        org_project_chief: false,
+                    })
+                });
+            });
+        });
+        let manifest = concurrent.manifest();
+        assert!(
+            manifest.is_offered(&[], false, "sim")
+                && manifest.is_offered(&[], false, "consult")
+                && manifest.is_offered(&[], false, "project")
+                && manifest.is_offered(&[], false, "org"),
+            "concurrent offer resolution must preserve all four offers in rebuilt manifest"
+        );
+    }
 }

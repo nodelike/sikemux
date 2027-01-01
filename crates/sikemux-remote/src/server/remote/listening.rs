@@ -132,6 +132,14 @@ pub async fn start_server(
 
     if signed_in {
         server.set_reach(ServerReach::Connecting, None);
+        if !server.is_cloud() {
+            let core_refresh = core.clone();
+            let server_refresh = server.clone();
+            sikemux_base::runtime::spawn_task(async move {
+                crate::server::account::refresh_auth_config_on(&core_refresh, &server_refresh)
+                    .await;
+            });
+        }
     } else {
         server.set_reach(ServerReach::SignedOut, None);
     }
@@ -167,7 +175,7 @@ pub fn watch_network_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
     let refresh = server.remote.refresh.clone();
     let weak_core = Arc::downgrade(core);
     let server_ctx = server.clone();
-    inner.network = Some(tokio::spawn(async move {
+    inner.network = Some(sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(used) = weak_core.upgrade().map(|_| uses_network_on(&server_ctx)) else {
                 return;
@@ -229,8 +237,8 @@ async fn fetch_network_on(
         .and_then(reqwest::Response::error_for_status)
         .ok()?;
     let bytes = response.bytes().await.ok()?;
-    let network = serde_json::from_slice::<Network>(&bytes).ok()?;
-    let flags_off = serde_json::from_slice::<Switched>(&bytes)
+    let network = sikemux_base::json::from_slice::<Network>(&bytes).ok()?;
+    let flags_off = sikemux_base::json::from_slice::<Switched>(&bytes)
         .ok()
         .map(|switched| switched.flags.off);
     Some((network, flags_off))
@@ -477,7 +485,11 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
             .await
             .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?
     };
-    let accept = tokio::spawn(accept_on(core.clone(), server.clone(), endpoint.clone()));
+    let accept = sikemux_base::runtime::spawn_task(accept_on(
+        core.clone(),
+        server.clone(),
+        endpoint.clone(),
+    ));
     let lan_responder = (!direct_only && !tailnet_only)
         .then(|| sikemux_client::lan::spawn_responder(endpoint.clone()))
         .flatten();
@@ -548,9 +560,19 @@ pub fn halt_on(core: &Core, server: &ServerContext) -> Option<Endpoint> {
         inner.pending.clear();
         inner.running.take()
     };
-    if server.is_primary() {
-        core.close_device_clients(None);
+    core.close_device_clients_on(server.server_id.as_str(), None);
+    let any_listening = core
+        .servers()
+        .list()
+        .into_iter()
+        .any(|other| other.remote.endpoint().is_some());
+    if !any_listening {
         (core.remote_above().hosts_halt)(core);
+    } else {
+        let server_id = server.server_id.as_str();
+        for link in server.remote.links() {
+            (core.remote_above().hosts_halt_host)(core, &link.id, server_id);
+        }
     }
     running.map(|running| {
         running.accept.abort();
@@ -570,7 +592,7 @@ pub fn halt(core: &Core) -> Option<Endpoint> {
         if server.server_id == primary_id {
             primary_ep = ep;
         } else if let Some(ep) = ep {
-            tokio::spawn(async move { ep.close().await });
+            sikemux_base::runtime::spawn_task(async move { ep.close().await });
         }
     }
     primary_ep
@@ -612,12 +634,28 @@ pub async fn teardown_server(core: &Core, server: &Arc<ServerContext>) {
     }
 }
 
+/// Stops a detached `ServerContext`'s in-memory tasks and endpoint without wiping shared
+/// keychain, direct-cache, or disk state (used when the same `server_id` was re-added concurrently).
+pub async fn stop_detached_server(core: &Core, server: &Arc<ServerContext>) {
+    stop_live_on(server);
+    stop_network_on(server);
+    stop_on(core, server).await;
+    let mut inner = server.remote.inner.locked();
+    inner.secret = None;
+    inner.retired = None;
+    inner.stored.owner = None;
+    inner.stored.enabled = false;
+    inner.keeper = None;
+    inner.path = None;
+}
+
 pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteStatus> {
-    if enabled && core.remote().inner.locked().stored.owner.is_none() {
+    let server = core.servers().personal_default();
+    if enabled && server.remote.inner.locked().stored.owner.is_none() {
         return Err(SIGNED_OUT.into());
     }
-    if let Some(required) = core
-        .remote()
+    if let Some(required) = server
+        .remote
         .inner
         .locked()
         .update_required
@@ -626,22 +664,22 @@ pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteSt
     {
         return Err(update_first(required));
     }
-    core.remote().change(|stored| {
+    server.remote.change(|stored| {
         stored.enabled = enabled;
         Ok(())
     })?;
     if enabled {
-        if let Err(error) = listen(core).await {
-            core.remote().change(|stored| {
+        if let Err(error) = listen_on(core, &server).await {
+            server.remote.change(|stored| {
                 stored.enabled = false;
                 Ok(())
             })?;
             return Err(error);
         }
     } else {
-        stop_on(core, &core.servers().primary()).await;
+        stop_on(core, &server).await;
     }
-    Ok(announce(core))
+    Ok(announce_on(core, &server))
 }
 
 /// Switches per-host `Tailnet only` mode on or off, rebinding the primary listener immediately
@@ -650,7 +688,7 @@ pub async fn set_tailnet_only(
     core: &Arc<Core>,
     setting: TailnetOnlySetting,
 ) -> CoreResult<RemoteStatus> {
-    let server = core.servers().primary();
+    let server = core.servers().personal_default();
     let (previous, enabled, direct_only) = {
         let inner = server.remote.inner.locked();
         (
@@ -668,16 +706,16 @@ pub async fn set_tailnet_only(
         }
     }
     if previous == setting.tailnet_only {
-        return Ok(core.remote().status());
+        return Ok(server.remote.status());
     }
-    core.remote().change(|stored| {
+    server.remote.change(|stored| {
         stored.tailnet_only = setting.tailnet_only;
         Ok(())
     })?;
     if enabled {
         stop_on(core, &server).await;
         if let Err(error) = listen_on(core, &server).await {
-            let _ = core.remote().change(|stored| {
+            let _ = server.remote.change(|stored| {
                 stored.tailnet_only = previous;
                 Ok(())
             });
@@ -685,7 +723,7 @@ pub async fn set_tailnet_only(
             return Err(error);
         }
     }
-    Ok(announce(core))
+    Ok(announce_on(core, &server))
 }
 
 /// Keeps the primary listener aligned with Tailscale's live state while `Tailnet only` is on.
@@ -754,7 +792,11 @@ pub fn accept_on(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         while let Some(incoming) = endpoint.accept().await {
-            tokio::spawn(serve_device_on(core.clone(), server.clone(), incoming));
+            sikemux_base::runtime::spawn_task(serve_device_on(
+                core.clone(),
+                server.clone(),
+                incoming,
+            ));
         }
     })
 }
@@ -787,11 +829,11 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     };
     if connection.alpn() == JOIN_ALPN {
-        crate::server::join::serve(core, connection).await;
+        crate::server::join::serve_on(core, server, connection).await;
         return;
     }
     if connection.alpn() == super::LINK_ALPN {
-        (core.remote_above().serve_link)(core.clone(), connection).await;
+        (core.remote_above().serve_link)(core.clone(), server, connection).await;
         return;
     }
     if server.remote.tailnet_only() {
@@ -806,7 +848,7 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     }
     if connection.alpn() == sikemux_wire::look::LOOK_ALPN {
-        crate::server::look::serve(core, connection).await;
+        crate::server::look::serve_on(core, server, connection).await;
         return;
     }
     if connection.alpn() == sikemux_accounts::peer::PEER_ALPN {
@@ -830,15 +872,19 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     };
     let connected_at = std::time::Instant::now();
-    eprintln!("sikemux core: device {short_id} connected");
+    eprintln!(
+        "sikemux core: device {short_id} connected on {}",
+        server.server_id
+    );
     server.remote.note_connected(&id, true);
-    if server.is_primary() {
-        (core.remote_above().hosts_device_connected)(&core, &id);
-        announce(&core);
-    }
+    (core.remote_above().hosts_device_connected)(&core, &id);
+    announce_on(&core, &server);
     serve_client(
         core.clone(),
-        Peer::Device { id: id.clone() },
+        Peer::Device {
+            server_id: server.server_id.as_str().to_owned(),
+            id: id.clone(),
+        },
         None,
         Box::new(recv),
         Box::new(send),
@@ -849,13 +895,12 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         .map(|why| why.to_string())
         .unwrap_or_else(|| "eof".into());
     eprintln!(
-        "sikemux core: device {short_id} disconnected after {}s ({reason})",
+        "sikemux core: device {short_id} disconnected from {} after {}s ({reason})",
+        server.server_id,
         connected_at.elapsed().as_secs()
     );
     server.remote.note_connected(&id, false);
-    if server.is_primary() {
-        announce(&core);
-    }
+    announce_on(&core, &server);
     if !server.remote.is_paired(&id) {
         connection.close(
             sikemux_client::remote::NOT_PAIRED.into(),

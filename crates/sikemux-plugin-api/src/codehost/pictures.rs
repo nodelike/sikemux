@@ -48,7 +48,7 @@ impl PictureFile {
             .filter(|kind| Some(*kind) == kind_of(&self.path))
             .ok_or("only a png, jpeg, gif, webp, mp4, webm or mov file can be kept")?;
         let path = self.path.clone();
-        let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = sikemux_base::runtime::spawn_blocking(move || {
             let size = std::fs::metadata(&path)
                 .map_err(|error| error.to_string())?
                 .len();

@@ -434,7 +434,7 @@ impl Custom {
     reason = "the catalogue is compiled in, and its tests parse it"
 )]
 static CATALOGUE: LazyLock<Vec<Arc<Provider>>> = LazyLock::new(|| {
-    serde_json::from_str::<Vec<Provider>>(include_str!("../../model-providers.json"))
+    sikemux_base::json::from_str::<Vec<Provider>>(include_str!("../../model-providers.json"))
         .expect("model-providers.json is a valid catalogue")
         .into_iter()
         .map(Arc::new)
@@ -1202,7 +1202,7 @@ impl Providers {
         let custom_stamp = modified(&self.custom_path);
         if custom_stamp != state.custom_stamp {
             state.custom = sikemux_process::files::read_or_set_aside(&self.custom_path, |bytes| {
-                serde_json::from_slice::<Vec<Custom>>(bytes)
+                sikemux_base::json::from_slice::<Vec<Custom>>(bytes)
             })
             .unwrap_or_default()
             .into_iter()
@@ -1228,7 +1228,7 @@ impl Providers {
         let stamp = modified(&self.path);
         if stamp != state.stamp {
             state.connected = sikemux_process::files::read_or_set_aside(&self.path, |bytes| {
-                serde_json::from_slice::<BTreeSet<String>>(bytes)
+                sikemux_base::json::from_slice::<BTreeSet<String>>(bytes)
             })
             .unwrap_or_default()
             .into_iter()
@@ -1262,7 +1262,7 @@ impl Providers {
     /// Read afresh each time: it is small, and asked for only as agents start.
     pub fn helper(&self) -> Option<Helper> {
         let bytes = std::fs::read(&self.helper_path).ok()?;
-        serde_json::from_slice::<Helper>(&bytes)
+        sikemux_base::json::from_slice::<Helper>(&bytes)
             .ok()
             .filter(|helper| check_helper(helper, self).is_ok())
     }

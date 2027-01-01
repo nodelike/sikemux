@@ -40,6 +40,7 @@ value class ServerId(
             if (!isAllowedScheme(scheme, rawHost) || !hasCleanOriginParts(uri)) return null
             val host = if (rawHost.contains(':') && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
             val port = uri.port
+            if (port == 0) return null
             val isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
             return if (port > 0 && !isDefaultPort) "$scheme://$host:$port" else "$scheme://$host"
         }

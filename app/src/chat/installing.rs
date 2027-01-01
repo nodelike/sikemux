@@ -33,7 +33,7 @@ impl Workbench {
             .get_mut(agent)
             .and_then(|chat| chat.composer.as_mut())
         {
-            composing.refusal = None;
+            composing.clear_refusal();
             composing.stage = ComposeStage::Installing { agent: kind, state };
         }
         self.parts.redraw(&self.parts.stage, cx);

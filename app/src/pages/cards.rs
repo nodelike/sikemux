@@ -169,7 +169,10 @@ impl Workbench {
                             let (id, dark, at) = (key.id.clone(), key.dark, file.clone());
                             let kept = crate::desk::run(async move {
                                 let save = move || save_at(&id, dark, &at, &jpeg);
-                                tokio::task::spawn_blocking(save).await.ok().flatten()
+                                sikemux_base::runtime::spawn_blocking(save)
+                                    .await
+                                    .ok()
+                                    .flatten()
                             });
                             match kept.await.flatten() {
                                 Some(true) => Some(Card::Ready(file)),
@@ -219,7 +222,7 @@ async fn take(id: String, files: Arc<PageFiles>) -> Result<Vec<u8>, String> {
     let dir = pages_folder()
         .ok_or_else(|| "Sikemux has no folder to keep pages in".to_owned())?
         .to_path_buf();
-    let (path, media, written_in) = tokio::task::spawn_blocking(move || {
+    let (path, media, written_in) = sikemux_base::runtime::spawn_blocking(move || {
         let path = sikemux_pages::page_file(&dir, &id)?;
         let media = Some(sikemux_pages::media_folder(&dir, &id)).filter(|media| media.is_dir());
         let written_in = sikemux_pages::written_in(&dir, &id);

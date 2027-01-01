@@ -8,7 +8,7 @@ use crate::server::parts::PartCore;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::serving::{ServeCore, ServeParts};
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use sikemux_wire::protocol::{AgentState, Event, SessionId};
 
 use super::above::Above;
@@ -333,7 +333,10 @@ pub(super) fn chat_above() -> ChatAbove {
         inbox_failed: |core, agent_id, said, fault, kind| {
             core.inbox().failed(agent_id, said, fault, kind)
         },
-        letter_returned: |core, agent_id, text| core.harness().mailbox.returned(agent_id, text),
+        letter_returned: |core, agent_id, text| {
+            let seq = core.chats().get(agent_id).map(|chat| chat.turn_seq());
+            core.harness().mailbox.returned(agent_id, text, seq);
+        },
         stopped_by_agent: |core, agent_id| core.inbox().stopped_by(agent_id).is_some(),
         tool_updated,
         new_token: tools::new_token,
@@ -395,7 +398,9 @@ pub(super) fn chat_above() -> ChatAbove {
         locate_saved: saved::locate,
         note_elsewhere: team_told::note_elsewhere,
         mention_elsewhere,
-        find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
+        find_elsewhere: |core, caller, agent_id| {
+            Box::pin(super::hosts::peers::find(core, caller, "", agent_id, false))
+        },
         open_work: team_told::open_work,
         carryover_working_state: team_told::carryover_working_state,
         carryover_assets: team_told::carryover_assets,
@@ -459,6 +464,16 @@ pub(super) fn chat_above() -> ChatAbove {
             memory::rules_missing(core, agent, feed);
         },
         chief_person_wrote: chief::person_wrote,
+        person_calls_replied: |core, agent_id, context| {
+            for item in context {
+                if let Some(call_id) = item.uri.strip_prefix(sikemux_view::chat::CALL_URI) {
+                    let call_id = call_id.trim();
+                    if !call_id.is_empty() {
+                        questions::note_replied(core, call_id, agent_id);
+                    }
+                }
+            }
+        },
         hosts_rows_moved: hosts::route::rows_moved,
         launching_own_tools: launching::own_tools,
         messages_from_person: messages::from_person,
@@ -493,17 +508,18 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::peer::wake(core);
         },
         hosts_relink: |core| core.hosts().relink.now(),
-        serve_link: |core, connection| Box::pin(hosts::serve(core, connection)),
+        serve_link: |core, server, connection| Box::pin(hosts::serve(core, server, connection)),
         serve_peer: |core, server_id, connection| {
             Box::pin(super::peer::serve(core, server_id, connection))
         },
         host_look: backdrop::host_look,
-        forget_hosts_off_account: hosts::account::forget_hosts_off_account,
+        forget_hosts_off_account: hosts::account::forget_hosts_off_account_on,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
         account_changed: |core| {
             super::org_spaces::link(core);
             super::org_catalog::sync::wake(core);
+            core.changed(What::View);
         },
         catalog_changed: |core| super::org_catalog::sync::wake(core),
         check_updates_soon: |core| core.updates().check_soon(),
@@ -526,6 +542,8 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::memory::shares_changed(core);
         },
         dead_drop_ready: super::peer_a2a::dead_drop_ready,
+        ask_inbox_changed: super::ask_inbox::on_live_receipts,
+        ask_inbox_device_added: super::ask_inbox::on_device_added,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);
@@ -546,6 +564,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hooks_connect: hooks::connect,
         hosts_halt: hosts::halt,
+        hosts_halt_host: hosts::halt_host,
         hosts_unlink: hosts::unlink,
         hosts_admitted: hosts::admitted::post,
         hosts_remove_device: hosts::admitted::post_removed,
@@ -621,6 +640,34 @@ pub(super) fn repo_above() -> RepoAbove {
         messages_reopened: |core, to| Box::pin(messages::reopened(core, to)),
         hosts_land_at_lead: super::hosts::spawn::land_at_lead,
         foreign_status: |core, agent| core.hosts().team.get(agent).map(|foreign| foreign.status),
+        agent_leads: |core, agent| {
+            let mut leads = Vec::new();
+            let mut seen = std::collections::HashSet::from([agent.to_owned()]);
+            let mut current = agent.to_owned();
+            while let Some(parent) = core
+                .names()
+                .direct_lead(&current)
+                .or_else(|| core.hosts().team.lead_of(&current))
+            {
+                if !seen.insert(parent.clone()) {
+                    break;
+                }
+                leads.push(parent.clone());
+                current = parent;
+            }
+            leads
+        },
+        knows_foreign_agent: |core, agent| core.hosts().team.knows(agent),
+        agent_is_active: |core, agent| {
+            let open = core.open_agents();
+            if core.names().still_open(agent, &open) {
+                return true;
+            }
+            if let Some(foreign) = core.hosts().team.get(agent) {
+                return core.hosts().is_connected(&foreign.host);
+            }
+            core.names().is_active_elsewhere(agent)
+        },
         turn_state_wrote: turn_state::wrote,
         pushed: finished::moved,
         triggers_pushed: triggers::pushed,
@@ -681,7 +728,10 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ci_card: board::ci_card,
         board_check_passed: board::check_passed,
         board_record_receipt: |core, project, input| {
-            let host_key = core.remote().host_key().map(|key| key.public().to_string());
+            let host_key = core
+                .servers()
+                .any_host_key()
+                .map(|key| key.public().to_string());
             let mut new = board::verifier::NewReceipt::command(
                 input.kind,
                 input.tier,
@@ -727,6 +777,7 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ask_snooze_changed: |core, project, task_id, ask_id| {
             board::on_ask_snooze_changed(core, project, task_id, ask_id);
         },
+        person_calls_updating_recovered: questions::notify_updating_recovered,
         check_override: |core, work_id, harness, check_kind| {
             core.work_graph()
                 .record_check_override(core, work_id, harness, check_kind);
@@ -794,25 +845,24 @@ pub(super) fn board_above() -> BoardAbove {
             core.harness()
                 .questions
                 .blocks_on_person_unlinked_active(agent, |id| {
-                    core.person_calls().question_snoozed_until(id).is_none()
+                    core.person_calls().question_waits_on_person(id)
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
                 || core.bug_reports().has_open_for(agent)
         },
         questions_blocking: |core, agent| {
-            core.harness().questions.blocking_unlinked(agent, |id| {
-                core.person_calls().question_snoozed_until(id).is_none()
-            })
+            core.harness()
+                .questions
+                .blocking_unlinked(agent, |id| core.person_calls().question_waits_on_person(id))
         },
         ask_waits_on_person: |core, id| {
             if core.harness().questions.is_open(id) {
-                core.harness().questions.waits_on_person_id(id, |qid| {
-                    core.person_calls().question_snoozed_until(qid).is_none()
-                })
+                core.harness()
+                    .questions
+                    .waits_on_person_id(id, |qid| core.person_calls().question_waits_on_person(qid))
             } else {
-                super::person_calls::open_call(core, id)
-                    .is_some_and(|call| !call.snoozed() && !call.is_forwarded())
+                super::person_calls::open_call(core, id).is_some_and(|call| call.waits_on_person())
             }
         },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
@@ -829,6 +879,7 @@ pub(super) fn board_above() -> BoardAbove {
         work_triggers: |core, project, work_id| core.triggers().for_work(project, work_id),
         work_pause_triggers: |core, project, work_id| {
             let paused = core.triggers().pause_for_work(
+                core,
                 project,
                 work_id,
                 sikemux_process::clock::epoch_ms(),
@@ -862,20 +913,6 @@ pub(super) fn board_above() -> BoardAbove {
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))
-        },
-        enforce_launch_mode: |core, project_key, cwd, mode| {
-            let (clamped, reason) =
-                super::yolo_policy::enforce_launch_for_project(core, project_key, cwd, mode);
-            let notice = reason.as_deref().map(|reason| {
-                let subtitle = match clamped {
-                    sikemux_wire::protocol::PermissionMode::Auto => {
-                        "Running in Auto approval mode."
-                    }
-                    _ => "Running in standard approval mode.",
-                };
-                sikemux_fold::update::notice("warning", reason, Some(subtitle))
-            });
-            (clamped, notice)
         },
         hosts_started_by: |core, agent| core.hosts().team.get(agent)?.parent,
         hosts_rows_moved: hosts::route::rows_moved,
@@ -1068,8 +1105,8 @@ fn record_process_verification_receipt(
             .or_else(|| sha.clone())
             .unwrap_or_else(|| "workspace".to_owned());
         let host_key = core_arc
-            .remote()
-            .host_key()
+            .servers()
+            .any_host_key()
             .map(|key| key.public().to_string());
         let mut new = board::verifier::NewReceipt::command(
             sikemux_view::proof::ProofKind::ProcessCheck,
@@ -1357,6 +1394,7 @@ mod tests {
             ready_when: None,
             launch_spec: None,
             error: None,
+            uncontained: false,
         };
         core.harness().insert_test_run(run);
         core.tailscale().seed_test_active_share(
@@ -1430,6 +1468,7 @@ mod tests {
             ready_when: None,
             launch_spec: None,
             error: None,
+            uncontained: false,
         });
         task_ended(&core, pty_id, Some(0), None);
     }

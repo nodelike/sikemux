@@ -10,7 +10,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -28,32 +27,6 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.time.Instant
 import java.time.format.DateTimeParseException
-
-@Serializable
-data class OidcUser(
-    val id: String,
-    val name: String? = null,
-    val email: String? = null,
-    val imageUrl: String? = null,
-    val providerName: String? = null,
-) {
-    fun toAccountProfile(defaultProviderName: String? = null): AccountProfile =
-        AccountProfile(
-            userId = id,
-            name = name?.takeIf { it.isNotBlank() } ?: email?.substringBefore('@'),
-            imageUrl = imageUrl,
-            providerName = providerName ?: defaultProviderName ?: "SSO",
-            signsInWithApple = false,
-        )
-}
-
-@Serializable
-data class OidcSession(
-    val accessToken: String,
-    val refreshToken: String? = null,
-    val expiresAtMs: Long? = null,
-    val user: OidcUser,
-)
 
 class OidcSessionClient(
     private val config: AccountConfig,
@@ -172,14 +145,34 @@ class OidcSessionClient(
     suspend fun token(fresh: Boolean = false): String =
         refreshMutex.withLock {
             val current = savedSession() ?: throw AccountProblem.signInAgain()
+            if (current.expired) throw AccountProblem.signInAgain()
             val expiresAt = current.expiresAtMs ?: ClerkClient.jwtExpiryMillis(current.accessToken)
-            val valid = expiresAt == null || expiresAt - now() > REFRESH_MARGIN_MS
+            val valid = current.accessToken.isNotBlank() && (expiresAt == null || expiresAt - now() > REFRESH_MARGIN_MS)
             if (!fresh && valid) return@withLock current.accessToken
             val refreshToken =
-                current.refreshToken?.takeIf { it.isNotBlank() }
-                    ?: if (valid) return@withLock current.accessToken else throw AccountProblem.signInAgain()
+                current.refreshToken?.takeIf { it.isNotBlank() } ?: run {
+                    markExpiredLocked(current)
+                    throw AccountProblem.signInAgain()
+                }
             refreshLocked(current, refreshToken)
         }
+
+    fun markExpired() {
+        savedSession()?.let(::markExpiredLocked)
+    }
+
+    private fun markExpiredLocked(current: OidcSession) {
+        if (current.expired && current.refreshToken == null && current.accessToken.isEmpty()) return
+        persist(
+            OidcSession(
+                accessToken = "",
+                refreshToken = null,
+                expiresAtMs = null,
+                user = current.user,
+                expired = true,
+            ),
+        )
+    }
 
     /** Forgets the session at once, then tells the server, which may be out of reach. */
     suspend fun logout() {
@@ -207,7 +200,10 @@ class OidcSessionClient(
                 postJson(oidc.resolvedRefreshUrl(config.apiUrl), payload, includeAuthHeader = true)
             } catch (problem: AccountProblem) {
                 // A lapsed licence answers 402 or 403, and so do proxies, while the session is still good.
-                if (problem.status == AccountProblem.UNAUTHORIZED) throw AccountProblem.signInAgain(problem)
+                if (isTerminalRefreshFailure(problem)) {
+                    if (savedSession() == current) markExpiredLocked(current)
+                    throw AccountProblem.signInAgain(problem)
+                }
                 throw problem
             }
         val refreshed =
@@ -260,6 +256,7 @@ class OidcSessionClient(
 
     companion object {
         private const val SESSION_KEY = "sikemux.oidc-session"
+        private const val INVALID_GRANT = "invalid_grant"
         private const val REFRESH_MARGIN_MS = 30_000L
         private const val HTTP_OK_FIRST = 200
         private const val HTTP_OK_LAST = 299
@@ -357,14 +354,20 @@ class OidcSessionClient(
             return OidcUser(id = id, name = name, email = email, imageUrl = imageUrl, providerName = providerName)
         }
 
+        private fun isTerminalRefreshFailure(problem: AccountProblem): Boolean =
+            problem.status == AccountProblem.UNAUTHORIZED || problem.code.equals(INVALID_GRANT, ignoreCase = true)
+
         private fun parseServerError(
             status: Int,
             body: String,
         ): AccountProblem {
             val obj = runCatching { accountJson.parseToJsonElement(body).jsonObject }.getOrNull()
-            val code = obj?.stringField("error") ?: obj?.stringField("code")
+            val nested = obj?.get("error") as? JsonObject
+            val code = nested?.stringField("code") ?: obj?.stringField("error") ?: obj?.stringField("code")
             val message =
-                obj?.stringField("message")
+                nested?.stringField("message")
+                    ?: nested?.stringField("error_description")
+                    ?: obj?.stringField("message")
                     ?: obj?.stringField("error_description")
                     ?: if (status == AccountProblem.UNAUTHORIZED) "Sign in again." else "Sign-in failed."
             return AccountProblem(status = status, code = code, message = message)

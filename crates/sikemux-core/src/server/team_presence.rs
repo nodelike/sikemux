@@ -111,7 +111,7 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
             }
         })
         .collect();
-    people.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut people, |a, b| {
         (a.state.cmp(&b.state))
             .then_with(|| b.work.len().cmp(&a.work.len()))
             .then_with(|| {

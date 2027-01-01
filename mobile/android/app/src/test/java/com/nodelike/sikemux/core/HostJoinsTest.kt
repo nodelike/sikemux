@@ -168,7 +168,8 @@ class HostJoinsTest {
     fun `rejects invalid hosts schemes short keys and shares without fragment key`() {
         assertNull(PairingLink.parse(""))
         assertNull(PairingLink.parse("http://sikemux.com/pair/$validCore"))
-        assertNull(PairingLink.parse("https://evil.example.com/pair/$validCore"))
+        assertNull(PairingLink.parse("https://user:pass@evil.example.com/pair/$validCore"))
+        assertNull(PairingLink.parse("https://evil.example.com/unknown/$validCore"))
         assertNull(PairingLink.parse("sikemux://pair/not-a-64-hex-key"))
         assertNull(PairingLink.parse("https://sikemux.com/share/shr_1234"))
     }
