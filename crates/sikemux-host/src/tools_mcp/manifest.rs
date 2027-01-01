@@ -471,13 +471,14 @@ impl Manifest {
                 .any(|decl| decl.get("name").and_then(Value::as_str) == Some(name))
     }
 
+    /// Expects `name` with any single MCP prefix already stripped by the caller so double-prefixed
+    /// names cannot slip through a second strip.
     pub fn family_hint(
         &self,
         plugins: &[Tool],
         setup: bool,
         name: &str,
     ) -> Option<(String, String)> {
-        let name = strip_mcp_prefix(name);
         self.all_declarations(plugins, setup)
             .into_iter()
             .find_map(|decl| {

@@ -2298,6 +2298,36 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         "worker_close coerces single string to string[]"
     );
 
+    // Double MCP prefixes must never be stripped twice or dispatched through call_gateway.
+    let before_rejected = captured.locked().len();
+    for bad_name in [
+        "mcp__sikemux-tools__mcp__sikemux-tools__process_start",
+        "mcp__sikemux-tools__mcp_sikemux-tools_process.start",
+        "mcp_sikemux-tools_mcp__sikemux-tools__process_restart",
+        "mcp__sikemux-tools__mcp__sikemux-tools__process.restart",
+        "mcp__sikemux-tools__mcp__sikemux-tools__wait_schedule",
+        "mcp_sikemux-tools_mcp__sikemux-tools__wait.schedule",
+        "mcp__sikemux-tools__mcp__sikemux-tools__process",
+    ] {
+        let res = call_gateway(
+            &offer,
+            &unreachable_app,
+            &record,
+            GATEWAY_CALL,
+            &json!({ "name": bad_name, "arguments": { "command": "echo hi" } }),
+        );
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "double-prefixed {bad_name} must be rejected: {res}"
+        );
+    }
+    assert_eq!(
+        captured.locked().len(),
+        before_rejected,
+        "double-prefixed tool names must not dispatch to core"
+    );
+
     // call(name: "guide") delegates directly to guide instead of rejecting.
     let via_call = call_gateway(
         &offer,

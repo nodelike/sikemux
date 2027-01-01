@@ -341,6 +341,17 @@ assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__process_start", arg
 assert(runsCommand(P + "call", {{ name: "mcp_sikemux-tools_process_start", arguments: {{}} }}), "call prefixed mcp_ process_start");
 assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__process.start", arguments: {{}} }}), "call prefixed dot process.start");
 assert(runsCommand(P + "call", {{ name: "mcp_sikemux-tools_wait.schedule", arguments: {{ check: "ls" }} }}), "call prefixed dot wait.schedule");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__mcp__sikemux-tools__process_start", arguments: {{}} }}), "call double-prefixed process_start");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__mcp_sikemux-tools_process.start", arguments: {{}} }}), "call mixed double-prefixed dot process.start");
+assert(runsCommand(P + "call", {{ name: "mcp_sikemux-tools_mcp__sikemux-tools__process_restart", arguments: {{}} }}), "call mixed double-prefixed process_restart");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__mcp__sikemux-tools__process.restart", arguments: {{}} }}), "call double-prefixed dot process.restart");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__mcp__sikemux-tools__wait_schedule", arguments: {{ check: "ls" }} }}), "call double-prefixed wait_schedule");
+assert(runsCommand(P + "call", {{ name: "mcp_sikemux-tools_mcp__sikemux-tools__wait.schedule", arguments: {{ check: "ls" }} }}), "call mixed double-prefixed dot wait.schedule");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__  mcp_sikemux-tools_process_start", arguments: {{}} }}), "call whitespace-separated double-prefixed process_start");
+assert(runsCommand(P + "sikemux_drive", {{ script: "return 1;" }}), "direct sikemux_drive");
+assert(runsCommand(P + "call", {{ name: "sikemux_drive", arguments: {{ script: "return 1;" }} }}), "call sikemux_drive");
+assert(runsCommand(P + "call", {{ name: "sikemux.drive", arguments: {{ script: "return 1;" }} }}), "call dot sikemux.drive");
+assert(runsCommand(P + "call", {{ name: "mcp__sikemux-tools__mcp_sikemux-tools_sikemux_drive", arguments: {{ script: "return 1;" }} }}), "call double-prefixed sikemux_drive");
 assert(runsCommand(P + "call", {{ name: "process", arguments: JSON.stringify({{ action: "start", command: "ls" }}) }}), "call stringified process start");
 assert(runsCommand(P + "call", {{ name: "process", arguments: JSON.stringify({{ command: "ls" }}) }}), "call stringified process omitted action");
 assert(!runsCommand(P + "call", {{ name: "process", arguments: JSON.stringify({{ action: "read" }}) }}), "call stringified process read");

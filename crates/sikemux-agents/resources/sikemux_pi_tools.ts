@@ -165,11 +165,12 @@ const MCP_TOOL_PREFIXES = [SIKEMUX_TOOL_PREFIX, "mcp_sikemux-tools_"];
 
 function normalizeToolName(name: string): string {
   let out = name.trim();
-  for (const prefix of MCP_TOOL_PREFIXES) {
-    if (out.startsWith(prefix)) {
-      out = out.slice(prefix.length);
-      break;
-    }
+  for (;;) {
+    const prefix = MCP_TOOL_PREFIXES.find((candidate) =>
+      out.startsWith(candidate),
+    );
+    if (!prefix) break;
+    out = out.slice(prefix.length).trim();
   }
   return out.replaceAll(".", "_");
 }
@@ -224,6 +225,7 @@ export function runsCommand(
   switch (short) {
     case "process_start":
     case "process_restart":
+    case "sikemux_drive":
       return true;
     case "process":
       return processRunsCommand(input);
@@ -233,7 +235,11 @@ export function runsCommand(
     case "call": {
       const target =
         typeof input.name === "string" ? normalizeToolName(input.name) : "";
-      if (target === "process_start" || target === "process_restart") {
+      if (
+        target === "process_start" ||
+        target === "process_restart" ||
+        target === "sikemux_drive"
+      ) {
         return true;
       }
       if (
