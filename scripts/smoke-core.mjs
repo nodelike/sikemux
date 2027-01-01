@@ -18,17 +18,16 @@ const STATE = {
   tabs: [],
 };
 const EXPECTED_TOOLS = [
-  "browser",
-  "page",
-  "events_wait",
-  "agent",
+  "work",
   "ask",
-  "task",
-  "decide",
-  "trigger",
+  "message",
+  "worker",
+  "wait",
+  "page",
   "call",
   "guide",
 ];
+const EXPECTED_WORK_ACTIONS = ["create", "read", "claim", "update", "close"];
 const EXPECTED_BROWSER_ACTIONS = ["navigate", "state", "click", "screenshot"];
 
 const TOKEN = "smoke-token";
@@ -116,12 +115,12 @@ async function exercise(core, environment, received) {
       if (!byName.has(expected))
         throw new Error(`the core does not expose ${expected}`);
     }
-    const browserActions = new Set(
-      byName.get("browser")?.inputSchema?.properties?.action?.enum ?? [],
+    const workActions = new Set(
+      byName.get("work")?.inputSchema?.properties?.action?.enum ?? [],
     );
-    for (const action of EXPECTED_BROWSER_ACTIONS) {
-      if (!browserActions.has(action))
-        throw new Error(`browser does not expose action ${action}`);
+    for (const action of EXPECTED_WORK_ACTIONS) {
+      if (!workActions.has(action))
+        throw new Error(`work does not expose action ${action}`);
     }
 
     const guide = await mcp.request("tools/call", {
@@ -133,6 +132,20 @@ async function exercise(core, environment, received) {
       !guide.content[0].text.includes("Working inside Sikemux")
     )
       throw new Error("the core does not carry its guide");
+
+    const browserSchema = await mcp.request("tools/call", {
+      name: "guide",
+      arguments: { tool: "browser" },
+    });
+    const browserSchemaText = browserSchema.content?.[0]?.text ?? "";
+    if (browserSchema.isError || !browserSchemaText.includes("browser"))
+      throw new Error(
+        `guide did not return browser schema: ${JSON.stringify(browserSchema.content)}`,
+      );
+    for (const action of EXPECTED_BROWSER_ACTIONS) {
+      if (!browserSchemaText.includes(action))
+        throw new Error(`browser schema does not list action ${action}`);
+    }
 
     const processSchema = await mcp.request("tools/call", {
       name: "guide",
@@ -146,9 +159,37 @@ async function exercise(core, environment, received) {
         `guide did not return process schema: ${JSON.stringify(processSchema.content)}`,
       );
 
+    const workRead = await mcp.request("tools/call", {
+      name: "work",
+      arguments: { action: "read" },
+    });
+    if (
+      workRead.isError ||
+      JSON.stringify(JSON.parse(workRead.content[0].text)) !==
+        JSON.stringify(STATE)
+    )
+      throw new Error(
+        `the core relayed the wrong direct answer: ${JSON.stringify(workRead.content)}`,
+      );
+
+    const workCall = received.find(
+      (entry) => entry?.request?.method === "work.read",
+    );
+    if (
+      workCall?.request?.method !== "work.read" ||
+      workCall?.request?.agentId !== "agent-smoke" ||
+      workCall?.token !== TOKEN
+    )
+      throw new Error(
+        `the app did not receive the work call: ${JSON.stringify(received)}`,
+      );
+
     const navigated = await mcp.request("tools/call", {
-      name: "browser",
-      arguments: { action: "navigate", url: "https://example.com" },
+      name: "call",
+      arguments: {
+        name: "browser",
+        arguments: { action: "navigate", url: "https://example.com" },
+      },
     });
     if (
       navigated.isError ||
