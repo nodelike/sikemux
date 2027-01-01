@@ -26,27 +26,27 @@ async fn dispatch_records_wal_for_side_effects_and_skips_read_only_calls() {
     core.inbox().started("agent-wal");
     let project_str = project.to_string_lossy().into_owned();
 
-    // 1. Read-only `task.list` succeeds without writing WAL entries.
+    // 1. Read-only `work.read` succeeds without writing WAL entries.
     let list_req = HarnessRequest {
         id: "req-1".into(),
         project: project_str.clone(),
         agent_id: Some("agent-wal".into()),
-        method: "task.list".into(),
+        method: "work.read".into(),
         params: json!({}),
     };
     let list_res = harness::dispatch_for_test(&core, list_req).await;
-    assert!(list_res.is_ok(), "task.list failed: {list_res:?}");
+    assert!(list_res.is_ok(), "work.read failed: {list_res:?}");
 
-    // 2. Side-effecting `task.add` succeeds and settles WAL cleanly.
+    // 2. Side-effecting `work.create` succeeds and settles WAL cleanly.
     let add_req = HarnessRequest {
         id: "req-2".into(),
         project: project_str.clone(),
         agent_id: Some("agent-wal".into()),
-        method: "task.add".into(),
+        method: "work.create".into(),
         params: json!({"title": "Verify WAL"}),
     };
     let add_res = harness::dispatch_for_test(&core, add_req).await;
-    assert!(add_res.is_ok(), "task.add failed: {add_res:?}");
+    assert!(add_res.is_ok(), "work.create failed: {add_res:?}");
 }
 
 #[test]

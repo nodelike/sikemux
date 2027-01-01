@@ -1619,7 +1619,7 @@ async fn bare_name_resolution_never_leaks_or_refuses_across_isolated_spaces() {
     )
     .await
     .unwrap();
-    let ask_id = ask_res["questionId"].as_str().unwrap();
+    let ask_id = ask_res["id"].as_str().unwrap();
     let open_ask = core
         .harness()
         .questions

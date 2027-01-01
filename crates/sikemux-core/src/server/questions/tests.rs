@@ -271,7 +271,7 @@ async fn two_calls_about_one_worker_each_answer_their_own_question() {
             params: serde_json::json!({ "question": text, "about": about }),
         };
         let asked = super::ask(&core, &request).await.expect("the call");
-        calls.push(asked["questionId"].as_str().unwrap().to_owned());
+        calls.push(asked["id"].as_str().unwrap().to_owned());
     }
 
     for (call, answer) in calls.iter().zip(["In the triggers view", "T1"]) {
@@ -684,7 +684,7 @@ async fn snooze_persists_excludes_from_active_counts_and_resurfaces_on_expiry() 
     )
     .await
     .expect("asked");
-    let call_id = asked["questionId"].as_str().expect("id").to_owned();
+    let call_id = asked["id"].as_str().expect("id").to_owned();
     super::settle(&core);
 
     assert!(core.needs_person("agent-snooze"));
@@ -832,11 +832,11 @@ async fn snooze_clears_on_edit_answer_and_withdraw() {
     let first = super::ask(&core, &raise_one("r1", "First", "Ship it?"))
         .await
         .unwrap();
-    let first_id = first["questionId"].as_str().unwrap().to_owned();
+    let first_id = first["id"].as_str().unwrap().to_owned();
     let second = super::ask(&core, &raise_one("r2", "Second", "Run tests?"))
         .await
         .unwrap();
-    let second_id = second["questionId"].as_str().unwrap().to_owned();
+    let second_id = second["id"].as_str().unwrap().to_owned();
     super::settle(&core);
 
     let until = epoch_ms() + 3_600_000;
@@ -996,7 +996,7 @@ Please let me know whether you want to proceed right now using the Indian passpo
     )
     .await
     .expect("crisp ask with long markdown URLs must pass");
-    let call_id = created["questionId"].as_str().expect("id").to_owned();
+    let call_id = created["id"].as_str().expect("id").to_owned();
 
     // Editing with an oversized question is rejected and leaves the existing text intact.
     let edit_err = super::ask(
@@ -1082,7 +1082,7 @@ async fn ask_strips_redundant_option_prefixes_and_keeps_pick_matching() {
     )
     .await
     .expect("ask should succeed");
-    let call_id = created["questionId"].as_str().expect("id").to_owned();
+    let call_id = created["id"].as_str().expect("id").to_owned();
     super::settle(&core);
 
     let call = person_calls::shown(&core)
@@ -1263,7 +1263,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(with_page["questionId"].as_str().unwrap());
+    let call = fetch_call(with_page["id"].as_str().unwrap());
     assert_eq!(
         call.page.as_ref().map(|p| p.id.as_str()),
         Some(published.id.as_str())
@@ -1283,7 +1283,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(without_page["questionId"].as_str().unwrap());
+    let call = fetch_call(without_page["id"].as_str().unwrap());
     assert_eq!(call.front, None);
     assert_eq!(call.tab, None);
 
@@ -1322,7 +1322,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(flagged_ask["questionId"].as_str().unwrap());
+    let call = fetch_call(flagged_ask["id"].as_str().unwrap());
     assert_eq!(call.front, None);
     assert_eq!(call.tab, None);
 
@@ -1369,7 +1369,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(page_only["questionId"].as_str().unwrap());
+    let call = fetch_call(page_only["id"].as_str().unwrap());
     assert_eq!(
         call.page.as_ref().map(|p| p.id.as_str()),
         Some(published.id.as_str())
@@ -1390,7 +1390,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(pages_only["questionId"].as_str().unwrap());
+    let call = fetch_call(pages_only["id"].as_str().unwrap());
     assert_eq!(
         call.page.as_ref().map(|p| p.id.as_str()),
         Some(published.id.as_str())
@@ -1412,7 +1412,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let browser_ask_id = browser_ask["questionId"].as_str().unwrap().to_owned();
+    let browser_ask_id = browser_ask["id"].as_str().unwrap().to_owned();
     let call = fetch_call(&browser_ask_id);
     assert_eq!(
         call.front,
@@ -1458,7 +1458,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(explicit_tab["questionId"].as_str().unwrap());
+    let call = fetch_call(explicit_tab["id"].as_str().unwrap());
     assert_eq!(
         call.page.as_ref().map(|p| p.id.as_str()),
         Some(published.id.as_str())
@@ -1483,7 +1483,7 @@ async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_g
     )
     .await
     .unwrap();
-    let call = fetch_call(explicit_sim["questionId"].as_str().unwrap());
+    let call = fetch_call(explicit_sim["id"].as_str().unwrap());
     assert_eq!(
         call.page.as_ref().map(|p| p.id.as_str()),
         Some(published.id.as_str())
@@ -1669,7 +1669,7 @@ async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer
     )
     .await
     .expect("login ask");
-    let login_ask_id = ask_login["questionId"].as_str().unwrap().to_owned();
+    let login_ask_id = ask_login["id"].as_str().unwrap().to_owned();
 
     let ask_other = super::ask(
         &core,
@@ -1687,7 +1687,7 @@ async fn hand_browser_tab_wakes_agent_for_takeover_ask_idle_working_and_transfer
     )
     .await
     .expect("other ask");
-    let other_ask_id = ask_other["questionId"].as_str().unwrap().to_owned();
+    let other_ask_id = ask_other["id"].as_str().unwrap().to_owned();
     super::settle(&core);
 
     assert!(core.person_calls().of_agent("awasaka").is_some());
@@ -1951,7 +1951,7 @@ async fn lead_can_attach_worker_page_show_artifact_on_ask() {
         !note.contains("leaves off"),
         "lead ask left off worker page: {note}"
     );
-    let call_id = asked["questionId"].as_str().expect("questionId");
+    let call_id = asked["id"].as_str().expect("questionId");
     let question = core
         .harness()
         .questions
@@ -2405,7 +2405,7 @@ async fn joined_call_answers_remaining_open_questions_when_sibling_already_answe
                     super::ask(&core, &req)
                         .await
                         .expect("ask")
-                        .get("questionId")
+                        .get("id")
                         .and_then(|v| v.as_str())
                         .expect("questionId")
                         .to_owned()
@@ -2645,7 +2645,7 @@ async fn answer_call_returns_promptly_when_agent_delivery_is_slow() {
     let question_id = super::ask(&core, &req)
         .await
         .expect("ask raised")
-        .get("questionId")
+        .get("id")
         .and_then(|v| v.as_str())
         .expect("questionId")
         .to_owned();
@@ -2820,8 +2820,7 @@ async fn lead_can_ask_with_direct_worker_tab_id_but_not_unrelated_agent_tab() {
     )
     .await
     .expect("lead should be able to attach direct worker's tabId");
-    assert_eq!(direct["tabId"].as_str(), Some("tab-smiley"));
-    let direct_qid = direct["questionId"].as_str().expect("questionId");
+    let direct_qid = direct["id"].as_str().expect("questionId");
     let direct_tab = core
         .harness()
         .questions
@@ -2852,7 +2851,18 @@ async fn lead_can_ask_with_direct_worker_tab_id_but_not_unrelated_agent_tab() {
     )
     .await
     .expect("lead should be able to attach transitive worker's tabId");
-    assert_eq!(transitive["tabId"].as_str(), Some("tab-sub"));
+    let transitive_qid = transitive["id"].as_str().expect("id");
+    let transitive_tab = core
+        .harness()
+        .questions
+        .state
+        .locked()
+        .open
+        .iter()
+        .find(|q| q.id == transitive_qid)
+        .and_then(|q| q.tab.clone())
+        .expect("attached transitive CallTab");
+    assert_eq!(transitive_tab.tab_id, "tab-sub");
 
     // Unrelated agent's tab in the same project is rejected (with or without `about`).
     for (req_id, params) in [
@@ -3027,7 +3037,7 @@ async fn chief_ask_without_task_never_attaches_to_unrelated_cards_and_surfaces_s
         res.get("workId").is_none(),
         "chief ask without task must not auto-attach workId: {res}"
     );
-    let qid = res["questionId"].as_str().unwrap().to_owned();
+    let qid = res["id"].as_str().unwrap().to_owned();
     super::settle(&core);
 
     // Neither unrelated card may be linked or marked NeedsYou on the board or task rows.
@@ -3144,10 +3154,9 @@ async fn chief_ask_without_task_never_attaches_to_unrelated_cards_and_surfaces_s
     )
     .await
     .expect("explicit task ask");
-    assert_eq!(explicit["taskId"].as_u64(), Some(play_id));
     assert_eq!(
-        explicit["workId"].as_str(),
-        Some(format!("#{play_id}").as_str())
+        explicit["thread"].as_str(),
+        Some(format!("work_{play_id}").as_str())
     );
     super::settle(&core);
     let play_detail = work::detail_sync(
@@ -3160,10 +3169,7 @@ async fn chief_ask_without_task_never_attaches_to_unrelated_cards_and_surfaces_s
     )
     .expect("play detail");
     assert_eq!(play_detail.item.state, WorkState::NeedsYou);
-    assert_eq!(
-        play_detail.item.ask_id.as_deref(),
-        explicit["questionId"].as_str()
-    );
+    assert_eq!(play_detail.item.ask_id.as_deref(), explicit["id"].as_str());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3285,7 +3291,10 @@ async fn ask_binds_about_subject_and_single_task_worker_without_falling_back_to_
     )
     .await
     .expect("about solo");
-    assert_eq!(about_solo["taskId"].as_u64(), Some(solo_task));
+    assert_eq!(
+        about_solo["thread"].as_str(),
+        Some(format!("work_{solo_task}").as_str())
+    );
 
     // 2. @Chief asking `about: "@Multi"` (2 active tasks) leaves it unattached.
     let about_multi = super::ask(
@@ -3337,7 +3346,10 @@ async fn ask_binds_about_subject_and_single_task_worker_without_falling_back_to_
     )
     .await
     .expect("solo ask");
-    assert_eq!(solo_ask["taskId"].as_u64(), Some(solo_task));
+    assert_eq!(
+        solo_ask["thread"].as_str(),
+        Some(format!("work_{solo_task}").as_str())
+    );
 
     // 5. Multi-task non-chief worker calling ask() without task stays unattached and is not stolen.
     let multi_ask = super::ask(

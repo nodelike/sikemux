@@ -327,7 +327,7 @@ async fn cross_host_page_sync_list_open_and_ask() {
         !note.contains("leaves off"),
         "ask dropped remote page: {note}"
     );
-    let call_id = asked["questionId"].as_str().expect("question id");
+    let call_id = asked["id"].as_str().expect("question id");
     crate::server::questions::settle(&throne);
     let open_q = crate::server::person_calls::shown(&throne)
         .into_iter()
@@ -482,7 +482,7 @@ async fn cross_host_page_sync_list_open_and_ask() {
             .contains("leaves off"),
         "ask failed to pull missing page: {asked_late:?}"
     );
-    let late_call_id = asked_late["questionId"].as_str().expect("late question id");
+    let late_call_id = asked_late["id"].as_str().expect("late question id");
     crate::server::questions::settle(&throne);
     let late_q = crate::server::person_calls::shown(&throne)
         .into_iter()

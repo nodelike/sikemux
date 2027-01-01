@@ -1638,7 +1638,7 @@ async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write
     )
     .await
     .expect("hop 1 allowed");
-    assert_eq!(hop1["agentId"], json!("chief-b"));
+    assert_eq!(hop1["id"], json!("chief-b"));
     let b_waiting = waiting_texts(&core, "chief-b");
     assert!(
         b_waiting
@@ -1659,7 +1659,7 @@ async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write
     )
     .await
     .expect("hop 2 reply allowed");
-    assert_eq!(hop2["agentId"], json!("chief-a"));
+    assert_eq!(hop2["id"], json!("chief-a"));
     let a_waiting = waiting_texts(&core, "chief-a");
     assert!(
         a_waiting
@@ -1708,7 +1708,7 @@ async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write
     )
     .await
     .expect("fresh consult allowed after person wrote");
-    assert_eq!(fresh["agentId"], json!("chief-c"));
+    assert_eq!(fresh["id"], json!("chief-c"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2015,7 +2015,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     )
     .await
     .expect("person-authored Rule #83 explicit-ID report must succeed");
-    assert_eq!(report["agentId"], json!(chief_id));
+    assert_eq!(report["id"], json!(chief_id));
     {
         let hops = &core.harness().mailbox.state.locked().consult_hops;
         assert!(

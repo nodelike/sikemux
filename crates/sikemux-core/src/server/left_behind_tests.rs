@@ -427,7 +427,7 @@ async fn unowned_task_waiting_on_open_ask_or_vault_request_is_not_nudged() {
     crate::server::questions::settle(&core);
     let (notes, _) = asks(&core, due);
     assert_eq!(notes.len(), 1);
-    assert!(notes[0].text.contains("raise an ask or vault_request"));
+    assert!(notes[0].text.contains(sikemux_base::cli::tool_hints::ASK));
 }
 
 #[tokio::test(flavor = "multi_thread")]

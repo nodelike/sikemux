@@ -394,7 +394,13 @@ async fn an_agent_the_person_set_going_again_wakes_one_held_by_stopping_everythi
         .tool("agent.send", json!({ "to": held, "text": "carry on" }))
         .await
         .expect("the message");
-    assert!(answer.to_string().contains("woke it first"), "{answer}");
+    assert_eq!(answer["delivery"], "started_turn", "{answer}");
+    assert!(
+        answer["next"]
+            .as_str()
+            .is_some_and(|next| next.contains("do_not_retry")),
+        "{answer}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

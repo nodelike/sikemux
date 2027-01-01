@@ -299,7 +299,7 @@ async fn tools_answer_without_a_window() {
         call(
             &endpoint,
             &project,
-            "events.wait",
+            "wait.on",
             json!({ "cursor": "0", "timeoutMs": 0 })
         )
         .await
@@ -309,7 +309,7 @@ async fn tools_answer_without_a_window() {
     assert!(call(
         &endpoint,
         &project,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": "7", "timeoutMs": 0 })
     )
     .await
@@ -391,7 +391,7 @@ async fn a_process_starts_and_stops_with_no_window_open() {
     let history = call(
         &endpoint,
         &project,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": "0", "timeoutMs": 0, "executionId": execution_id }),
     )
     .await
@@ -408,7 +408,7 @@ async fn a_process_starts_and_stops_with_no_window_open() {
             call(
                 &endpoint,
                 &project,
-                "events.wait",
+                "wait.on",
                 json!({ "cursor": cursor, "timeoutMs": 10_000 }),
             )
             .await
@@ -550,7 +550,7 @@ async fn event_cursors_outlive_the_core_and_the_endpoint_file_goes_with_it() {
     let before = call(
         &endpoint,
         &project,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": "0", "timeoutMs": 0 }),
     )
     .await
@@ -564,7 +564,7 @@ async fn event_cursors_outlive_the_core_and_the_endpoint_file_goes_with_it() {
     let after = call(
         &second.endpoint,
         &project,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": "0", "timeoutMs": 0 }),
     )
     .await
@@ -574,7 +574,7 @@ async fn event_cursors_outlive_the_core_and_the_endpoint_file_goes_with_it() {
         call(
             &second.endpoint,
             &project,
-            "events.wait",
+            "wait.on",
             json!({ "cursor": "1", "timeoutMs": 0 })
         )
         .await

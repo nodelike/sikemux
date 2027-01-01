@@ -584,7 +584,7 @@ async fn an_upgrade_keeps_every_session_and_the_harness() {
     assert_eq!(again["executionId"], running_id.as_str());
     let events = call(
         &core,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": cursor, "timeoutMs": 0 }),
     )
     .await
@@ -601,7 +601,7 @@ async fn an_upgrade_keeps_every_session_and_the_harness() {
     );
     let history = call(
         &core,
-        "events.wait",
+        "wait.on",
         json!({ "cursor": "0", "timeoutMs": 0, "executionId": running_id }),
     )
     .await

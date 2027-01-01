@@ -123,7 +123,9 @@ pub(crate) fn words(tasks: &ProjectTasks, ago: impl Fn(u64) -> String) -> Vec<St
     let mut lines = Vec::new();
     if !asked.is_empty() {
         lines.push(format!(
-            "What the person asked for that nobody is on (give one to an agent with agent_spawn's or agent_send's task): {}",
+            "What the person asked for that nobody is on (pass its work_id to {} or {}): {}",
+            sikemux_base::cli::tool_hints::WORKER_SPAWN,
+            sikemux_base::cli::tool_hints::MESSAGE,
             asked.join("; ")
         ));
     }
@@ -254,9 +256,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let ask1_id = asked1["questionId"].as_str().unwrap().to_owned();
-        assert_eq!(asked1["taskId"], json!(card1));
-        assert_eq!(asked1["workId"], json!(format!("#{card1}")));
+        let ask1_id = asked1["id"].as_str().unwrap().to_owned();
+        assert_eq!(asked1["delivery"], json!("saved_and_notified"));
+        assert!(asked1["next"]
+            .as_str()
+            .is_some_and(|next| next.contains("do_not_retry")));
         questions::settle(&core);
 
         // Card #1 derives needs_you=true / BoardColumn::Needs; sibling card #2 owned by same
@@ -366,7 +370,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let ask3_id = asked3["questionId"].as_str().unwrap().to_owned();
+        let ask3_id = asked3["id"].as_str().unwrap().to_owned();
         questions::settle(&core);
 
         let board_c3 = board::project_view(&core, &folder);

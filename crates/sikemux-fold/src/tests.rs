@@ -6411,8 +6411,8 @@ fn sikemux_non_file_tools_never_classify_as_files() {
             "mcp__sikemux-tools__trigger",
             "edit",
             json!({ "action": "add", "title": "CI watch" }),
-            ToolFamily::Other,
-            ToolIntent::Edit,
+            ToolFamily::Waiting,
+            ToolIntent::Wait,
         ),
         (
             "c10",

@@ -465,10 +465,10 @@ async fn group_barrier_lead_ask_bypasses_immediately_while_person_ask_does_not_w
         recv_letter(&mut h.chief, Duration::from_secs(3)),
     );
     let reply = reply.expect("lead ask");
-    assert_eq!(
-        reply["askedOf"],
-        format!("@{}", h.core.names().name_or_id("chief"))
-    );
+    assert_eq!(reply["delivery"], "saved_and_notified");
+    assert!(reply["next"]
+        .as_str()
+        .is_some_and(|next| next.contains("do_not_retry")));
     assert!(
         h.core.harness().questions.has_open_for_lead("w1"),
         "lead ask should be open at Stage::Lead"

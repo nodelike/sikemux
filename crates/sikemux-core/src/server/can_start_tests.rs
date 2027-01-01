@@ -55,7 +55,7 @@ fn every_signed_in_agent_stays_visible_and_long_lists_fold_to_agent_list() {
     assert!(text.contains("- antigravity (plan; left: 5h 100%"));
     assert!(text.contains("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"));
     assert!(!text.contains("more agents"));
-    assert!(text.contains("agent_list with models:"));
+    assert!(text.contains(r#"worker(action: "list", models:"#));
 }
 
 #[test]

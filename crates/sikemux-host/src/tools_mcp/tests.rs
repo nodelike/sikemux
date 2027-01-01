@@ -108,26 +108,30 @@ fn every_served_tool_comes_from_the_manifest() {
     let served = manifest.declarations(&[], false);
     let names: Vec<&str> = served.iter().map(|tool| field(tool, "name")).collect();
     for expected in [
-        "browser",
-        "page",
-        "events_wait",
-        "agent",
+        "work",
         "ask",
-        "task",
-        "decide",
-        "trigger",
+        "message",
+        "worker",
+        "wait",
+        "page",
         "git_commit",
         GATEWAY_CALL,
         "guide",
     ] {
         assert!(names.contains(&expected), "{expected} is not served");
     }
+    for lazy in ["browser", "decide", "workspace_inspect", "space"] {
+        assert!(
+            !names.contains(&lazy),
+            "{lazy} should stay lazy via call, not eager tools/list"
+        );
+    }
     let all_names: Vec<String> = manifest
         .all_declarations(&[], false)
         .iter()
         .map(|tool| field(tool, "name").to_owned())
         .collect();
-    for gateway_only in ["workspace_inspect", "space"] {
+    for gateway_only in ["browser", "decide", "workspace_inspect", "space"] {
         assert!(
             all_names.iter().any(|name| name == gateway_only),
             "{gateway_only} is missing from full manifest declarations"
@@ -199,50 +203,49 @@ fn the_tool_list_every_agent_gets_stays_within_its_byte_budget() {
     let without_git = measure(Manifest::load().offering(false).with_git(false));
     let with_sim = measure(Manifest::load().offering(true).with_git(true));
     assert!(
-        with_git <= 17_500,
+        with_git <= 14_800,
         "every agent is sent {with_git} bytes of tools and instructions on each request; cut before adding"
     );
     assert!(
-        without_git <= 16_800 && without_git < with_git,
+        without_git <= 14_000 && without_git < with_git,
         "non-git workspace should drop git tool schema ({without_git} vs {with_git})"
     );
     assert!(
-        with_sim <= 19_500,
+        with_sim <= 15_000,
         "simulator-enabled workspace sent {with_sim} bytes of tools and instructions; cut before adding"
     );
 }
 
-/// The simulator tools reach only agents on a Mac that can run them, so like a
-/// plugin they answer to their own budget rather than the one every agent pays.
+/// The simulator tools reach only agents on a Mac that can run them, and stay lazy
+/// (`gatewayOnly`) so they pay 0 B upfront in `tools/list`.
 #[test]
 fn the_simulator_tools_are_listed_only_where_they_work_and_stay_within_budget() {
-    let names = |manifest: Manifest| -> Vec<String> {
+    let eager_names = |manifest: &Manifest| -> Vec<String> {
         manifest
             .declarations(&[], false)
             .iter()
             .map(|tool| field(tool, "name").to_owned())
             .collect()
     };
-    let everywhere = names(Manifest::load().offering(false));
-    let with_xcode = names(Manifest::load().offering(true));
-    assert!(everywhere.iter().all(|name| name != "sim"));
-    assert!(with_xcode.iter().any(|name| name == "sim"));
-    assert!(!Manifest::load()
-        .offering(false)
-        .instructions()
-        .contains("sim attach"));
-    assert!(Manifest::load()
-        .offering(true)
-        .instructions()
-        .contains("`sim` (`attach`)"));
-    assert!(Manifest::load()
-        .offering(true)
-        .instructions()
-        .contains("live on your desk"));
+    let all_names = |manifest: &Manifest| -> Vec<String> {
+        manifest
+            .all_declarations(&[], false)
+            .iter()
+            .map(|tool| field(tool, "name").to_owned())
+            .collect()
+    };
+    let without_xcode = Manifest::load().offering(false);
+    let with_xcode = Manifest::load().offering(true);
+    assert!(eager_names(&without_xcode).iter().all(|name| name != "sim"));
+    assert!(eager_names(&with_xcode).iter().all(|name| name != "sim"));
+    assert!(all_names(&without_xcode).iter().all(|name| name != "sim"));
+    assert!(all_names(&with_xcode).iter().any(|name| name == "sim"));
+    assert!(!without_xcode.instructions().contains("`sim`"));
+    assert!(with_xcode.instructions().contains("`sim`"));
+    assert!(with_xcode.instructions().contains("Mobile simulator:"));
 
-    let simulator: Vec<Value> = Manifest::load()
-        .offering(true)
-        .declarations(&[], false)
+    let simulator: Vec<Value> = with_xcode
+        .all_declarations(&[], false)
         .into_iter()
         .filter(|tool| field(tool, "name") == "sim")
         .collect();
@@ -255,8 +258,8 @@ fn the_simulator_tools_are_listed_only_where_they_work_and_stay_within_budget() 
     }
     let bytes = Value::Array(simulator).to_string().len();
     assert!(
-        bytes <= 2200,
-        "the simulator tools send {bytes} bytes of schema on every request"
+        bytes <= 4500,
+        "the lazy simulator tools schema grew to {bytes} bytes"
     );
 }
 
@@ -979,9 +982,10 @@ fn plugin_tools_are_listed_after_the_built_in_ones() {
         &|method: &str, params: &Value| app.relay(method, params.clone()),
     );
     let names: Vec<&str> = listed.iter().map(|tool| field(tool, "name")).collect();
-    assert_eq!(names.first(), Some(&"browser"));
+    assert_eq!(names.first(), Some(&"page"));
+    assert!(names.contains(&"work"));
     assert_eq!(names.last(), Some(&"signoz_trace"));
-    assert_eq!(names.iter().filter(|name| **name == "browser").count(), 1);
+    assert!(!names.contains(&"browser_click"));
     assert_eq!(app.received()["request"]["method"], json!("plugins.tools"));
 }
 
@@ -1911,7 +1915,7 @@ fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
 
     assert_eq!(
         settle_ok(
-            "agent_read",
+            "worker_read",
             json!({ "name": "@Musica", "limit": 6, "last": 10, "tail": 5 })
         ),
         json!({ "agent": "@Musica" })
@@ -1919,14 +1923,14 @@ fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
 
     assert_eq!(
         settle_ok(
-            "agent_spawn",
+            "worker_spawn",
             json!({ "title": "Research", "prompt": "Check", "checkout": "inherit" })
         ),
         json!({ "title": "Research", "prompt": "Check", "checkout": "shared" })
     );
     assert_eq!(
         settle_ok(
-            "agent_spawn",
+            "worker_spawn",
             json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1", "checkout": "own" })
         ),
         json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1" })
@@ -1934,10 +1938,10 @@ fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
 
     assert_eq!(
         settle_ok(
-            "task_update",
+            "work_update",
             json!({ "id": "42", "status": "done", "note": "Shipped" })
         ),
-        json!({ "task": 42, "status": "done", "result": "Shipped" })
+        json!({ "work_id": "work_42", "status": "done", "result": "Shipped" })
     );
 
     assert_eq!(
@@ -1949,7 +1953,7 @@ fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
     );
 
     assert_eq!(
-        settle_ok("trigger_remove", json!({ "id": "4062" })),
+        settle_ok("wait_cancel", json!({ "id": "4062" })),
         json!({ "trigger": 4062 })
     );
     assert_eq!(
@@ -2066,6 +2070,7 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     for (name, required) in [
         ("git_commit", &["message?", "land?", "push?"][..]),
         ("ask", &["question?", "choices?"][..]),
+        ("message", &["text*", "to?"][..]),
         ("decide", &["text?", "why?"][..]),
         ("ui_open", &["kind*", "path?"][..]),
     ] {
@@ -2090,12 +2095,15 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
 
     // Hot family lines inline compact signatures for their hottest actions.
     for (family, snippets) in [
-        ("browser", &["navigate{url?", "drive{script*"][..]),
-        ("agent", &["send{to*, text*", "spawn{title*, prompt*"][..]),
+        ("work", &["create{title*", "claim{work_id*"][..]),
+        ("worker", &["spawn{title*, prompt*", "steer{to*, text*"][..]),
+        (
+            "wait",
+            &["on{", "schedule{title*, prompt*", "cancel{trigger*}"][..],
+        ),
         ("page", &["preview{path*", "show{path?"][..]),
+        ("browser", &["navigate{url?", "drive{script*"][..]),
         ("process", &["start{command?", "stop{executionId?"][..]),
-        ("trigger", &["add{title*, prompt*", "remove{trigger*}"][..]),
-        ("task", &["add{title*", "claim{task*}"][..]),
     ] {
         let line = gw
             .lines()
@@ -2109,7 +2117,7 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         }
     }
 
-    // Total signature bytes across the 5 hot standalone tools stay compact (~300-400 bytes).
+    // Total signature bytes across the hot standalone tools stay compact.
     let sig_bytes: usize = gw
         .lines()
         .filter_map(|line| {
@@ -2119,11 +2127,11 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         })
         .sum();
     assert!(
-        sig_bytes <= 450,
-        "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
+        sig_bytes <= 500,
+        "inline hot-tool signatures added {sig_bytes} bytes (budget <= 500)"
     );
 
-    // Total inline family action signature bytes stay within a tight budget (<= 650 bytes).
+    // Total inline family action signature bytes stay within a tight budget (<= 750 bytes).
     let family_sig_bytes: usize = gw
         .lines()
         .filter_map(|line| {
@@ -2143,8 +2151,8 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         })
         .sum();
     assert!(
-        family_sig_bytes <= 650,
-        "inline hot family action signatures added {family_sig_bytes} bytes (budget <= 650)"
+        family_sig_bytes <= 750,
+        "inline hot family action signatures added {family_sig_bytes} bytes (budget <= 750)"
     );
 }
 
@@ -2174,7 +2182,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
         &unreachable_app,
         &record,
         GATEWAY_CALL,
-        &json!({ "name": "task", "arguments": { "action": "list" } }),
+        &json!({ "name": "work", "arguments": { "action": "read" } }),
     );
     assert_eq!(obj_res["isError"], json!(false), "{obj_res}");
 
@@ -2184,7 +2192,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
         &unreachable_app,
         &record,
         GATEWAY_CALL,
-        &json!({ "name": "task", "arguments": r#"{"action":"list"}"# }),
+        &json!({ "name": "work", "arguments": r#"{"action":"read"}"# }),
     );
     assert_eq!(str_res["isError"], json!(false), "{str_res}");
     let recorded = captured.locked();
@@ -2198,7 +2206,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
         &unreachable_app,
         &unreachable_app,
         GATEWAY_CALL,
-        &json!({ "name": "task", "arguments": "[1, 2]" }),
+        &json!({ "name": "work", "arguments": "[1, 2]" }),
     );
     assert_eq!(bad_array["isError"], json!(true), "{bad_array}");
 
@@ -2207,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
         &unreachable_app,
         &unreachable_app,
         GATEWAY_CALL,
-        &json!({ "name": "task", "arguments": "{not valid json" }),
+        &json!({ "name": "work", "arguments": "{not valid json" }),
     );
     assert_eq!(bad_json["isError"], json!(true), "{bad_json}");
 }
@@ -2260,8 +2268,12 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
             json!({ "path": "/tmp/report.md", "title": "Deep Dive" }),
             "page.show",
         ),
-        ("agent_close", json!({ "agents": "@Hinami" }), "agent.close"),
-        ("agent_read", json!({ "agent": "@Lillie" }), "agent.read"),
+        (
+            "worker_close",
+            json!({ "agents": "@Hinami" }),
+            "agent.close",
+        ),
+        ("worker_read", json!({ "agent": "@Lillie" }), "agent.read"),
         ("memory_list", json!({}), "memory.list"),
         (
             "mcp_sikemux-tools_page_show",
@@ -2283,7 +2295,7 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
     assert_eq!(
         captured.locked()[1].1,
         json!({ "agents": ["@Hinami"] }),
-        "agent_close coerces single string to string[]"
+        "worker_close coerces single string to string[]"
     );
 
     // call(name: "guide") delegates directly to guide instead of rejecting.
@@ -2301,16 +2313,16 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         "{schema_text}"
     );
 
-    // guide(tool: "agent_send") returns the focused action schema directly.
+    // guide(tool: "worker_steer") returns the focused action schema directly.
     let guide_flat = call_gateway(
         &offer,
         &unreachable_app,
         &unreachable_app,
         "guide",
-        &json!({ "tool": "agent_send" }),
+        &json!({ "tool": "worker_steer" }),
     );
     assert_eq!(guide_flat["isError"], json!(false), "{guide_flat}");
-    assert!(field(&guide_flat["content"][0], "text").contains("agent (action: \"send\")"));
+    assert!(field(&guide_flat["content"][0], "text").contains("worker (action: \"steer\")"));
 
     // Unambiguous missing action in call_gateway infers the single matching action.
     let inferred = call_gateway(
@@ -2318,19 +2330,19 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         &unreachable_app,
         &record,
         GATEWAY_CALL,
-        &json!({ "name": "agent", "arguments": { "title": "Audit", "prompt": "Check logs" } }),
+        &json!({ "name": "worker", "arguments": { "title": "Audit", "prompt": "Check logs" } }),
     );
     assert_eq!(inferred["isError"], json!(false), "{inferred}");
     assert_eq!(captured.locked().last().unwrap().0, "agent.spawn");
 
-    // Ambiguous missing action (e.g. agents shared by close/stop/wait, or empty) still fails cleanly.
+    // Ambiguous missing action (e.g. agents shared by close/stop, or empty) still fails cleanly.
     for args in [json!({}), json!({ "agents": ["@Hinami"] })] {
         let ambiguous = call_gateway(
             &offer,
             &unreachable_app,
             &unreachable_app,
             GATEWAY_CALL,
-            &json!({ "name": "agent", "arguments": args }),
+            &json!({ "name": "worker", "arguments": args }),
         );
         assert_eq!(ambiguous["isError"], json!(true), "{ambiguous}");
         let amb_text = field(&ambiguous["content"][0], "text");
@@ -2341,8 +2353,8 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         assert!(amb_text.contains("Actions (* = required):"), "{amb_text}");
     }
 
-    // Top-5 parameter coercions: ask.choices string[] + ask.title >30 chars, trigger.add in/ci/process,
-    // agent.list models: bool, who_wrote integer target, task.update [id].
+    // Top-5 parameter coercions: ask.choices string[] + ask.title >30 chars, wait.schedule in/ci/process,
+    // worker.list models: bool, who_wrote integer target, work.update [id].
     let ask_res = call_gateway(
         &offer,
         &unreachable_app,
@@ -2373,9 +2385,9 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         &record,
         GATEWAY_CALL,
         &json!({
-            "name": "trigger",
+            "name": "wait",
             "arguments": {
-                "action": "add",
+                "action": "schedule",
                 "title": "Check CI",
                 "prompt": "Check CI run",
                 "in": "2h",
@@ -2397,7 +2409,7 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         &unreachable_app,
         &record,
         GATEWAY_CALL,
-        &json!({ "name": "agent", "arguments": { "action": "list", "models": true } }),
+        &json!({ "name": "worker", "arguments": { "action": "list", "models": true } }),
     );
     assert_eq!(models_true["isError"], json!(false), "{models_true}");
     assert_eq!(captured.locked().last().unwrap().1["models"], json!("all"));
@@ -2415,15 +2427,18 @@ fn layer0_forgiving_dispatch_and_coercion_handles_top_production_failures() {
         json!("48896139575")
     );
 
-    let task_res = call_gateway(
+    let work_res = call_gateway(
         &offer,
         &unreachable_app,
         &record,
         GATEWAY_CALL,
-        &json!({ "name": "task", "arguments": { "action": "update", "task": [2904], "status": "done" } }),
+        &json!({ "name": "work", "arguments": { "action": "update", "task": [2904], "status": "done" } }),
     );
-    assert_eq!(task_res["isError"], json!(false), "{task_res}");
-    assert_eq!(captured.locked().last().unwrap().1["task"], json!(2904));
+    assert_eq!(work_res["isError"], json!(false), "{work_res}");
+    assert_eq!(
+        captured.locked().last().unwrap().1["work_id"],
+        json!("work_2904")
+    );
 }
 
 #[test]
@@ -2479,7 +2494,15 @@ fn antigravity_top8_native_families_marked_always_load_and_plugins_stay_lazy() {
         None,
         "bitbucket must remain lazy on Antigravity: {bb_decl}"
     );
-    for gateway_only in ["memory", "space", "process", "vault", "who_wrote"] {
+    for gateway_only in [
+        "browser",
+        "decide",
+        "memory",
+        "space",
+        "process",
+        "vault",
+        "who_wrote",
+    ] {
         assert!(
             decls
                 .iter()
@@ -2488,14 +2511,14 @@ fn antigravity_top8_native_families_marked_always_load_and_plugins_stay_lazy() {
         );
     }
 
-    // Eager Hybrid Gateway byte budget stays lean (plugins stay lazy).
+    // Eager 6-verb contract stays far below the old 16.5 KB budget (plugins stay lazy).
     let eager_bytes: usize = decls
         .iter()
         .filter(|decl| decl.pointer("/_meta/antigravity~1alwaysLoad") == Some(&json!(true)))
         .map(|decl| serde_json::to_string(decl).expect("json").len())
         .sum();
     assert!(
-        eager_bytes <= 16_500,
+        eager_bytes <= 14_000,
         "Antigravity eager schemas grew past budget: {eager_bytes} bytes"
     );
 }
@@ -2570,12 +2593,12 @@ fn hybrid_gateway_dispatches_on_demand_tools_and_aliases() {
         assert!(topic.starts_with("## agents: "), "{alias}: {topic}");
     }
 
-    // agent_spawn capability/focus aliases map onto role.
+    // worker_spawn capability/focus aliases map onto role.
     let spawn = call(
         &offer,
         &unreachable_app,
         &record,
-        "agent",
+        "worker",
         &json!({
             "action": "spawn",
             "title": "Audit Q3",
@@ -2618,30 +2641,35 @@ fn hybrid_gateway_dispatches_on_demand_tools_and_aliases() {
 fn agent_family_accepts_large_agent_batches_and_widens_bounds_across_actions() {
     let manifest = Manifest::load();
     let listed = manifest.declarations(&[], false);
-    let agent = listed
+    let worker = listed
         .iter()
-        .find(|tool| tool["name"] == "agent")
-        .expect("agent family declared");
-    let max_items = agent["inputSchema"]["properties"]["agents"]["maxItems"]
+        .find(|tool| tool["name"] == "worker")
+        .expect("worker family declared");
+    let max_items = worker["inputSchema"]["properties"]["agents"]["maxItems"]
         .as_u64()
         .expect("agents maxItems");
     assert!(
         max_items >= 100,
-        "agent family should allow closing/waiting on large batches, got {max_items}"
+        "worker family should allow closing/stopping large batches, got {max_items}"
     );
 
     let fourteen: Vec<Value> = (1..=14).map(|i| json!(format!("agent-{i}"))).collect();
-    for action in ["close", "stop", "wait"] {
+    for action in ["close", "stop"] {
         let called = manifest
             .chosen(
                 &[],
-                "agent",
+                "worker",
                 &json!({ "action": action, "agents": fourteen }),
             )
-            .expect("agent family")
-            .unwrap_or_else(|err| panic!("agent {action} with 14 agents failed: {err}"));
-        assert_eq!(called.tool.name, format!("agent_{action}"));
+            .expect("worker family")
+            .unwrap_or_else(|err| panic!("worker {action} with 14 agents failed: {err}"));
+        assert_eq!(called.tool.name, format!("worker_{action}"));
     }
+    let waited = manifest
+        .chosen(&[], "wait", &json!({ "action": "on", "agents": fourteen }))
+        .expect("wait family")
+        .unwrap_or_else(|err| panic!("wait on with 14 agents failed: {err}"));
+    assert_eq!(waited.tool.name, "wait_on");
 
     let families = vec![family::Family {
         name: "batch".into(),
@@ -2771,15 +2799,15 @@ fn merged_family_schemas_do_not_leak_enums_bounds_types_or_nested_item_fields() 
     let browser_limit = prop("browser", "limit");
     assert_eq!(browser_limit["minimum"], json!(1));
     assert_eq!(browser_limit["maximum"], json!(200));
-    let task_parent = prop("task", "parent");
-    assert_eq!(task_parent["minimum"], json!(0));
+    let work_parent = prop("work", "parent");
+    assert_eq!(work_parent["type"], json!("string"));
 
     // Array length bounds widen; optional minItems is dropped when any action omits it.
-    let agent_agents = prop("agent", "agents");
-    assert_eq!(agent_agents["minItems"], json!(1));
+    let worker_agents = prop("worker", "agents");
+    assert_eq!(worker_agents["minItems"], json!(1));
     assert!(
-        agent_agents["maxItems"].as_u64().is_some_and(|n| n >= 100),
-        "agent.agents maxItems should take the widest sibling bound: {agent_agents}"
+        worker_agents["maxItems"].as_u64().is_some_and(|n| n >= 100),
+        "worker.agents maxItems should take the widest sibling bound: {worker_agents}"
     );
     let page_paths = prop("page", "paths");
     assert!(
@@ -3233,25 +3261,32 @@ fn external_mcp_servers_stay_deferred_from_tools_list_and_discoverable_via_guide
 
 #[test]
 fn the_advisor_tool_is_listed_only_when_offered_and_stays_compact() {
-    let default_decl = Manifest::load()
+    let default_all = Manifest::load()
         .with_git(true)
         .with_advisor(false)
         .offering(false)
-        .declarations(&[], false);
+        .all_declarations(&[], false);
     assert!(
-        !default_decl.iter().any(|t| field(t, "name") == "consult"),
+        !default_all.iter().any(|t| field(t, "name") == "consult"),
         "consult must be omitted by default for frontier executors"
     );
 
-    let offered_decl = Manifest::load()
+    let offered = Manifest::load()
         .with_git(true)
         .with_advisor(true)
-        .offering(false)
-        .declarations(&[], false);
-    let consult = offered_decl
+        .offering(false);
+    assert!(
+        !offered
+            .declarations(&[], false)
+            .iter()
+            .any(|t| field(t, "name") == "consult"),
+        "consult stays lazy (gatewayOnly) so upfront tools/list pays 0 B"
+    );
+    let offered_all = offered.all_declarations(&[], false);
+    let consult = offered_all
         .iter()
         .find(|t| field(t, "name") == "consult")
-        .expect("consult should be declared when advisor is offered");
+        .expect("consult should be reachable via gateway when advisor is offered");
     let desc = field(consult, "description");
     assert!(
         desc.len() <= 160,
@@ -3267,25 +3302,32 @@ fn the_advisor_tool_is_listed_only_when_offered_and_stays_compact() {
 
 #[test]
 fn the_project_tool_is_listed_only_for_space_chief_and_stays_compact() {
-    let default_decl = Manifest::load()
+    let default_all = Manifest::load()
         .with_git(true)
         .with_space_chief(false)
         .offering(false)
-        .declarations(&[], false);
+        .all_declarations(&[], false);
     assert!(
-        !default_decl.iter().any(|t| field(t, "name") == "project"),
+        !default_all.iter().any(|t| field(t, "name") == "project"),
         "project must be omitted by default for workers and Project @Chief"
     );
 
-    let offered_decl = Manifest::load()
+    let offered = Manifest::load()
         .with_git(true)
         .with_space_chief(true)
-        .offering(false)
-        .declarations(&[], false);
-    let project = offered_decl
+        .offering(false);
+    assert!(
+        !offered
+            .declarations(&[], false)
+            .iter()
+            .any(|t| field(t, "name") == "project"),
+        "project stays lazy (gatewayOnly) so upfront tools/list pays 0 B"
+    );
+    let offered_all = offered.all_declarations(&[], false);
+    let project = offered_all
         .iter()
         .find(|t| field(t, "name") == "project")
-        .expect("project should be declared when space_chief is offered");
+        .expect("project should be reachable via gateway when space_chief is offered");
     let actions = project["inputSchema"]["properties"]["action"]["enum"]
         .as_array()
         .expect("project action enum");
@@ -3308,19 +3350,19 @@ fn the_project_tool_is_listed_only_for_space_chief_and_stays_compact() {
 #[test]
 fn the_org_tool_is_scoped_to_org_space_chief_and_stays_under_2600_bytes() {
     // Personal Space @Chief and regular workers get 0 B for `org` and `org_project_access`.
-    let personal_decl = Manifest::load()
+    let personal_all = Manifest::load()
         .with_git(true)
         .with_space_chief(true)
         .with_org_space_chief(false)
         .with_org_project_chief(false)
         .offering(false)
-        .declarations(&[], false);
+        .all_declarations(&[], false);
     assert!(
-        !personal_decl.iter().any(|t| field(t, "name") == "org"),
+        !personal_all.iter().any(|t| field(t, "name") == "org"),
         "org must not be offered to Personal Space @Chief or regular workers"
     );
     assert!(
-        !personal_decl
+        !personal_all
             .iter()
             .any(|t| field(t, "name") == "org_project_access"),
         "org_project_access must not be offered to Personal Space @Chief"
@@ -3357,18 +3399,25 @@ fn the_org_tool_is_scoped_to_org_space_chief_and_stays_under_2600_bytes() {
         "org-linked Project @Chief must only reach project_access, never Org Space @Chief actions"
     );
 
-    // Org Space @Chief gets the folded `org` tool with all Phase 1 + Phase 2 actions <= 2,600 B.
-    let org_decl = Manifest::load()
+    // Org Space @Chief gets lazy `org` via gateway (0 B upfront) with all Phase 1 + Phase 2 actions <= 2,600 B.
+    let org_manifest = Manifest::load()
         .with_git(true)
         .with_space_chief(true)
         .with_org_space_chief(true)
         .with_org_project_chief(false)
-        .offering(false)
-        .declarations(&[], false);
-    let org = org_decl
+        .offering(false);
+    assert!(
+        !org_manifest
+            .declarations(&[], false)
+            .iter()
+            .any(|t| field(t, "name") == "org"),
+        "org stays lazy (gatewayOnly) so upfront tools/list pays 0 B"
+    );
+    let org_all = org_manifest.all_declarations(&[], false);
+    let org = org_all
         .iter()
         .find(|t| field(t, "name") == "org")
-        .expect("org should be declared when org_space_chief is offered");
+        .expect("org should be reachable via gateway when org_space_chief is offered");
     let actions = org
         .pointer("/inputSchema/properties/action/enum")
         .and_then(Value::as_array)
@@ -3394,27 +3443,27 @@ fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
     let git_backed = Manifest::load().offering(false).with_git(true);
 
     let free_instructions = repo_free.instructions();
-    for forbidden in [
-        "git_commit",
-        "git commit",
-        "hand staging",
-        "servers/builds/watchers",
-        "Agents & Git",
-    ] {
+    for forbidden in ["git_commit", "git commit", "hand staging"] {
         assert!(
             !free_instructions.contains(forbidden),
             "repo-free instructions must omit '{forbidden}': {free_instructions}"
         );
     }
-    assert!(free_instructions.contains("- Agents: reach agents via `agent`"));
+    assert_eq!(
+        free_instructions.lines().count(),
+        12,
+        "repo-free system rules must stay strictly 12 lines: {free_instructions}"
+    );
+    assert!(free_instructions
+        .contains("Use the 6 verbs (`work`, `ask`, `message`, `worker`, `wait`, `page`)"));
 
     let git_instructions = git_backed.instructions();
-    for required in ["git_commit", "Agents & Git", "servers/builds/watchers"] {
-        assert!(
-            git_instructions.contains(required),
-            "git-backed instructions must retain '{required}': {git_instructions}"
-        );
-    }
+    assert!(git_instructions.contains("git_commit"));
+    assert_eq!(
+        git_instructions.lines().count(),
+        13,
+        "git-backed system rules add only the 1 conditional git line: {git_instructions}"
+    );
 
     let free_gw = repo_free.gateway_instructions(&[], false);
     assert!(!free_gw.contains("git_commit"));
@@ -3435,25 +3484,25 @@ fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
             .unwrap_or_default()
     };
 
-    let free_agent_props = prop_names(&repo_free, "agent");
+    let free_worker_props = prop_names(&repo_free, "worker");
     for git_only in ["checkout", "branch", "repo", "uncommitted"] {
         assert!(
-            !free_agent_props.iter().any(|p| p == git_only),
-            "repo-free agent schema must omit '{git_only}'"
+            !free_worker_props.iter().any(|p| p == git_only),
+            "repo-free worker schema must omit '{git_only}'"
         );
     }
-    let git_agent_props = prop_names(&git_backed, "agent");
+    let git_worker_props = prop_names(&git_backed, "worker");
     for git_only in ["checkout", "branch", "repo", "uncommitted"] {
         assert!(
-            git_agent_props.iter().any(|p| p == git_only),
-            "git-backed agent schema must retain '{git_only}'"
+            git_worker_props.iter().any(|p| p == git_only),
+            "git-backed worker schema must retain '{git_only}'"
         );
     }
 
-    assert!(!prop_names(&repo_free, "trigger").iter().any(|p| p == "ci"));
-    assert!(prop_names(&git_backed, "trigger").iter().any(|p| p == "ci"));
-    assert!(!prop_names(&repo_free, "task").iter().any(|p| p == "commit"));
-    assert!(prop_names(&git_backed, "task")
+    assert!(!prop_names(&repo_free, "wait").iter().any(|p| p == "ci"));
+    assert!(prop_names(&git_backed, "wait").iter().any(|p| p == "ci"));
+    assert!(!prop_names(&repo_free, "work").iter().any(|p| p == "commit"));
+    assert!(prop_names(&git_backed, "work")
         .iter()
         .any(|p| p == "commit"));
 
@@ -3513,7 +3562,7 @@ fn process_guide_omits_removed_loopback_ports_and_keeps_uncontained() {
 #[test]
 fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
     let manifest = Manifest::load().offering(false);
-    let spawn = manifest.tool("agent_spawn").expect("agent_spawn");
+    let spawn = manifest.tool("worker_spawn").expect("worker_spawn");
 
     assert!(
         spawn
@@ -3525,12 +3574,12 @@ fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
                 ]
             }))
             .is_ok(),
-        "batch agent_spawn with tasks should not require top-level title/prompt"
+        "batch worker_spawn with tasks should not require top-level title/prompt"
     );
 
     let missing_err = spawn
         .validate(&json!({ "role": "leaf" }))
-        .expect_err("single agent_spawn without tasks must require title/prompt");
+        .expect_err("single worker_spawn without tasks must require title/prompt");
     assert!(
         missing_err.contains("'title' is a required property"),
         "unexpected validation error without tasks: {missing_err}"
@@ -3543,7 +3592,7 @@ fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
     ] {
         assert!(
             spawn.validate(&invalid).is_err(),
-            "agent_spawn with invalid/empty tasks must fail validation when title/prompt are omitted: {invalid}"
+            "worker_spawn with invalid/empty tasks must fail validation when title/prompt are omitted: {invalid}"
         );
     }
 }
@@ -3584,24 +3633,24 @@ fn project_cwd_requires_absolute_path_and_canonicalizes_symlinks() {
 }
 
 #[test]
-fn org_and_project_get_antigravity_always_load_when_offered_and_guide_lists_exact_ops() {
-    // 1. Org Space @Chief gets antigravity/alwaysLoad on both `org` and `project`.
+fn org_and_project_stay_lazy_when_offered_and_guide_lists_exact_ops() {
+    // 1. Org Space @Chief gets `org` and `project` via lazy gateway (0 B upfront in tools/list).
     let org_manifest = Manifest::load()
         .with_git(true)
         .with_space_chief(true)
         .with_org_space_chief(true)
         .with_org_project_chief(false)
         .offering(false);
-    let decls = org_manifest.declarations(&[], false);
+    let eager_decls = org_manifest.declarations(&[], false);
+    let all_decls = org_manifest.all_declarations(&[], false);
     for scoped in ["org", "project"] {
-        let decl = decls
-            .iter()
-            .find(|d| field(d, "name") == scoped)
-            .unwrap_or_else(|| panic!("expected {scoped} in org space chief declarations"));
-        assert_eq!(
-            decl.pointer("/_meta/antigravity~1alwaysLoad"),
-            Some(&json!(true)),
-            "{scoped} must be eagerly loaded on Antigravity when offered: {decl}"
+        assert!(
+            !eager_decls.iter().any(|d| field(d, "name") == scoped),
+            "{scoped} stays lazy (gatewayOnly) so upfront tools/list stays compact"
+        );
+        assert!(
+            all_decls.iter().any(|d| field(d, "name") == scoped),
+            "expected {scoped} in org space chief gateway declarations"
         );
     }
 
@@ -3691,4 +3740,132 @@ fn org_and_project_get_antigravity_always_load_when_offered_and_guide_lists_exac
             "concurrent offer resolution must preserve all four offers in rebuilt manifest"
         );
     }
+}
+
+#[test]
+fn all_manifest_hints_match_declared_tools_and_params() {
+    let manifest = Manifest::load()
+        .with_resources(true)
+        .with_advisor(true)
+        .with_space_chief(true)
+        .with_org_space_chief(true)
+        .offering(true);
+
+    assert!(
+        !sikemux_base::cli::tool_hints::ALL_HINTS.is_empty(),
+        "manifest-generated tool hints must not be empty"
+    );
+
+    for &(const_name, hint) in sikemux_base::cli::tool_hints::ALL_HINTS {
+        let (call_name, inner) = hint
+            .split_once('(')
+            .and_then(|(head, rest)| rest.strip_suffix(')').map(|body| (head.trim(), body)))
+            .unwrap_or_else(|| panic!("{const_name}: unexpected hint shape '{hint}'"));
+
+        let (tool_name, args_str) = if call_name == "call" {
+            let after_name = inner
+                .split_once("name: \"")
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| panic!("{const_name}: call hint missing name: '{hint}'"));
+            let (target, rest) = after_name
+                .split_once('"')
+                .unwrap_or_else(|| panic!("{const_name}: unclosed call name: '{hint}'"));
+            let args_body = rest
+                .split_once("arguments: {")
+                .and_then(|(_, r)| r.trim_end().strip_suffix('}'))
+                .unwrap_or_else(|| panic!("{const_name}: call hint missing arguments: '{hint}'"));
+            (target, args_body)
+        } else {
+            (call_name, inner)
+        };
+
+        let mut action: Option<&str> = None;
+        let mut keys: Vec<&str> = Vec::new();
+        for segment in args_str.split(',') {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = seg.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key == "action" {
+                    action = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+                } else if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    keys.push(key);
+                }
+            }
+        }
+
+        let resolved_name = match action {
+            Some(act) => format!("{tool_name}_{act}"),
+            None => tool_name.to_owned(),
+        };
+        let tool = manifest.tool(&resolved_name).unwrap_or_else(|| {
+            panic!("{const_name}: hint '{hint}' references undeclared tool '{resolved_name}'")
+        });
+        for key in keys {
+            assert!(
+                tool.takes(key),
+                "{const_name}: hint '{hint}' references undeclared param '{key}' on '{resolved_name}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn canonical_work_id_is_unified_across_six_verbs_and_coerced_from_legacy_aliases() {
+    let manifest = Manifest::load().offering(false);
+    let legacy_keys = [
+        "workId",
+        "workRequestId",
+        "taskId",
+        "requestId",
+        "task",
+        "work",
+    ];
+    for tool_name in [
+        "work_create",
+        "work_read",
+        "work_claim",
+        "work_update",
+        "work_close",
+        "ask",
+        "message",
+        "worker_spawn",
+        "worker_steer",
+        "wait_schedule",
+        "wait_barrier",
+        "page_show",
+    ] {
+        let tool = manifest
+            .tool(tool_name)
+            .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+        if tool_name != "work_create" {
+            assert!(
+                tool.takes("work_id"),
+                "{tool_name} must accept canonical work_id"
+            );
+        }
+        for legacy in legacy_keys {
+            assert!(
+                !tool.takes(legacy),
+                "{tool_name} must not declare legacy work ID key '{legacy}'"
+            );
+        }
+    }
+
+    let work_update = manifest.tool("work_update").expect("work_update");
+    assert_eq!(
+        work_update.settle(json!({ "work_id": 42, "status": "done" })),
+        json!({ "work_id": "work_42", "status": "done" })
+    );
+    assert_eq!(
+        work_update.settle(json!({ "work_id": "#42", "status": "done" })),
+        json!({ "work_id": "work_42", "status": "done" })
+    );
+    assert_eq!(
+        work_update.settle(json!({ "workId": "work_abc", "status": "done" })),
+        json!({ "work_id": "work_abc", "status": "done" })
+    );
 }

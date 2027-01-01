@@ -1354,14 +1354,12 @@ async fn ask_mentioning_expired_aws_sso_auto_sends_aws_sign_in_card_only() {
     };
 
     let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
-    assert_eq!(reply["signInShown"], json!(true));
-    assert_eq!(reply["signInConnectors"], json!(["AWS"]));
+    assert_eq!(reply["delivery"], json!("saved_and_notified"));
     assert!(
-        reply["note"]
+        reply["next"]
             .as_str()
-            .unwrap_or_default()
-            .contains("in-chat sign-in card for AWS"),
-        "unexpected note: {reply}"
+            .is_some_and(|next| next.contains("do_not_retry")),
+        "unexpected receipt: {reply}"
     );
 
     let (card, _) = waiting(&core, chief_id).expect("AWS sign-in card should be open");
@@ -1839,11 +1837,8 @@ async fn ask_skips_auto_sign_in_for_stage_lead_and_non_blocking_asks() {
         project: project_str,
     };
     let fyi_reply = super::super::questions::ask(&core, &fyi_ask).await.unwrap();
-    assert_eq!(fyi_reply["askedOf"], json!("the person"));
-    assert!(
-        fyi_reply.get("signInShown").is_none(),
-        "blocked: false ask must not emit a sign-in card: {fyi_reply}"
-    );
+    assert_eq!(fyi_reply["delivery"], json!("saved_and_notified"));
+    assert_eq!(fyi_reply["next"], json!("continue (do_not_retry)"));
     assert!(waiting(&core, lead_id).is_none());
 }
 
@@ -1888,8 +1883,7 @@ async fn slack_ask_emits_only_builtin_slack_even_when_slack_mcp_is_configured() 
         project: project.path.to_string_lossy().into_owned(),
     };
     let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
-    assert_eq!(reply["signInShown"], json!(true));
-    assert_eq!(reply["signInConnectors"], json!(["Slack"]));
+    assert_eq!(reply["delivery"], json!("saved_and_notified"));
     let (card, _) = waiting(&core, agent_id).expect("Slack sign-in card should be open");
     assert_eq!(card.connectors.len(), 1);
     assert_eq!(card.connectors[0].id, "sikemux.slack");

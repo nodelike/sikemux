@@ -276,7 +276,7 @@ async fn a_working_turn_with_an_open_ask_stays_working_until_idle() {
     )
     .await
     .expect("asked");
-    let call_id = asked["questionId"].as_str().expect("questionId").to_owned();
+    let call_id = asked["id"].as_str().expect("id").to_owned();
     crate::server::questions::settle(&core);
     assert!(core.needs_person("chief"));
 

@@ -284,7 +284,10 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
         capped.text.chars().count()
     );
     assert!(
-        capped.text.contains("more via agent_list"),
+        capped.text.contains(&format!(
+            "more via {}",
+            sikemux_base::cli::tool_hints::WORKER_LIST_ALL
+        )),
         "expected overflow note: {}",
         capped.text
     );

@@ -280,8 +280,14 @@ pub(super) fn note_elsewhere(core: &Core, caller: &str, id: &str) -> Option<Stri
             format!("CLI: {cli}"),
             format!("Status: {}", display::status_label(mate.status)),
             format!("Working on: {}", shown.title),
-            format!("To message it, call agent_send with to \"{to}\"."),
-            format!("To read what it said, call agent_read with agent \"{to}\"."),
+            format!(
+                "To message it, call {}.",
+                sikemux_base::cli::tool_hints::message_to(&to)
+            ),
+            format!(
+                "To read what it said, call {}.",
+                sikemux_base::cli::tool_hints::worker_read_target(&to)
+            ),
         ]
         .join("\n"),
     )
@@ -493,7 +499,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let open_ask_id = ask_res["questionId"].as_str().unwrap().to_owned();
+        let open_ask_id = ask_res["id"].as_str().unwrap().to_owned();
         index.link_calls(&["art-asked".to_owned()], &open_ask_id);
 
         // Non-chief worker still gets None.
@@ -589,7 +595,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let snoozed_id = snoozed_res["questionId"].as_str().unwrap().to_owned();
+        let snoozed_id = snoozed_res["id"].as_str().unwrap().to_owned();
         crate::server::questions::settle(&core);
         person_calls::snooze(
             &core,

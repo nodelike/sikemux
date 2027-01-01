@@ -212,7 +212,7 @@ async fn only_the_chief_retires_a_persons_rule_as_now_a_check_and_agents_only_on
     let mut worker = Agent::open(&socket, &worker_id).await;
 
     let card = worker
-        .tool("task.add", json!({ "title": "Cache", "claim": true }))
+        .tool("work.create", json!({ "title": "Cache", "claim": true }))
         .await;
     let card = number_after(&card, "\"task\":").unwrap_or_else(|| panic!("{card}"));
     let decided = worker
@@ -347,7 +347,7 @@ async fn why_answers_a_broad_question_with_the_newest_decisions_and_a_specific_m
         .expect("a worker starts");
     let mut worker = Agent::open(&socket, &worker_id).await;
     worker
-        .tool("task.add", json!({ "title": "Share", "claim": true }))
+        .tool("work.create", json!({ "title": "Share", "claim": true }))
         .await;
     let decided = worker
         .tool(
@@ -420,7 +420,7 @@ async fn an_overrule_undone_while_the_chief_sleeps_after_a_restart_shows_undone_
         .expect("a worker starts");
     let mut worker = Agent::open(&socket, &worker_id).await;
     worker
-        .tool("task.add", json!({ "title": "Totals", "claim": true }))
+        .tool("work.create", json!({ "title": "Totals", "claim": true }))
         .await;
     for text in ["Use the old path", "Use the staging database"] {
         let decided = worker
@@ -498,7 +498,7 @@ async fn a_decision_an_agent_records_shows_in_its_chat_until_overruled_then_undo
         .expect("a worker starts");
     let mut worker = Agent::open(&socket, &worker_id).await;
     let added = worker
-        .tool("task.add", json!({ "title": "Totals", "claim": true }))
+        .tool("work.create", json!({ "title": "Totals", "claim": true }))
         .await;
     let added: Value = (added.split_once("tool answered: "))
         .and_then(|(_, answer)| serde_json::from_str(answer).ok())
@@ -980,7 +980,10 @@ async fn picked_then_woken(config_id: &str, value: &str) -> Woken {
     let mut sender = Agent::open(&socket, &sender_id).await;
     let letter = json!({ "to": picker_id, "text": "which effort do you run at?" });
     let sent = sender.tool("agent.send", letter).await;
-    assert!(sent.contains("woke it"), "{sent}");
+    assert!(
+        sent.contains("\"delivery\":\"scheduled\"") && sent.contains("do_not_retry"),
+        "{sent}"
+    );
     let mut woken = Agent::open(&socket, &picker_id).await;
     let said = woken.chat.until_said("at effort").await;
     Woken {

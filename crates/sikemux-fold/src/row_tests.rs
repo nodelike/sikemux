@@ -351,8 +351,15 @@ fn connector_and_builtin_aliases_fill_crisp_subjects() {
         Some("other"),
         json!({ "action": "update", "id": 2188, "note": "Landed" }),
     );
-    assert_eq!(task_upd.target, "task #2188");
+    assert_eq!(task_upd.target, "2188");
     assert_eq!(task_upd.detail.as_deref(), Some("Landed"));
+    let work_upd = row_of(
+        "mcp__sikemux-tools__work",
+        Some("other"),
+        json!({ "action": "update", "work_id": "work_2188", "result": "Landed" }),
+    );
+    assert_eq!(work_upd.target, "work_2188");
+    assert_eq!(work_upd.detail.as_deref(), Some("Landed"));
     assert_eq!(
         row_of(
             "mcp__sikemux-tools__trigger",
@@ -360,7 +367,7 @@ fn connector_and_builtin_aliases_fill_crisp_subjects() {
             json!({ "action": "remove", "id": 6262 })
         )
         .target,
-        "remove #6262"
+        "wait #6262"
     );
     assert_eq!(
         row_of(
