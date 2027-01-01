@@ -73,12 +73,6 @@ const ESCAPE: &[u8] = b"\x1b";
 const A2A_HOURLY_WINDOW_MS: u64 = 60 * 60 * 1000;
 const A2A_BUCKET_MS: u64 = 60 * 1000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct A2ASpendCapError {
-    pub(crate) reason: String,
-    pub(crate) transient_hourly: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct SwarmSafety {
     state: Mutex<State>,
@@ -752,66 +746,6 @@ pub(crate) fn a2a_thread_of_agent(core: &Core, agent_id: &str) -> Option<String>
         .a2a_agent_thread
         .get(agent_id)
         .cloned()
-}
-
-/// Checks whether admitting another external A2A turn on `thread_id` would exceed either the
-/// per-thread spend cap or the rolling hourly A2A spend cap.
-pub(crate) fn check_a2a_spend_cap(core: &Core, thread_id: &str) -> Result<(), A2ASpendCapError> {
-    let now = epoch_ms();
-    let mut state = core.swarm_safety().state.locked();
-    prune_a2a_hourly_locked(&mut state, now);
-    let (thread_cap, hourly_cap) = effective_a2a_caps(&state);
-    let thread_spend = state
-        .a2a_thread_spend_usd
-        .get(thread_id)
-        .copied()
-        .unwrap_or(0.0);
-    if thread_cap > 0.0 && thread_spend + 1e-9 >= thread_cap {
-        return Err(A2ASpendCapError {
-            reason: format!("A2A thread spend cap reached (${thread_spend:.2} / ${thread_cap:.2})"),
-            transient_hourly: false,
-        });
-    }
-    let hourly_spend: f64 = state.a2a_hourly_buckets.iter().map(|(_, usd)| *usd).sum();
-    if hourly_cap > 0.0 && hourly_spend + 1e-9 >= hourly_cap {
-        return Err(A2ASpendCapError {
-            reason: format!("A2A hourly spend cap reached (${hourly_spend:.2} / ${hourly_cap:.2})"),
-            transient_hourly: true,
-        });
-    }
-    Ok(())
-}
-
-/// Returns `(thread_spend_usd, rolling_hourly_a2a_spend_usd)` for `thread_id`.
-pub(crate) fn a2a_spend_snapshot(core: &Core, thread_id: &str) -> (f64, f64) {
-    let now = epoch_ms();
-    let mut state = core.swarm_safety().state.locked();
-    prune_a2a_hourly_locked(&mut state, now);
-    let thread_spend = state
-        .a2a_thread_spend_usd
-        .get(thread_id)
-        .copied()
-        .unwrap_or(0.0);
-    let hourly_spend: f64 = state.a2a_hourly_buckets.iter().map(|(_, usd)| *usd).sum();
-    (thread_spend, hourly_spend)
-}
-
-#[cfg(test)]
-pub(crate) fn set_a2a_spend_caps_for_test(
-    core: &Core,
-    thread_cap_usd: Option<f64>,
-    hourly_cap_usd: Option<f64>,
-) {
-    let mut state = core.swarm_safety().state.locked();
-    state.a2a_thread_cap_usd = thread_cap_usd;
-    state.a2a_hourly_cap_usd = hourly_cap_usd;
-}
-
-#[cfg(test)]
-pub(crate) fn set_a2a_block_for_test(core: &Core, frozen: bool, hard_limit_tripped: bool) {
-    let mut state = core.swarm_safety().state.locked();
-    state.frozen = frozen;
-    state.hard_limit_tripped = hard_limit_tripped;
 }
 
 pub(crate) fn mark_read_only(core: &Core, agent_id: &str) {

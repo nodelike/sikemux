@@ -721,37 +721,6 @@ impl PageIndex {
         });
     }
 
-    /// Indexes an artifact, chat snapshot, or screenshot received from a teammate.
-    pub(crate) fn add_received(&self, shown: &Shown, sender: &PageSender) -> Result<(), String> {
-        let now = epoch_ms() as i64;
-        let sender_json = serde_json::to_string(sender).map_err(|error| error.to_string())?;
-        let version_group =
-            canonical_version_group(&shown.id, &shown.project, &shown.agent, &shown.title, true);
-        self.with(|connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT OR REPLACE INTO pages
-                    (id, title, project, agent, name, at, ask, seen, pinned, starred,
-                     from_teammate, version_group, version, asset_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6, 0, 0, ?7, ?8, 1, 'artifact')",
-                params![
-                    shown.id,
-                    shown.title,
-                    shown.project,
-                    shown.agent,
-                    shown.name,
-                    now,
-                    sender_json,
-                    version_group,
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.commit().map_err(|error| error.to_string())
-        })
-    }
-
     /// Marks a received item as read (clears the unread dot) when opened.
     pub(crate) fn mark_received_read(&self, id: &str) -> Result<bool, String> {
         self.with(|connection| {
@@ -782,49 +751,6 @@ impl PageIndex {
                 )
                 .map_err(|error| error.to_string())?;
             Ok(true)
-        })
-    }
-
-    /// Reads the `PageSender` metadata of a received page, if any.
-    pub(crate) fn sender_of(&self, id: &str) -> Option<PageSender> {
-        self.with(|connection| {
-            let raw: Option<String> = connection
-                .query_row(
-                    "SELECT from_teammate FROM pages WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-                .flatten();
-            Ok(raw.and_then(|json| sikemux_base::json::from_str::<PageSender>(&json).ok()))
-        })
-        .ok()
-        .flatten()
-    }
-
-    /// Removes a received page by id (used by 3s Undo), returning its sender metadata if present.
-    pub(crate) fn remove_received(&self, id: &str) -> Result<Option<PageSender>, String> {
-        self.with(|connection| {
-            let tx = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            let raw: Option<String> = tx
-                .query_row(
-                    "SELECT from_teammate FROM pages WHERE id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|error| error.to_string())?
-                .flatten();
-            let Some(raw) = raw else {
-                return Ok(None);
-            };
-            tx.execute("DELETE FROM pages WHERE id = ?1", [id])
-                .map_err(|error| error.to_string())?;
-            tx.commit().map_err(|error| error.to_string())?;
-            Ok(sikemux_base::json::from_str::<PageSender>(&raw).ok())
         })
     }
 

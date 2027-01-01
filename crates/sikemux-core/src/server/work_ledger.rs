@@ -613,19 +613,17 @@ impl WorkLedger {
     }
 }
 
+pub(crate) type WorkLedgerWriteKeyFuture<'a> =
+    Pin<Box<dyn Future<Output = CoreResult<(u32, WorkLedgerKey)>> + Send + 'a>>;
+pub(crate) type WorkLedgerReadKeyFuture<'a> =
+    Pin<Box<dyn Future<Output = CoreResult<WorkLedgerKey>> + Send + 'a>>;
+
 /// Abstracts ScopeEpoch key derivation so live `ScopeKeyManager` and deterministic tests share the
 /// exact same E2EE sealing, AAD binding, and CAS convergence engine.
 pub(crate) trait WorkLedgerKeyProvider: Send + Sync {
-    fn write_key<'a>(
-        &'a self,
-        scope_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = CoreResult<(u32, WorkLedgerKey)>> + Send + 'a>>;
+    fn write_key<'a>(&'a self, scope_id: &'a str) -> WorkLedgerWriteKeyFuture<'a>;
 
-    fn read_key<'a>(
-        &'a self,
-        scope_id: &'a str,
-        epoch: u32,
-    ) -> Pin<Box<dyn Future<Output = CoreResult<WorkLedgerKey>> + Send + 'a>>;
+    fn read_key<'a>(&'a self, scope_id: &'a str, epoch: u32) -> WorkLedgerReadKeyFuture<'a>;
 }
 
 /// Live ScopeEpoch key provider backed by the server's cached `ScopeKeyManager`.
@@ -966,6 +964,7 @@ where
 
 /// Appends an idempotent encrypted event to `work_id`, optionally applying an atomic CAS snapshot
 /// update (`mutate`) in the same transaction on the server.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn append_canonical_event<F>(
     api: &dyn WorkLedgerApi,
     keys: &dyn WorkLedgerKeyProvider,
@@ -3300,7 +3299,7 @@ fn allowed_screenshot_roots(core: &Core) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     for root in candidates {
-        if let Ok(canon) = std::fs::canonicalize(&root) {
+        if let Ok(canon) = sikemux_process::files::real_path(&root) {
             if !out.contains(&canon) {
                 out.push(canon);
             }
@@ -3335,9 +3334,15 @@ async fn read_validated_screenshot_file(
         )));
     }
 
-    let canon = tokio::fs::canonicalize(raw_path).await.map_err(|err| {
-        CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
-    })?;
+    let raw_owned = raw_path.to_path_buf();
+    let canon = tokio::task::spawn_blocking(move || sikemux_process::files::real_path(&raw_owned))
+        .await
+        .map_err(|err| {
+            CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
+        })?
+        .map_err(|err| {
+            CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
+        })?;
     if is_secret_file_path(&canon.to_string_lossy()) {
         return Err(CoreError::from(
             "screenshot path resolves to a restricted secret or credential location",

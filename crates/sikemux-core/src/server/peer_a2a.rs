@@ -512,7 +512,7 @@ pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThre
         .iter()
         .map(|record| summarize_thread(core, record))
         .collect();
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     out
 }
 

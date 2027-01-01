@@ -21,6 +21,7 @@ use super::shares;
 
 pub(crate) use ask::with_teammates;
 #[cfg(test)]
+#[cfg(test)]
 use directory::shared_folder;
 pub(crate) use directory::{
     batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,

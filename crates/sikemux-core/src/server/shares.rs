@@ -728,6 +728,7 @@ pub(crate) fn share_keys(core: &Core, path: &Path) -> Vec<String> {
 }
 
 /// Checks whether `target_key` matches `path`'s active `org_project_key`.
+#[cfg(test)]
 pub(crate) fn match_share_key(
     core: &Core,
     path: &Path,

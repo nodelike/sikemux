@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
-use sikemux_accounts::peer::{SharedAgentIntent, SharedBaton};
+use sikemux_accounts::peer::SharedBaton;
+#[cfg(test)]
 use sikemux_git::remote::ChildRepo;
 use sikemux_process::sync::Locked;
-use sikemux_view::task_list::{SharedBy, TaskOf, TeammateTask};
+use sikemux_view::task_list::{SharedBy, TeammateTask};
 use sikemux_view::teammates::Teammate;
 
 use crate::server::parts::Parts;
@@ -68,10 +69,8 @@ pub(crate) struct TeammateActiveRow {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TeammateTaskRow {
-    pub id: u64,
     pub title: String,
     pub section: sikemux_view::task_list::TaskSection,
-    pub holder: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -348,25 +347,13 @@ pub(crate) fn teammates_summary(
     Some((Value::Array(rows), text))
 }
 
-pub(crate) struct TeammateTaskTarget {
-    pub task: TeammateTask,
-}
-
 pub(crate) struct TeammateBoardTarget {
     pub person: Teammate,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub ask_target: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub project_key: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub repo: Option<String>,
     pub focus: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub active: Vec<SharedAgentIntent>,
 }
 
 pub(crate) enum TeammateLookup {
-    Task(Box<TeammateTaskTarget>),
     Board(Box<TeammateBoardTarget>),
     Error(String),
     NotFound,
@@ -424,28 +411,15 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, wanted: &str) -> Teamm
     let Some(&tm) = matched.first() else {
         return TeammateLookup::NotFound;
     };
-    let project_key = tm.shared_keys.first().cloned().unwrap_or_default();
     TeammateLookup::Board(Box::new(TeammateBoardTarget {
         person: tm.person.clone(),
         ask_target: tm.ask_target.clone(),
-        project_key,
-        repo: tm.shared_repos.first().cloned(),
         focus,
-        active: Vec::new(),
     }))
 }
 
 pub(crate) fn teammate_hint(core: &Core, folder: &str, wanted: &str) -> Option<String> {
     match resolve_teammate(core, folder, wanted) {
-        TeammateLookup::Task(target) => {
-            let TaskOf::Task { id } = target.task.row.of else {
-                return None;
-            };
-            Some(format!(
-                "Task #{id} belongs to {}; coordinate via the shared Work Ledger or agent_send.",
-                target.task.person.name
-            ))
-        }
         TeammateLookup::Board(board) => {
             let target = match &board.focus {
                 Some(focus) => format!("{}#@{focus}", board.ask_target),
@@ -626,6 +600,7 @@ pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, 
     out
 }
 
+#[cfg(test)]
 pub(crate) fn shared_folder(
     core: &Core,
     org: &str,
@@ -648,31 +623,6 @@ pub(crate) fn shared_folder(
         }
         if shares::match_share_key(core, &known.path, project).is_some() {
             return Some((folder, None));
-        }
-    }
-    None
-}
-
-pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) -> Option<String> {
-    if let Some((folder, _)) = shared_folder(core, org, project_key) {
-        return Some(folder);
-    }
-    for known in core.workspaces().projects() {
-        let folder = known.path.to_string_lossy().into_owned();
-        let org_matches = known
-            .org_project
-            .as_ref()
-            .is_some_and(|link| shares::orgs_equal(core, &link.org_id, org))
-            || shares::space_home_org(core, &folder)
-                .is_some_and(|space_org| shares::orgs_equal(core, &space_org, org))
-            || shares::shared_with(core, &folder)
-                .as_deref()
-                .is_some_and(|shared| shares::orgs_equal(core, shared, org));
-        if !org_matches {
-            continue;
-        }
-        if shares::match_share_key(core, &known.path, project_key).is_some() {
-            return Some(folder);
         }
     }
     None

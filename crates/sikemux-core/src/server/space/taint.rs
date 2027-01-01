@@ -347,9 +347,6 @@ impl TaintRegistry {
         self.bump_epoch();
     }
 
-    #[cfg(test)]
-    pub(crate) fn inherit_untrusted(&self, _from_agent: &str, _to_agent: &str) {}
-
     pub(crate) fn inherit_external_chat(&self, from_agent: &str, to_agent: &str) {
         if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
             return;

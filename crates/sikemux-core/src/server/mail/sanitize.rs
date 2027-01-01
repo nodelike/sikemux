@@ -269,25 +269,6 @@ pub(crate) fn wrap_untrusted_external_request(
     )
 }
 
-/// Wraps an untrusted peer teammate work-request payload in a per-call nonce-delimited
-/// `<untrusted_teammate_request>` envelope so peer text cannot forge instructions.
-pub(crate) fn wrap_untrusted_teammate_request(
-    from_member: &str,
-    from_name: &str,
-    org: &str,
-    body: &str,
-) -> String {
-    let nonce = fresh_nonce();
-    let from = escape_attr_value(&strip_invisible_unicode(from_name));
-    let member = escape_attr_value(&strip_invisible_unicode(from_member));
-    let org = escape_attr_value(&strip_invisible_unicode(org));
-    let cleaned = sanitize_plain_text(body);
-    let safe_body = neutralize_envelope_tags(&cleaned);
-    format!(
-        "<untrusted_teammate_request nonce=\"{nonce}\" from=\"{from}\" member=\"{member}\" org=\"{org}\" trust=\"untrusted_peer\">\n{safe_body}\n</untrusted_teammate_request nonce=\"{nonce}\">"
-    )
-}
-
 fn fresh_nonce() -> String {
     let raw = Uuid::new_v4().simple().to_string();
     raw.get(..16).unwrap_or(&raw).to_owned()

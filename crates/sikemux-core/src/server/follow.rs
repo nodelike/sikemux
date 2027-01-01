@@ -1003,32 +1003,6 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     if let Some(question) = &question {
         let project = super::caller::project_of(core, request);
         match super::peer::resolve_teammate(core, &project, &agent) {
-            super::peer::TeammateLookup::Task(task) => {
-                let target_handle = format!("{}#@Chief", task.task.person.member);
-                let body = match task.task.row.of {
-                    sikemux_view::task_list::TaskOf::Task { id } => {
-                        format!("[Re: task #{id} — {}]\n{question}", task.task.row.title)
-                    }
-                    _ => format!("[Re: {}]\n{question}", task.task.row.title),
-                };
-                if let Some(res) = super::messages::try_send_peer_a2a(
-                    core,
-                    request,
-                    &caller,
-                    &target_handle,
-                    body,
-                    None,
-                    false,
-                )
-                .await
-                {
-                    return res;
-                }
-                return Err(format!(
-                    "could not reach {} via active A2A for that task",
-                    task.task.person.name
-                ));
-            }
             super::peer::TeammateLookup::Board(board) => {
                 let to_agent = board
                     .focus

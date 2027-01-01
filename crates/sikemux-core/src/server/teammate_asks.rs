@@ -357,7 +357,7 @@ pub(crate) async fn list_a2a_trust(
             .filter(|r| filter.is_none_or(|o| super::shares::orgs_equal(&core, &r.org, o)))
             .map(|r| record_to_entry(&core, &r))
             .collect();
-        entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries.sort_by_key(|a| a.name.to_lowercase());
         Ok(entries)
     })
     .await
