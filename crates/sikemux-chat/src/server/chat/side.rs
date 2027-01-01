@@ -108,7 +108,8 @@ fn digest(
     ];
     lines.extend(title.map(|title| format!("Working on: {title}")));
     lines.push(format!(
-        "To read more of what it said, call agent_read with agent \"{id}\"."
+        "To read more of what it said, call `{}`.",
+        sikemux_base::cli::tool_hints::worker_read_target(id)
     ));
     let mut kept = Vec::new();
     let mut room = DIGEST_CHARS;

@@ -585,6 +585,8 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         // Pure read-only harness, process, workspace, and inspection methods.
         "process.read"
         | "events.wait"
+        | "wait.on"
+        | "wait.list"
         | "workspace.inspect"
         | "setup.check"
         | "app.console"
@@ -608,7 +610,13 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "agent.wait"
         | "agent.wrote"
         | "agent.why"
+        | "worker.list"
+        | "worker.sessions"
+        | "worker.read"
+        | "worker.wrote"
+        | "worker.why"
         | "task.list"
+        | "work.read"
         | "memory.list"
         | "research.read.source"
         | "trigger.list"
@@ -665,6 +673,7 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
             Some("read_source")
         ),
         "task" => !matches!(params.get("action").and_then(Value::as_str), Some("list")),
+        "work" => !matches!(params.get("action").and_then(Value::as_str), Some("read")),
         "project" => !matches!(
             params.get("action").and_then(Value::as_str),
             Some("list" | "plan")
@@ -703,6 +712,18 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
             params.get("action").and_then(Value::as_str),
             Some("list" | "sessions" | "read" | "wait")
         ),
+        "worker" => !matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("list" | "sessions" | "read")
+        ),
+        "wait" => match params.get("action").and_then(Value::as_str) {
+            Some("on" | "list") => false,
+            Some("barrier") => !matches!(
+                params.get("op").and_then(Value::as_str),
+                None | Some("list")
+            ),
+            _ => true,
+        },
         "trigger" => !matches!(params.get("action").and_then(Value::as_str), Some("list")),
         "page" => !matches!(
             params.get("action").and_then(Value::as_str),
@@ -1908,5 +1929,44 @@ mod tests {
 
         assert!(wal.acknowledge_reconciled(&remote_call));
         assert!(wal.reconciliation_directive("agent-remote").is_none());
+    }
+
+    #[test]
+    fn phase4_six_verb_read_only_tools_skip_wal() {
+        for (method, params) in [
+            ("work.read", json!({})),
+            ("wait.on", json!({})),
+            ("wait.list", json!({})),
+            ("worker.list", json!({})),
+            ("worker.read", json!({})),
+            ("worker.sessions", json!({})),
+            ("work", json!({ "action": "read" })),
+            ("worker", json!({ "action": "list" })),
+            ("worker", json!({ "action": "read" })),
+            ("worker", json!({ "action": "sessions" })),
+            ("wait", json!({ "action": "on" })),
+            ("wait", json!({ "action": "list" })),
+            ("wait", json!({ "action": "barrier", "op": "list" })),
+        ] {
+            assert!(
+                !is_side_effecting_tool(None, method, &params),
+                "expected read-only classification for {method} {params}"
+            );
+        }
+        for (method, params) in [
+            ("work.create", json!({})),
+            ("work.update", json!({})),
+            ("work.close", json!({})),
+            ("work", json!({ "action": "create" })),
+            ("worker", json!({ "action": "spawn" })),
+            ("worker", json!({ "action": "steer" })),
+            ("wait", json!({ "action": "schedule" })),
+            ("wait", json!({ "action": "barrier", "op": "add" })),
+        ] {
+            assert!(
+                is_side_effecting_tool(None, method, &params),
+                "expected side-effecting classification for {method} {params}"
+            );
+        }
     }
 }

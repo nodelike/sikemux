@@ -825,9 +825,11 @@ pub(crate) fn format_brief_context(
         (Some(seat), true) => seat,
         (None, _) => carryover,
     };
+    let read_hint = sikemux_base::cli::tool_hints::WORKER_READ;
+    let sessions_hint = sikemux_base::cli::tool_hints::WORKER_SESSIONS;
     let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
-         earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
+         earlier sessions did is in Sikemux's record, which `{read_hint}` and `{sessions_hint}` search. \
          Below is what you need to go on.\n\n{}",
         body
     );

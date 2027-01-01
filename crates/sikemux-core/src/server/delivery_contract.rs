@@ -52,38 +52,76 @@ impl WorkIdRef {
 }
 
 pub(crate) fn parse_work_id_str(raw: &str) -> Result<WorkIdRef, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err("work_id must be nonempty".into());
     }
-    if trimmed.len() > 128 {
+    if raw.len() > 128 {
         return Err("work_id is too long (at most 128 chars)".into());
     }
-    if let Some(num) = trimmed
-        .strip_prefix("work_")
-        .or_else(|| trimmed.strip_prefix('#'))
-        .and_then(|rest| {
-            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then_some(rest)
-        })
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("invalid work_id '{raw}'"));
+    }
+    if let Some(rest) = raw.strip_prefix('#') {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid work_id '{raw}'"));
+        }
+        let id = rest
+            .parse::<i64>()
+            .map_err(|_| format!("invalid work_id '{raw}'"))?;
+        if id <= 0 {
+            return Err("work_id must be a positive id".into());
+        }
+        return Ok(WorkIdRef::Board(id));
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        let id = raw
+            .parse::<i64>()
+            .map_err(|_| format!("invalid work_id '{raw}'"))?;
+        if id <= 0 {
+            return Err("work_id must be a positive id".into());
+        }
+        return Ok(WorkIdRef::Board(id));
+    }
+    if let Some(rest) = raw.strip_prefix("work_") {
+        if rest.is_empty() {
+            return Err(format!("invalid work_id '{raw}'"));
+        }
+        if rest.bytes().all(|b| b.is_ascii_digit()) {
+            let id = rest
+                .parse::<i64>()
+                .map_err(|_| format!("invalid work_id '{raw}'"))?;
+            if id <= 0 {
+                return Err("work_id must be a positive id".into());
+            }
+            return Ok(WorkIdRef::Board(id));
+        }
+        if is_valid_ledger_suffix(rest) {
+            return Ok(WorkIdRef::Ledger(raw.to_owned()));
+        }
+        return Err(format!("invalid work_id '{raw}'"));
+    }
+    if let Some(rest) = raw
+        .strip_prefix("wrk_")
+        .or_else(|| raw.strip_prefix("wr_"))
+        .or_else(|| raw.strip_prefix("req_"))
     {
-        let id = num
-            .parse::<i64>()
-            .map_err(|_| format!("invalid work_id '{trimmed}'"))?;
-        if id <= 0 {
-            return Err("work_id must be a positive id".into());
+        if is_valid_ledger_suffix(rest) {
+            return Ok(WorkIdRef::Ledger(raw.to_owned()));
         }
-        return Ok(WorkIdRef::Board(id));
+        return Err(format!("invalid work_id '{raw}'"));
     }
-    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let id = trimmed
-            .parse::<i64>()
-            .map_err(|_| format!("invalid work_id '{trimmed}'"))?;
-        if id <= 0 {
-            return Err("work_id must be a positive id".into());
-        }
-        return Ok(WorkIdRef::Board(id));
-    }
-    Ok(WorkIdRef::Ledger(trimmed.to_owned()))
+    Err(format!("invalid work_id '{raw}'"))
+}
+
+fn is_valid_ledger_suffix(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub(crate) fn parse_work_id_value(value: &Value) -> Result<Option<WorkIdRef>, String> {
@@ -195,10 +233,43 @@ mod tests {
             parse_work_id_str("work_01a2cbdd"),
             Ok(WorkIdRef::Ledger("work_01a2cbdd".into()))
         );
+        assert_eq!(
+            parse_work_id_str("wrk_019abc123"),
+            Ok(WorkIdRef::Ledger("wrk_019abc123".into()))
+        );
+        assert_eq!(
+            parse_work_id_str("wr_abc-123"),
+            Ok(WorkIdRef::Ledger("wr_abc-123".into()))
+        );
+        assert_eq!(
+            parse_work_id_str("req_123"),
+            Ok(WorkIdRef::Ledger("req_123".into()))
+        );
         assert_eq!(WorkIdRef::Board(7).canonical(), "work_7");
-        assert!(parse_work_id_str("").is_err());
-        assert!(parse_work_id_str("0").is_err());
-        assert!(parse_work_id_str("work_0").is_err());
+        for bad in [
+            "",
+            " ",
+            "0",
+            "-1",
+            "work_0",
+            "work_-1",
+            "work_",
+            "wrk_",
+            "#abc",
+            "#0",
+            "work_42 ",
+            " work_42",
+            "work_42\n",
+            "work_abc def",
+            "work_abc\x00",
+            "arbitrary-string",
+            "../etc/passwd",
+        ] {
+            assert!(
+                parse_work_id_str(bad).is_err(),
+                "expected invalid work_id to be rejected: {bad:?}"
+            );
+        }
     }
 
     #[test]

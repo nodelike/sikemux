@@ -80,7 +80,7 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
         .as_deref()
         .map(|text| (
             text.contains("[gif:"),
-            text.contains("`trigger` (`action: \"add\""),
+            text.contains("`wait` (`action: \"schedule\""),
             text.contains("`<artifacts>`/`brain/`"),
             text.contains("`send_message` or `swarm`"),
         )),
@@ -124,7 +124,7 @@ async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
         })
         .expect("system prompt append when gifs enabled");
     assert!(with_gifs.contains("[gif:"));
-    assert!(with_gifs.contains("`trigger` (`action: \"add\""));
+    assert!(with_gifs.contains("`wait` (`action: \"schedule\""));
 
     sink.gifs.store(false, std::sync::atomic::Ordering::Relaxed);
     let without_gifs = Acp::session_meta(&driver, &launch, &servers, None)
@@ -137,7 +137,7 @@ async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
         .expect("system prompt append when gifs disabled");
     assert!(!without_gifs.contains("[gif:"));
     assert!(!without_gifs.contains(crate::server::gestures::PERSONALITY));
-    assert!(without_gifs.contains("`trigger` (`action: \"add\""));
+    assert!(without_gifs.contains("`wait` (`action: \"schedule\""));
     assert!(!without_gifs.contains("ask_question"));
 }
 

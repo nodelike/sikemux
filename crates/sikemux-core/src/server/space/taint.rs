@@ -579,7 +579,16 @@ impl TaintRegistry {
             );
         }
 
-        if matches!(method, "task.add" | "task.claim" | "task.update") {
+        if matches!(
+            method,
+            "task.add"
+                | "task.claim"
+                | "task.update"
+                | "work.create"
+                | "work.claim"
+                | "work.update"
+                | "work.close"
+        ) {
             return Err(format!(
                 "Blocked by external A2A ChatTaint sandbox: `{method}` board writes are hard-blocked during external peer turns."
             ));
@@ -591,7 +600,7 @@ impl TaintRegistry {
             ));
         }
 
-        if method == "agent.send" {
+        if matches!(method, "agent.send" | "agent.steer") {
             if let Some(target_project) = params
                 .get("project")
                 .and_then(serde_json::Value::as_str)
@@ -610,19 +619,17 @@ impl TaintRegistry {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|h| !h.trim().is_empty())
             {
-                return Err(
-                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot target remote hosts."
-                        .into(),
-                );
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target remote hosts."
+                ));
             }
             if params
                 .get("answers")
                 .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
             {
-                return Err(
-                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot answer local agent questions."
-                        .into(),
-                );
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` cannot answer local agent questions."
+                ));
             }
             let target = params
                 .get("to")
@@ -630,10 +637,9 @@ impl TaintRegistry {
                 .map(str::trim)
                 .unwrap_or("");
             if !is_outbound_peer_a2a_handle(target) {
-                return Err(
-                    "Blocked by external A2A ChatTaint sandbox: `agent.send` to local agents is hard-blocked; only outbound peer A2A replies (`<teammate>#@<agent>`) are allowed."
-                        .into(),
-                );
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `{method}` to local agents is hard-blocked; only outbound peer A2A replies (`<teammate>#@<agent>`) are allowed."
+                ));
             }
         }
 

@@ -1750,7 +1750,7 @@ fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
     match (tool_name, prop) {
         ("memory_add", "about" | "check") => Some("only with kind: \"knowledge\""),
         ("memory_add", "goal") => Some("only with kind: \"rule\""),
-        ("agent_spawn", "checkout") => Some("omit with resume"),
+        ("worker_spawn", "checkout") => Some("omit with resume"),
         ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
         ("process_start", "uncontained") => Some("one-time unsandboxed launch; prompts person"),
         ("ask", "withdraw") => Some("only with edit"),

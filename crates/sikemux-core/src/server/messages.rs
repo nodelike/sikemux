@@ -278,13 +278,18 @@ const TEAM: &str = "team";
 const MAX_TO_BYTES: usize = 2000;
 const MAX_SWITCH_BYTES: usize = 200;
 
+pub(crate) struct SendOutcome {
+    pub(crate) response: Value,
+    pub(crate) reached_agents: Vec<String>,
+}
+
 /// Sends one message to every other agent of `from`'s team: the agent that
 /// leads it and every agent it started, each delivered as a message of its own.
 async fn send_team(
     core: &Arc<Core>,
     request: &HarnessRequest,
     from: &str,
-) -> Result<Value, String> {
+) -> Result<SendOutcome, String> {
     let top = core.names().team_of(from);
     let members: Vec<String> = core
         .names()
@@ -304,33 +309,56 @@ async fn send_team(
 
 /// Sends one message to each of `to`, its shown name and its address, all at once, each
 /// delivered as a message of its own, and answers with each one's delivery in order.
-async fn send_each(core: &Arc<Core>, request: &HarnessRequest, to: Vec<(String, String)>) -> Value {
+async fn send_each(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    to: Vec<(String, String)>,
+) -> SendOutcome {
     let sending = to.into_iter().map(|(name, address)| {
         let mut one = request.clone();
         if let Some(params) = one.params.as_object_mut() {
             params.insert("to".into(), Value::String(address));
         }
-        async move { (name, Box::pin(send(core, &one)).await) }
+        async move { (name, Box::pin(send_with_reached(core, &one)).await) }
     });
     let answers = futures_util::future::join_all(sending).await;
-    let (mut sent, mut failed) = (Vec::new(), Vec::new());
+    let (mut sent, mut failed, mut reached_agents) = (Vec::new(), Vec::new(), Vec::new());
     for (name, answer) in answers {
         let shown = at_name(&name);
         match answer {
-            Ok(answer) => sent.push(json!({
-                "to": shown,
-                "id": answer.get("id"),
-                "thread": answer.get("thread"),
-                "delivery": answer.get("delivery"),
-                "next": answer.get("next"),
-            })),
+            Ok(outcome) => {
+                for agent_id in outcome.reached_agents {
+                    if !reached_agents.contains(&agent_id) {
+                        reached_agents.push(agent_id);
+                    }
+                }
+                sent.push(json!({
+                    "to": shown,
+                    "id": outcome.response.get("id"),
+                    "thread": outcome.response.get("thread"),
+                    "delivery": outcome.response.get("delivery"),
+                    "next": outcome.response.get("next"),
+                }));
+            }
             Err(why) => failed.push(json!({ "to": shown, "error": why })),
         }
     }
-    json!({ "sent": sent, "failed": failed })
+    SendOutcome {
+        response: json!({ "sent": sent, "failed": failed }),
+        reached_agents,
+    }
 }
 
 pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    send_with_reached(core, request)
+        .await
+        .map(|out| out.response)
+}
+
+pub(crate) async fn send_with_reached(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<SendOutcome, String> {
     let from = request
         .agent_id
         .clone()
@@ -356,32 +384,40 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         };
         let work_id_str = work.canonical();
         let thread = requested_thread.unwrap_or_else(|| work_id_str.clone());
-        if let Some(board_id) = work.board_id().and_then(|id| u64::try_from(id).ok()) {
-            let project = super::caller::project_of(core, request);
-            if !super::board::card_exists(core, &project, board_id) {
-                return Err(format!(
-                    "There is no work item {work_id_str} in this project"
-                ));
+        match work {
+            super::delivery_contract::WorkIdRef::Board(id) => {
+                let board_id =
+                    u64::try_from(id).map_err(|_| format!("invalid work_id '{work_id_str}'"))?;
+                let project = super::caller::project_of(core, request);
+                let sender_label = at_name_now(core, &from);
+                let notified_owner = super::board::append_card_message(
+                    core,
+                    &project,
+                    board_id,
+                    &from,
+                    &sender_label,
+                    &text,
+                )?;
+                return Ok(SendOutcome {
+                    response: super::delivery_contract::DeliveryReceipt::saved_and_notified(
+                        work_id_str,
+                        thread,
+                    )
+                    .into_value(),
+                    reached_agents: notified_owner.into_iter().collect(),
+                });
             }
-            let _ = super::board::update(
-                core,
-                &HarnessRequest {
-                    id: request.id.clone(),
-                    project: request.project.clone(),
-                    agent_id: request.agent_id.clone(),
-                    method: "work.update".to_owned(),
-                    params: json!({
-                        "work_id": work_id_str,
-                        "result": text,
-                    }),
-                },
-            )
-            .await?;
+            super::delivery_contract::WorkIdRef::Ledger(ledger_id) => {
+                let response = super::work_ledger::append_ledger_work_event(
+                    core, request, &ledger_id, &text, None,
+                )
+                .await?;
+                return Ok(SendOutcome {
+                    response,
+                    reached_agents: Vec::new(),
+                });
+            }
         }
-        return Ok(
-            super::delivery_contract::DeliveryReceipt::saved_and_notified(work_id_str, thread)
-                .into_value(),
-        );
     };
     let why = super::caller::text_param(&request.params, "why", MAX_WHY_BYTES)?.map(str::to_owned);
     let answers = match request.params.get("answers") {
@@ -444,7 +480,10 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     )
     .await
     {
-        return result;
+        return result.map(|response| SendOutcome {
+            response,
+            reached_agents: Vec::new(),
+        });
     }
     if core.space().taint().external_chat(&from).is_some() || from.starts_with("a2a-") {
         return Err(
@@ -598,10 +637,10 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     at_name(&name)
                 ));
             }
-            return Ok(called_off(
-                &name,
-                &format!("{}, cli {}", ran.session_id, ran.provider),
-            ));
+            return Ok(SendOutcome {
+                response: called_off(&name, &format!("{}, cli {}", ran.session_id, ran.provider)),
+                reached_agents: Vec::new(),
+            });
         }
         Found::ClosedElsewhere(name) if calls_off(&message_text(core, &request.params)?) => {
             if updating_ask.is_some() {
@@ -610,21 +649,30 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     at_name(&name)
                 ));
             }
-            return Ok(called_off(&name, &name));
+            return Ok(SendOutcome {
+                response: called_off(&name, &name),
+                reached_agents: Vec::new(),
+            });
         }
         Found::Closed(name, ran) => {
-            let opened = reopen(core, request, &name, ran).await?;
+            let (opened, agent_id, shown_name) = reopen(core, request, &name, ran).await?;
             if let Some(ask_id) = updating_ask {
-                mark_updating_from_response(core, &ask_id, &opened);
+                mark_updating_for_reopened(core, &ask_id, &agent_id, shown_name.as_deref());
             }
-            return Ok(opened);
+            return Ok(SendOutcome {
+                response: opened,
+                reached_agents: vec![agent_id],
+            });
         }
         Found::ClosedElsewhere(name) => {
-            let opened = reopen_elsewhere(core, request, &name).await?;
+            let (opened, agent_id, shown_name) = reopen_elsewhere(core, request, &name).await?;
             if let Some(ask_id) = updating_ask {
-                mark_updating_from_response(core, &ask_id, &opened);
+                mark_updating_for_reopened(core, &ask_id, &agent_id, shown_name.as_deref());
             }
-            return Ok(opened);
+            return Ok(SendOutcome {
+                response: opened,
+                reached_agents: vec![agent_id],
+            });
         }
         Found::UnseatedChief(target_project) => {
             let chief_id = super::chief::seat_project(core, &target_project)
@@ -640,7 +688,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             if let Some(params) = retry.params.as_object_mut() {
                 params.insert("to".into(), Value::String(chief_id));
             }
-            return Box::pin(send(core, &retry)).await;
+            return Box::pin(send_with_reached(core, &retry)).await;
         }
     };
     let from = letter.from_id.clone();
@@ -648,7 +696,10 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if let Some(auto) =
             super::teammate_asks::intercept_worker_status_ping(core, &from, &target, &letter.text)
         {
-            return Ok(auto);
+            return Ok(SendOutcome {
+                response: auto,
+                reached_agents: Vec::new(),
+            });
         }
     }
     if target.reach == Reach::Remote {
@@ -664,7 +715,15 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if let Some(ask_id) = updating_ask {
             mark_updating_for_target(core, &ask_id, &target);
         }
-        return Ok(sent);
+        let reached_agents = if is_delivered_receipt(&sent) {
+            vec![target.agent_id.clone()]
+        } else {
+            Vec::new()
+        };
+        return Ok(SendOutcome {
+            response: sent,
+            reached_agents,
+        });
     }
     let mut target = target;
     let _switched = match run_on {
@@ -703,9 +762,24 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .map(super::delivery_contract::WorkIdRef::canonical)
         .unwrap_or_else(|| target.agent_id.clone());
     let receipt_thread = requested_thread.unwrap_or_else(|| receipt_id.clone());
-    Ok(
+    let response =
         super::delivery_contract::local_message_receipt(receipt_id, receipt_thread, raw_delivery)
-            .into_value(),
+            .into_value();
+    let reached_agents = if is_delivered_receipt(&response) {
+        vec![target.agent_id.clone()]
+    } else {
+        Vec::new()
+    };
+    Ok(SendOutcome {
+        response,
+        reached_agents,
+    })
+}
+
+fn is_delivered_receipt(response: &Value) -> bool {
+    !matches!(
+        response.get("delivery").and_then(Value::as_str),
+        Some("repeat" | "held" | "not_sent" | "auto_answered")
     )
 }
 
@@ -720,15 +794,12 @@ fn mark_updating_for_target(core: &Core, ask_id: &str, target: &Listed) {
     let _ = super::questions::mark_updating(core, ask_id, updater);
 }
 
-fn mark_updating_from_response(core: &Core, ask_id: &str, response: &Value) {
-    let Some(agent_id) = response.get("agentId").and_then(Value::as_str) else {
+fn mark_updating_for_reopened(core: &Core, ask_id: &str, agent_id: &str, shown_name: Option<&str>) {
+    if agent_id.trim().is_empty() {
         return;
-    };
+    }
     let mut updater = super::questions::asker_for_agent(core, agent_id);
-    if let Some(name) = response
-        .get("to")
-        .or_else(|| response.get("name"))
-        .and_then(Value::as_str)
+    if let Some(name) = shown_name
         .map(|name| name.trim().trim_start_matches('@'))
         .filter(|name| !name.is_empty())
     {
@@ -1065,7 +1136,7 @@ async fn reopen_elsewhere(
     core: &Arc<Core>,
     request: &HarnessRequest,
     name: &str,
-) -> Result<Value, String> {
+) -> Result<(Value, String, Option<String>), String> {
     let shown = at_name(name);
     let text = message_text(core, &request.params)?;
     let opened = super::hosts::reopen::reopen(core, request, None, name, text)
@@ -1081,13 +1152,14 @@ async fn reopen_elsewhere(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| shown_open.clone());
-    Ok(super::delivery_contract::DeliveryReceipt::new(
-        agent_id,
-        shown_open,
+    let receipt = super::delivery_contract::DeliveryReceipt::new(
+        agent_id.clone(),
+        shown_open.clone(),
         super::delivery_contract::DELIVERY_REOPENED,
         super::delivery_contract::NEXT_WAIT_FOR_UPDATE,
     )
-    .into_value())
+    .into_value();
+    Ok((receipt, agent_id, Some(shown_open)))
 }
 
 /// Takes up again the session of a closed agent the sender led, with the message as its task.
@@ -1147,7 +1219,7 @@ async fn reopen(
     request: &HarnessRequest,
     name: &str,
     ran: super::names::RanSession,
-) -> Result<Value, String> {
+) -> Result<(Value, String, Option<String>), String> {
     let shown = at_name(name);
     let agent_id =
         (core.names()).returning_id(Some(&ran.provider), &ran.session_id, core.open_agents());
@@ -1159,12 +1231,14 @@ async fn reopen(
         message.params =
             json!({ "to": taken.agent_id, "text": message_text(core, &request.params)? });
         Box::pin(send(core, &message)).await?;
-        return Ok(json!({
-            "to": shown,
-            "agentId": taken.agent_id,
-            "delivery": "reopened",
-            "note": format!("{shown} had closed, so Sikemux reopened it as it was; it gets this once it is ready."),
-        }));
+        let receipt = super::delivery_contract::DeliveryReceipt::new(
+            taken.agent_id.clone(),
+            shown.clone(),
+            super::delivery_contract::DELIVERY_REOPENED,
+            super::delivery_contract::NEXT_WAIT_FOR_UPDATE,
+        )
+        .into_value();
+        return Ok((receipt, taken.agent_id, Some(shown)));
     }
     let mut spawning = request.clone();
     spawning.params = json!({
@@ -1180,17 +1254,19 @@ async fn reopen(
         .and_then(Value::as_str)
         .map(at_name)
         .unwrap_or_else(|| shown.clone());
-    let as_now = if now.eq_ignore_ascii_case(&shown) {
-        String::new()
-    } else {
-        format!(" as {now}")
-    };
-    Ok(json!({
-        "to": now,
-        "agentId": opened.get("agentId"),
-        "delivery": "reopened",
-        "note": format!("{shown} had closed, so Sikemux reopened its session{as_now}; it gets this as its task once it is ready."),
-    }))
+    let opened_id = opened
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| now.clone());
+    let receipt = super::delivery_contract::DeliveryReceipt::new(
+        opened_id.clone(),
+        now.clone(),
+        super::delivery_contract::DELIVERY_REOPENED,
+        super::delivery_contract::NEXT_WAIT_FOR_UPDATE,
+    )
+    .into_value();
+    Ok((receipt, opened_id, Some(now)))
 }
 
 /// What the asker is told beside its lead's answer.

@@ -383,9 +383,13 @@ fn note(core: &Core, caller: &str, id: &str) -> Option<String> {
     lines.push(format!("CLI: {cli}"));
     lines.push(format!("Status: {}", status(core, id)));
     lines.push(format!("Working on: {}", mate.title));
-    lines.push(format!("To message it, call agent_send with to \"{id}\"."));
     lines.push(format!(
-        "To read what it said, call agent_read with agent \"{id}\"."
+        "To message it, call `{}`.",
+        sikemux_base::cli::tool_hints::message_to(id)
+    ));
+    lines.push(format!(
+        "To read what it said, call `{}`.",
+        sikemux_base::cli::tool_hints::worker_read_target(id)
     ));
     Some(lines.join("\n"))
 }

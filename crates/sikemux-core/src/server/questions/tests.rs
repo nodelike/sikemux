@@ -3592,7 +3592,11 @@ async fn ask_updating_edit_flag_and_ask_revision_transition() {
     )
     .await
     .unwrap();
-    assert_eq!(edited["edited"].as_str(), Some(ask_id));
+    assert_eq!(edited["id"].as_str(), Some(ask_id));
+    assert_eq!(edited["delivery"].as_str(), Some("saved_and_notified"));
+    assert!(edited["next"]
+        .as_str()
+        .is_some_and(|n| n.contains("do_not_retry")));
     super::escalation::tell_calls(&core);
     let updated = crate::server::person_calls::open_call(&core, ask_id).unwrap();
     assert_eq!(updated.question, "Revised question?");
@@ -3810,7 +3814,11 @@ async fn ask_updating_answer_anyway_and_withdraw_clear_state() {
     )
     .await
     .unwrap();
-    assert_eq!(res["withdrawn"].as_str(), Some(withdrawn_id));
+    assert_eq!(res["id"].as_str(), Some(withdrawn_id));
+    assert_eq!(res["delivery"].as_str(), Some("withdrawn"));
+    assert!(res["next"]
+        .as_str()
+        .is_some_and(|n| n.contains("do_not_retry")));
     super::escalation::tell_calls(&core);
     let shown = crate::server::person_calls::shown(&core);
     let withdrawn = shown.iter().find(|c| c.id == withdrawn_id).unwrap();

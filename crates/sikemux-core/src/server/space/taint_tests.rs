@@ -554,3 +554,79 @@ fn percent_encoded_vault_secret_and_blind_fill_url_exfil_blocked() {
         );
     }
 }
+
+#[test]
+fn external_chat_taint_blocks_work_writes_and_worker_steer() {
+    let taint = TaintRegistry::default();
+    let agent = "agent-a2a-work-steer";
+    taint.mark_external_chat(
+        agent,
+        ExternalChatTaint {
+            scope: ExternalTaintScope::SameOrg,
+            org_id: "org-acme".into(),
+            project_scope: "/tmp/bound-proj".into(),
+            bound_folder: "/tmp/bound-proj".into(),
+            thread_id: "thr-work-steer".into(),
+            peer_member: "member-peer".into(),
+            marked_at: 1,
+            permanent: false,
+            trust_level: None,
+        },
+    );
+
+    for work_method in ["work.create", "work.claim", "work.update", "work.close"] {
+        assert!(
+            taint
+                .check_external_chat_tool(
+                    agent,
+                    "/tmp/bound-proj",
+                    work_method,
+                    &serde_json::json!({})
+                )
+                .is_err(),
+            "external A2A ChatTaint must block {work_method}"
+        );
+    }
+
+    for (label, params) in [
+        (
+            "cross-project steer",
+            serde_json::json!({ "to": "alice#@Chief", "project": "/tmp/other-proj", "text": "hi" }),
+        ),
+        (
+            "remote host steer",
+            serde_json::json!({ "to": "alice#@Chief", "host": "mac-studio", "text": "hi" }),
+        ),
+        (
+            "remote runOn steer",
+            serde_json::json!({ "to": "alice#@Chief", "runOn": "mac-studio", "text": "hi" }),
+        ),
+        (
+            "answers steer",
+            serde_json::json!({ "to": "alice#@Chief", "answers": "q-1", "text": "yes" }),
+        ),
+        (
+            "local agent steer",
+            serde_json::json!({ "to": "@LocalWorker", "text": "hi" }),
+        ),
+    ] {
+        assert!(
+            taint
+                .check_external_chat_tool(agent, "/tmp/bound-proj", "agent.steer", &params)
+                .is_err(),
+            "external A2A ChatTaint must block agent.steer ({label})"
+        );
+    }
+
+    assert!(
+        taint
+            .check_external_chat_tool(
+                agent,
+                "/tmp/bound-proj",
+                "agent.steer",
+                &serde_json::json!({ "to": "alice#@Chief", "text": "reply" }),
+            )
+            .is_ok(),
+        "outbound peer A2A handle must remain allowed"
+    );
+}

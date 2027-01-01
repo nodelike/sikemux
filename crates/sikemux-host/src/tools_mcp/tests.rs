@@ -3744,6 +3744,8 @@ fn org_and_project_stay_lazy_when_offered_and_guide_lists_exact_ops() {
 
 #[test]
 fn all_manifest_hints_match_declared_tools_and_params() {
+    use sikemux_base::cli::tool_hints;
+
     let manifest = Manifest::load()
         .with_resources(true)
         .with_advisor(true)
@@ -3752,11 +3754,42 @@ fn all_manifest_hints_match_declared_tools_and_params() {
         .offering(true);
 
     assert!(
-        !sikemux_base::cli::tool_hints::ALL_HINTS.is_empty(),
+        !tool_hints::ALL_HINTS.is_empty(),
         "manifest-generated tool hints must not be empty"
     );
 
-    for &(const_name, hint) in sikemux_base::cli::tool_hints::ALL_HINTS {
+    let dynamic_hints: Vec<(&str, String)> = vec![
+        ("message_to", tool_hints::message_to("@Worker")),
+        (
+            "worker_read_target",
+            tool_hints::worker_read_target("@Worker"),
+        ),
+        (
+            "worker_read_aside",
+            tool_hints::worker_read_aside("@Worker"),
+        ),
+        (
+            "worker_spawn_resume",
+            tool_hints::worker_spawn_resume("ses-1"),
+        ),
+        (
+            "worker_list_models",
+            tool_hints::worker_list_models("claude"),
+        ),
+        ("work_create_for", tool_hints::work_create_for("alice")),
+        ("work_read_id", tool_hints::work_read_id(42)),
+        ("work_claim_id", tool_hints::work_claim_id(42)),
+        ("ask_teammate", tool_hints::ask_teammate("alice")),
+        ("wait_cancel_id", tool_hints::wait_cancel_id(7)),
+        ("wait_schedule_ci", tool_hints::wait_schedule_ci("main")),
+    ];
+
+    let all_checks = tool_hints::ALL_HINTS
+        .iter()
+        .map(|&(name, hint)| (name, hint.to_owned()))
+        .chain(dynamic_hints);
+
+    for (const_name, hint) in all_checks {
         let (call_name, inner) = hint
             .split_once('(')
             .and_then(|(head, rest)| rest.strip_suffix(')').map(|body| (head.trim(), body)))
@@ -3804,6 +3837,12 @@ fn all_manifest_hints_match_declared_tools_and_params() {
         let tool = manifest.tool(&resolved_name).unwrap_or_else(|| {
             panic!("{const_name}: hint '{hint}' references undeclared tool '{resolved_name}'")
         });
+        assert_eq!(
+            call_name == "call",
+            tool.gateway_only,
+            "{const_name}: hint '{hint}' call(...) wrapping must match gateway_only={} for '{resolved_name}'",
+            tool.gateway_only
+        );
         for key in keys {
             assert!(
                 tool.takes(key),

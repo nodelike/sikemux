@@ -162,13 +162,42 @@ const TOOL_PERMISSION = "sikemux-tool-permission";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
 const SIKEMUX_TOOL_PREFIX = "mcp__sikemux-tools__";
 
-function runsCommand(tool: string, input: Record<string, unknown>): boolean {
-  switch (tool.slice(SIKEMUX_TOOL_PREFIX.length)) {
+export function runsCommand(
+  tool: string,
+  input: Record<string, unknown>,
+): boolean {
+  const short = tool.slice(SIKEMUX_TOOL_PREFIX.length);
+  switch (short) {
     case "process_start":
+    case "process_restart":
       return true;
+    case "process": {
+      const action = typeof input.action === "string" ? input.action : "";
+      return action === "start" || action === "restart";
+    }
     case "wait_schedule":
     case "wait":
-      return typeof input.check === "string";
+      return typeof input.check === "string" && input.check.trim().length > 0;
+    case "call": {
+      const target = typeof input.name === "string" ? input.name.trim() : "";
+      const args =
+        input.arguments &&
+        typeof input.arguments === "object" &&
+        !Array.isArray(input.arguments)
+          ? (input.arguments as Record<string, unknown>)
+          : {};
+      if (target === "process_start" || target === "process_restart") {
+        return true;
+      }
+      if (target === "process") {
+        const action = typeof args.action === "string" ? args.action : "";
+        return action === "start" || action === "restart";
+      }
+      if (target === "wait_schedule" || target === "wait") {
+        return typeof args.check === "string" && args.check.trim().length > 0;
+      }
+      return false;
+    }
     default:
       return false;
   }

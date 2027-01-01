@@ -355,6 +355,8 @@ fn rules(mode: PermissionMode, agent: &[Value]) -> Value {
                 .chain([
                     json!({ "action": "shell", "resource": "*", "effect": "ask" }),
                     json!({ "action": "edit", "resource": "*", "effect": "ask" }),
+                    json!({ "action": "sikemux-tools_wait", "resource": "*", "effect": "ask" }),
+                    json!({ "action": "sikemux-tools_call", "resource": "*", "effect": "ask" }),
                     json!({ "action": "sikemux-tools_process_start", "resource": "*", "effect": "ask" }),
                     json!({ "action": "sikemux-tools_wait_schedule", "resource": "*", "effect": "ask" }),
                 ])
@@ -1167,5 +1169,32 @@ mod tests {
         assert!(explained.contains("Sikemux Core"));
         assert!(explained.contains("Files and Folders"));
         assert!(explained.contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn opencode_permission_rules_gate_wait_and_call_in_non_bypass_modes() {
+        let base = vec![json!({ "action": "*", "resource": "*", "effect": "allow" })];
+        for mode in [PermissionMode::WorkspaceWrite, PermissionMode::Auto] {
+            let list = rules(mode, &base);
+            let arr = list.as_array().expect("rules array");
+            for action in [
+                "sikemux-tools_wait",
+                "sikemux-tools_call",
+                "sikemux-tools_process_start",
+                "sikemux-tools_wait_schedule",
+            ] {
+                assert!(
+                    arr.iter()
+                        .any(|rule| { rule["action"] == action && rule["effect"] == "ask" }),
+                    "{mode:?} must gate {action} with effect=ask: {list}"
+                );
+            }
+        }
+        let bypass = rules(PermissionMode::Bypass, &base);
+        let arr = bypass.as_array().expect("bypass rules array");
+        assert!(
+            arr.iter().all(|rule| rule["effect"] != "ask"),
+            "bypass mode must not keep ask rules: {bypass}"
+        );
     }
 }

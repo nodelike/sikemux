@@ -210,14 +210,13 @@ const CODE_MODE_SDK_JS: &str = r#"
         },
     };
     globalThis.process = proxyNamespace('process');
-    globalThis.task = proxyNamespace('task');
+    globalThis.work = proxyNamespace('work');
+    globalThis.worker = proxyNamespace('worker');
+    globalThis.wait = proxyNamespace('wait');
+    globalThis.message = (params, opts) => callTool('message', params, opts);
     globalThis.memory = proxyNamespace('memory');
-    globalThis.trigger = proxyNamespace('trigger');
     globalThis.page = proxyNamespace('page');
     globalThis.vault = proxyNamespace('vault');
-    globalThis.agent = proxyNamespace('agent', {
-        ask: (params, opts) => callTool('ask', params, opts),
-    });
     globalThis.space = {
         call: (action, params, opts) => callAction('space', action, params, opts),
         read: (params, opts) => callAction('space', 'read', params, opts),
@@ -290,14 +289,15 @@ const CODE_MODE_SDK_JS: &str = r#"
         sim: globalThis.sim,
         desktop: globalThis.desktop,
         process: globalThis.process,
-        task: globalThis.task,
+        work: globalThis.work,
+        worker: globalThis.worker,
+        wait: globalThis.wait,
+        message: globalThis.message,
         memory: globalThis.memory,
         space: globalThis.space,
-        agent: globalThis.agent,
         page: globalThis.page,
         vault: globalThis.vault,
         workspace: globalThis.workspace,
-        trigger: globalThis.trigger,
         git: globalThis.git,
         ui: globalThis.ui,
         ask: globalThis.ask,
@@ -1192,6 +1192,31 @@ mod tests {
     fn code_mode_sdk_exposes_blob_namespace_and_resolves_blob_read() {
         assert!(CODE_MODE_SDK_JS.contains("globalThis.blob ="));
         assert!(CODE_MODE_SDK_JS.contains("blob: globalThis.blob"));
+        for ns in [
+            "globalThis.work = proxyNamespace('work')",
+            "globalThis.worker = proxyNamespace('worker')",
+            "globalThis.wait = proxyNamespace('wait')",
+            "globalThis.message = (params, opts) => callTool('message', params, opts)",
+            "work: globalThis.work",
+            "worker: globalThis.worker",
+            "wait: globalThis.wait",
+            "message: globalThis.message",
+        ] {
+            assert!(
+                CODE_MODE_SDK_JS.contains(ns),
+                "CODE_MODE_SDK_JS missing 6-verb binding: {ns}"
+            );
+        }
+        for retired in [
+            "globalThis.task = proxyNamespace('task')",
+            "globalThis.trigger = proxyNamespace('trigger')",
+            "globalThis.agent = proxyNamespace('agent'",
+        ] {
+            assert!(
+                !CODE_MODE_SDK_JS.contains(retired),
+                "CODE_MODE_SDK_JS must not expose broken retired proxy: {retired}"
+            );
+        }
         let (method, params) = resolve_call(
             "blob_read",
             json!({ "blob": "agent-1/abc.json", "mode": "jq", "query": ".items | length" }),

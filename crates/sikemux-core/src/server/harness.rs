@@ -744,9 +744,10 @@ pub(crate) async fn record_write(
 ) -> Result<Value, String> {
     core.harness().renumbered_once(request)?;
     match request.method.as_str() {
-        "task.add" => board::add(core, request).await,
-        "task.claim" => board::claim(core, request).await,
-        "task.update" => board::update(core, request).await,
+        "work.create" | "task.add" => board::add(core, request).await,
+        "work.claim" | "task.claim" => board::claim(core, request).await,
+        "work.update" | "task.update" => board::update(core, request).await,
+        "work.close" => board::close(core, request).await,
         "decision.keep" => board::goal::tool(core, request).await,
         "memory.add" => super::memory::tool_add(core, request).await,
         "memory.update" => super::memory::tool_update(core, request).await,
@@ -765,6 +766,7 @@ fn keeps_text(method: &str) -> bool {
             | "theme"
             | "memory"
             | "research"
+            | "work"
             | "task"
             | "decision"
             | "skills"
@@ -962,7 +964,12 @@ async fn dispatch(
             super::roster::list(core, &request).await
         })),
         "agent.send" | "agent.steer" => DispatchOutcome::Pending(Box::pin(async move {
-            handing(core, &request, messages::send(core, &request).await)
+            match messages::send_with_reached(core, &request).await {
+                Ok(out) => {
+                    handing_with_reached(core, &request, Ok(out.response), &out.reached_agents)
+                }
+                Err(err) => Err(err),
+            }
         })),
         "agent.spawn" => DispatchOutcome::Pending(Box::pin(async move {
             handing(core, &request, spawn::spawn(core, &request).await)
@@ -1020,16 +1027,40 @@ async fn dispatch(
             ))
         }
         "work.create" => DispatchOutcome::Pending(Box::pin(async move {
+            let parsed_work = super::delivery_contract::parse_work_id(&request.params)?;
             if request
                 .params
                 .get("to")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
             {
-                return super::work_ledger::agent_teammate_tool(core, &request).await;
+                let local_board_id = parsed_work
+                    .as_ref()
+                    .and_then(super::delivery_contract::WorkIdRef::board_id)
+                    .and_then(|id| u64::try_from(id).ok());
+                let mut forward = request.clone();
+                if local_board_id.is_some() {
+                    if let Value::Object(ref mut map) = forward.params {
+                        map.remove("work_id");
+                        map.remove("workId");
+                        map.remove("workRequestId");
+                    }
+                }
+                let value = super::work_ledger::agent_teammate_tool(core, &forward).await?;
+                if let (Some(task_id), Some(ledger_id)) =
+                    (local_board_id, value.get("id").and_then(Value::as_str))
+                {
+                    let project = super::caller::project_of(core, &request);
+                    super::work_ledger::bind_task_to_work_request(
+                        core, ledger_id, &project, task_id,
+                    );
+                }
+                return Ok(value);
             }
-            let bind_work_id = super::delivery_contract::parse_work_id(&request.params)?
-                .and_then(|work| work.ledger_id().map(str::to_owned));
+            let bind_work_id = parsed_work
+                .as_ref()
+                .and_then(super::delivery_contract::WorkIdRef::ledger_id)
+                .map(str::to_owned);
             let value = board::add(core, &request).await?;
             if let (Some(req_id), Some(task_id)) =
                 (bind_work_id, value.get("task").and_then(Value::as_u64))
@@ -1040,14 +1071,31 @@ async fn dispatch(
             Ok(value)
         })),
         "work.read" => DispatchOutcome::Pending(Box::pin(async move {
+            if let Some(ledger_id) = super::delivery_contract::parse_work_id(&request.params)?
+                .and_then(|work| work.ledger_id().map(str::to_owned))
+            {
+                let project = super::caller::project_of(core, &request);
+                return super::work_ledger::read_ledger_work(core, &project, &ledger_id);
+            }
             super::peer::with_teammates(core, &request, board::list(core, &request).await)
         })),
         "work.claim" => {
             DispatchOutcome::Pending(Box::pin(async move { board::claim(core, &request).await }))
         }
-        "work.close" => {
-            DispatchOutcome::Pending(Box::pin(async move { board::close(core, &request).await }))
-        }
+        "work.close" => DispatchOutcome::Pending(Box::pin(async move {
+            if let Some(ledger_id) = super::delivery_contract::parse_work_id(&request.params)?
+                .and_then(|work| work.ledger_id().map(str::to_owned))
+            {
+                return super::work_ledger::update_ledger_work_tool(
+                    core,
+                    &request,
+                    &ledger_id,
+                    Some(super::work_ledger::WorkLedgerStatus::Done),
+                )
+                .await;
+            }
+            board::close(core, &request).await
+        })),
         "task.wait" => DispatchOutcome::Pending(Box::pin(async move {
             super::work::tool_task_wait(core, &request).await
         })),
@@ -1063,7 +1111,29 @@ async fn dispatch(
             {
                 return super::work_ledger::agent_teammate_tool(core, &request).await;
             }
-            board::update(core, &request).await
+            if let Some(ledger_id) = super::delivery_contract::parse_work_id(&request.params)?
+                .and_then(|work| work.ledger_id().map(str::to_owned))
+            {
+                return super::work_ledger::update_ledger_work_tool(
+                    core, &request, &ledger_id, None,
+                )
+                .await;
+            }
+            let bind_work_req = request
+                .params
+                .get("workRequestId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let value = board::update(core, &request).await?;
+            if let (Some(req_id), Some(task_id)) =
+                (bind_work_req, value.get("task").and_then(Value::as_u64))
+            {
+                let project = super::caller::project_of(core, &request);
+                super::work_ledger::bind_task_to_work_request(core, &req_id, &project, task_id);
+            }
+            Ok(value)
         })),
         "decision.keep" => {
             DispatchOutcome::Pending(Box::pin(
@@ -2433,6 +2503,15 @@ pub(super) fn handing(
     request: &HarnessRequest,
     answer: Result<Value, String>,
 ) -> Result<Value, String> {
+    handing_with_reached(core, request, answer, &[])
+}
+
+pub(super) fn handing_with_reached(
+    core: &Core,
+    request: &HarnessRequest,
+    answer: Result<Value, String>,
+    extra_reached: &[String],
+) -> Result<Value, String> {
     let (Ok(value), Some(from)) = (&answer, &request.agent_id) else {
         return answer;
     };
@@ -2445,7 +2524,7 @@ pub(super) fn handing(
         .and_then(Value::as_bool);
     let spawn = matches!(request.method.as_str(), "agent.spawn" | "worker.spawn");
 
-    let direct_reached: Vec<String> = std::iter::once(value)
+    let mut direct_reached: Vec<String> = std::iter::once(value)
         .chain(value["sent"].as_array().into_iter().flatten())
         .filter(|entry| is_reached_entry(entry))
         .filter_map(|reached| {
@@ -2455,6 +2534,11 @@ pub(super) fn handing(
                 .map(str::to_owned)
         })
         .collect();
+    for agent_id in extra_reached {
+        if !agent_id.is_empty() && !direct_reached.contains(agent_id) {
+            direct_reached.push(agent_id.clone());
+        }
+    }
     if !direct_reached.is_empty() {
         apply_handing(
             core,
@@ -2489,7 +2573,7 @@ pub(super) fn handing(
                 .and_then(Value::as_str)
                 .or(top_title);
             let work = item
-                .and_then(|item| item.get("work"))
+                .and_then(|item| item.get("handOff").or_else(|| item.get("work")))
                 .and_then(Value::as_bool)
                 .or(top_work);
             apply_handing(

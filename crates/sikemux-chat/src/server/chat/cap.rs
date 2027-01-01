@@ -454,11 +454,13 @@ fn format_keep_list(
     }
     if let Some(continuity) = continuity {
         text.push_str("\n\n");
-        text.push_str(&clip_lines(
-            continuity,
-            open_share / 2,
-            "use agent_list, task_list, or page_list for the rest",
-        ));
+        let rest_hint = format!(
+            "use {}, {}, or {} for the rest",
+            sikemux_base::cli::tool_hints::WORKER_LIST,
+            sikemux_base::cli::tool_hints::WORK_READ,
+            sikemux_base::cli::tool_hints::PAGE_LIST,
+        );
+        text.push_str(&clip_lines(continuity, open_share / 2, &rest_hint));
     }
     if !open.is_empty() {
         text.push_str("\n\nStill open, as Sikemux has it now:");
@@ -546,6 +548,12 @@ pub(crate) fn assemble_after_compaction(
 ) -> Option<String> {
     let tail_parts: Vec<String> = [continuity, facts].into_iter().flatten().collect();
     let tail = (!tail_parts.is_empty()).then(|| tail_parts.join("\n\n"));
+    let rest_hint = format!(
+        "use {}, {}, or {} for the rest",
+        sikemux_base::cli::tool_hints::WORKER_LIST,
+        sikemux_base::cli::tool_hints::WORK_READ,
+        sikemux_base::cli::tool_hints::PAGE_LIST,
+    );
     match (brief, tail) {
         (None, None) => None,
         (Some(brief), None) => Some(clip_lines(
@@ -553,19 +561,11 @@ pub(crate) fn assemble_after_compaction(
             max_chars,
             "use memory_list for the rest",
         )),
-        (None, Some(tail)) => Some(clip_lines(
-            &tail,
-            max_chars,
-            "use agent_list, task_list, or page_list for the rest",
-        )),
+        (None, Some(tail)) => Some(clip_lines(&tail, max_chars, &rest_hint)),
         (Some(brief), Some(tail)) => {
             // Reserve room for continuity and open-work facts so a long rules brief never
             // clips them past the compaction hook budget.
-            let tail_kept = clip_lines(
-                &tail,
-                max_chars / 2,
-                "use agent_list, task_list, or page_list for the rest",
-            );
+            let tail_kept = clip_lines(&tail, max_chars / 2, &rest_hint);
             let brief_budget = max_chars.saturating_sub(tail_kept.chars().count() + 2);
             let brief_kept = clip_lines(&brief, brief_budget, "use memory_list for the rest");
             Some(format!("{brief_kept}\n\n{tail_kept}"))
@@ -1031,7 +1031,9 @@ Recent un-asked artifacts (last 72h):
         .expect("expected post-compaction text");
 
         assert!(rendered.chars().count() <= HOOK_CHARS);
-        assert!(rendered.contains("use agent_list, task_list, or page_list for the rest"));
+        assert!(rendered.contains(sikemux_base::cli::tool_hints::WORKER_LIST));
+        assert!(rendered.contains(sikemux_base::cli::tool_hints::WORK_READ));
+        assert!(rendered.contains(sikemux_base::cli::tool_hints::PAGE_LIST));
         assert!(!rendered.contains("use memory_list for the rest"));
     }
 

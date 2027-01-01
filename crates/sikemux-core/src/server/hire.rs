@@ -93,9 +93,9 @@ struct ToolHire {
     role: String,
 }
 
-/// `agent_hire`: the project's chief hires one of its agents for a standing role.
+/// `worker_hire`: the project's chief hires one of its agents for a standing role.
 pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let caller = super::caller::agent_of(request, "agent_hire")?;
+    let caller = super::caller::agent_of(request, "worker_hire")?;
     let given: ToolHire =
         serde_json::from_value(request.params.clone()).map_err(|error| error.to_string())?;
     let (here, asked, by) = (core.clone(), request.clone(), caller.clone());

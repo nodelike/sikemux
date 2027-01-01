@@ -294,3 +294,57 @@ fn chat_server_for_workspace_passes_session_env_without_bleed() {
     assert!(!map.contains_key(vars::TOOLS_TOKEN));
     assert!(!map.contains_key("SIKEMUX_TEST_UNRELATED_SECRET"));
 }
+
+#[test]
+fn pi_runs_command_gates_process_wait_and_call_dispatch() {
+    let pi_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("sikemux_pi_tools.ts");
+    let source = std::fs::read_to_string(&pi_path).expect("read sikemux_pi_tools.ts");
+    let (_, after_prefix) = source
+        .split_once("const SIKEMUX_TOOL_PREFIX")
+        .expect("SIKEMUX_TOOL_PREFIX in sikemux_pi_tools.ts");
+    let (body, _) = after_prefix
+        .split_once("\n/**")
+        .expect("runsCommand section end");
+    let snippet = format!("const SIKEMUX_TOOL_PREFIX{body}")
+        .replace("export function runsCommand", "function runsCommand");
+
+    let script = format!(
+        r#"{snippet}
+const assert = (cond: boolean, msg: string) => {{ if (!cond) {{ console.error("FAIL:", msg); process.exit(1); }} }};
+const P = SIKEMUX_TOOL_PREFIX;
+assert(runsCommand(P + "process_start", {{}}), "process_start");
+assert(runsCommand(P + "process_restart", {{}}), "process_restart");
+assert(runsCommand(P + "process", {{ action: "start" }}), "process start");
+assert(runsCommand(P + "process", {{ action: "restart" }}), "process restart");
+assert(!runsCommand(P + "process", {{ action: "read" }}), "process read");
+assert(runsCommand(P + "wait_schedule", {{ check: "git status" }}), "wait_schedule check");
+assert(runsCommand(P + "wait", {{ action: "schedule", check: "git status" }}), "wait schedule check");
+assert(!runsCommand(P + "wait", {{ action: "schedule" }}), "wait schedule without check");
+assert(!runsCommand(P + "wait", {{ action: "on", executionId: "x" }}), "wait on");
+assert(runsCommand(P + "call", {{ name: "process", arguments: {{ action: "start" }} }}), "call process start");
+assert(runsCommand(P + "call", {{ name: "process", arguments: {{ action: "restart" }} }}), "call process restart");
+assert(!runsCommand(P + "call", {{ name: "process", arguments: {{ action: "read" }} }}), "call process read");
+assert(runsCommand(P + "call", {{ name: "process_start", arguments: {{}} }}), "call process_start");
+assert(runsCommand(P + "call", {{ name: "wait_schedule", arguments: {{ check: "ls" }} }}), "call wait_schedule check");
+assert(runsCommand(P + "call", {{ name: "wait", arguments: {{ action: "schedule", check: "ls" }} }}), "call wait schedule check");
+assert(!runsCommand(P + "call", {{ name: "wait", arguments: {{ action: "schedule" }} }}), "call wait schedule no check");
+assert(!runsCommand(P + "call", {{ name: "decide", arguments: {{ text: "ok" }} }}), "call decide");
+"#
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let test_file = dir.path().join("runs_command_test.ts");
+    std::fs::write(&test_file, script).expect("write test ts");
+    let out = sikemux_process::user_environment::command("node")
+        .arg(&test_file)
+        .output()
+        .expect("run node to execute Pi runsCommand test");
+    assert!(
+        out.status.success(),
+        "Pi runsCommand test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

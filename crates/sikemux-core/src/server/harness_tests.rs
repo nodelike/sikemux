@@ -1177,7 +1177,8 @@ async fn harness_policy_blocks_viewer_git_commit_and_git_pr_writes_before_dispat
     };
     let err = check_org_viewer_harness_policy(&core, &viewer_commit).unwrap_err();
     assert!(
-        err.contains("read-only") && err.contains("agent_teammate"),
+        err.contains("read-only")
+            && err.contains(sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE),
         "{err}"
     );
 
@@ -1383,4 +1384,220 @@ fn browser_evaluate_and_drive_block_vault_secrets_blind_fill_and_constrain_nav_p
     assert_eq!(nav_policy["httpsOnly"], json!(true));
     assert_eq!(nav_policy["blockAllExternal"], json!(false));
     assert_eq!(nav_policy["allowedHosts"], json!(["portal.example.com"]));
+}
+
+#[test]
+fn handing_with_reached_propagates_taint_work_and_person_on_work_id_delivery_receipt() {
+    use crate::server::delivery_contract::DeliveryReceipt;
+    use crate::server::names::{Starting, Worker};
+    use crate::server::space::taint::{ExternalChatTaint, ExternalTaintScope};
+    use crate::server::swarm_safety;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    for (method, child_id) in [("agent.send", "child-msg"), ("agent.steer", "child-steer")] {
+        let lead_id = "lead-p0-1";
+        let open: HashSet<String> = [lead_id, child_id].into_iter().map(str::to_owned).collect();
+        core.names().give(
+            Starting {
+                agent_id: lead_id,
+                project: project.clone(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open.clone(),
+        );
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: child_id,
+                    lead: lead_id,
+                    project: Some(project.clone()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open,
+            )
+            .expect("hire worker");
+        core.space().taint().mark_external_chat(
+            lead_id,
+            ExternalChatTaint {
+                scope: ExternalTaintScope::SameOrg,
+                org_id: "org-acme".into(),
+                project_scope: project.clone(),
+                bound_folder: project.clone(),
+                thread_id: "thr-p0-1".into(),
+                peer_member: "peer-1".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            },
+        );
+        let receipt = DeliveryReceipt::saved_and_notified("work_42", "work_42").into_value();
+        assert!(
+            receipt.get("agentId").is_none(),
+            "public 4-field receipt must not rely on agentId"
+        );
+        let req = HarnessRequest {
+            id: format!("req-{child_id}"),
+            method: method.into(),
+            params: json!({ "work_id": "work_42", "handOff": true, "text": "go" }),
+            project: project.clone(),
+            agent_id: Some(lead_id.into()),
+        };
+        let _ = handing_with_reached(&core, &req, Ok(receipt), &[child_id.to_owned()])
+            .expect("handing ok");
+
+        assert!(
+            core.space().taint().state(child_id).external_chat.is_some(),
+            "{method} must propagate ExternalChatTaint to {child_id}"
+        );
+        assert_eq!(
+            swarm_safety::work_of_agent(&core, child_id),
+            Some((project.clone(), 42)),
+            "{method} must bind work_id 42 to {child_id}"
+        );
+        assert!(
+            core.names().for_person(child_id),
+            "{method} with handOff: true must mark {child_id} for_person"
+        );
+    }
+}
+
+#[test]
+fn batch_spawn_handing_honors_hand_off_field() {
+    use crate::server::names::{Starting, Worker};
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    let lead_id = "lead-handoff";
+    let child_id = "child-handoff";
+    let open: HashSet<String> = [lead_id, child_id].into_iter().map(str::to_owned).collect();
+    core.names().give(
+        Starting {
+            agent_id: lead_id,
+            project: project.clone(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        open.clone(),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: child_id,
+                lead: lead_id,
+                project: Some(project.clone()),
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open,
+        )
+        .expect("hire");
+
+    let request = HarnessRequest {
+        id: "batch-handoff".into(),
+        method: "agent.spawn".into(),
+        params: json!({
+            "tasks": [{ "title": "Person work", "prompt": "do it", "handOff": true }]
+        }),
+        project,
+        agent_id: Some(lead_id.into()),
+    };
+    let answer = Ok(json!({
+        "count": 1,
+        "spawned": [{ "index": 0, "agentId": child_id, "name": "@H" }]
+    }));
+    let _ = handing(&core, &request, answer).expect("handing ok");
+    assert!(core.names().for_person(child_id));
+}
+
+#[tokio::test]
+async fn project_record_sync_supports_work_verbs_and_keeps_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("proj-sync");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+
+    for method in ["work.create", "work.claim", "work.update", "work.close"] {
+        assert!(
+            crate::server::hosts::record::TOOL_WRITES.contains(&method),
+            "hosts::record::TOOL_WRITES must include {method}"
+        );
+        assert!(
+            keeps_text(method),
+            "keeps_text must return true for {method}"
+        );
+    }
+
+    let created = record_write(
+        &core,
+        &HarnessRequest {
+            id: "rw-1".into(),
+            method: "work.create".into(),
+            params: json!({ "title": "Synced work item" }),
+            project: project.clone(),
+            agent_id: Some("agent-sync".into()),
+        },
+    )
+    .await
+    .expect("work.create via record_write");
+    let work_id = created["work_id"]
+        .as_str()
+        .expect("work_id returned")
+        .to_owned();
+
+    record_write(
+        &core,
+        &HarnessRequest {
+            id: "rw-2".into(),
+            method: "work.claim".into(),
+            params: json!({ "work_id": work_id }),
+            project: project.clone(),
+            agent_id: Some("agent-sync".into()),
+        },
+    )
+    .await
+    .expect("work.claim via record_write");
+
+    record_write(
+        &core,
+        &HarnessRequest {
+            id: "rw-3".into(),
+            method: "work.update".into(),
+            params: json!({ "work_id": work_id, "details": "updated" }),
+            project: project.clone(),
+            agent_id: Some("agent-sync".into()),
+        },
+    )
+    .await
+    .expect("work.update via record_write");
+
+    record_write(
+        &core,
+        &HarnessRequest {
+            id: "rw-4".into(),
+            method: "work.close".into(),
+            params: json!({ "work_id": work_id, "result": "done" }),
+            project,
+            agent_id: Some("agent-sync".into()),
+        },
+    )
+    .await
+    .expect("work.close via record_write");
 }

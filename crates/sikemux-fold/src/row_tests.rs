@@ -1049,3 +1049,62 @@ fn bare_tab_routing_args_do_not_leak_as_cryptic_fallback_subjects() {
     );
     assert_eq!(shot_tab_id.target, "the page");
 }
+
+#[test]
+fn output_agents_resolves_delivery_receipt_attribution_for_message_and_worker_steer() {
+    let single_msg = crate::row::output_agents(
+        "message",
+        &json!({
+            "id": "agent-worker-1",
+            "thread": "@Akane",
+            "delivery": "started_turn",
+            "next": "wait_for_update (do_not_retry)"
+        }),
+    );
+    assert_eq!(
+        single_msg,
+        (
+            vec![(Some("agent-worker-1".to_owned()), "Akane".to_owned())],
+            None
+        )
+    );
+
+    let steer = crate::row::output_agents(
+        "worker_steer",
+        &json!({
+            "id": "agent-worker-2",
+            "thread": "@Kira",
+            "delivery": "scheduled",
+            "next": "wait_for_update (do_not_retry)"
+        }),
+    );
+    assert_eq!(
+        steer,
+        (
+            vec![(Some("agent-worker-2".to_owned()), "Kira".to_owned())],
+            None
+        )
+    );
+
+    let batch = crate::row::output_agents(
+        "message",
+        &json!({
+            "sent": [
+                {
+                    "to": "@Sora",
+                    "id": "agent-worker-3",
+                    "thread": "work_42",
+                    "delivery": "started_turn",
+                    "next": "wait_for_update (do_not_retry)"
+                }
+            ]
+        }),
+    );
+    assert_eq!(
+        batch,
+        (
+            vec![(Some("agent-worker-3".to_owned()), "Sora".to_owned())],
+            None
+        )
+    );
+}

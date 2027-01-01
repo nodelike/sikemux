@@ -778,7 +778,8 @@ async fn viewer_org_project_refuses_git_pr_connector_writes_while_allowing_reads
             .await
             .expect_err(&format!("viewer must refuse {write_tool}"));
         assert!(
-            err.contains("read-only") && err.contains("agent_teammate"),
+            err.contains("read-only")
+                && err.contains(sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE),
             "{write_tool} returned unexpected error: {err}"
         );
     }
@@ -992,7 +993,8 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
             .await
             .expect_err(&format!("viewer must refuse {tool}"));
         assert!(
-            err.contains("read-only") && err.contains("agent_teammate"),
+            err.contains("read-only")
+                && err.contains(sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE),
             "{tool} returned unexpected error: {err}"
         );
     }
@@ -1178,8 +1180,9 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
     )
     .await
     .expect_err("downgraded viewer must be blocked in run_agent_tool");
+    let work_hint = sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE;
     assert!(
-        after.contains("read-only") && after.contains("agent_teammate"),
+        after.contains("read-only") && after.contains(work_hint),
         "unexpected error after downgrade in run_agent_tool: {after}"
     );
 
@@ -1189,8 +1192,7 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
             .await
             .expect_err("downgraded viewer must be blocked when settling agent_tool approval");
     assert!(
-        settle_agent_tool_err.contains("read-only")
-            && settle_agent_tool_err.contains("agent_teammate"),
+        settle_agent_tool_err.contains("read-only") && settle_agent_tool_err.contains(work_hint),
         "unexpected settle_with_edits (agent_tool) error: {settle_agent_tool_err}"
     );
 
@@ -1199,7 +1201,7 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         .await
         .expect_err("downgraded viewer must be blocked when settling direct approval");
     assert!(
-        settle_direct_err.contains("read-only") && settle_direct_err.contains("agent_teammate"),
+        settle_direct_err.contains("read-only") && settle_direct_err.contains(work_hint),
         "unexpected settle_with_edits (direct) error: {settle_direct_err}"
     );
 
@@ -1215,7 +1217,7 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
     .expect_err("downgraded viewer must be blocked in release_bundle")
     .message;
     assert!(
-        release_err.contains("read-only") && release_err.contains("agent_teammate"),
+        release_err.contains("read-only") && release_err.contains(work_hint),
         "unexpected release_bundle error: {release_err}"
     );
 

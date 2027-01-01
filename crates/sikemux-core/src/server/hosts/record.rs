@@ -44,10 +44,11 @@ pub(crate) const APP_WRITES: [&str; 12] = [
 ];
 
 /// The tools an agent changes a project's record with.
-pub(crate) const TOOL_WRITES: [&str; 6] = [
-    "task.add",
-    "task.claim",
-    "task.update",
+pub(crate) const TOOL_WRITES: [&str; 7] = [
+    "work.create",
+    "work.claim",
+    "work.update",
+    "work.close",
     "decision.keep",
     "memory.add",
     "memory.update",

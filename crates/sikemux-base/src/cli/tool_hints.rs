@@ -38,6 +38,8 @@ pub const WAIT_SCHEDULE_PROCESS: &str =
     "wait(action: \"schedule\", title: \"...\", prompt: \"...\", process: \"<executionId>\")";
 pub const WAIT_CANCEL: &str = "wait(action: \"cancel\", trigger: <id>)";
 pub const WAIT_BARRIER_CHASE: &str = "call(name: \"wait\", arguments: { action: \"barrier\", work_id: \"<work_id>\", op: \"chase\", barrierId: \"<barrierId>\" })";
+pub const WAIT_BARRIER: &str = "call(name: \"wait\", arguments: { action: \"barrier\" })";
+pub const PAGE_LIST: &str = "call(name: \"page\", arguments: { action: \"list\" })";
 pub const PAGE_SHOW: &str = "page(action: \"show\", path: \"<path>\", title: \"...\")";
 pub const PROCESS_START: &str =
     "call(name: \"process\", arguments: { action: \"start\", idempotencyKey: \"<key>\" })";
@@ -78,6 +80,8 @@ pub const ALL_HINTS: &[(&str, &str)] = &[
     ("WAIT_SCHEDULE_PROCESS", WAIT_SCHEDULE_PROCESS),
     ("WAIT_CANCEL", WAIT_CANCEL),
     ("WAIT_BARRIER_CHASE", WAIT_BARRIER_CHASE),
+    ("WAIT_BARRIER", WAIT_BARRIER),
+    ("PAGE_LIST", PAGE_LIST),
     ("PAGE_SHOW", PAGE_SHOW),
     ("PROCESS_START", PROCESS_START),
     ("PROCESS_READ", PROCESS_READ),

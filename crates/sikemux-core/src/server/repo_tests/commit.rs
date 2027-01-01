@@ -3990,7 +3990,10 @@ async fn viewer_org_project_refuses_all_git_commit_mutations_while_contributor_a
         .expect_err(&format!("viewer must be refused for {params}"));
         assert!(err.contains("read-only"), "{err}");
         assert!(err.contains("viewer"), "{err}");
-        assert!(err.contains("agent_teammate"), "{err}");
+        assert!(
+            err.contains(sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE),
+            "{err}"
+        );
         assert!(err.contains("work_request"), "{err}");
     }
 

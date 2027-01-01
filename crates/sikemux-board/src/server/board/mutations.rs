@@ -619,6 +619,60 @@ pub fn claim_card(core: &Core, project: &str, agent: &str, id: u64) -> Result<Va
     Ok(view)
 }
 
+/// Appends a message to a card's thread (`arrivals`) without overwriting `result`,
+/// saving the board and notifying the card's active owner when different from `sender_id`.
+/// Returns the notified owner's agent id, if any.
+pub fn append_card_message(
+    core: &Arc<Core>,
+    project: &str,
+    id: u64,
+    sender_id: &str,
+    sender_label: &str,
+    text: &str,
+) -> Result<Option<String>, String> {
+    let body = text.trim();
+    if body.is_empty() {
+        return Err("message text must be nonempty".into());
+    }
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let board = state
+        .of_mut(project)
+        .ok_or_else(|| format!("There is no work item work_{id} in this project"))?;
+    let card = board
+        .card_mut(id)
+        .map_err(|_| format!("There is no work item work_{id} in this project"))?;
+    let now = epoch_ms();
+    card.arrivals.push(arrival::Arrival {
+        title: format!("Message from {sender_label}"),
+        details: clipped(body, 4000),
+        at: now,
+    });
+    if card.arrivals.len() > arrival::MAX_ARRIVALS {
+        let excess = card.arrivals.len() - arrival::MAX_ARRIVALS;
+        card.arrivals.drain(..excess);
+    }
+    card.updated_at = now;
+    let notify_owner = holder(core, card)
+        .filter(|owner| *owner != sender_id)
+        .map(str::to_owned);
+    let card_title = card.title.clone();
+    boards.save(&mut state, project);
+    drop(state);
+    if let Some(owner) = &notify_owner {
+        send_notices(
+            core,
+            vec![Notice {
+                to: owner.clone(),
+                text: format!(
+                    "New message on work_{id} ({card_title}) from {sender_label}:\n{body}"
+                ),
+            }],
+        );
+    }
+    Ok(notify_owner)
+}
+
 /// Changes a card and says who should hear of it.
 pub fn change_card(
     core: &Core,

@@ -369,11 +369,20 @@ struct StoredLedger {
     scope_cursors: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
+type TestWorkLedgerClient = (
+    Arc<dyn WorkLedgerApi>,
+    Arc<dyn WorkLedgerKeyProvider>,
+    String,
+);
+
 /// Persisted canonical E2EE Work Ledger mirror owned by `Peer`.
 pub(crate) struct WorkLedger {
     kept: Kept,
     state: Mutex<StoredLedger>,
     agent_rate: Mutex<HashMap<String, VecDeque<u64>>>,
+    #[cfg(test)]
+    test_client: Mutex<Option<TestWorkLedgerClient>>,
 }
 
 impl WorkLedger {
@@ -384,7 +393,19 @@ impl WorkLedger {
             kept,
             state,
             agent_rate: Mutex::default(),
+            #[cfg(test)]
+            test_client: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_client(
+        &self,
+        api: Arc<dyn WorkLedgerApi>,
+        keys: Arc<dyn WorkLedgerKeyProvider>,
+        server_id: impl Into<String>,
+    ) {
+        *self.test_client.locked() = Some((api, keys, server_id.into()));
     }
 
     pub(crate) fn flush_file(&self) {
@@ -2376,6 +2397,7 @@ pub(crate) async fn agent_teammate_tool(
     let details_raw = request
         .params
         .get("details")
+        .or_else(|| request.params.get("result"))
         .or_else(|| request.params.get("note"))
         .or_else(|| request.params.get("message"))
         .and_then(Value::as_str)
@@ -2560,6 +2582,178 @@ pub(crate) async fn agent_teammate_tool(
         )
         .into_value(),
     )
+}
+
+fn ledger_item_authorized_for_project(core: &Core, project: &str, item: &SyncedWorkItem) -> bool {
+    let scopes = scope_ids_for_folder(core, project);
+    if scopes.contains(&item.scope_id) {
+        return true;
+    }
+    if let Some(ref key) = item.body.project_key {
+        let keys = shares::share_keys(core, Path::new(project));
+        if keys.iter().any(|candidate| candidate == key) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn read_ledger_work(core: &Core, project: &str, work_id: &str) -> Result<Value, String> {
+    let item = core
+        .peer()
+        .ledger
+        .get_item(work_id)
+        .ok_or_else(|| format!("There is no work item {work_id} in this project"))?;
+    if !ledger_item_authorized_for_project(core, project, &item) {
+        return Err(format!(
+            "Work item {work_id} does not belong to this project scope"
+        ));
+    }
+    let events: Vec<Value> = item
+        .events
+        .iter()
+        .map(|ev| {
+            serde_json::json!({
+                "eventId": ev.event_id,
+                "seq": ev.seq,
+                "kind": format!("{:?}", ev.body.kind),
+                "summary": ev.body.summary,
+                "text": ev.body.text,
+                "actor": ev.body.actor.name,
+                "at": ev.body.created_at_ms,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "work_id": item.work_id,
+        "title": item.body.title,
+        "summary": item.body.summary,
+        "status": item.body.status.as_str(),
+        "version": item.version,
+        "owner": item.body.owner.as_ref().map(|o| &o.name),
+        "files": item.body.files,
+        "events": events,
+        "updatedAt": item.body.updated_at_ms,
+    }))
+}
+
+pub(crate) async fn append_ledger_work_event(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    work_id: &str,
+    text: &str,
+    next_status: Option<WorkLedgerStatus>,
+) -> Result<Value, String> {
+    let body_text = text.trim();
+    if body_text.is_empty() && next_status.is_none() {
+        return Err("Provide details, result, status, or text for the work item update".into());
+    }
+    if body_text.len() > MAX_DETAILS_BYTES {
+        return Err(format!("details must be at most {MAX_DETAILS_BYTES} bytes"));
+    }
+    let agent_id = request.agent_id.clone().unwrap_or_default();
+    let project = super::caller::project_of(core, request);
+    let item = core
+        .peer()
+        .ledger
+        .get_item(work_id)
+        .ok_or_else(|| format!("There is no work item {work_id} in this project"))?;
+    if !ledger_item_authorized_for_project(core, &project, &item) {
+        return Err(format!(
+            "Work item {work_id} does not belong to this project scope"
+        ));
+    }
+    if !body_text.is_empty() {
+        check_agent_egress_and_rate_limit(core, &agent_id, &[body_text])?;
+    }
+    let (api, keys, server_id) = live_client_for_org(core, &item.body.org_id)
+        .await
+        .ok_or_else(|| {
+            "Cloud State E2EE session is not unlocked for this organization; sign in and unlock Cloud State first."
+                .to_owned()
+        })?;
+    let agent_name = core.names().name(&agent_id);
+    let actor = local_actor(core, &item.body.org_id, agent_name);
+    let summary = if !body_text.is_empty() {
+        body_text.chars().take(160).collect()
+    } else if let Some(st) = next_status {
+        format!("Status changed to {}", st.as_str())
+    } else {
+        item.body.title.chars().take(160).collect()
+    };
+    let event = WorkLedgerEventBody {
+        schema_version: BODY_SCHEMA_VERSION,
+        kind: if next_status.is_some() {
+            WorkLedgerEventKind::StatusChanged
+        } else {
+            WorkLedgerEventKind::Comment
+        },
+        actor,
+        summary,
+        text: (!body_text.is_empty()).then(|| body_text.to_owned()),
+        status: next_status,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: None,
+        a2a_to_member: None,
+        a2a_to_agent: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+    let synced = append_canonical_event(
+        api.as_ref(),
+        keys.as_ref(),
+        &core.peer().ledger,
+        &server_id,
+        work_id,
+        None,
+        event,
+        Some(|body: &mut WorkLedgerItemBody| {
+            if let Some(st) = next_status {
+                body.status = st;
+            }
+        }),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    core.changed(What::Read(Topic::Boards));
+    Ok(
+        super::delivery_contract::DeliveryReceipt::saved_and_notified(
+            synced.work_id.clone(),
+            synced.work_id,
+        )
+        .into_value(),
+    )
+}
+
+pub(crate) async fn update_ledger_work_tool(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    work_id: &str,
+    forced_status: Option<WorkLedgerStatus>,
+) -> Result<Value, String> {
+    let status = forced_status.or_else(|| {
+        request
+            .params
+            .get("status")
+            .and_then(Value::as_str)
+            .map(WorkLedgerStatus::parse)
+    });
+    let text = request
+        .params
+        .get("result")
+        .or_else(|| request.params.get("details"))
+        .or_else(|| request.params.get("note"))
+        .or_else(|| request.params.get("message"))
+        .or_else(|| request.params.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    append_ledger_work_event(core, request, work_id, text, status).await
 }
 
 pub(crate) async fn forward_ask_for_agent(
@@ -3664,6 +3858,10 @@ async fn live_client_for_org(
     Arc<dyn WorkLedgerKeyProvider>,
     String,
 )> {
+    #[cfg(test)]
+    if let Some(client) = core.peer().ledger.test_client.locked().clone() {
+        return Some(client);
+    }
     let canonical = shares::canonical_org_id(core, org_id);
     let parsed = CanonicalOrgId::parse(&canonical).or_else(|| CanonicalOrgId::parse(org_id))?;
     let (cloud_api, _raw_org, scopes) = org_cloud_state::session_for_org(core, &parsed).await?;

@@ -112,8 +112,9 @@ pub fn read_only_org_project_error(
         OrgSyncState::Active => "is read-only (viewer role)",
     };
     let suffix = extra.map_or_else(String::new, |s| format!(" {s}"));
+    let work_req = sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE;
     format!(
-        "Refused: org project \"{project_name}\" {role_reason}. {action} is disabled for viewers{suffix} — hand off context, docs, artifacts, or file paths to an authorized project teammate via `call(name: \"agent_teammate\", arguments: {{ to, kind: \"work_request\", title, text, pages?, files? }})`."
+        "Refused: org project \"{project_name}\" {role_reason}. {action} is disabled for viewers{suffix} — hand off context, docs, artifacts, or file paths to an authorized project teammate via `{work_req}`."
     )
 }
 

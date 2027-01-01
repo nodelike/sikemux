@@ -301,7 +301,10 @@ impl Caller {
     /// Waits for the chat's turn to end, then reads it.
     fn wait_and_read(&self, chat: &str) -> Result<Value, String> {
         if matches!(self, Caller::Agent(_)) {
-            return Err("in an agent's terminal, wait with agent_wait instead of --wait".into());
+            return Err(format!(
+                "in an agent's terminal, wait with `{}` instead of --wait",
+                sikemux_base::cli::tool_hints::WAIT_ON
+            ));
         }
         loop {
             let waited = self.tool(

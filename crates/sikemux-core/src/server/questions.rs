@@ -980,12 +980,29 @@ async fn edit(
                 }
             }
             super::finished::moved(core);
-            return Ok(json!({ "withdrawn": question.id }));
+            let thread = question
+                .task_id
+                .map(|id| format!("work_{id}"))
+                .unwrap_or_else(|| question.id.clone());
+            return Ok(super::delivery_contract::DeliveryReceipt::new(
+                question.id,
+                thread,
+                "withdrawn",
+                "ask_withdrawn (do_not_retry)",
+            )
+            .into_value());
         }
     };
     link_pages(core, &question).await;
     super::ask_inbox::sync_open_questions(core);
-    Ok(json!({ "edited": question.id }))
+    let thread = question
+        .task_id
+        .map(|id| format!("work_{id}"))
+        .unwrap_or_else(|| question.id.clone());
+    Ok(
+        super::delivery_contract::DeliveryReceipt::saved_and_notified(question.id, thread)
+            .into_value(),
+    )
 }
 
 /// Where in `open` the call of `agent_id` that `wanted` names is: by its id, or by its title

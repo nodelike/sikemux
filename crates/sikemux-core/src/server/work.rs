@@ -1244,7 +1244,12 @@ pub(crate) async fn tool_task_wait(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "`label` is required for `wait(action: \"barrier\")` op `add`.".to_owned())?
+                .ok_or_else(|| {
+                    format!(
+                        "`label` is required for `{}` op `add`.",
+                        sikemux_base::cli::tool_hints::WAIT_BARRIER
+                    )
+                })?
                 .to_owned();
             let kind = parse_barrier_kind(&request.params)?;
             let raw_participants = request
@@ -1252,7 +1257,10 @@ pub(crate) async fn tool_task_wait(
                 .get("participants")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    "`participants` array is required for `wait(action: \"barrier\")` op `add`.".to_owned()
+                    format!(
+                        "`participants` array is required for `{}` op `add`.",
+                        sikemux_base::cli::tool_hints::WAIT_BARRIER
+                    )
                 })?;
             let mut participants = Vec::with_capacity(raw_participants.len());
             for item in raw_participants {
@@ -1490,7 +1498,8 @@ pub(crate) async fn tool_task_wait(
             }))
         }
         other => Err(format!(
-            "Unknown `wait(action: \"barrier\")` op `{other}`. Use one of: list, add, settle, delegate, chase."
+            "Unknown `{}` op `{other}`. Use one of: list, add, settle, delegate, chase.",
+            sikemux_base::cli::tool_hints::WAIT_BARRIER
         )),
     }
 }

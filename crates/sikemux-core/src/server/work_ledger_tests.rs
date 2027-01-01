@@ -2563,3 +2563,350 @@ fn p2_1_scope_matches_org_is_server_bound_and_rejects_colon_spoof() {
         "org_acme"
     ));
 }
+
+#[tokio::test]
+async fn message_work_id_persists_or_errors_without_fake_delivery_and_work_verb_routes_ledger_ids()
+{
+    use crate::server::harness::dispatch_for_test;
+    use crate::server::parts::Parts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+    use serde_json::json;
+    use sikemux_base::cli::protocol::HarnessRequest;
+    use sikemux_remote::server::workspace_state::WorkspaceParts;
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path().join("org-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(tmp.path())).unwrap();
+    let proj = add_project(&core, AddProjectParams::at(project_dir.clone()))
+        .await
+        .unwrap();
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == proj.id {
+                    p.org_project = Some(OrgProjectLink {
+                        org_id: "org_acme".into(),
+                        org_name: Some("Acme".into()),
+                        org_logo: None,
+                        org_project_id: "proj_acme".into(),
+                        slug: "org-proj".into(),
+                        role: ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Write,
+                        org_sync_state: OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: None,
+                        last_synced_at: None,
+                        discoverable: false,
+                        paused: false,
+                        pending_server_move: None,
+                    });
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // 1) Nonexistent board & ledger work_ids MUST return Err (never fake saved_and_notified).
+    for missing in ["work_999999", "wrk_nonexistent123"] {
+        let err = dispatch_for_test(
+            &core,
+            HarnessRequest {
+                id: format!("msg-miss-{missing}"),
+                method: "agent.send".into(),
+                params: json!({ "work_id": missing, "text": "hello" }),
+                project: project.clone(),
+                agent_id: Some("agent-sender".into()),
+            },
+        )
+        .await
+        .expect_err("missing work_id must error");
+        assert!(
+            !err.contains("saved_and_notified"),
+            "missing work_id error must not claim delivery: {err}"
+        );
+    }
+
+    // 2) Valid local board card: non-owner `message(work_id)` appends arrival WITHOUT overwriting `result`.
+    let created = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "w-create".into(),
+            method: "work.create".into(),
+            params: json!({ "title": "Board card", "claim": true }),
+            project: project.clone(),
+            agent_id: Some("agent-owner".into()),
+        },
+    )
+    .await
+    .expect("create board card");
+    let board_work_id = created["work_id"].as_str().expect("work_id").to_owned();
+    dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "w-result".into(),
+            method: "work.update".into(),
+            params: json!({ "work_id": board_work_id, "result": "Existing milestone result" }),
+            project: project.clone(),
+            agent_id: Some("agent-owner".into()),
+        },
+    )
+    .await
+    .expect("set initial result");
+
+    let board_msg = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "msg-board".into(),
+            method: "agent.send".into(),
+            params: json!({ "work_id": board_work_id, "text": "Non-owner follow-up note" }),
+            project: project.clone(),
+            agent_id: Some("agent-other".into()),
+        },
+    )
+    .await
+    .expect("non-owner message(work_id) succeeds");
+    assert_eq!(board_msg["id"], json!(board_work_id));
+    assert_eq!(board_msg["thread"], json!(board_work_id));
+    assert_eq!(board_msg["delivery"], json!("saved_and_notified"));
+    assert!(board_msg["next"]
+        .as_str()
+        .is_some_and(|s| s.contains("do_not_retry")));
+
+    let board_read = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "read-board".into(),
+            method: "work.read".into(),
+            params: json!({ "work_id": board_work_id }),
+            project: project.clone(),
+            agent_id: Some("agent-other".into()),
+        },
+    )
+    .await
+    .expect("read board card after message");
+    assert_eq!(
+        board_read["result"].as_str(),
+        Some("Existing milestone result"),
+        "message(work_id) must preserve existing card.result: {board_read}"
+    );
+    assert!(
+        board_read.to_string().contains("Non-owner follow-up note"),
+        "message(work_id) must persist note onto the board card: {board_read}"
+    );
+
+    // 3) Valid E2EE Work Ledger item: `message(work_id)` persists Comment event, and
+    //    `work.read` / `work.update` / `work.close` operate on ledger IDs without `to`.
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope("org:org_acme", 1, &["user_alice"]);
+    server.grant_scope("org:org_other", 1, &["user_alice"]);
+    let api = Arc::new(server.client_for("user_alice", None));
+    let keys = Arc::new(TestScopeKeys::new("org:org_acme", 1, [0x44; 32]));
+    keys.epochs
+        .lock()
+        .unwrap()
+        .insert(("org:org_other".into(), 1), [0x55; 32]);
+    keys.latest
+        .lock()
+        .unwrap()
+        .insert("org:org_other".into(), 1);
+    keys.allowed
+        .lock()
+        .unwrap()
+        .insert("org:org_other".into(), 1);
+    core.peer()
+        .ledger
+        .set_test_client(api.clone(), keys.clone(), "cloud");
+
+    let actor = WorkActor {
+        member_id: "mem_alice".into(),
+        user_id: None,
+        name: "Alice".into(),
+        agent: Some("@Chief".into()),
+    };
+    let in_scope = create_canonical_work(
+        api.as_ref(),
+        keys.as_ref(),
+        &core.peer().ledger,
+        "cloud",
+        "org:org_acme",
+        WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Shared org task".into(),
+            summary: "Initial summary".into(),
+            status: WorkLedgerStatus::Open,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: Some("org-proj".into()),
+            created_by: actor.clone(),
+            owner: Some(actor.clone()),
+            participants: vec![actor.clone()],
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        },
+    )
+    .await
+    .expect("create in-scope ledger work");
+
+    let out_of_scope = create_canonical_work(
+        api.as_ref(),
+        keys.as_ref(),
+        &core.peer().ledger,
+        "cloud",
+        "org:org_other",
+        WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Other org secret".into(),
+            summary: "Do not leak".into(),
+            status: WorkLedgerStatus::Open,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_other".into(),
+            org_id: "org_other".into(),
+            project_key: None,
+            project_name: None,
+            created_by: actor.clone(),
+            owner: Some(actor.clone()),
+            participants: vec![actor],
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        },
+    )
+    .await
+    .expect("create out-of-scope ledger work");
+
+    // Out-of-scope ledger ID is rejected on both message and work.read.
+    assert!(dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "msg-oos".into(),
+            method: "agent.send".into(),
+            params: json!({ "work_id": out_of_scope.work_id, "text": "probe" }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .is_err());
+    assert!(dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "read-oos".into(),
+            method: "work.read".into(),
+            params: json!({ "work_id": out_of_scope.work_id }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .is_err());
+
+    // In-scope `message(work_id)` appends a real encrypted Comment event.
+    let ledger_msg = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "msg-ledger".into(),
+            method: "agent.send".into(),
+            params: json!({ "work_id": in_scope.work_id, "text": "Ledger progress note" }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .expect("in-scope ledger message succeeds");
+    assert_eq!(ledger_msg["id"], json!(in_scope.work_id));
+    assert_eq!(ledger_msg["thread"], json!(in_scope.work_id));
+    assert_eq!(ledger_msg["delivery"], json!("saved_and_notified"));
+    assert!(ledger_msg["next"]
+        .as_str()
+        .is_some_and(|s| s.contains("do_not_retry")));
+
+    // `work.read` without `to` returns the ledger item including the appended note.
+    let read_val = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "read-ledger".into(),
+            method: "work.read".into(),
+            params: json!({ "work_id": in_scope.work_id }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .expect("work.read on ledger work_id without to");
+    assert_eq!(read_val["work_id"], json!(in_scope.work_id));
+    assert!(read_val["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .any(|e| e["text"] == json!("Ledger progress note")));
+
+    // `work.update` without `to` updates status and appends event.
+    let upd_val = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "upd-ledger".into(),
+            method: "work.update".into(),
+            params: json!({
+                "work_id": in_scope.work_id,
+                "status": "in_progress",
+                "result": "Halfway done"
+            }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .expect("work.update on ledger work_id without to");
+    assert_eq!(upd_val["delivery"], json!("saved_and_notified"));
+
+    // `work.close` without `to` closes the ledger item.
+    let close_val = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "close-ledger".into(),
+            method: "work.close".into(),
+            params: json!({ "work_id": in_scope.work_id, "result": "Shipped" }),
+            project: project.clone(),
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .expect("work.close on ledger work_id without to");
+    assert_eq!(close_val["delivery"], json!("saved_and_notified"));
+
+    let final_read = dispatch_for_test(
+        &core,
+        HarnessRequest {
+            id: "read-ledger-final".into(),
+            method: "work.read".into(),
+            params: json!({ "work_id": in_scope.work_id }),
+            project,
+            agent_id: Some("agent-sender".into()),
+        },
+    )
+    .await
+    .expect("final work.read");
+    assert_eq!(final_read["status"], json!("done"));
+}

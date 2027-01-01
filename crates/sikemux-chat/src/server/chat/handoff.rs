@@ -591,9 +591,10 @@ fn build(
         1 => " One earlier exchange is left out.".to_owned(),
         count => format!(" {count} earlier exchanges are left out."),
     };
+    let read_hint = sikemux_base::cli::tool_hints::worker_read_target(source);
     let text = format!(
         "{opening} Below is what Sikemux picked from it to fit, not a summary.{omitted} \
-         agent_read with agent {source} reads the whole chat. Its reasoning, tool results and \
+         `{read_hint}` reads the whole chat. Its reasoning, tool results and \
          attachments are not carried over.\n\n{}",
         sections.join("\n\n")
     );

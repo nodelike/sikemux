@@ -632,6 +632,8 @@ const hintDefs = [
       ["barrierId", '"<barrierId>"'],
     ]),
   ],
+  ["WAIT_BARRIER", formatCallHint("wait_barrier", [])],
+  ["PAGE_LIST", formatCallHint("page_list", [])],
   [
     "PAGE_SHOW",
     formatCallHint("page_show", [
@@ -730,15 +732,18 @@ await emit(
 );
 
 // CI drift guard: fail if any non-test runtime Rust string literal contains retired tool names
-// or schema-invalid hints (like `agent(action: "teammate")`).
+// or schema-invalid hints (like `agent(action: "teammate")` or direct calls to gatewayOnly tools).
 const staleHintPattern =
-  /agent\(action:\s*\\?"teammate|\b(?:agent_teammate|agent_send|agent_spawn|agent_read|agent_list|agent_wait|agent_close|agent_stop|agent_account|agent_sessions|task_add|task_list|task_claim|task_update|trigger_add|trigger_list|trigger_remove|events_wait|work_wait)\b/u;
+  /\b(?:agent|task|trigger)\(action:|\bwait\(action:\s*\\?"barrier|\b(?:agent_teammate|agent_send|agent_spawn|agent_read|agent_list|agent_wait|agent_close|agent_stop|agent_account|agent_sessions|agent_hire|task_add|task_list|task_claim|task_update|trigger_add|trigger_list|trigger_remove|events_wait|work_wait)\b/u;
 const hintScanRoots = [
   "crates/sikemux-core/src",
   "crates/sikemux-board/src",
   "crates/sikemux-repo/src",
   "crates/sikemux-corekit/src",
   "crates/sikemux-agents/src",
+  "crates/sikemux-chat/src",
+  "crates/sikemux-workspace/src",
+  "crates/sikemux-host/src",
 ];
 const staleHintHits = [];
 for (const relRoot of hintScanRoots) {

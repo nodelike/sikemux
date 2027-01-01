@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sikemux_calls::board::{SetTeammateAskTrustParams, TeammateAskingParams};
 use sikemux_calls::peer_a2a::{A2ATrustListParams, SetTeammateA2ATrustParams};
 use sikemux_process::clock::epoch_ms;
@@ -603,10 +603,15 @@ pub(crate) fn intercept_worker_status_ping(
     let entry = gate.ping_bursts.entry(from.to_owned()).or_default();
     entry.retain(|&at| at >= cutoff);
     if entry.len() >= PING_BURST_CAP {
-        return Some(json!({
-            "suppressed": true,
-            "reason": "status ping rate-limited; continue working and report only on completion or blocker",
-        }));
+        return Some(
+            super::delivery_contract::DeliveryReceipt::new(
+                target.agent_id.clone(),
+                target.agent_id.clone(),
+                super::delivery_contract::DELIVERY_NOT_SENT,
+                "status_ping_rate_limited (do_not_retry; continue working and report only on completion or blocker)",
+            )
+            .into_value(),
+        );
     }
     entry.push(now);
     None

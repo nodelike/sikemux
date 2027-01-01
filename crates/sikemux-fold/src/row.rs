@@ -305,12 +305,21 @@ fn output_agents(tool: &str, answer: &Value) -> (Vec<(Option<String>, String)>, 
             push(str_of(answer, "agentId"), str_of(answer, "name"));
         }
         "agent_send" | "message" | "worker_steer" => {
+            fn receipt_target(obj: &Value) -> (Option<&str>, Option<&str>) {
+                let id = str_of(obj, "agentId")
+                    .or_else(|| str_of(obj, "id").filter(|id| id.starts_with("agent-")));
+                let name = str_of(obj, "to")
+                    .or_else(|| str_of(obj, "thread").filter(|t| t.starts_with('@')));
+                (id, name)
+            }
             if let Some(sent) = answer.get("sent").and_then(Value::as_array) {
                 for entry in sent {
-                    push(str_of(entry, "agentId"), str_of(entry, "to"));
+                    let (id, name) = receipt_target(entry);
+                    push(id, name);
                 }
             } else {
-                push(str_of(answer, "agentId"), str_of(answer, "to"));
+                let (id, name) = receipt_target(answer);
+                push(id, name);
             }
         }
         "agent_wait" | "wait_on" => {

@@ -127,8 +127,8 @@ pub fn record_barrier_watermark(
 }
 pub use handlers::*;
 pub use mutations::{
-    add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,
-    promote_run, pull_seen, record_standing_seat, set_lifecycle, set_paused,
+    add_card, add_for_trigger, append_card_message, change_card, check_passed, ci_card, claim_card,
+    committed, promote_run, pull_seen, record_standing_seat, set_lifecycle, set_paused,
     standing_trigger_target, taken_up, triggers_changed, StandingTarget, Subject, TriggerCard,
 };
 pub use runs::on_agent_turn_ended;
