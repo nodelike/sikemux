@@ -438,6 +438,13 @@ pub(crate) struct AgentArtifact {
     pub(crate) at: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceivedInsert {
+    Inserted,
+    AlreadyReceived,
+    BlockedByLocal,
+}
+
 pub struct PageIndex {
     path: Option<PathBuf>,
     connection: Mutex<Option<Connection>>,
@@ -536,6 +543,75 @@ impl PageIndex {
             )
             .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
+        })
+    }
+
+    /// Returns `Ok(None)` if `id` is not indexed, `Ok(Some(true))` if it is already indexed as a
+    /// received teammate page (`from_teammate IS NOT NULL`), or `Ok(Some(false))` if it belongs to
+    /// a local page (`from_teammate IS NULL`).
+    pub(crate) fn page_ownership(&self, id: &str) -> Result<Option<bool>, String> {
+        self.with(|connection| {
+            let row: Option<Option<String>> = connection
+                .query_row(
+                    "SELECT from_teammate FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            Ok(row.map(|from_teammate| from_teammate.is_some()))
+        })
+    }
+
+    /// Indexes a page received from a teammate. Uses an isolated `received:{id}` scope and version
+    /// group, refuses to overwrite local rows (`from_teammate IS NULL`), skips already-indexed
+    /// received rows, and never touches `page_shares`.
+    pub(crate) fn add_received(
+        &self,
+        shown: &Shown,
+        sender: &PageSender,
+    ) -> Result<ReceivedInsert, String> {
+        let now = epoch_ms() as i64;
+        let version_group =
+            canonical_version_group(&shown.id, &shown.project, &shown.agent, &shown.title, true);
+        let sender_json = serde_json::to_string(sender).map_err(|error| error.to_string())?;
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT from_teammate FROM pages WHERE id = ?1",
+                    [&shown.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            match existing {
+                Some(None) => return Ok(ReceivedInsert::BlockedByLocal),
+                Some(Some(_)) => return Ok(ReceivedInsert::AlreadyReceived),
+                None => {}
+            }
+            tx.execute(
+                "INSERT INTO pages
+                    (id, title, project, agent, name, at, ask, seen, pinned, starred,
+                     work_id, version_group, version, asset_kind, from_teammate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, 0, 0, NULL, ?8, 1, 'artifact', ?9)",
+                params![
+                    shown.id,
+                    shown.title,
+                    shown.project,
+                    shown.agent,
+                    shown.name,
+                    now,
+                    shown.ask.map(|ask| ask as i64),
+                    version_group,
+                    sender_json,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(ReceivedInsert::Inserted)
         })
     }
 

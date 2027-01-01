@@ -5231,6 +5231,7 @@ mod tests {
                 work_id: "wrk_revoked_1".into(),
                 server_id: "cloud".into(),
                 scope_id: revoked_scope.clone(),
+                creator_user_id: "user-alex".into(),
                 epoch: 1,
                 version: 1,
                 etag: "\"v1\"".into(),

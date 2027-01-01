@@ -497,30 +497,39 @@ fn escape_xml_attr(value: &str) -> String {
 }
 
 /// Neutralizes embedded closing tags (case-insensitively) so remote text cannot break out of
-/// `<external-agent-message>...</external-agent-message>`.
-fn sanitize_external_body(body: &str) -> String {
-    const TAG: &str = "</external-agent-message";
+/// an untrusted XML envelope tag (e.g. `</external-agent-message`).
+pub(crate) fn sanitize_closing_tag(body: &str, closing_tag_prefix: &str) -> String {
+    let tag_lower = closing_tag_prefix.to_ascii_lowercase();
+    if tag_lower.is_empty() {
+        return body.to_owned();
+    }
     let lower = body.to_ascii_lowercase();
-    if !lower.contains(TAG) {
+    if !lower.contains(&tag_lower) {
         return body.to_owned();
     }
     let mut out = String::with_capacity(body.len() + 16);
     let mut cursor = 0;
-    while let Some(rel) = lower.get(cursor..).and_then(|slice| slice.find(TAG)) {
+    while let Some(rel) = lower.get(cursor..).and_then(|slice| slice.find(&tag_lower)) {
         let pos = cursor + rel;
         if let Some(before) = body.get(cursor..pos) {
             out.push_str(before);
         }
         out.push_str("&lt;");
-        if let Some(tag_rest) = body.get(pos + 1..pos + TAG.len()) {
+        if let Some(tag_rest) = body.get(pos + 1..pos + tag_lower.len()) {
             out.push_str(tag_rest);
         }
-        cursor = pos + TAG.len();
+        cursor = pos + tag_lower.len();
     }
     if let Some(rest) = body.get(cursor..) {
         out.push_str(rest);
     }
     out
+}
+
+/// Neutralizes embedded closing tags (case-insensitively) so remote text cannot break out of
+/// `<external-agent-message>...</external-agent-message>`.
+pub(crate) fn sanitize_external_body(body: &str) -> String {
+    sanitize_closing_tag(body, "</external-agent-message")
 }
 
 /// Formats an inbound peer agent message inside `<external-agent-message>` with explicit

@@ -46,14 +46,30 @@ const ENVELOPE_FIXED_HEADER_LEN: usize = 4 + 1 + 4 + 8 + 2;
 /// film runs exercise the full real-core sync path without Postgres.
 pub(super) struct RecordedApi {
     pub(super) url: String,
+    addr: std::net::SocketAddr,
     /// Each org's catalog as the enterprise API would answer it, by org.
     catalogs: Arc<Mutex<Value>>,
     /// The hosts' live connections, told when the person's place in an org or Work Ledger changes.
-    live: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    live: Arc<Mutex<Vec<Arc<Mutex<std::net::TcpStream>>>>>,
     /// Real E2EE Cloud State + Canonical Work Ledger store backing `/v1/cloud-state/*` and
     /// `/v1/work-ledger/*`.
     ledger: Arc<Mutex<LedgerCloudState>>,
     _guard: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RecordedApi {
+    fn drop(&mut self) {
+        self._guard
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        if let Ok(mut live) = self.live.lock() {
+            for stream in live.drain(..) {
+                if let Ok(s) = stream.lock() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            }
+        }
+    }
 }
 
 struct StoredScope {
@@ -69,6 +85,7 @@ struct LedgerCloudState {
     user_id: String,
     user_name: String,
     self_members: BTreeMap<String, String>,
+    member_hosts: BTreeMap<(String, String), String>,
     ark_fingerprint: String,
     bundle: IdentityBundle,
     identity_pub: UserIdentityPublic,
@@ -90,7 +107,7 @@ impl LedgerCloudState {
         base_url: &str,
         server_id: &str,
         profile: &Value,
-        shares: &Value,
+        shares: &mut Value,
     ) -> anyhow::Result<Self> {
         let user_id = profile
             .get("user_id")
@@ -104,21 +121,75 @@ impl LedgerCloudState {
             .to_owned();
 
         let mut self_members = BTreeMap::new();
+        let mut member_hosts = BTreeMap::new();
         for org in shares
-            .get("orgs")
-            .and_then(Value::as_array)
+            .get_mut("orgs")
+            .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            let Some(org_id) = org.get("org").and_then(Value::as_str) else {
+            let Some(org_id) = org.get("org").and_then(Value::as_str).map(str::to_owned) else {
                 continue;
             };
-            if let Some(member_id) = org.get("members").and_then(Value::as_array).and_then(|ms| {
-                ms.iter()
-                    .find(|m| m.get("you") == Some(&json!(true)))
-                    .and_then(|m| m.get("id").and_then(Value::as_str))
-            }) {
-                self_members.insert(org_id.to_owned(), member_id.to_owned());
+            for share in org
+                .get("shares")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(member), Some(host)) = (
+                    share.get("member").and_then(Value::as_str),
+                    share
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .filter(|h| !h.trim().is_empty()),
+                ) {
+                    member_hosts
+                        .entry((org_id.clone(), member.to_owned()))
+                        .or_insert_with(|| host.to_owned());
+                }
+            }
+            for member in org
+                .get_mut("members")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let Some(member_id) = member.get("id").and_then(Value::as_str).map(str::to_owned)
+                else {
+                    continue;
+                };
+                if member.get("you") == Some(&json!(true)) {
+                    self_members.insert(org_id.clone(), member_id);
+                    continue;
+                }
+                let existing_host = member
+                    .get("hosts")
+                    .and_then(Value::as_array)
+                    .and_then(|hs| {
+                        hs.iter()
+                            .filter_map(Value::as_str)
+                            .find(|h| !h.trim().is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        member_hosts
+                            .get(&(org_id.clone(), member_id.clone()))
+                            .cloned()
+                    });
+                let host = match existing_host {
+                    Some(h) => h,
+                    None => {
+                        let synthesized = hex::encode(Sha256::digest(
+                            format!("film-host|v1|{org_id}|{member_id}").as_bytes(),
+                        ));
+                        if let Some(obj) = member.as_object_mut() {
+                            obj.insert("hosts".into(), json!([synthesized]));
+                        }
+                        synthesized
+                    }
+                };
+                member_hosts.insert((org_id.clone(), member_id), host);
             }
         }
 
@@ -176,6 +247,7 @@ impl LedgerCloudState {
             user_id,
             user_name,
             self_members,
+            member_hosts,
             ark_fingerprint,
             bundle,
             identity_pub,
@@ -197,6 +269,18 @@ impl LedgerCloudState {
             .get(raw_org)
             .cloned()
             .unwrap_or_else(|| "mem_edon".to_owned())
+    }
+
+    fn teammate_actor_identity(&self, raw_org: &str, member_id: &str) -> (String, Option<String>) {
+        let user_id = format!(
+            "user_{}",
+            member_id.strip_prefix("mem_").unwrap_or(member_id)
+        );
+        let device_id = self
+            .member_hosts
+            .get(&(raw_org.to_owned(), member_id.to_owned()))
+            .cloned();
+        (user_id, device_id)
     }
 
     fn canonical_org_id(&self, raw_org: &str) -> String {
@@ -364,7 +448,7 @@ impl LedgerCloudState {
         owner_user_id: Option<String>,
         requester_user_id: Option<String>,
         item_body: &Value,
-        events_to_append: Vec<(&str, WorkLedgerEventKind, Value)>,
+        events_to_append: Vec<(&str, Option<&str>, WorkLedgerEventKind, Value)>,
     ) -> anyhow::Result<Value> {
         let epoch_key_bytes = *self.ensure_scope(scope_id)?.epoch_key.as_bytes();
         let wl_key = derive_work_ledger_key(&epoch_key_bytes, scope_id, 1)
@@ -382,13 +466,15 @@ impl LedgerCloudState {
 
         let mut appended = Vec::with_capacity(events_to_append.len());
         let mut last_actor = creator_user_id.to_owned();
-        for (actor_user_id, wire_kind, ev_body) in events_to_append {
+        let mut last_device: Option<String> = None;
+        for (actor_user_id, actor_device_id, wire_kind, ev_body) in events_to_append {
             seq += 1;
             let event_id = format!("ev_{}", uuid::Uuid::new_v4().simple());
             let ev_plain = serde_json::to_vec(&ev_body)?;
             let sealed_ev = seal_work_event(&wl_key, scope_id, 1, work_id, &event_id, &ev_plain)
                 .map_err(|err| anyhow!("seal work event {event_id}: {err}"))?;
             last_actor = actor_user_id.to_owned();
+            last_device = actor_device_id.map(str::to_owned);
             appended.push(WorkLedgerEvent {
                 work_id: work_id.to_owned(),
                 seq,
@@ -397,7 +483,7 @@ impl LedgerCloudState {
                 epoch: 1,
                 kind: wire_kind,
                 actor_user_id: actor_user_id.to_owned(),
-                actor_device_id: None,
+                actor_device_id: last_device.clone(),
                 ciphertext: sealed_ev.ciphertext,
                 nonce: sealed_ev.nonce,
                 aad: sealed_ev.aad,
@@ -420,7 +506,7 @@ impl LedgerCloudState {
             owner_user_id,
             requester_user_id,
             updated_by_user_id: last_actor,
-            updated_by_device_id: None,
+            updated_by_device_id: last_device,
             ciphertext: sealed_item.ciphertext,
             nonce: sealed_item.nonce,
             aad: sealed_item.aad,
@@ -448,14 +534,15 @@ impl RecordedApi {
                 .unwrap_or_else(|| json!({}))
         };
         let orgs = read_answer("orgs.json");
-        let shares_val = read_answer("shares.json");
+        let mut shares_val = read_answer("shares.json");
         let profile: Value = std::fs::read(work.join("data/account/profile.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(|| json!({}));
 
         let listener = bind_loopback()?;
-        let port = listener.local_addr()?.port();
+        let addr = listener.local_addr()?;
+        let port = addr.port();
         let url = format!("http://127.0.0.1:{port}");
         let server_id = sikemux_client::accounts::config::ServerId::from_origin(&url)?.to_string();
 
@@ -464,7 +551,7 @@ impl RecordedApi {
             &url,
             &server_id,
             &profile,
-            &shares_val,
+            &mut shares_val,
         )?));
         let shares = Arc::new(Mutex::new(shares_val));
         let catalogs = Arc::new(Mutex::new(json!({})));
@@ -506,6 +593,7 @@ impl RecordedApi {
 
         Ok(Self {
             url,
+            addr,
             catalogs,
             live,
             ledger,
@@ -518,7 +606,10 @@ impl RecordedApi {
         loop {
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if !live.is_empty() {
-                live.retain_mut(|stream| send_live(stream, message).is_ok());
+                live.retain(|stream| {
+                    let mut guard = stream.lock().unwrap_or_else(|e| e.into_inner());
+                    send_live(&mut guard, message).is_ok()
+                });
                 return;
             }
             drop(live);
@@ -573,9 +664,11 @@ impl RecordedApi {
             let self_member = state.self_member_for(raw_org);
             let self_user = state.user_id.clone();
             let self_name = state.user_name.clone();
+            let (actor_user, actor_device) = state.teammate_actor_identity(raw_org, member_id);
 
             let requester = json!({
                 "memberId": member_id,
+                "userId": actor_user,
                 "name": name,
                 "agent": asked.agent,
             });
@@ -597,6 +690,7 @@ impl RecordedApi {
                 "participants": [requester, owner],
                 "decisions": [{
                     "decisionId": decision_id,
+                    "kind": "work_request",
                     "question": question,
                     "title": asked.title,
                     "options": [],
@@ -631,13 +725,23 @@ impl RecordedApi {
                 &scope_id,
                 &work_id,
                 WorkLedgerStatus::NeedsYou,
-                member_id,
+                &actor_user,
                 Some(self_user),
-                Some(member_id.to_owned()),
+                Some(actor_user.clone()),
                 &item_body,
                 vec![
-                    (member_id, WorkLedgerEventKind::Created, created_ev),
-                    (member_id, WorkLedgerEventKind::DecisionOpened, decision_ev),
+                    (
+                        actor_user.as_str(),
+                        actor_device.as_deref(),
+                        WorkLedgerEventKind::Created,
+                        created_ev,
+                    ),
+                    (
+                        actor_user.as_str(),
+                        actor_device.as_deref(),
+                        WorkLedgerEventKind::DecisionOpened,
+                        decision_ev,
+                    ),
                 ],
             )?
         };
@@ -691,6 +795,7 @@ impl RecordedApi {
             let self_member = state.self_member_for(raw_org);
             let self_user = state.user_id.clone();
             let self_name = state.user_name.clone();
+            let (actor_user, actor_device) = state.teammate_actor_identity(raw_org, member_id);
 
             let creator = json!({
                 "memberId": self_member,
@@ -699,6 +804,7 @@ impl RecordedApi {
             });
             let teammate = json!({
                 "memberId": member_id,
+                "userId": actor_user,
                 "name": name,
             });
             let item_body = json!({
@@ -718,14 +824,6 @@ impl RecordedApi {
                 "createdAtMs": now.saturating_sub(60_000),
                 "updatedAtMs": now,
             });
-            let created_ev = json!({
-                "schemaVersion": 1u32,
-                "kind": "created",
-                "actor": creator,
-                "summary": format!("Requested: {title}"),
-                "status": "open",
-                "createdAtMs": now.saturating_sub(60_000),
-            });
             let status_ev = json!({
                 "schemaVersion": 1u32,
                 "kind": "status_changed",
@@ -735,18 +833,38 @@ impl RecordedApi {
                 "status": body_status,
                 "createdAtMs": now,
             });
+            let mut events_to_append = Vec::new();
+            if !state.items.contains_key(&work_id) {
+                let created_ev = json!({
+                    "schemaVersion": 1u32,
+                    "kind": "created",
+                    "actor": creator,
+                    "summary": format!("Requested: {title}"),
+                    "status": "open",
+                    "createdAtMs": now.saturating_sub(60_000),
+                });
+                events_to_append.push((
+                    self_user.as_str(),
+                    None,
+                    WorkLedgerEventKind::Created,
+                    created_ev,
+                ));
+            }
+            events_to_append.push((
+                actor_user.as_str(),
+                actor_device.as_deref(),
+                WorkLedgerEventKind::StatusChanged,
+                status_ev,
+            ));
             state.seal_item_and_events(
                 &scope_id,
                 &work_id,
                 wire_status,
                 &self_user,
-                Some(member_id.to_owned()),
+                Some(actor_user.clone()),
                 Some(self_user.clone()),
                 &item_body,
-                vec![
-                    (&self_user, WorkLedgerEventKind::Created, created_ev),
-                    (member_id, WorkLedgerEventKind::StatusChanged, status_ev),
-                ],
+                events_to_append,
             )?
         };
         self.push_live(&live_msg);
@@ -773,9 +891,11 @@ impl RecordedApi {
             let self_member = state.self_member_for(raw_org);
             let self_user = state.user_id.clone();
             let self_name = state.user_name.clone();
+            let (actor_user, actor_device) = state.teammate_actor_identity(raw_org, member_id);
 
             let sender = json!({
                 "memberId": member_id,
+                "userId": actor_user,
                 "name": said.name,
                 "agent": said.agent,
             });
@@ -819,11 +939,16 @@ impl RecordedApi {
                 &scope_id,
                 &work_id,
                 WorkLedgerStatus::InProgress,
-                member_id,
+                &actor_user,
                 Some(self_user),
-                Some(member_id.to_owned()),
+                Some(actor_user.clone()),
                 &item_body,
-                vec![(member_id, WorkLedgerEventKind::Comment, a2a_ev)],
+                vec![(
+                    actor_user.as_str(),
+                    actor_device.as_deref(),
+                    WorkLedgerEventKind::Comment,
+                    a2a_ev,
+                )],
             )?
         };
         self.push_live(&live_msg);
@@ -895,7 +1020,10 @@ impl RecordedApi {
             let now = sikemux_process::clock::epoch_ms();
             let at = sikemux_accounts::live::rfc3339(now);
             let changed = json!({ "type": "events", "events": [{ "id": now, "type": "orgs.changed", "at": at }] });
-            live.retain_mut(|stream| send_live(stream, &changed).is_ok());
+            live.retain(|stream| {
+                let mut guard = stream.lock().unwrap_or_else(|e| e.into_inner());
+                send_live(&mut guard, &changed).is_ok()
+            });
         }
         Ok(org)
     }
@@ -916,12 +1044,13 @@ fn send_live(stream: &mut std::net::TcpStream, message: &Value) -> std::io::Resu
     stream.flush()
 }
 
-/// Welcomes a host's live connection and keeps it open with nothing to say, so the host counts
-/// the server as reachable.
+/// Welcomes a host's live connection, registers it only after the handshake and initial frames
+/// have flushed, and drains incoming frames so the host counts the server as reachable.
 fn hold_live(
     mut stream: std::net::TcpStream,
     mut reader: BufReader<std::net::TcpStream>,
     key: &str,
+    held: Arc<Mutex<Vec<Arc<Mutex<std::net::TcpStream>>>>>,
 ) -> std::io::Result<()> {
     use aws_lc_rs::digest;
     let accept = base64::Engine::encode(
@@ -941,6 +1070,8 @@ fn hold_live(
     ] {
         send_live(&mut stream, &message)?;
     }
+    let shared = Arc::new(Mutex::new(stream));
+    held.lock().unwrap_or_else(|e| e.into_inner()).push(shared);
     std::io::copy(&mut reader, &mut std::io::sink()).map(drop)
 }
 
@@ -1423,7 +1554,7 @@ fn handle_recorded_http(
     shares: &Mutex<Value>,
     profile: &Value,
     catalogs: &Mutex<Value>,
-    held: &Mutex<Vec<std::net::TcpStream>>,
+    held: &Arc<Mutex<Vec<Arc<Mutex<std::net::TcpStream>>>>>,
     ledger: &Mutex<LedgerCloudState>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -1453,8 +1584,8 @@ fn handle_recorded_http(
     }
     if let (("GET", "/v1/live"), Some(key)) = ((method, path), live_key) {
         let live = stream.try_clone()?;
-        (held.lock().unwrap_or_else(|e| e.into_inner())).push(stream.try_clone()?);
-        std::thread::spawn(move || hold_live(live, reader, &key));
+        let held = Arc::clone(held);
+        std::thread::spawn(move || hold_live(live, reader, &key, held));
         return Ok(());
     }
     let mut body = vec![0u8; content_len.min(1024 * 1024)];

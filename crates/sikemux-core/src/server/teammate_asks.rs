@@ -239,11 +239,13 @@ fn record_to_entry(_core: &Core, record: &A2ATrustRecord) -> A2ATrustEntry {
 }
 
 pub(crate) fn is_project_paused(core: &Core, project: &str) -> bool {
-    core.harness()
-        .mailbox
-        .asks
-        .teammates
-        .is_project_paused(project)
+    let teammates = &core.harness().mailbox.asks.teammates;
+    if teammates.is_project_paused(project) {
+        return true;
+    }
+    crate::server::board::project_at(core, project)
+        .ok()
+        .is_some_and(|resolved| teammates.is_project_paused(&resolved))
 }
 
 pub(crate) fn note_pending_a2a(core: &Core, org: &str, member: &str, name: &str, preview: &str) {

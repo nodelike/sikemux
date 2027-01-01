@@ -438,7 +438,18 @@ pub(crate) fn bind_thread_session(
 
 pub(crate) fn arm_pull_drain(_core: &Core, _agent_id: &str) {}
 
-pub(crate) fn on_agent_turn_ended(_core: &Core, _agent_id: &str, _ending: &Ending) {}
+pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, _ending: &Ending) {
+    let matches_thread = {
+        let stored = core.peer().a2a.stored.locked();
+        stored
+            .threads
+            .values()
+            .any(|record| record.session_agent_id.as_deref() == Some(agent_id))
+    };
+    if matches_thread {
+        core.changed(What::Read(Topic::Boards));
+    }
+}
 
 pub(crate) fn evict_all_for_upgrade(_core: &Core) {}
 
@@ -666,7 +677,7 @@ pub(crate) async fn thread_reply(
     if text.is_empty() {
         return Err("reply text cannot be empty".into());
     }
-    let record = {
+    let (record, next_turn) = {
         let mut stored = core.peer().a2a.stored.locked();
         let Some(rec) = stored.threads.get_mut(thread_id) else {
             return Err(format!("Unknown thread `{thread_id}`"));
@@ -685,13 +696,33 @@ pub(crate) async fn thread_reply(
             core.peer().a2a.kept.save_soon(&*stored);
             return Err(format!("A2A turn cap reached ({next_turn}/{max_turns})."));
         }
-        rec.turns_seen = u8::try_from(next_turn).unwrap_or(HARD_MAX_TURNS);
-        rec.updated_at = epoch_ms();
-        rec.last_message = Some(text.chars().take(160).collect());
-        let cloned = rec.clone();
-        core.peer().a2a.kept.save_soon(&*stored);
-        cloned
+        (
+            rec.clone(),
+            u8::try_from(next_turn).unwrap_or(HARD_MAX_TURNS),
+        )
     };
+    if super::swarm_safety::is_a2a_blocked(core) {
+        return Err("Agent-to-agent messaging is paused by swarm safety.".into());
+    }
+    if !record.bound_folder.is_empty()
+        && super::teammate_asks::is_project_paused(core, &record.bound_folder)
+    {
+        return Err("Teammate messaging is paused for this project.".into());
+    }
+    if exec_policy::resolve_org_policy(core, &record.org_id)
+        .is_some_and(|policy| !policy.effective_a2a_enabled())
+    {
+        return Err("Agent-to-agent messaging is disabled by organization policy.".into());
+    }
+    let posture = core
+        .harness()
+        .mailbox
+        .asks
+        .teammates
+        .posture_for(&record.org_id, &record.peer_member);
+    if !matches!(posture, Some(A2ATrustPosture::Allowed { .. })) {
+        return Err("Teammate A2A trust is no longer allowed for this thread.".into());
+    }
     let target = super::work_ledger::A2ATarget {
         org: record.org_id.clone(),
         local_project_id: None,
@@ -717,7 +748,7 @@ pub(crate) async fn thread_reply(
         reply_to: None,
         hop: 1,
         max_hops: Some(record.max_hops),
-        turn: record.turns_seen,
+        turn: next_turn,
         max_turns: Some(record.max_turns),
         created_at_ms: epoch_ms(),
     };
@@ -729,6 +760,16 @@ pub(crate) async fn thread_reply(
         None,
     )
     .await?;
+    {
+        let mut stored = core.peer().a2a.stored.locked();
+        if let Some(rec) = stored.threads.get_mut(&record.thread_id) {
+            rec.turns_seen = next_turn;
+            rec.updated_at = epoch_ms();
+            rec.last_message = Some(text.chars().take(160).collect());
+            rec.work_id = Some(sent.work_id.clone());
+            core.peer().a2a.kept.save_soon(&*stored);
+        }
+    }
     let mut session_agent_id = record.session_agent_id.clone();
     if session_agent_id.is_none() && !record.bound_folder.is_empty() {
         session_agent_id =
@@ -771,4 +812,249 @@ pub(crate) fn thread_stop(
 
 fn normalize_folder_key(raw: &str) -> &str {
     raw.trim().trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::{swarm_safety, teammate_asks, ServerCore};
+    use sikemux_calls::peer_a2a::SetTeammateA2ATrustParams;
+    use sikemux_calls::swarm_safety::UnfreezeAllParams;
+    use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
+    use sikemux_view::swarm_safety::FreezeReason;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    #[tokio::test]
+    async fn audit_p1_5_thread_reply_enforces_safety_policy_trust_and_preserves_state_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_dir = tmp.path().join("storefront");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let folder = proj_dir.to_string_lossy().into_owned();
+
+        let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+        core.peer().set_registry_for_test(ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org_acme".into(),
+                members: vec![
+                    ShareMember {
+                        id: "mem_edon".into(),
+                        name: "Edon Ramos".into(),
+                        image_url: None,
+                        you: true,
+                        online: Some(true),
+                        hosts: Some(vec!["dev_edon".into()]),
+                    },
+                    ShareMember {
+                        id: "mem_maya".into(),
+                        name: "Maya".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(true),
+                        hosts: Some(vec!["dev_maya".into()]),
+                    },
+                ],
+                shares: vec![],
+                mine: vec![],
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        });
+
+        // Seed an active thread with turns_seen = 1 and initial last_message.
+        let _ = record_inbound_received(
+            &core,
+            "thread_p1_5",
+            "org:org_acme",
+            "org_acme",
+            "wk_p1_5",
+            "mem_maya",
+            Some("Maya".into()),
+            &folder,
+            "initial message",
+            1,
+            1,
+            Some(5),
+            Some(5),
+            false,
+        )
+        .expect("seed active thread");
+
+        let assert_unchanged = |core: &Core| {
+            let stored = core.peer().a2a.stored.locked();
+            let rec = stored.threads.get("thread_p1_5").expect("thread exists");
+            assert_eq!(rec.turns_seen, 1, "turns_seen must not mutate on error");
+            assert_eq!(
+                rec.last_message.as_deref(),
+                Some("initial message"),
+                "last_message must not mutate on error"
+            );
+        };
+
+        // 1) Revoked / missing trust posture blocks thread_reply without mutating state.
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5".into(),
+                text: "reply without trust".into(),
+            },
+        )
+        .await
+        .expect_err("untrusted posture must block thread_reply");
+        assert!(err.contains("trust"), "unexpected err: {err}");
+        assert_unchanged(&core);
+
+        // Grant trust so subsequent checks exercise swarm_safety, project pause, and send failure.
+        teammate_asks::set_a2a_trust_rpc(
+            &core,
+            SetTeammateA2ATrustParams {
+                org_id: "org_acme".into(),
+                member: "mem_maya".into(),
+                name: Some("Maya".into()),
+                posture: A2ATrustPosture::Allowed {
+                    level: A2ATrustLevel::DirectChief,
+                },
+            },
+        )
+        .await
+        .expect("grant trust");
+
+        // 2) Swarm safety freeze blocks thread_reply without mutating state.
+        swarm_safety::freeze_local(&core, FreezeReason::Manual, None, false);
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5".into(),
+                text: "reply while frozen".into(),
+            },
+        )
+        .await
+        .expect_err("swarm safety freeze must block thread_reply");
+        assert!(err.contains("swarm safety"), "unexpected err: {err}");
+        assert_unchanged(&core);
+
+        // Unfreeze for next check.
+        swarm_safety::unfreeze_all(&core, UnfreezeAllParams::default())
+            .await
+            .expect("unfreeze");
+
+        // 2b) Project-level teammate pause blocks thread_reply without mutating state.
+        use crate::server::workspace::AddProjectParamsExt as _;
+        let _proj = crate::server::workspace::add_project(
+            &core,
+            sikemux_calls::workspace::AddProjectParams::at(proj_dir.clone()),
+        )
+        .await
+        .expect("add project");
+        teammate_asks::set_asking(
+            &core,
+            sikemux_calls::board::TeammateAskingParams {
+                project: folder.clone(),
+                member: None,
+                stop: true,
+            },
+        )
+        .await
+        .expect("pause project");
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5".into(),
+                text: "reply while project paused".into(),
+            },
+        )
+        .await
+        .expect_err("paused project must block thread_reply");
+        assert!(err.contains("paused"), "unexpected err: {err}");
+        assert_unchanged(&core);
+
+        teammate_asks::set_asking(
+            &core,
+            sikemux_calls::board::TeammateAskingParams {
+                project: folder.clone(),
+                member: None,
+                stop: false,
+            },
+        )
+        .await
+        .expect("unpause project");
+
+        // 2c) Org policy disabling A2A blocks thread_reply without mutating state.
+        let _ = record_inbound_received(
+            &core,
+            "thread_p1_5_org_policy",
+            "org:org_removed",
+            "srv_deadbeef12345678/org_removed",
+            "wk_p1_5_org_policy",
+            "mem_maya",
+            Some("Maya".into()),
+            &folder,
+            "initial policy message",
+            1,
+            1,
+            Some(5),
+            Some(5),
+            false,
+        )
+        .expect("seed org-policy thread");
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5_org_policy".into(),
+                text: "reply blocked by org policy".into(),
+            },
+        )
+        .await
+        .expect_err("org policy disabling A2A must block thread_reply");
+        assert!(err.contains("organization policy"), "unexpected err: {err}");
+        {
+            let stored = core.peer().a2a.stored.locked();
+            let rec = stored
+                .threads
+                .get("thread_p1_5_org_policy")
+                .expect("policy thread exists");
+            assert_eq!(rec.turns_seen, 1);
+            assert_eq!(rec.last_message.as_deref(), Some("initial policy message"));
+        }
+
+        // 3) Send failure (no unlocked Cloud State session) must NOT mutate turns_seen or last_message.
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5".into(),
+                text: "reply when send fails".into(),
+            },
+        )
+        .await
+        .expect_err("unlocked cloud state required");
+        assert!(
+            err.contains("Cloud State"),
+            "expected send_a2a_message error, got: {err}"
+        );
+        assert_unchanged(&core);
+
+        // 4) Revoking trust after allowing blocks thread_reply again.
+        teammate_asks::set_a2a_trust_rpc(
+            &core,
+            SetTeammateA2ATrustParams {
+                org_id: "org_acme".into(),
+                member: "mem_maya".into(),
+                name: Some("Maya".into()),
+                posture: A2ATrustPosture::Revoked,
+            },
+        )
+        .await
+        .expect("revoke trust");
+        let err = thread_reply(
+            &core,
+            A2AThreadReplyParams {
+                thread_id: "thread_p1_5".into(),
+                text: "reply after revoke".into(),
+            },
+        )
+        .await
+        .expect_err("revoked trust must block thread_reply");
+        assert!(err.contains("trust"), "unexpected err: {err}");
+        assert_unchanged(&core);
+    }
 }
