@@ -542,6 +542,7 @@ mod tests {
                     .or_else(|| super::triggers::round_trip(&name, &json))
                     .or_else(|| super::vault::round_trip(&name, &json))
                     .or_else(|| super::orgvault::round_trip(&name, &json))
+                    .or_else(|| super::work_ledger::round_trip(&name, &json))
                     .ok_or_else(|| format!("{name} has fixtures but no Rust type"))?
                     .map_err(|error| format!("{}: {error}", path.display()))?;
                 let read: serde_json::Value = serde_json::from_str(&json)?;

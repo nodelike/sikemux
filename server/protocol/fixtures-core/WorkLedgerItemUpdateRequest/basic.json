@@ -1,0 +1,9 @@
+{
+  "expectedVersion": 1,
+  "epoch": 1,
+  "status": "in_progress",
+  "ownerUserId": "user_bob",
+  "ciphertext": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+  "nonce": "BBBBBBBBBBBBBBBB",
+  "aad": "sikemux-work-item|v1|project:org_acme:proj_ops|1|wrk_01|2"
+}

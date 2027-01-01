@@ -1,0 +1,26 @@
+{
+  "workId": "wrk_01",
+  "expectedVersion": 1,
+  "currentVersion": 2,
+  "currentStatus": "in_progress",
+  "latestEventSeq": 2,
+  "updatedAt": "2027-01-01T00:00:00.000Z",
+  "item": {
+    "workId": "wrk_01",
+    "scopeId": "project:org_acme:proj_ops",
+    "epoch": 1,
+    "version": 1,
+    "status": "open",
+    "creatorUserId": "user_alice",
+    "ownerUserId": "user_bob",
+    "requesterUserId": "user_alice",
+    "updatedByUserId": "user_alice",
+    "updatedByDeviceId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "ciphertext": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+    "nonce": "BBBBBBBBBBBBBBBB",
+    "aad": "sikemux-work-item|v1|project:org_acme:proj_ops|1|wrk_01|1",
+    "latestEventSeq": 1,
+    "createdAt": "2027-01-01T00:00:00.000Z",
+    "updatedAt": "2027-01-01T00:00:00.000Z"
+  }
+}

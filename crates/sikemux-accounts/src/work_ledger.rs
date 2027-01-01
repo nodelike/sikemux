@@ -441,6 +441,27 @@ fn collect_forbidden_fields(value: &serde_json::Value, prefix: &str, out: &mut V
 }
 
 #[cfg(test)]
+pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
+    use super::through;
+    Some(match name {
+        "WorkLedgerStatus" => through::<WorkLedgerStatus>(json),
+        "WorkLedgerEventKind" => through::<WorkLedgerEventKind>(json),
+        "WorkLedgerItem" => through::<WorkLedgerItem>(json),
+        "WorkLedgerEvent" => through::<WorkLedgerEvent>(json),
+        "WorkLedgerInitialEventInput" => through::<WorkLedgerInitialEventInput>(json),
+        "WorkLedgerItemCreateRequest" => through::<WorkLedgerItemCreateRequest>(json),
+        "WorkLedgerItemUpdateRequest" => through::<WorkLedgerItemUpdateRequest>(json),
+        "WorkLedgerEventAppendRequest" => through::<WorkLedgerEventAppendRequest>(json),
+        "WorkLedgerEventAppendResponse" => through::<WorkLedgerEventAppendResponse>(json),
+        "WorkLedgerItemListResponse" => through::<WorkLedgerItemListResponse>(json),
+        "WorkLedgerEventListResponse" => through::<WorkLedgerEventListResponse>(json),
+        "WorkLedgerConflictDetail" => through::<WorkLedgerConflictDetail>(json),
+        "WorkLedgerConflictError" => through::<WorkLedgerConflictError>(json),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

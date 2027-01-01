@@ -1,0 +1,16 @@
+{
+  "eventId": "evt_02",
+  "epoch": 1,
+  "kind": "decision_answered",
+  "ciphertext": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+  "nonce": "BBBBBBBBBBBBBBBB",
+  "aad": "sikemux-work-event|v1|project:org_acme:proj_ops|1|wrk_01|evt_02",
+  "itemUpdate": {
+    "expectedVersion": 1,
+    "epoch": 1,
+    "status": "done",
+    "ciphertext": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+    "nonce": "BBBBBBBBBBBBBBBB",
+    "aad": "sikemux-work-item|v1|project:org_acme:proj_ops|1|wrk_01|2"
+  }
+}

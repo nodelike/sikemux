@@ -1,0 +1,14 @@
+{
+  "workId": "wrk_01",
+  "seq": 1,
+  "eventId": "evt_01",
+  "scopeId": "project:org_acme:proj_ops",
+  "epoch": 1,
+  "kind": "created",
+  "actorUserId": "user_alice",
+  "actorDeviceId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "ciphertext": "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFB",
+  "nonce": "BBBBBBBBBBBBBBBB",
+  "aad": "sikemux-work-event|v1|project:org_acme:proj_ops|1|wrk_01|evt_01",
+  "createdAt": "2027-01-01T00:00:00.000Z"
+}
