@@ -10,7 +10,7 @@
 //! - Org-first and domain-agnostic (Rule #134): zero hardcoded departments, dev stages, or git/PR
 //!   assumptions.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -328,6 +328,8 @@ pub(crate) struct SyncedWorkItem {
     pub(crate) last_synced_seq: u64,
     #[serde(default)]
     pub(crate) last_reconciled_a2a_seq: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) reconciled_a2a_seqs_above_watermark: BTreeSet<u64>,
     pub(crate) updated_at_ms: u64,
     pub(crate) body: WorkLedgerItemBody,
     #[serde(default)]
@@ -412,6 +414,12 @@ impl WorkLedger {
             item.last_reconciled_a2a_seq = item
                 .last_reconciled_a2a_seq
                 .max(prev.last_reconciled_a2a_seq);
+            for &seq in &prev.reconciled_a2a_seqs_above_watermark {
+                item.reconciled_a2a_seqs_above_watermark.insert(seq);
+            }
+            let hw = item.last_reconciled_a2a_seq;
+            item.reconciled_a2a_seqs_above_watermark
+                .retain(|&seq| seq > hw);
         }
         state.items.insert(item.work_id.clone(), item);
         self.kept.save_soon(&*state);
@@ -480,6 +488,7 @@ impl WorkLedger {
         events
     }
 
+    #[cfg(test)]
     pub(crate) fn last_reconciled_a2a_seq(&self, work_id: &str) -> u64 {
         self.state
             .locked()
@@ -488,11 +497,37 @@ impl WorkLedger {
             .map_or(0, |item| item.last_reconciled_a2a_seq)
     }
 
-    pub(crate) fn advance_reconciled_a2a_seq(&self, work_id: &str, seq: u64) {
+    pub(crate) fn reconciled_a2a_state(&self, work_id: &str) -> (u64, BTreeSet<u64>) {
+        self.state.locked().items.get(work_id).map_or_else(
+            || (0, BTreeSet::new()),
+            |item| {
+                (
+                    item.last_reconciled_a2a_seq,
+                    item.reconciled_a2a_seqs_above_watermark.clone(),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn record_reconciled_a2a_progress(
+        &self,
+        work_id: &str,
+        contiguous_watermark: u64,
+        above_watermark: &BTreeSet<u64>,
+    ) {
         let mut state = self.state.locked();
         if let Some(item) = state.items.get_mut(work_id) {
-            if seq > item.last_reconciled_a2a_seq {
-                item.last_reconciled_a2a_seq = seq;
+            let next_hw = item.last_reconciled_a2a_seq.max(contiguous_watermark);
+            let mut next_above = item.reconciled_a2a_seqs_above_watermark.clone();
+            for &seq in above_watermark {
+                next_above.insert(seq);
+            }
+            next_above.retain(|&seq| seq > next_hw);
+            if next_hw != item.last_reconciled_a2a_seq
+                || next_above != item.reconciled_a2a_seqs_above_watermark
+            {
+                item.last_reconciled_a2a_seq = next_hw;
+                item.reconciled_a2a_seqs_above_watermark = next_above;
                 self.kept.save_soon(&*state);
             }
         }
@@ -728,6 +763,21 @@ fn cas_retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(base.saturating_add(jitter))
 }
 
+fn contiguous_synced_seq(current: u64, events: &[SyncedWorkEvent]) -> u64 {
+    let mut seq = current;
+    for ev in events {
+        if ev.seq <= seq {
+            continue;
+        }
+        if ev.seq == seq.saturating_add(1) {
+            seq = ev.seq;
+        } else {
+            break;
+        }
+    }
+    seq
+}
+
 /// Creates ONE canonical E2EE Work item on `api` with its initial encrypted `created` event,
 /// and caches the decrypted state in `ledger`.
 pub(crate) async fn create_canonical_work(
@@ -811,6 +861,7 @@ pub(crate) async fn create_canonical_work(
         etag: format_work_item_etag(&created.work_id, created.version),
         last_synced_seq: created_seq,
         last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
         updated_at_ms,
         body,
         events: vec![SyncedWorkEvent {
@@ -1019,6 +1070,7 @@ where
                 if let Some(next_body) = updated_body {
                     merged.body = next_body;
                 }
+                let had_gap = resp.event.seq > merged.last_synced_seq.saturating_add(1);
                 if !merged
                     .events
                     .iter()
@@ -1037,8 +1089,16 @@ where
                     });
                     merged.events.sort_by_key(|ev| ev.seq);
                 }
-                merged.last_synced_seq = merged.last_synced_seq.max(resp.event.seq);
+                merged.last_synced_seq =
+                    contiguous_synced_seq(merged.last_synced_seq, &merged.events);
                 ledger.upsert_item(merged.clone());
+                if had_gap {
+                    if let Ok(filled) =
+                        sync_item_and_events(api, keys, ledger, server_id, work_id).await
+                    {
+                        return Ok(filled);
+                    }
+                }
                 return Ok(merged);
             }
             Err(WorkLedgerClientError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => {
@@ -1089,7 +1149,8 @@ pub(crate) async fn sync_item_and_events(
         .as_ref()
         .map(|e| e.events.clone())
         .unwrap_or_default();
-    let mut after_seq = existing.as_ref().map_or(0, |e| e.last_synced_seq);
+    let base_synced_seq = existing.as_ref().map_or(0, |e| e.last_synced_seq);
+    let mut after_seq = base_synced_seq;
 
     loop {
         let page = api
@@ -1135,9 +1196,14 @@ pub(crate) async fn sync_item_and_events(
         }
     }
     events.sort_by_key(|ev| ev.seq);
+    let last_synced_seq = contiguous_synced_seq(base_synced_seq, &events);
 
     let updated_at_ms = parse_rfc3339(&wire_item.updated_at).unwrap_or(body.updated_at_ms);
     let last_reconciled_a2a_seq = existing.as_ref().map_or(0, |e| e.last_reconciled_a2a_seq);
+    let reconciled_a2a_seqs_above_watermark = existing
+        .as_ref()
+        .map(|e| e.reconciled_a2a_seqs_above_watermark.clone())
+        .unwrap_or_default();
     let synced = SyncedWorkItem {
         work_id: wire_item.work_id.clone(),
         server_id: server_id.to_owned(),
@@ -1145,8 +1211,9 @@ pub(crate) async fn sync_item_and_events(
         epoch: wire_item.epoch,
         version: wire_item.version,
         etag: format_work_item_etag(&wire_item.work_id, wire_item.version),
-        last_synced_seq: after_seq,
+        last_synced_seq,
         last_reconciled_a2a_seq,
+        reconciled_a2a_seqs_above_watermark,
         updated_at_ms,
         body,
         events,
@@ -1400,7 +1467,7 @@ fn resolve_a2a_target_agent(
 }
 
 pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem) {
-    if !scope_matches_org(core, &item.scope_id, &item.body.org_id) {
+    if !scope_matches_org(core, &item.server_id, &item.scope_id, &item.body.org_id) {
         return;
     }
     let my_member = my_member_id_for_org(core, &item.body.org_id);
@@ -1600,15 +1667,51 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
         let org_max_hops = org_policy.as_ref().and_then(|p| p.a2a_max_hops);
         let org_max_turns = org_policy.as_ref().and_then(|p| p.a2a_max_turns);
 
-        let mut high_water = item
-            .last_reconciled_a2a_seq
-            .max(core.peer().ledger.last_reconciled_a2a_seq(&item.work_id));
+        let (stored_hw, mut reconciled_above) =
+            core.peer().ledger.reconciled_a2a_state(&item.work_id);
+        let mut high_water = item.last_reconciled_a2a_seq.max(stored_hw);
+        for &seq in &item.reconciled_a2a_seqs_above_watermark {
+            reconciled_above.insert(seq);
+        }
+        reconciled_above.retain(|&seq| seq > high_water);
 
-        for ev in &item.events {
-            if ev.body.kind != WorkLedgerEventKind::A2aMessage {
-                continue;
+        let mut ordered_events: Vec<&SyncedWorkEvent> = item.events.iter().collect();
+        ordered_events.sort_by_key(|ev| ev.seq);
+
+        let mut has_deferred = false;
+        let mark_reconciled = |ev_seq: u64,
+                               has_deferred: bool,
+                               high_water: &mut u64,
+                               reconciled_above: &mut BTreeSet<u64>| {
+            if has_deferred {
+                reconciled_above.insert(ev_seq);
+            } else {
+                *high_water = (*high_water).max(ev_seq);
+                reconciled_above.retain(|&seq| seq > *high_water);
+            }
+            core.peer().ledger.record_reconciled_a2a_progress(
+                &item.work_id,
+                *high_water,
+                reconciled_above,
+            );
+        };
+
+        for ev in ordered_events {
+            // Never reconcile or advance past the highest contiguous synced sequence.
+            if ev.seq > item.last_synced_seq {
+                break;
             }
             if ev.seq <= high_water {
+                continue;
+            }
+            if reconciled_above.contains(&ev.seq) {
+                if !has_deferred {
+                    mark_reconciled(ev.seq, false, &mut high_water, &mut reconciled_above);
+                }
+                continue;
+            }
+            if ev.body.kind != WorkLedgerEventKind::A2aMessage {
+                mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                 continue;
             }
 
@@ -1619,29 +1722,25 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 ev.actor_device_id.as_deref(),
             ) {
                 Some(AuthenticatedEventActor::SelfActor) => {
-                    high_water = high_water.max(ev.seq);
-                    core.peer()
-                        .ledger
-                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                     continue;
                 }
                 Some(AuthenticatedEventActor::Member(member)) => {
                     if member != ev.body.actor.member_id {
                         // Fail closed: ciphertext claimed a different OrgMemberId than the
                         // server-authenticated actor.
-                        high_water = high_water.max(ev.seq);
-                        core.peer()
-                            .ledger
-                            .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                        mark_reconciled(
+                            ev.seq,
+                            has_deferred,
+                            &mut high_water,
+                            &mut reconciled_above,
+                        );
                         continue;
                     }
                     member
                 }
                 None => {
-                    high_water = high_water.max(ev.seq);
-                    core.peer()
-                        .ledger
-                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                     continue;
                 }
             };
@@ -1654,10 +1753,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     .is_some_and(|owner| owner.member_id == me),
             };
             if !addressed_to_me {
-                high_water = high_water.max(ev.seq);
-                core.peer()
-                    .ledger
-                    .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                 continue;
             }
             let posture = core
@@ -1671,18 +1767,15 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     clamp_a2a_trust_level(level, org_ceiling)
                 }
                 Some(A2ATrustPosture::Revoked) => {
-                    high_water = high_water.max(ev.seq);
-                    core.peer()
-                        .ledger
-                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
                     continue;
                 }
-                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) | None => continue,
+                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) | None => {
+                    has_deferred = true;
+                    continue;
+                }
             };
-            high_water = high_water.max(ev.seq);
-            core.peer()
-                .ledger
-                .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+            mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
             let thread_id = ev
                 .body
                 .a2a_thread_id
@@ -1814,7 +1907,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     now,
                     &super::messages::log::MessageEntry {
                         at: now,
-                        from: Some(format!("a2a:{}:{}", item.scope_id, ev.body.actor.member_id)),
+                        from: Some(format!("a2a:{}:{}", item.scope_id, auth_member)),
                         from_name: Some(ev.body.actor.name.clone()),
                         kind: Some(sikemux_calls::messages::MessageKind::Message),
                         to: ev
@@ -3681,25 +3774,25 @@ fn scope_org_segment(scope_id: &str) -> Option<&str> {
     None
 }
 
-pub(crate) fn scope_matches_org(core: &Core, scope_id: &str, org_id: &str) -> bool {
+pub(crate) fn scope_matches_org(
+    core: &Core,
+    item_server_id: &str,
+    scope_id: &str,
+    org_id: &str,
+) -> bool {
     let Some(scope_org) = scope_org_segment(scope_id) else {
         return false;
     };
-    let trimmed = org_id.trim();
-    if trimmed.is_empty() {
+    let Some(item_srv) = ServerId::parse_id(item_server_id.trim()) else {
         return false;
+    };
+    let Some(parsed) = CanonicalOrgId::parse(org_id.trim()) else {
+        return false;
+    };
+    if let Some((srv_ctx, raw)) = core.servers().for_org(&parsed) {
+        return srv_ctx.server_id == item_srv && raw.as_str() == scope_org;
     }
-    if scope_org == trimmed || shares::orgs_equal(core, scope_org, trimmed) {
-        return true;
-    }
-    if let Some((_, raw)) = trimmed.rsplit_once(':') {
-        if raw == scope_org {
-            return true;
-        }
-    }
-    core.servers()
-        .for_org_str(trimmed)
-        .is_some_and(|(_, raw)| raw.as_str() == scope_org)
+    parsed.server_id() == item_srv && parsed.raw_org_id().as_str() == scope_org
 }
 
 fn resolve_authenticated_event_actor(

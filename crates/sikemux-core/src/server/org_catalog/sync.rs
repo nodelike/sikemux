@@ -5236,6 +5236,7 @@ mod tests {
                 etag: "\"v1\"".into(),
                 last_synced_seq: 1,
                 last_reconciled_a2a_seq: 0,
+                reconciled_a2a_seqs_above_watermark: std::collections::BTreeSet::new(),
                 updated_at_ms: 1234,
                 body: crate::server::work_ledger::WorkLedgerItemBody {
                     schema_version: 1,
