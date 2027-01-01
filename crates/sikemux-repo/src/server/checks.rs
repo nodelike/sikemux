@@ -1328,8 +1328,9 @@ async fn blame(
     }
     let claim = card.map_or_else(String::new, |card| {
         format!(
-            "\nClaim task {} with task_claim while you mend it.",
-            card.label
+            "\nClaim work {} with {} while you mend it.",
+            card.label,
+            sikemux_base::cli::tool_hints::WORK_CLAIM,
         )
     });
     let owner = core

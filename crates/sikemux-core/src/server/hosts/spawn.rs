@@ -304,7 +304,7 @@ pub(crate) async fn spawn_on(
     let lead_id = request
         .agent_id
         .clone()
-        .ok_or("agent_spawn needs the calling agent's id")?;
+        .ok_or("worker(action: \"spawn\") needs the calling agent's id")?;
     let params = &request.params;
     if text(params, "mode") == Some("terminal") {
         return Err("an agent on another host runs as a chat; leave out mode".into());

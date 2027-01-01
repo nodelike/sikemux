@@ -1059,12 +1059,13 @@ fn commit_in(folder: &Path, named: &str) -> Option<String> {
 /// `task_update` with `asked`: the caller closes one of its project's asks that was handled: in the commit it
 /// names, which then stands for the ask's work, or with nothing to change, which answered it.
 pub(crate) fn done(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
-    let agent = (request.agent_id.as_deref()).ok_or("task_update needs the calling agent's id")?;
+    let agent = (request.agent_id.as_deref())
+        .ok_or("work(action: \"update\") needs the calling agent's id")?;
     let id = (request.params.get("asked"))
         .and_then(Value::as_u64)
-        .ok_or("task_update needs the number of what the person asked for")?;
+        .ok_or("work(action: \"update\") needs the number of what the person asked for")?;
     let project = (core.workspaces().agent(agent))
-        .ok_or("task_update answers only an agent Sikemux started")?
+        .ok_or("work(action: \"update\") answers only an agent Sikemux started")?
         .project;
     let folder = folder_of(core, &project).ok_or("this project has no folder")?;
     let affected: Option<BTreeSet<String>> = (core.boards().state.locked().of(&folder))

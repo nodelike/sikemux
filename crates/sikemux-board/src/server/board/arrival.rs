@@ -425,9 +425,9 @@ pub fn arrived_again(card: &mut Card, adding: &Adding) -> Option<Notice> {
     Some(Notice {
         to,
         text: format!(
-            "{what}, and it went to {}, which already holds it, rather than a new task. task_list with task {} shows what arrived, under arrivals.",
+            "{what}, and it went to {}, which already holds it, rather than new work. {} shows what arrived, under arrivals.",
             card.label(),
-            card.id
+            sikemux_base::cli::tool_hints::work_read_id(card.id as i64),
         ),
     })
 }

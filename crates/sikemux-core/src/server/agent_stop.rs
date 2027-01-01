@@ -42,7 +42,7 @@ pub(crate) async fn stop(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let caller = request
         .agent_id
         .clone()
-        .ok_or("agent_stop needs the calling agent's id")?;
+        .ok_or("worker(action: \"stop\") needs the calling agent's id")?;
     let wanted = roster::wanted(request, "stop")?;
     let (here, request, caller_id) = (core.clone(), request.clone(), caller.clone());
     let targets: Vec<(String, Result<Listed, String>)> = blocking(move || {

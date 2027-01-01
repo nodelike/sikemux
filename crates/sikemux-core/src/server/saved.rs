@@ -229,7 +229,10 @@ pub(crate) async fn find(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             note.push_str("Nothing matched. Try other words, fewer of them");
             note.push_str(if all { "." } else { ", or allProjects." });
         } else {
-            note.push_str("Resume one with agent_spawn and resume set to its sessionId.");
+            note.push_str(&format!(
+                "Resume one with {}.",
+                sikemux_base::cli::tool_hints::WORKER_SPAWN_RESUME
+            ));
         }
         if result.cut_short {
             note.push_str(&format!(
@@ -316,7 +319,10 @@ pub(crate) fn locate(core: &Core, session_id: &str, cli: Option<&str>) -> Result
         .filter(|provider| agent.is_none_or(|agent| provider.agent == agent))
         .collect();
     let found = search::locate(&providers, session_id).ok_or_else(|| {
-        format!("no saved session has the id {session_id}; find it with agent_sessions first")
+        format!(
+            "no saved session has the id {session_id}; find it with {} first",
+            sikemux_base::cli::tool_hints::WORKER_SESSIONS
+        )
     })?;
     let open = open_now(core, &found.cli, &found.session_id);
     Ok(Saved {

@@ -192,7 +192,9 @@ pub(crate) async fn report_as(
             "once its work is done"
         };
         format!(
-            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; {done_phrase} and you need nothing more, close it with agent_close."
+            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with {} if it needs more; {done_phrase} and you need nothing more, close it with {}.",
+            sikemux_base::cli::tool_hints::MESSAGE,
+            sikemux_base::cli::tool_hints::WORKER_CLOSE,
         )
     };
     report_noted(core, worker, name, lead, text, false, note).await;

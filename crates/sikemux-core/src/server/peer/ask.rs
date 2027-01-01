@@ -13,7 +13,8 @@ pub(crate) fn with_teammates(
     let mut listed = listed?;
     if request
         .params
-        .get("task")
+        .get("work_id")
+        .or_else(|| request.params.get("task"))
         .is_some_and(|task| !task.is_null())
     {
         return Ok(listed);
@@ -84,8 +85,12 @@ pub(crate) fn with_teammates(
             listed.insert("teammates".into(), Value::Array(theirs));
             listed.insert(
                 "teammatesNote".into(),
-                "Teammates' tasks: ask via active A2A with agent_read(agent: \"<target>\", question: \"...\") or agent_send(to: \"<person>#@Chief\", text: \"...\")."
-                    .into(),
+                format!(
+                    "Teammates' work: ask via {} or {}.",
+                    sikemux_base::cli::tool_hints::WORKER_READ_ASIDE,
+                    sikemux_base::cli::tool_hints::MESSAGE_TEAMMATE,
+                )
+                .into(),
             );
         }
         if !active.is_empty() {
@@ -97,9 +102,16 @@ pub(crate) fn with_teammates(
                 example_board_target.as_deref(),
                 example_org_target.as_deref(),
             ) {
-                (Some(target), _) | (None, Some(target)) => format!(
-                    "Teammates on this org project: coordinate via active A2A using agent_send(to: \"{target}#@Chief\", text: \"...\") (or \"{target}#@<agent>\") or agent_read(agent: \"{target}\", question: \"...\"). Send work requests/deliverables with call(name: \"agent_teammate\", arguments: {{ to: \"{target}\", kind: \"work_request\", ... }}) or route a human question with ask(to: \"{target}\")."
-                ),
+                (Some(target), _) | (None, Some(target)) => {
+                    let chief_target = format!("{target}#@Chief");
+                    format!(
+                        "Teammates on this org project: coordinate via {} (or \"{target}#@<agent>\") or {}. Send work requests with {} or route a human question with {}.",
+                        sikemux_base::cli::tool_hints::message_to(&chief_target),
+                        sikemux_base::cli::tool_hints::worker_read_aside(target),
+                        sikemux_base::cli::tool_hints::work_create_for(target),
+                        sikemux_base::cli::tool_hints::ask_teammate(target),
+                    )
+                }
                 (None, None) => "Org teammates become reachable once they connect this org project or share a repository."
                     .to_owned(),
             };

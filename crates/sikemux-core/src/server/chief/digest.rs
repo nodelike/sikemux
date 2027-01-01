@@ -367,7 +367,8 @@ pub(crate) fn format_workspace_directory(
 
     let space_name = crate::text::one_line(&space.name);
     let header = format!(
-        "Workspace \"{space_name}\" sibling projects (consult read-only with agent_read(agent: \"chief:<project>\", question: \"...\") before proposing overlapping domains, brands, APIs, or shared assets):"
+        "Workspace \"{space_name}\" sibling projects (consult read-only with {} before proposing overlapping domains, brands, APIs, or shared assets):",
+        sikemux_base::cli::tool_hints::worker_read_aside("chief:<project>"),
     );
     let mut out = header;
     let total = siblings.len();
@@ -381,9 +382,12 @@ pub(crate) fn format_workspace_directory(
         );
         let remaining = total.saturating_sub(idx + 1);
         let suffix_reserve = if remaining > 0 {
-            format!("\n+{remaining} more via agent_list(allProjects: true)")
-                .chars()
-                .count()
+            format!(
+                "\n+{remaining} more via {}",
+                sikemux_base::cli::tool_hints::WORKER_LIST_ALL
+            )
+            .chars()
+            .count()
         } else {
             0
         };
@@ -397,7 +401,10 @@ pub(crate) fn format_workspace_directory(
     }
     let omitted = total.saturating_sub(included);
     if omitted > 0 {
-        let more = format!("\n+{omitted} more via agent_list(allProjects: true)");
+        let more = format!(
+            "\n+{omitted} more via {}",
+            sikemux_base::cli::tool_hints::WORKER_LIST_ALL
+        );
         if out.chars().count() + more.chars().count() <= WORKSPACE_DIR_CHARS {
             out.push_str(&more);
         }

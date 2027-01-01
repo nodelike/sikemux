@@ -158,9 +158,10 @@ fn known_model(core: &Core, provider: &str, model: &str) -> Result<(), String> {
     let listed = if shown.len() > 20 {
         let head: Vec<&str> = shown.iter().copied().take(12).collect();
         format!(
-            "{} (+{} more; call agent_list with models: \"{provider}\" for the full list)",
+            "{} (+{} more; call {} for the full list)",
             head.join(", "),
-            shown.len() - head.len()
+            shown.len() - head.len(),
+            sikemux_base::cli::tool_hints::worker_list_models(provider),
         )
     } else {
         shown.join(", ")
@@ -378,7 +379,7 @@ pub(super) fn start(
     let lead_id = request
         .agent_id
         .clone()
-        .ok_or("agent_spawn needs the calling agent's id")?;
+        .ok_or("worker(action: \"spawn\") needs the calling agent's id")?;
     let params = &request.params;
     let explicit_cli = text_param(params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
     let explicit_model =

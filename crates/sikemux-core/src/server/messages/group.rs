@@ -1046,12 +1046,12 @@ pub(super) fn format_digest(barrier: &GroupBarrier, kind: &DigestKind) -> String
         let (summary_raw, ref_raw) = match &member.status {
             GroupMemberStatus::Done { summary, ref_text } => (
                 summary.as_str(),
-                ref_text.as_deref().unwrap_or("agent_read"),
+                ref_text.as_deref().unwrap_or("worker(read)"),
             ),
-            GroupMemberStatus::Failed { reason } => (reason.as_str(), "agent_read"),
+            GroupMemberStatus::Failed { reason } => (reason.as_str(), "worker(read)"),
             GroupMemberStatus::Closed => ("closed before reporting", "-"),
             GroupMemberStatus::AwaitingPersonAsk { summary } => (summary.as_str(), "person ask"),
-            GroupMemberStatus::Active => ("still running at flush", "agent_read"),
+            GroupMemberStatus::Active => ("still running at flush", "worker(read)"),
         };
         let summary = crate::text::clipped(&escape_cell(summary_raw), per_row_summary);
         let ref_cell = crate::text::clipped(&escape_cell(ref_raw), MAX_REF_CELL_CHARS);
@@ -1086,9 +1086,11 @@ pub(super) async fn deliver_group_digest(
     let text = format_digest(barrier, &kind);
     let note = match kind {
         DigestKind::Settled => format!(
-            "Group \"{}\" barrier released once all {} sibling(s) settled. Use agent_read for full details or agent_close for workers you no longer need.",
+            "Group \"{}\" barrier released once all {} sibling(s) settled. Use {} for full details or {} for workers you no longer need.",
             barrier.group_id,
             barrier.members.len(),
+            sikemux_base::cli::tool_hints::WORKER_READ,
+            sikemux_base::cli::tool_hints::WORKER_CLOSE,
         ),
         DigestKind::FirstFail { .. } => format!(
             "Group \"{}\" barrier flushed early under first_fail policy. Inspect the failure and decide whether to stop or re-route remaining siblings.",

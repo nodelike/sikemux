@@ -107,7 +107,7 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
     let roles = super::role_routing::summary_text(core, &project_key, project).map(|text| {
         crate::sessions::for_agent::sikemux_context(
             "role-routing",
-            "Capability routing for agent_spawn",
+            "Capability routing for worker(spawn)",
             &text,
         )
     });
@@ -188,7 +188,10 @@ pub(crate) fn room_context(rooms: &[&AgentRoom]) -> Option<ChatContext> {
 pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Value, String> {
     let catalog = collect(core, project, epoch_ms(), true);
     let wanted = filter.trim().to_ascii_lowercase();
-    let note = "Pass the exact model id (before any $price or label) to agent_spawn; per-token prices are USD/M in/out.";
+    let note = format!(
+        "Pass the exact model id (before any $price or label) to {}; per-token prices are USD/M in/out.",
+        sikemux_base::cli::tool_hints::WORKER_SPAWN,
+    );
     if wanted == "all" {
         let mut fields = serde_json::Map::new();
         fields.insert("note".into(), note.into());
@@ -609,12 +612,18 @@ fn agents_text_with_room(agents: &[StartableAgent], include_room: bool) -> Optio
         .iter()
         .any(|agent| agent.models.len() > INLINE_MODELS);
     let any_priced = agents.iter().any(|agent| agent.billing.priced_models());
-    let mut hints = vec!["pass exact model ids to agent_spawn"];
+    let mut hints = vec![format!(
+        "pass exact model ids to {}",
+        sikemux_base::cli::tool_hints::WORKER_SPAWN
+    )];
     if any_folded {
-        hints.push("call agent_list with models: \"<cli>\" or \"all\" for every model id");
+        hints.push(format!(
+            "call {} or models: \"all\" for every model id",
+            sikemux_base::cli::tool_hints::worker_list_models("<cli>")
+        ));
     }
     if any_priced {
-        hints.push("prices USD/M in/out");
+        hints.push("prices USD/M in/out".to_owned());
     }
     let mut lines = vec![format!(
         "Agents you can start workers on here ({}):",
@@ -638,11 +647,17 @@ fn providers_text(providers: &[StartableProvider]) -> Option<String> {
     let any_folded = providers
         .iter()
         .any(|provider| provider.models.len() > INLINE_MODELS);
-    let mut hints = vec!["use agent_spawn's cli, provider and model"];
+    let mut hints = vec![format!(
+        "use {} cli, provider, and model",
+        sikemux_base::cli::tool_hints::WORKER_SPAWN
+    )];
     if any_folded {
-        hints.push("call agent_list with models: \"<provider>\" or \"all\" for every model id");
+        hints.push(format!(
+            "call {} or models: \"all\" for every model id",
+            sikemux_base::cli::tool_hints::WORKER_LIST_MODELS
+        ));
     }
-    hints.push("prices USD/M in/out");
+    hints.push("prices USD/M in/out".to_owned());
     let mut lines = vec![format!(
         "Model providers connected here ({}):",
         hints.join("; ")

@@ -316,7 +316,7 @@ pub(super) fn note(letter: &Letter) -> String {
         Some(_) => String::new(),
         None => {
             let sender = called(&letter.from_name, &letter.from_id);
-            format!("Sent by {sender}, another agent in Sikemux, not by the person. Reply with `agent` (`send`) only with an answer, a decision or a blocker, never just to acknowledge.")
+            format!("Sent by {sender}, another agent in Sikemux, not by the person. Reply with `message` only with an answer, a decision or a blocker, never just to acknowledge.")
         }
     })
 }
@@ -385,10 +385,10 @@ pub(crate) fn task_with_tail(
             "a trigger or worker"
         };
         format!(
-            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on {waiting_clause}). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
+            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on {waiting_clause}). Use `message` to {lead} only mid-turn for questions or milestones, not for your final report."
         )
     } else {
-        format!("Your answers do not go to {lead} by themselves: send it what it needs with `agent` (`send`) when you are done.")
+        format!("Your answers do not go to {lead} by themselves: send it what it needs with `message` when you are done.")
     };
     let brief = crate::server::memory::brief(core, agent_id, Some(&text));
     wrapped(&Letter {

@@ -201,7 +201,8 @@ fn refused_with_shots_roots(
             let names = others(&checkout.dir, &paths).filter(|names| !names.is_empty())?;
             let names = listed(&names);
             Some(format!(
-                "Sikemux refused `{shown}`: it takes in uncommitted lines {names} wrote there along with yours. Commit with the git_commit tool and `paths`, which takes your lines there and changes no agent wrote, or ask {names} with agent_send."
+                "Sikemux refused `{shown}`: it takes in uncommitted lines {names} wrote there along with yours. Commit with the git_commit tool and `paths`, which takes your lines there and changes no agent wrote, or ask {names} with {}.",
+                sikemux_base::cli::tool_hints::MESSAGE,
             ))
         }
         Touch::Everything(sweep) => {
@@ -240,7 +241,8 @@ fn refused_with_shots_roots(
             let names = others(&checkout.dir, &paths).filter(|names| !names.is_empty())?;
             let names = listed(&names);
             Some(format!(
-                "Sikemux refused `{shown}`: it throws away uncommitted lines {names} wrote there. Ask {names} with agent_send first, or undo only your own lines by editing them."
+                "Sikemux refused `{shown}`: it throws away uncommitted lines {names} wrote there. Ask {names} with {} first, or undo only your own lines by editing them.",
+                sikemux_base::cli::tool_hints::MESSAGE,
             ))
         }
     }

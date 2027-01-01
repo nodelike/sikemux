@@ -1036,12 +1036,18 @@ impl Collisions {
         tell(
             &mut state,
             agent,
-            format!("{holder_name} holds a short claim on {file}, {why}, which it last edited {ago}. Your edit went in, but agree with it with agent_send before changing it further, so you do not regenerate or rewrite it over each other."),
+            format!(
+                "{holder_name} holds a short claim on {file}, {why}, which it last edited {ago}. Your edit went in, but agree with it via {} before changing it further, so you do not regenerate or rewrite it over each other.",
+                sikemux_base::cli::tool_hints::MESSAGE,
+            ),
         );
         tell(
             &mut state,
             &holder,
-            format!("{agent_name} just edited {file}, {why} you hold a short claim on. Agree with it with agent_send on which of you finishes it."),
+            format!(
+                "{agent_name} just edited {file}, {why} you hold a short claim on. Agree with it via {} on which of you finishes it.",
+                sikemux_base::cli::tool_hints::MESSAGE,
+            ),
         );
         hit(&mut state, agent, &holder, file, now);
         state.publish = true;
@@ -1544,7 +1550,10 @@ fn warn(
     tell(
         state,
         writer,
-        format!("You changed {lines} of {file}, where {owner_called} has uncommitted lines. It has been told. Read the file again, and agree with it with agent_send before you change those lines again."),
+        format!(
+            "You changed {lines} of {file}, where {owner_called} has uncommitted lines. It has been told. Read the file again, and agree with it via {} before you change those lines again.",
+            sikemux_base::cli::tool_hints::MESSAGE,
+        ),
     );
     let leads: Vec<String> = [writer, owner]
         .iter()

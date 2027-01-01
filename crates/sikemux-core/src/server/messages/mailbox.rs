@@ -489,7 +489,8 @@ impl Mailbox {
         let next = current.saturating_add(1);
         if next > MAX_CONSULT_HOPS {
             return Err(format!(
-                "Cross-project consult limit ({MAX_CONSULT_HOPS} hops) reached with {to_name}: stop bouncing and proceed with your own work, use read-only agent_read(question), or wait for the person."
+                "Cross-project consult limit ({MAX_CONSULT_HOPS} hops) reached with {to_name}: stop bouncing and proceed with your own work, use read-only {}, or wait for the person.",
+                sikemux_base::cli::tool_hints::WORKER_READ_ASIDE,
             ));
         }
         Ok(next)

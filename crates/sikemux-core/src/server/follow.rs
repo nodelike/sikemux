@@ -660,7 +660,7 @@ fn read_chat(target: &Listed, feed: &Feed, cursor: Option<&str>) -> Result<Value
                     let (index, offset) = parse_index_offset(rest)?;
                     Some((feed, index, offset))
                 })
-                .ok_or("cursor must be one agent_read gave you")
+                .ok_or("cursor must be one worker(action: \"read\") gave you")
         })
         .transpose()?;
     let mut notes = Vec::new();
@@ -814,7 +814,7 @@ fn read_terminal(core: &Core, target: &Listed, cursor: Option<&str>) -> Result<V
                             let (at, offset) = parse_index_offset(rest)?;
                             Some((session, at, offset))
                         })
-                        .ok_or("cursor must be one agent_read gave you")
+                        .ok_or("cursor must be one worker(action: \"read\") gave you")
                 })
                 .transpose()?;
             let (from, mut resume) = match parsed {
@@ -993,7 +993,7 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let caller = request
         .agent_id
         .clone()
-        .ok_or("agent_read needs the calling agent's id")?;
+        .ok_or("worker(action: \"read\") needs the calling agent's id")?;
     let agent = agent_param(&request.params)?;
     let cursor = cursor_param(&request.params)?.map(str::to_owned);
     let question = super::ask_aside::question_param(&request.params)?;
@@ -1334,7 +1334,7 @@ pub(crate) fn waited(
         .is_some_and(|first| found.iter().any(|waited| waited.project != first.project))
     {
         return Err(
-            "agent_wait waits on agents of one project at a time; wait on each project's apart"
+            "wait(action: \"on\") waits on agents of one project at a time; wait on each project's apart"
                 .into(),
         );
     }
@@ -1375,7 +1375,7 @@ pub(crate) async fn wait(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let caller = request
         .agent_id
         .clone()
-        .ok_or("agent_wait needs the calling agent's id")?;
+        .ok_or("wait(action: \"on\") needs the calling agent's id")?;
     let params = &request.params;
     let wanted = agents_param(params)?;
     let until = Until::of(params)?;
@@ -1383,7 +1383,7 @@ pub(crate) async fn wait(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .map(|cursor| {
             cursor
                 .parse::<u64>()
-                .map_err(|_| "cursor must be one agent_wait gave you".to_owned())
+                .map_err(|_| "cursor must be one wait(action: \"on\") gave you".to_owned())
         })
         .transpose()?;
     let timeout = match params.get("timeoutMs") {
@@ -1405,7 +1405,7 @@ pub(crate) async fn wait(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     };
     let project = (first.first())
         .map(|waited| waited.project.clone())
-        .ok_or("agent_wait needs an agent to wait on")?;
+        .ok_or("wait(action: \"on\") needs an agent to wait on")?;
     let ids: HashSet<String> = first.iter().map(|waited| waited.agent_id.clone()).collect();
     let after = match after {
         Some(after) => after,
@@ -1431,7 +1431,7 @@ pub(crate) async fn wait(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     loop {
         let mut changed = harness.subscribe();
         let page = harness.journal_since(&project, after).map_err(|_| {
-            "cursor must be one agent_wait gave you for these agents' project".to_owned()
+            "cursor must be one wait(action: \"on\") gave you for these agents' project".to_owned()
         })?;
         let heard: Vec<Value> = page
             .events
@@ -1483,9 +1483,12 @@ fn answer(
     timed_out: bool,
 ) -> Value {
     let note = if heard.is_empty() {
-        "Nothing you wait for has happened yet. Wait again with this cursor, or carry on: an agent you started reports to you by itself."
+        "Nothing you wait for has happened yet. Wait again with this cursor, or carry on: an agent you started reports to you by itself.".to_owned()
     } else {
-        "agent_read shows what an agent said. Wait again with this cursor for what comes next."
+        format!(
+            "{} shows what an agent said. Wait again with this cursor for what comes next.",
+            sikemux_base::cli::tool_hints::WORKER_READ,
+        )
     };
     let mut answer = json!({
         "events": heard,

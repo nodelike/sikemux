@@ -162,10 +162,12 @@ fn note(core: &Core, agent_id: &str, kind: StallKind, since: u64, now: u64) -> S
     let mins = now.saturating_sub(since) / 60_000;
     match kind {
         StallKind::NoTool => format!(
-            "@{name} has been working for {mins} min without calling a tool; it may be stuck, such as on a queued build. Read it with agent_read and tell it what to do, or close it."
+            "@{name} has been working for {mins} min without calling a tool; it may be stuck, such as on a queued build. Read it with {} and tell it what to do, or close it.",
+            sikemux_base::cli::tool_hints::WORKER_READ,
         ),
         StallKind::Silent => format!(
-            "@{name} has been working for {mins} min with no streamed output or tool calls; it may be stuck waiting on the model. Read it with agent_read and tell it what to do, or stop it."
+            "@{name} has been working for {mins} min with no streamed output or tool calls; it may be stuck waiting on the model. Read it with {} and tell it what to do, or stop it.",
+            sikemux_base::cli::tool_hints::WORKER_READ,
         ),
     }
 }

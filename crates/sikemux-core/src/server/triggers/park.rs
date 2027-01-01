@@ -135,7 +135,11 @@ impl Park {
             On::Line { command, .. } => format!("`{command}` was still in line"),
             On::InUse { name, .. } => format!("{name} was still in use"),
         };
-        format!("Timed out: after {minutes} min {what}. Look with process_read or agent_read, then park again or carry on.")
+        format!(
+            "Timed out: after {minutes} min {what}. Look with {} or {}, then park again or carry on.",
+            sikemux_base::cli::tool_hints::PROCESS_READ,
+            sikemux_base::cli::tool_hints::WORKER_READ,
+        )
     }
 }
 
@@ -204,7 +208,7 @@ pub(super) async fn set(core: &Arc<Core>, request: &HarnessRequest) -> Result<Pa
             let caller = request
                 .agent_id
                 .clone()
-                .ok_or("trigger_add needs the calling agent's id")?;
+                .ok_or("wait(action: \"schedule\") needs the calling agent's id")?;
             let until = until.filter(|until| !until.is_empty()).unwrap_or("done");
             let wait = Until::named(until)?;
             let (waited, after, status) = {
@@ -342,7 +346,10 @@ async fn met(core: &Core, park: &Park) -> Option<String> {
                     .map(|agent| crate::server::roster::standing(&agent, core));
                 return until.already(status).then(|| {
                     let status = status.map_or("gone", roster::status_word);
-                    format!("@{name} is {status} now. agent_read shows what it said.")
+                    format!(
+                        "@{name} is {status} now. {} shows what it said.",
+                        sikemux_base::cli::tool_hints::WORKER_READ,
+                    )
                 });
             };
             let happened = page.events.iter().find_map(|entry| {
@@ -352,8 +359,9 @@ async fn met(core: &Core, park: &Park) -> Option<String> {
                     .filter(|happened| until.heard(*happened))
             })?;
             Some(format!(
-                "@{name} {}. agent_read shows what it said.",
-                happened.words()
+                "@{name} {}. {} shows what it said.",
+                happened.words(),
+                sikemux_base::cli::tool_hints::WORKER_READ,
             ))
         }
     }

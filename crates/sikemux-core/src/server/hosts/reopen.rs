@@ -43,7 +43,7 @@ pub(crate) async fn reopen(
     let lead_id = request
         .agent_id
         .clone()
-        .ok_or("agent_spawn needs the calling agent's id")?;
+        .ok_or("worker(action: \"spawn\") needs the calling agent's id")?;
     let wanted = wanted.trim().trim_start_matches('@');
     let link = host.map(|host| find(core, host)).transpose()?;
     let closed = core

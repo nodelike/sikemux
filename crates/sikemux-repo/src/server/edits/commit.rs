@@ -1682,9 +1682,10 @@ fn plan(
         let open: BTreeSet<&String> = untaken.iter().flat_map(|left| &left.open).collect();
         let open: Vec<String> = open.into_iter().cloned().collect();
         return Err(format!(
-            "Nothing was committed: {}. Ask {} with agent_send, or leave those paths out.",
+            "Nothing was committed: {}. Ask {} with {}, or leave those paths out.",
             held.join("; "),
-            said(&open)
+            said(&open),
+            sikemux_base::cli::tool_hints::MESSAGE,
         ));
     }
     Ok(Plan {

@@ -357,8 +357,9 @@ fn worktree_at(core: &Core, dir: &Path) -> Result<AgentWorktree, String> {
     });
     if let Some(owner) = owner {
         return Err(format!(
-            "{shown} is the own checkout of {}, which alone can sync it; ask it with agent_send",
-            crate::server::names::called_now(core, &owner.id)
+            "{shown} is the own checkout of {}, which alone can sync it; ask it with {}",
+            crate::server::names::called_now(core, &owner.id),
+            sikemux_base::cli::tool_hints::MESSAGE,
         ));
     }
     let shares = |branch: &str| shared(&top, "origin", branch);

@@ -22,8 +22,10 @@ pub async fn call(core: &Arc<Core>, project: &str, args: &[String]) -> Result<Va
     if let Ask::Watch { run } = &ask {
         return Ok(json!({
             "err": format!(
-                "gh run watch asks GitHub every few seconds. Sikemux tells you when the run ends: call trigger_add with ci set to {} and end your turn.",
-                run.as_deref().unwrap_or("the run's id or address")
+                "gh run watch asks GitHub every few seconds. Sikemux tells you when the run ends: call {} and end your turn.",
+                sikemux_base::cli::tool_hints::wait_schedule_ci(
+                    run.as_deref().unwrap_or("<run id or address>")
+                ),
             ),
             "code": 1,
         }));

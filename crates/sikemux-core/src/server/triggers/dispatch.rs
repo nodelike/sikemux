@@ -506,20 +506,18 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         prompt,
         request: firing.request.clone(),
     });
+    let cancel_hint = sikemux_base::cli::tool_hints::wait_cancel_id(trigger.id as i64);
     let after = match (firing.last, &firing.request) {
         (true, _) => "It will not fire again.".to_owned(),
-        (false, Some(_)) if is_mail => format!(
-            "It fires on each matching email; trigger_remove {} stops it.",
-            trigger.id
-        ),
-        (false, Some(_)) => format!(
-            "It fires on each request to its address; trigger_remove {} stops it.",
-            trigger.id
-        ),
-        (false, None) if trigger.watch.is_some() => format!(
-            "It fires again on the next changes; trigger_remove {} stops it.",
-            trigger.id
-        ),
+        (false, Some(_)) if is_mail => {
+            format!("It fires on each matching email; {cancel_hint} stops it.")
+        }
+        (false, Some(_)) => {
+            format!("It fires on each request to its address; {cancel_hint} stops it.")
+        }
+        (false, None) if trigger.watch.is_some() => {
+            format!("It fires again on the next changes; {cancel_hint} stops it.")
+        }
         (false, None) => core
             .triggers()
             .shown(&trigger.agent_id)
@@ -527,11 +525,7 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
             .find(|shown| shown.id == trigger.id)
             .and_then(|shown| shown.next_at)
             .map_or_else(String::new, |next| {
-                format!(
-                    "It fires again {}; trigger_remove {} stops it.",
-                    when(next),
-                    trigger.id
-                )
+                format!("It fires again {}; {cancel_hint} stops it.", when(next))
             }),
     };
     let note = match trigger.by_person() {
@@ -540,7 +534,7 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
             trigger.id
         ),
         false => format!(
-            "Sent by trigger {} that this chat set with trigger_add, not by the person or another agent. {after}",
+            "Sent by trigger {} that this chat scheduled with wait, not by the person or another agent. {after}",
             trigger.id
         ),
     };

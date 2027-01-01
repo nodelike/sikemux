@@ -665,7 +665,7 @@ fn watched(core: &Core, id: u64, change: impl FnOnce(&mut CiWatch)) {
     });
 }
 
-const AFTER_PUSH: &str = "Sikemux watches CI after each push, so this needs no trigger_add.";
+const AFTER_PUSH: &str = "Sikemux watches CI after each push, so this needs no wait schedule.";
 
 /// Tells each agent whose push the watch was for how its CI ended. A failure wakes it, or once
 /// it has closed its lead, which hears of the run once for all its closed pushers; any other end

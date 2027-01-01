@@ -425,9 +425,11 @@ pub(crate) fn teammate_hint(core: &Core, folder: &str, wanted: &str) -> Option<S
                 Some(focus) => format!("{}#@{focus}", board.ask_target),
                 None => format!("{}#@Chief", board.ask_target),
             };
+            let msg_hint = sikemux_base::cli::tool_hints::message_to(&target);
+            let work_hint = sikemux_base::cli::tool_hints::work_create_for(&board.ask_target);
             Some(format!(
-                "{} is a teammate on this org project; coordinate via agent_send(to: \"{target}\", text: \"...\") or call(name: \"agent_teammate\", arguments: {{ to: \"{}\", kind: \"work_request\", ... }}).",
-                board.person.name, board.ask_target
+                "{} is a teammate on this org project; coordinate via {msg_hint} or {work_hint}.",
+                board.person.name
             ))
         }
         TeammateLookup::Error(msg) => Some(msg),

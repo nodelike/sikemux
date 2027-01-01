@@ -393,7 +393,10 @@ async fn read_run(repo: &Repo, id: &Value, job: Option<Value>) -> Result<(Failin
     let in_progress = conclusion(run).is_none();
     match conclusion(run) {
         None if !failed_jobs.is_empty() => {}
-        None => return Err("that run has not finished; trigger_add with ci set to its address prompts you once it has, so end your turn rather than polling".into()),
+        None => return Err(format!(
+            "that run has not finished; {} prompts you once it has, so end your turn rather than polling",
+            sikemux_base::cli::tool_hints::WAIT_SCHEDULE_CI,
+        )),
         Some(found) if Conclusion::of(found) != Conclusion::Failed => {
             return Err(format!(
                 "that run ended {found}, not failed; name a failing run, or ci for the latest one"

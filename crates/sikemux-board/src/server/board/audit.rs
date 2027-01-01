@@ -266,7 +266,9 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                 None => "This is the workspace's first audit: read it as a whole, starting where it changes most.".to_owned(),
             };
             format!(
-                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: dead or duplicate work, docs and notes that no longer match reality, rules in your brief that are broken, weakened checks or missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing as a task with task_add, parent {card}: a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close task #{card} with task_update, status done, and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there."
+                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: dead or duplicate work, docs and notes that no longer match reality, rules in your brief that are broken, weakened checks or missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing with {} (parent {card}): a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close work_{card} with {} and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there.",
+                sikemux_base::cli::tool_hints::WORK_CREATE,
+                sikemux_base::cli::tool_hints::WORK_CLOSE,
             )
         }
         None => {
@@ -285,7 +287,9 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                 "This is the workspace's first audit: read its files, playbooks, rules, and recent board tasks as a whole.".to_owned()
             };
             format!(
-                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: outdated documents or playbooks, duplicated work, rules in your brief that are broken, stale or contradictory notes, missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing as a task with task_add, parent {card}: a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close task #{card} with task_update, status done, and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there."
+                "You are a fresh pair of eyes on this workspace, auditing its health; you have no history of the work, on purpose. {reading}\n\nLook for drift: outdated documents or playbooks, duplicated work, rules in your brief that are broken, stale or contradictory notes, missing verifications, and whatever would confuse someone new here. Change nothing.\n\nFile each problem worth fixing with {} (parent {card}): a one-line title naming the place, and details saying what is wrong and why it matters. When you are through, close work_{card} with {} and a result of two or three sentences on the workspace's health. If you find nothing worth fixing, say so there.",
+                sikemux_base::cli::tool_hints::WORK_CREATE,
+                sikemux_base::cli::tool_hints::WORK_CLOSE,
             )
         }
     };

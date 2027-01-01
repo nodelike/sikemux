@@ -137,7 +137,7 @@ pub(crate) fn lead_of(
     }
     let session = core
         .agent_session(lead_id)
-        .ok_or("agent_spawn works only for an agent running in Sikemux")?;
+        .ok_or("worker(action: \"spawn\") works only for an agent running in Sikemux")?;
     let info = session.info();
     let cwd = info.project.unwrap_or_else(|| project.to_owned());
     Ok((
@@ -298,6 +298,8 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
         "project",
         "readOnly",
         "report",
+        "work_id",
+        "handOff",
         "task",
         "work",
         "uncommitted",
@@ -315,6 +317,8 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
         "project",
         "readOnly",
         "report",
+        "work_id",
+        "handOff",
         "task",
         "work",
         "uncommitted",
@@ -542,9 +546,9 @@ async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         }
         if prepared.any_reports {
             let next = if prepared.group.is_some() {
-                "Their consolidated group summary wakes you once all siblings settle, so end your turn once your own work is done rather than waiting, polling, or calling agent_wait."
+                "Their consolidated group summary wakes you once all siblings settle, so end your turn once your own work is done rather than polling or waiting."
             } else {
-                "Their answers wake you, so end your turn once your own work is done rather than waiting, polling or calling agent_wait."
+                "Their answers wake you, so end your turn once your own work is done rather than polling or waiting."
             };
             fields.insert("next".into(), next.into());
         }
@@ -579,14 +583,26 @@ async fn spawn_inner(
             check_spawn_depth(core, lead_id, read_only)?;
         }
     }
-    let explicit_task = request.params.get("task").and_then(|value| {
-        value.as_u64().or_else(|| {
-            value
-                .as_str()
-                .map(|text| text.trim().trim_start_matches('#'))
-                .and_then(|text| text.parse::<u64>().ok())
-        })
-    });
+    let explicit_task = super::delivery_contract::parse_work_id(&request.params)
+        .ok()
+        .flatten()
+        .and_then(|w| w.board_id().and_then(|id| u64::try_from(id).ok()))
+        .or_else(|| {
+            request.params.get("task").and_then(|value| {
+                value.as_u64().or_else(|| {
+                    value
+                        .as_str()
+                        .map(|text| {
+                            let trimmed = text.trim();
+                            trimmed
+                                .strip_prefix("work_")
+                                .or_else(|| trimmed.strip_prefix('#'))
+                                .unwrap_or(trimmed)
+                        })
+                        .and_then(|text| text.parse::<u64>().ok())
+                })
+            })
+        });
     if let Some(task_id) = explicit_task {
         let project = super::caller::project_of(core, request);
         if let Some((root_work_id, max_usd)) =
@@ -632,7 +648,7 @@ async fn spawn_inner(
         let lead_id = request
             .agent_id
             .clone()
-            .ok_or("agent_spawn needs the calling agent's id")?;
+            .ok_or("worker(action: \"spawn\") needs the calling agent's id")?;
         struct PlacementLookup {
             plan: super::role_routing::PlacementPlan,
             cwd: PathBuf,
@@ -1475,7 +1491,7 @@ async fn send_to_open(
         "cli": saved.cli,
         "alreadyOpen": true,
         "sent": sent,
-        "note": format!("{shown} {opened} your prompt went to it as a message, as agent_send sends one."),
+        "note": format!("{shown} {opened} your prompt went to it as a message."),
     }))
 }
 
@@ -1504,14 +1520,14 @@ async fn reopen_own_lead(
         "resumed": saved.session_id,
         "reportsBack": false,
         "sent": sent,
-        "note": format!("{} leads you, so Sikemux reopened \"{title}\" as that agent itself, not as your worker, and your prompt went to it as a message, as agent_send sends one. It does not report back to you: a reply comes as a message only if it sends one.", messages::called(&name, &agent_id)),
+        "note": format!("{} leads you, so Sikemux reopened \"{title}\" as that agent itself, not as your worker, and your prompt went to it as a message. It does not report back to you: a reply comes as a message only if it sends one.", messages::called(&name, &agent_id)),
     }))
 }
 
 fn woken_by_answers(mut answer: Value, reports: bool) -> Value {
     if reports {
         if let Some(object) = answer.as_object_mut() {
-            object.insert("next".to_owned(), "Its answer wakes you, so end your turn once your own work is done rather than waiting, polling or calling agent_wait.".into());
+            object.insert("next".to_owned(), "Its answer wakes you, so end your turn once your own work is done rather than polling or waiting.".into());
         }
     }
     answer
@@ -2262,7 +2278,7 @@ mod tests {
         )
         .await;
         assert!(!free_tools.contains("git_commit"));
-        assert!(!free_tools.contains("Agents & Git"));
+        assert!(!free_tools.contains("- Git:"));
         assert!(!free_tools.contains("servers/builds/watchers"));
 
         let git_tools = crate::server::launching::tool_instructions(
@@ -2273,7 +2289,7 @@ mod tests {
         )
         .await;
         assert!(git_tools.contains("git_commit"));
-        assert!(git_tools.contains("Agents & Git"));
+        assert!(git_tools.contains("- Git:"));
 
         // 3. Worker task envelope omits `land` on repo-free and keeps `land` on git-backed.
         core.names().give(

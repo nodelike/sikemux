@@ -707,7 +707,7 @@ fn uncommitted_by(core: &Core, top: &Path, path: &str, asked: Option<&Lines>) ->
                 "openNow": open.then_some(&writer.agent_id),
                 "lines": ranges(&runs(lines.into_iter())),
                 "action": if open { "message" } else { "ask the person" },
-                "how": if open { format!("agent_send to {shown}") } else { "it is no longer open".to_owned() },
+                "how": if open { sikemux_base::cli::tool_hints::message_to(&shown) } else { "it is no longer open".to_owned() },
             }))
         })
         .collect()
@@ -721,10 +721,17 @@ fn set(object: &mut Value, key: &str, value: Value) {
 
 fn agent_value(owner: &AgentOwner) -> Value {
     let (action, how) = match (&owner.open, &owner.session_id) {
-        (Some(agent_id), _) => ("message", format!("agent_send to {agent_id}")),
+        (Some(agent_id), _) => (
+            "message",
+            sikemux_base::cli::tool_hints::message_to(agent_id),
+        ),
         (None, Some(session_id)) => (
             "resume",
-            format!("agent_spawn with cli {} and resume {session_id}", owner.cli),
+            format!(
+                "{} (cli {})",
+                sikemux_base::cli::tool_hints::worker_spawn_resume(session_id),
+                owner.cli
+            ),
         ),
         (None, None) => (
             "ask the person",

@@ -182,11 +182,15 @@ pub(crate) fn asks(core: &Core, now: u64) -> (Vec<Unowned>, Option<u64>) {
         .map(|(chief, lines)| Unowned {
             chief,
             text: format!(
-                "{} of the tasks the person asked for {} had nobody on them for over {} minutes:\n{}\n\nRoute each to a worker with its number as agent_spawn's or agent_send's task, close one already handled with task_update's asked, or if blocked on the person raise an ask or vault_request (never prose). You hear of each once until someone takes it.",
+                "{} of the items the person asked for {} had nobody on them for over {} minutes:\n{}\n\nRoute each to a worker with `work_id` on `{}` or `{}`, close one already handled with `{}`, or if blocked on the person call `{}` (never prose). You hear of each once until someone takes it.",
                 lines.len(),
                 if lines.len() == 1 { "has" } else { "have" },
                 GRACE_MS / 60_000,
                 lines.join("\n"),
+                sikemux_base::cli::tool_hints::WORKER_SPAWN,
+                sikemux_base::cli::tool_hints::MESSAGE,
+                sikemux_base::cli::tool_hints::WORK_UPDATE_ASKED,
+                sikemux_base::cli::tool_hints::ASK,
             ),
         })
         .collect();

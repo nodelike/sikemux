@@ -42,7 +42,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let lead_id = request
         .agent_id
         .clone()
-        .ok_or("agent_spawn needs the calling agent's id")?;
+        .ok_or("worker(action: \"spawn\") needs the calling agent's id")?;
     let params = &request.params;
     let explicit_cli = text_param(params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
     let explicit_model =

@@ -870,7 +870,9 @@ pub(crate) async fn deliver(
                     "unreachable": true,
                     "lastHeard": last_heard,
                     "note": format!(
-                        "The connection to {host_name} dropped before it confirmed delivery to {shown}. Sikemux did not resend it to avoid duplicating a turn; check agent_list or agent_read once {host_name} is back before retrying."
+                        "The connection to {host_name} dropped before it confirmed delivery to {shown}. Sikemux did not resend it to avoid duplicating a turn; check {} or {} once {host_name} is back before retrying.",
+                        sikemux_base::cli::tool_hints::WORKER_LIST,
+                        sikemux_base::cli::tool_hints::WORKER_READ,
                     ),
                 }));
             }

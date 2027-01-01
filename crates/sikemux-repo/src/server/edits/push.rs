@@ -407,8 +407,10 @@ fn way_out(core: &Core, dir: &Path, agents: &[String], commits: &[String]) -> St
     let top = land::top(dir).unwrap_or_else(|_| dir.to_owned());
     match lead {
         Some(lead) => format!(
-            "{} leads everyone who made them, so its push can send them: ask it with agent_send to call git_commit with push: true, no message, and paths: [{:?}].",
+            "{} leads everyone who made them, so its push can send them: ask it with {} to call {} (no message, paths: [{:?}]).",
             crate::server::names::called_now(core, &lead),
+            sikemux_base::cli::tool_hints::MESSAGE,
+            sikemux_base::cli::tool_hints::GIT_COMMIT_PUSH,
             top.display().to_string()
         ),
         None => "No open agent leads everyone who made them, so the person can push the branch whole from its Git view.".to_owned(),

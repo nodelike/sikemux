@@ -406,17 +406,20 @@ async fn hand_task(
         ));
     }
     if is_snapshot {
-        message.push_str(
-            "\n\nWhen it is done, save your outputs in the workspace (if you changed files in this snapshot, sync them back with git_commit land true; otherwise skip it), then mark the task done with task_update.",
-        );
+        message.push_str(&format!(
+            "\n\nWhen it is done, save your outputs in the workspace (if you changed files in this snapshot, sync them back with git_commit land true; otherwise skip it), then close the work item with {}.",
+            sikemux_base::cli::tool_hints::WORK_CLOSE,
+        ));
     } else if is_git {
         message.push_str(&format!(
-            "\n\nWhen it is done, if you made code or file changes, commit them with git_commit and land them on {base} with land true; otherwise leave the branch clean, and mark the task done with task_update."
+            "\n\nWhen it is done, if you made code or file changes, commit them with git_commit and land them on {base} with land true; otherwise leave the branch clean, and close the work item with {}.",
+            sikemux_base::cli::tool_hints::WORK_CLOSE,
         ));
     } else {
-        message.push_str(
-            "\n\nWhen it is done, save your deliverable or output in the workspace, then mark the task done with task_update.",
-        );
+        message.push_str(&format!(
+            "\n\nWhen it is done, save your deliverable or output in the workspace, then close the work item with {}.",
+            sikemux_base::cli::tool_hints::WORK_CLOSE,
+        ));
     }
     if let Some(chat) = core.chats().get(agent) {
         chat.take_brief();

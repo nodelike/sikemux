@@ -1014,9 +1014,10 @@ pub(crate) fn summary_text(core: &Core, project: &str, cwd: &Path) -> Option<Str
         return None;
     }
     let mut lines = Vec::with_capacity(routes.len() + 1);
-    lines.push(
-        "Pass a capability tier (deep, visual, verify, fast, leaf) or org focus to agent_spawn (explicit cli/model/effort always override):".to_owned(),
-    );
+    lines.push(format!(
+        "Pass a capability tier (deep, visual, verify, fast, leaf) or org focus to {} (explicit cli/model/effort always override):",
+        sikemux_base::cli::tool_hints::WORKER_SPAWN,
+    ));
     for route in routes {
         let chain = route
             .chain

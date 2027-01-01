@@ -369,9 +369,13 @@ pub(crate) fn note(core: &Core, caller: &str, id: &str) -> Option<String> {
     if let Some(title) = &agent.title {
         lines.push(format!("Working on: {title}"));
     }
-    lines.push(format!("To message it, call agent_send with to \"{to}\"."));
     lines.push(format!(
-        "To read what it said, call agent_read with agent \"{to}\"."
+        "To message it, call {}.",
+        sikemux_base::cli::tool_hints::message_to(&to)
+    ));
+    lines.push(format!(
+        "To read what it said, call {}.",
+        sikemux_base::cli::tool_hints::worker_read_target(&to)
     ));
     Some(lines.join("\n"))
 }

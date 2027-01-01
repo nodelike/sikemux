@@ -1055,14 +1055,15 @@ fn collect_org_project_context(core: &Core, project: &str) -> Option<StaticSecti
         ));
     }
 
+    let work_req = sikemux_base::cli::tool_hints::WORK_CREATE_TEAMMATE;
     let guidance = match (has_missing, is_viewer, has_any_repo) {
-        (true, true, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only — work from shared project memory, Library, and read-only connectors, check whether another online host/shed has the repo, and route repo/write requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
-        (true, false, _) => "- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and hand off to an authorized project teammate via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of trying to bypass permissions.",
-        (false, true, true) => "- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and read-only connectors. Route write, commit, PR, or code-change requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
-        (false, true, false) => "- Guidance: Your project role is read-only. Work from shared project memory, Library, and read-only connectors. Route write requests to an authorized project teammate as a typed Story Deck work request via `call(name: \"agent_teammate\", arguments: { to, kind: \"work_request\", title, text, pages?, files? })` instead of plain `agent_send` chat pings.",
-        (false, false, _) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.",
+        (true, true, _) => format!("- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Your role is read-only; work from shared project memory, Library, and read-only connectors, check whether another online host/shed has the repo, and route repo/write requests to an authorized project teammate via `{work_req}` instead of plain chat pings."),
+        (true, false, _) => format!("- Guidance: Do not search the empty stub folder or run blind git clone for missing repos. Check whether another online host/shed has the repo, guide the user to click Clone or Link folder… if they have access, or if they lack repo/write access work from shared project memory, Library, and connectors and hand off to an authorized project teammate via `{work_req}` instead of trying to bypass permissions."),
+        (false, true, true) => format!("- Guidance: Your project role is read-only. Work from local read-only files, shared project memory, Library, and read-only connectors. Route write, commit, PR, or code-change requests to an authorized project teammate via `{work_req}` instead of plain chat pings."),
+        (false, true, false) => format!("- Guidance: Your project role is read-only. Work from shared project memory, Library, and read-only connectors. Route write requests to an authorized project teammate via `{work_req}` instead of plain chat pings."),
+        (false, false, _) => "- Guidance: Multiple catalog repos are attached locally; target the matching local repo path above for each change.".to_owned(),
     };
-    lines.push(guidance.to_owned());
+    lines.push(guidance);
 
     Some(StaticSection {
         header: "Org project context:".to_owned(),

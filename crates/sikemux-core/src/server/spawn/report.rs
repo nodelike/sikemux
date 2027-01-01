@@ -416,7 +416,7 @@ fn group_member_ref(
             return Some(format!("branch {}", tree.branch));
         }
     }
-    Some("agent_read".to_owned())
+    Some("worker(read)".to_owned())
 }
 
 /// Releases the worker's pending-report guard on exit so close and calm-report rechecks can run.
@@ -800,7 +800,10 @@ fn failure_context(core: &Core, worker: &str, reason: Option<&str>) -> Option<St
             "Only the person moves {label}'s running chats (do not raise an ask for account switching); switch model/cli, respawn, or wait internally."
         )
     } else {
-        "Move account with agent_account, switch model/cli, or respawn.".to_owned()
+        format!(
+            "Move account with {}, switch model/cli, or respawn.",
+            sikemux_base::cli::tool_hints::WORKER_ACCOUNT
+        )
     };
     Some(format!("Context: {}. {action}", fields.join(", ")))
 }
@@ -835,9 +838,10 @@ fn cut(answer: &str) -> String {
         start += 1;
     }
     format!(
-        "{}\n\n[{} KB in the middle left out; read it with agent_read.]\n\n{}",
+        "{}\n\n[{} KB in the middle left out; read it with {}.]\n\n{}",
         answer.get(..end).unwrap_or_default().trim_end(),
         (start - end).div_ceil(1024),
+        sikemux_base::cli::tool_hints::WORKER_READ,
         answer.get(start..).unwrap_or_default().trim_start()
     )
 }
@@ -1112,8 +1116,11 @@ mod tests {
             &[],
         );
         assert!(
-            claude_limit.contains("Move account with agent_account, switch model/cli, or respawn."),
-            "non-by_hand limit report should still suggest agent_account: {claude_limit}"
+            claude_limit.contains(&format!(
+                "Move account with {}, switch model/cli, or respawn.",
+                sikemux_base::cli::tool_hints::WORKER_ACCOUNT
+            )),
+            "non-by_hand limit report should still suggest worker account: {claude_limit}"
         );
     }
 

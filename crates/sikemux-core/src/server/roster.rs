@@ -722,7 +722,7 @@ pub(crate) async fn close(core: &Arc<Core>, request: &HarnessRequest) -> Result<
     let caller = request
         .agent_id
         .clone()
-        .ok_or("agent_close needs the calling agent's id")?;
+        .ok_or("worker(action: \"close\") needs the calling agent's id")?;
     let wanted = wanted(request, "close")?;
     let (here, request, caller_id) = (core.clone(), request.clone(), caller.clone());
     let (mut closed, left, remote, mut refused) = blocking(move || {
@@ -787,7 +787,7 @@ pub(crate) async fn move_account(
     let caller = request
         .agent_id
         .clone()
-        .ok_or("agent_account needs the calling agent's id")?;
+        .ok_or("worker(action: \"account\") needs the calling agent's id")?;
     let account = (request.params.get("account").and_then(Value::as_str))
         .map(str::trim)
         .filter(|account| !account.is_empty())
@@ -1371,8 +1371,10 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
                         && cs.overlap_spaces.contains(&ts.id)
                     {
                         Some(format!(
-                            "Space boundary guard refused cross-Space send from Space '{}' to Space '{}': read-only Space overlap only permits agent_read; enable mutual Space overlap to consult bidirectionally.",
-                            cs.name, ts.name
+                            "Space boundary guard refused cross-Space send from Space '{}' to Space '{}': read-only Space overlap only permits {}; enable mutual Space overlap to consult bidirectionally.",
+                            cs.name,
+                            ts.name,
+                            sikemux_base::cli::tool_hints::WORKER_READ,
                         ))
                     } else {
                         Some(format!(
