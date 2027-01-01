@@ -106,6 +106,12 @@ pub struct RemoteAbove {
         crate::accounts::ServerId,
         Vec<crate::accounts::ask_inbox::AskInboxSyncReceipt>,
     ),
+    /// Canonical E2EE Work Ledger changed (or reconnected when receipts is empty) on `server_id`.
+    pub work_ledger_changed: fn(
+        &Arc<Core>,
+        crate::accounts::ServerId,
+        Vec<crate::accounts::work_ledger::WorkLedgerSyncReceipt>,
+    ),
     /// A new device joined `server_id`, so open person-scoped asks can top up its wrapped DEK slot.
     pub ask_inbox_device_added: fn(&Arc<Core>, crate::accounts::ServerId, String),
     /// An org teammate's live host presence changed on `/v1/live`.

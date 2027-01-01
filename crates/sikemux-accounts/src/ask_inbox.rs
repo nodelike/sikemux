@@ -692,6 +692,11 @@ mod tests {
             ask_id: Some("question-42".into()),
             ask_version: Some(3),
             ask_status: Some("answered".into()),
+            work_id: None,
+            work_scope_id: None,
+            work_version: None,
+            work_event_seq: None,
+            work_status: None,
         };
         let receipt = parse_ask_inbox_sync_receipt(&event).expect("valid sync receipt");
         assert_eq!(receipt.event_id, 42);

@@ -15,5 +15,6 @@ pub mod remote_state;
 pub mod runtime_file;
 pub mod share;
 pub mod vault;
+pub mod work_ledger;
 
 pub use sikemux_chat::server::*;

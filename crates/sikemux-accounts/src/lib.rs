@@ -16,6 +16,7 @@ pub mod shed;
 pub mod socket;
 pub mod triggers;
 pub mod vault;
+pub mod work_ledger;
 
 pub mod protocol;
 

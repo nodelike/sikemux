@@ -17,6 +17,7 @@ pub mod pq;
 mod secret;
 #[cfg(test)]
 mod vectors;
+pub mod work_ledger;
 pub mod wrap;
 
 pub use aead::{open_bound, open_bytes, random_key, seal_bound, seal_bytes, Key, KEY_LEN};
