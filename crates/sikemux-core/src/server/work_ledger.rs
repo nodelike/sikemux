@@ -893,7 +893,7 @@ pub(crate) async fn create_canonical_work(
         summary: format!("Created {}", body.title),
         text: (!body.summary.is_empty()).then(|| body.summary.clone()),
         status: Some(body.status),
-        decision_id: None,
+        decision_id: body.decisions.first().map(|d| d.decision_id.clone()),
         answer_label: None,
         answer_note: None,
         deliverable: None,
@@ -1066,10 +1066,42 @@ pub(crate) async fn append_canonical_event<F>(
     work_id: &str,
     event_id: Option<String>,
     event_body: WorkLedgerEventBody,
-    mut mutate: Option<F>,
+    mutate: Option<F>,
 ) -> CoreResult<SyncedWorkItem>
 where
     F: FnMut(&mut WorkLedgerItemBody),
+{
+    let wrapped = mutate.map(|mut f| {
+        move |body: &mut WorkLedgerItemBody| {
+            f(body);
+            true
+        }
+    });
+    match try_append_canonical_event(
+        api, keys, ledger, server_id, work_id, event_id, event_body, wrapped,
+    )
+    .await?
+    {
+        Some(item) => Ok(item),
+        None => Err(CoreError::from("work event mutation aborted unexpectedly")),
+    }
+}
+
+/// Same as `append_canonical_event`, except `mutate` returns `false` to abort cleanly before
+/// calling `api.append_event` (e.g. when a CAS retry reveals a decision is no longer open).
+#[allow(clippy::too_many_arguments)]
+async fn try_append_canonical_event<F>(
+    api: &dyn WorkLedgerApi,
+    keys: &dyn WorkLedgerKeyProvider,
+    ledger: &WorkLedger,
+    server_id: &str,
+    work_id: &str,
+    event_id: Option<String>,
+    event_body: WorkLedgerEventBody,
+    mut mutate: Option<F>,
+) -> CoreResult<Option<SyncedWorkItem>>
+where
+    F: FnMut(&mut WorkLedgerItemBody) -> bool,
 {
     let event_id = event_id.unwrap_or_else(|| format!("evt_{}", uuid::Uuid::now_v7().simple()));
     for attempt in 0..MAX_CAS_ATTEMPTS {
@@ -1085,21 +1117,11 @@ where
             keys.read_key(&current.scope_id, epoch).await?
         };
 
-        let event_plain = serde_json::to_vec(&event_body)
-            .map_err(|err| CoreError::from(format!("serialize work event: {err}")))?;
-        let sealed_event = seal_work_event(
-            &key,
-            &current.scope_id,
-            epoch,
-            work_id,
-            &event_id,
-            &event_plain,
-        )
-        .map_err(|err| CoreError::from(format!("seal work event: {err}")))?;
-
         let (item_update, updated_body) = if let Some(ref mut f) = mutate {
             let mut next_body = current.body.clone();
-            f(&mut next_body);
+            if !f(&mut next_body) {
+                return Ok(None);
+            }
             next_body.updated_at_ms = epoch_ms().max(current.body.updated_at_ms.saturating_add(1));
             let next_version = current.version.saturating_add(1);
             let item_plain = serde_json::to_vec(&next_body)
@@ -1134,6 +1156,18 @@ where
             (None, None)
         };
 
+        let event_plain = serde_json::to_vec(&event_body)
+            .map_err(|err| CoreError::from(format!("serialize work event: {err}")))?;
+        let sealed_event = seal_work_event(
+            &key,
+            &current.scope_id,
+            epoch,
+            work_id,
+            &event_id,
+            &event_plain,
+        )
+        .map_err(|err| CoreError::from(format!("seal work event: {err}")))?;
+
         match api
             .append_event(
                 work_id,
@@ -1151,7 +1185,9 @@ where
         {
             Ok(resp) => {
                 if resp.deduplicated {
-                    return sync_item_and_events(api, keys, ledger, server_id, work_id).await;
+                    return sync_item_and_events(api, keys, ledger, server_id, work_id)
+                        .await
+                        .map(Some);
                 }
                 let mut merged = current;
                 merged.epoch = resp.item.epoch;
@@ -1188,10 +1224,10 @@ where
                     if let Ok(filled) =
                         sync_item_and_events(api, keys, ledger, server_id, work_id).await
                     {
-                        return Ok(filled);
+                        return Ok(Some(filled));
                     }
                 }
-                return Ok(merged);
+                return Ok(Some(merged));
             }
             Err(WorkLedgerClientError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => {
                 tokio::time::sleep(cas_retry_delay(attempt)).await;
@@ -1727,7 +1763,9 @@ fn resolve_authenticated_decision_requester(
         })
         .or_else(|| {
             item.events.iter().find(|ev| {
-                ev.seq <= item.last_synced_seq && ev.body.kind == WorkLedgerEventKind::Created
+                ev.seq <= item.last_synced_seq
+                    && ev.body.kind == WorkLedgerEventKind::Created
+                    && ev.body.decision_id.as_deref() == Some(decision.decision_id.as_str())
             })
         })?;
     let AuthenticatedEventActor::Member(auth_member) = resolve_authenticated_event_actor(
@@ -2372,14 +2410,7 @@ pub(crate) fn projected_items(core: &Core, folder: &str, now_ms: u64) -> Vec<Wor
     if scope_ids.is_empty() {
         return Vec::new();
     }
-    let folder_org = core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .find(|p| normalize_folder_key(&p.path.to_string_lossy()) == normalize_folder_key(folder))
-        .and_then(|p| p.org_project.map(|l| l.org_id))
-        .or_else(|| shares::shared_with(core, folder))
-        .or_else(|| shares::space_home_org(core, folder));
+    let folder_org = folder_org_for_project(core, folder);
 
     let items: Vec<SyncedWorkItem> = {
         let state = core.peer().ledger.state.locked();
@@ -2867,9 +2898,9 @@ pub(crate) fn parse_work_request_ledger_key(key: &str) -> Option<(&str, &str)> {
 
 fn is_work_request_decision(decision: &WorkLedgerDecision) -> bool {
     match decision.kind.as_deref() {
-        Some("forwarded_ask") => false,
         Some("work_request") => true,
-        _ => {
+        Some(_) => false,
+        None => {
             decision.options.is_empty()
                 || (decision.options.len() == 2
                     && decision
@@ -2935,8 +2966,6 @@ pub(crate) async fn apply_work_request_call_answer(
     let label_clone = answer_label.clone();
     let note_clone = answer_note.clone();
     let actor_clone = actor.clone();
-    let claimed_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let claimed_for_mutate = Arc::clone(&claimed_open);
     let event = WorkLedgerEventBody {
         schema_version: BODY_SCHEMA_VERSION,
         kind: WorkLedgerEventKind::DecisionAnswered,
@@ -2964,45 +2993,42 @@ pub(crate) async fn apply_work_request_call_answer(
         a2a_max_turns: None,
         created_at_ms: epoch_ms(),
     };
-    let ok = append_canonical_event(
-        api,
-        keys,
-        &core.peer().ledger,
-        server_id,
-        work_id,
-        None,
-        event,
-        Some(move |body: &mut WorkLedgerItemBody| {
-            let now = epoch_ms();
-            let mut did_claim = false;
-            if let Some(d) = body
-                .decisions
-                .iter_mut()
-                .find(|d| d.decision_id == decision_id_owned)
-            {
-                if d.state == "open" {
-                    did_claim = true;
-                    d.state = "answered".to_owned();
-                    d.answer_label = label_clone.clone();
-                    d.answer_note = note_clone.clone();
-                    d.answered_by = Some(actor_clone.clone());
-                    d.answered_at_ms = Some(now);
-                }
-            }
-            claimed_for_mutate.store(did_claim, std::sync::atomic::Ordering::Release);
-            if did_claim {
+    let applied = matches!(
+        try_append_canonical_event(
+            api,
+            keys,
+            &core.peer().ledger,
+            server_id,
+            work_id,
+            None,
+            event,
+            Some(move |body: &mut WorkLedgerItemBody| {
+                let now = epoch_ms();
+                let Some(d) = body
+                    .decisions
+                    .iter_mut()
+                    .find(|d| d.decision_id == decision_id_owned && d.state == "open")
+                else {
+                    return false;
+                };
+                d.state = "answered".to_owned();
+                d.answer_label = label_clone.clone();
+                d.answer_note = note_clone.clone();
+                d.answered_by = Some(actor_clone.clone());
+                d.answered_at_ms = Some(now);
                 body.status = if declined {
                     WorkLedgerStatus::Cancelled
                 } else {
                     WorkLedgerStatus::InProgress
                 };
-            }
-        }),
-    )
-    .await
-    .is_ok();
+                true
+            }),
+        )
+        .await,
+        Ok(Some(_))
+    );
     core.changed(What::Read(Topic::Boards));
-    ok && claimed_open.load(std::sync::atomic::Ordering::Acquire)
+    applied
 }
 
 pub(crate) async fn work_request_call_answered(
@@ -4802,18 +4828,37 @@ fn org_space_home_folder(core: &Core, org_id: &str) -> Option<String> {
     None
 }
 
+fn folder_org_for_project(core: &Core, folder: &str) -> Option<String> {
+    let norm = normalize_folder_key(folder);
+    core.workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| normalize_folder_key(&p.path.to_string_lossy()) == norm)
+        .and_then(|p| p.org_project.filter(|l| l.is_active()).map(|l| l.org_id))
+        .or_else(|| shares::shared_with(core, folder))
+        .or_else(|| shares::space_home_org(core, folder))
+}
+
 fn local_folder_for_item(core: &Core, item: &SyncedWorkItem) -> Option<String> {
     let mut fallback_space_home = None;
     for project in core.workspaces().projects() {
         let folder = project.path.to_string_lossy().into_owned();
-        if scope_ids_for_folder(core, &folder).contains(&item.scope_id) {
-            if project.space_home {
-                if fallback_space_home.is_none() {
-                    fallback_space_home = Some(folder);
-                }
-            } else {
-                return Some(folder);
+        if !scope_ids_for_folder(core, &folder).contains(&item.scope_id) {
+            continue;
+        }
+        let folder_org = folder_org_for_project(core, &folder);
+        if !folder_org
+            .as_deref()
+            .is_some_and(|fo| shares::orgs_equal(core, fo, &item.body.org_id))
+        {
+            continue;
+        }
+        if project.space_home {
+            if fallback_space_home.is_none() {
+                fallback_space_home = Some(folder);
             }
+        } else {
+            return Some(folder);
         }
     }
     fallback_space_home.or_else(|| org_space_home_folder(core, &item.body.org_id))

@@ -4009,6 +4009,18 @@ async fn audit_p0_2_chief_wake_gating_idempotency_and_prompt_injection_envelope(
         Some(&forwarded)
     ));
 
+    // 1b) Unknown future decision kinds MUST fail closed and never wake @Chief (P2-1).
+    let future_kind_opts = make_decision(Some("approval_gate"), "open", vec!["Accept", "Decline"]);
+    let future_kind_empty = make_decision(Some("approval_gate"), "open", vec![]);
+    assert!(!should_wake_chief_for_decision(
+        &make_call(req_work.clone(), Some("accept"), None),
+        Some(&future_kind_opts)
+    ));
+    assert!(!should_wake_chief_for_decision(
+        &make_call(req_work.clone(), Some("accept"), None),
+        Some(&future_kind_empty)
+    ));
+
     // 2) Arbitrary non-"decline" option or free-text words MUST NEVER wake @Chief.
     let open_req = make_decision(Some("work_request"), "open", vec![]);
     assert!(!should_wake_chief_for_decision(
@@ -4576,4 +4588,621 @@ async fn audit_p1_4_projected_items_enforces_scope_org_server_binding_and_canoni
     let projected = projected_items(&core, &space_folder, 1_700_000_020_000);
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].id, "ledger:wk_valid_ee");
+}
+
+#[tokio::test]
+async fn audit_r2_p1_1_decision_requester_rejects_injected_decision_without_matching_event() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_edon".into(),
+                    name: "Edon Ramos".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_edon".into()]),
+                },
+                ShareMember {
+                    id: "mem_arjun".into(),
+                    name: "Arjun".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_arjun".into()]),
+                },
+                ShareMember {
+                    id: "mem_maya".into(),
+                    name: "Maya".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_maya".into()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope("org:org_acme", 1, &["user_arjun", "user_edon", "user_maya"]);
+    let arjun_api = server.client_for("user_arjun", Some("dev_arjun"));
+    let keys = TestScopeKeys::new("org:org_acme", 1, [7u8; 32]);
+    let arjun_ledger = WorkLedger::new(None);
+
+    let orig_decision = WorkLedgerDecision {
+        decision_id: "dec_orig".into(),
+        kind: Some("work_request".into()),
+        question: "Original request from Arjun".into(),
+        title: Some("Original".into()),
+        options: vec!["Accept".into(), "Decline".into()],
+        requested_by: WorkActor {
+            member_id: "mem_arjun".into(),
+            user_id: Some("user_arjun".into()),
+            name: "Arjun".into(),
+            agent: None,
+        },
+        assigned_to_member: "mem_edon".into(),
+        state: "open".into(),
+        answer_label: None,
+        answer_note: None,
+        answered_by: None,
+        opened_at_ms: 1_700_000_000_000,
+        answered_at_ms: None,
+    };
+
+    let mut item = create_canonical_work(
+        &arjun_api,
+        &keys,
+        &arjun_ledger,
+        "cloud",
+        "org:org_acme",
+        WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Shared item".into(),
+            summary: String::new(),
+            status: WorkLedgerStatus::NeedsDecision,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: None,
+            created_by: WorkActor {
+                member_id: "mem_arjun".into(),
+                user_id: Some("user_arjun".into()),
+                name: "Arjun".into(),
+                agent: None,
+            },
+            owner: None,
+            participants: Vec::new(),
+            decisions: vec![orig_decision.clone()],
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        },
+    )
+    .await
+    .expect("create canonical work");
+
+    assert_eq!(
+        item.events[0].body.decision_id.as_deref(),
+        Some("dec_orig"),
+        "seq-1 Created event must bind the initial decision_id"
+    );
+
+    // 1) Initial decision bound to seq-1 Created resolves to Arjun.
+    let resolved_orig =
+        super::resolve_authenticated_decision_requester(&core, &item, &orig_decision)
+            .expect("original seq-1 decision must resolve to Arjun");
+    assert_eq!(resolved_orig.member, "mem_arjun");
+
+    // 2) Second member mutates the item body to inject a new decision_id claiming requested_by =
+    //    Arjun WITHOUT a matching DecisionOpened event -> MUST NOT fall back to seq-1 Created.
+    let injected = WorkLedgerDecision {
+        decision_id: "dec_injected".into(),
+        question: "Injected impersonation request".into(),
+        ..orig_decision.clone()
+    };
+    item.body.decisions.push(injected.clone());
+    assert!(
+        super::resolve_authenticated_decision_requester(&core, &item, &injected).is_none(),
+        "injected decision without matching DecisionOpened or Created(decision_id) must fail closed"
+    );
+
+    // 3) Even if Maya appends a DecisionOpened event for dec_injected while claiming
+    //    requested_by = Arjun, actor mismatch still fails closed.
+    item.events.push(SyncedWorkEvent {
+        event_id: "ev_maya_spoof".into(),
+        seq: 2,
+        epoch: 1,
+        actor_user_id: "user_maya".into(),
+        actor_device_id: Some("dev_maya".into()),
+        created_at_ms: 1_700_000_001_000,
+        body: WorkLedgerEventBody {
+            schema_version: 1,
+            kind: WorkLedgerEventKind::DecisionOpened,
+            actor: WorkActor {
+                member_id: "mem_maya".into(),
+                user_id: Some("user_maya".into()),
+                name: "Maya".into(),
+                agent: None,
+            },
+            summary: "spoof".into(),
+            text: None,
+            status: Some(WorkLedgerStatus::NeedsDecision),
+            decision_id: Some("dec_injected".into()),
+            answer_label: None,
+            answer_note: None,
+            deliverable: None,
+            a2a_thread_id: None,
+            a2a_to_member: None,
+            a2a_to_agent: None,
+            a2a_hop: None,
+            a2a_turn: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
+            created_at_ms: 1_700_000_001_000,
+        },
+    });
+    item.last_synced_seq = 2;
+    assert!(
+        super::resolve_authenticated_decision_requester(&core, &item, &injected).is_none(),
+        "DecisionOpened by Maya must not authenticate requested_by = Arjun"
+    );
+}
+
+#[tokio::test]
+async fn audit_r2_p1_2_local_folder_for_item_and_projected_items_isolate_same_raw_org_across_servers(
+) {
+    use crate::server::parts::Parts;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::AddProjectParamsExt as _;
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams};
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole, ServerReach};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cloud_dir = tmp.path().join("cloud-storefront");
+    let ee_dir = tmp.path().join("ee-storefront");
+    std::fs::create_dir_all(&cloud_dir).unwrap();
+    std::fs::create_dir_all(&ee_dir).unwrap();
+
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    let cloud_srv = core.servers().cloud().expect("cloud server");
+    cloud_srv.account.stand_in(AccountInfo {
+        name: Some("Edon".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        orgs: vec![AccountOrg {
+            id: "org_acme".into(),
+            name: "Acme Cloud".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+    });
+    cloud_srv.set_reach(ServerReach::Connected, None);
+
+    let entry_ee =
+        ServerEntry::from_origin("https://acme-ee.example", None, None, false).expect("entry");
+    let ee_srv = core
+        .servers()
+        .add_or_update(entry_ee, false)
+        .expect("add server");
+    let ee_srv_id = ee_srv.server_id.as_str().to_owned();
+    let ee_canon_org = ee_srv.canonical_org_id("org_acme");
+    ee_srv.account.stand_in(AccountInfo {
+        name: Some("Edon".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        orgs: vec![AccountOrg {
+            id: "org_acme".into(),
+            name: "Acme EE".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+    });
+    ee_srv.set_reach(ServerReach::Connected, None);
+
+    crate::server::workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-cloud".into(),
+                    name: "Acme Cloud".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some("org_acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-ee".into(),
+                    name: "Acme EE".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some(ee_canon_org.clone()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .expect("set_spaces");
+
+    let cloud_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(cloud_dir.clone()))
+            .await
+            .expect("add cloud proj");
+    let ee_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(ee_dir.clone()))
+            .await
+            .expect("add ee proj");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == cloud_proj.id {
+                    p.space = Some("space-cloud".into());
+                    p.org_project = Some(OrgProjectLink {
+                        org_id: "org_acme".into(),
+                        org_name: Some("Acme Cloud".into()),
+                        org_logo: None,
+                        org_project_id: "proj_shared".into(),
+                        slug: "storefront".into(),
+                        role: ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Write,
+                        org_sync_state: OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: None,
+                        last_synced_at: None,
+                        discoverable: false,
+                        paused: false,
+                        pending_server_move: None,
+                    });
+                } else if p.id == ee_proj.id {
+                    p.space = Some("space-ee".into());
+                    p.org_project = Some(OrgProjectLink {
+                        org_id: ee_canon_org.clone(),
+                        org_name: Some("Acme EE".into()),
+                        org_logo: None,
+                        org_project_id: "proj_shared".into(),
+                        slug: "storefront".into(),
+                        role: ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Write,
+                        org_sync_state: OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: None,
+                        last_synced_at: None,
+                        discoverable: false,
+                        paused: false,
+                        pending_server_move: None,
+                    });
+                }
+            }
+            Ok(())
+        })
+        .expect("link projects");
+
+    let cloud_folder = cloud_proj.path.to_string_lossy().into_owned();
+    let ee_folder = ee_proj.path.to_string_lossy().into_owned();
+
+    let make_item = |work_id: &str, server_id: &str, org_id: &str| SyncedWorkItem {
+        work_id: work_id.into(),
+        server_id: server_id.into(),
+        scope_id: "project:org_acme:proj_shared".into(),
+        creator_user_id: "user_arjun".into(),
+        epoch: 1,
+        version: 1,
+        etag: "\"v1\"".into(),
+        last_synced_seq: 1,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_010_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: format!("Work {work_id}"),
+            summary: String::new(),
+            status: WorkLedgerStatus::Open,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "project:org_acme:proj_shared".into(),
+            org_id: org_id.into(),
+            project_key: Some("proj_shared".into()),
+            project_name: Some("Storefront".into()),
+            created_by: WorkActor {
+                member_id: "mem_arjun".into(),
+                user_id: Some("user_arjun".into()),
+                name: "Arjun".into(),
+                agent: None,
+            },
+            owner: None,
+            participants: Vec::new(),
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 1_700_000_010_000,
+            updated_at_ms: 1_700_000_010_000,
+        },
+        events: Vec::new(),
+    };
+
+    let cloud_item = make_item("wk_cloud", "cloud", "org_acme");
+    let ee_item = make_item("wk_ee", &ee_srv_id, &ee_canon_org);
+    core.peer().ledger.upsert_item(cloud_item.clone());
+    core.peer().ledger.upsert_item(ee_item.clone());
+
+    assert_eq!(
+        super::local_folder_for_item(&core, &cloud_item).as_deref(),
+        Some(cloud_folder.as_str()),
+        "cloud item must route strictly to the cloud workspace folder"
+    );
+    assert_eq!(
+        super::local_folder_for_item(&core, &ee_item).as_deref(),
+        Some(ee_folder.as_str()),
+        "EE item must route strictly to the EE workspace folder"
+    );
+
+    let cloud_projected = projected_items(&core, &cloud_folder, 1_700_000_020_000);
+    assert_eq!(cloud_projected.len(), 1);
+    assert_eq!(cloud_projected[0].id, "ledger:wk_cloud");
+
+    let ee_projected = projected_items(&core, &ee_folder, 1_700_000_020_000);
+    assert_eq!(ee_projected.len(), 1);
+    assert_eq!(ee_projected[0].id, "ledger:wk_ee");
+}
+
+#[tokio::test]
+async fn audit_r2_p2_2_cas_retry_aborts_without_appending_when_decision_already_answered() {
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_remote::server::work_ledger::WorkLedgerApi;
+    use sikemux_view::calls::{CallAnswer, CallAsker, CallClient, CallState, CallWork, PersonCall};
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope("org:org_acme", 1, &["user_arjun", "user_edon"]);
+    let peer_a_api = server.client_for("user_arjun", Some("dev_arjun"));
+    let peer_b_api = server.client_for("user_edon", Some("dev_edon"));
+    let keys = TestScopeKeys::new("org:org_acme", 1, [9u8; 32]);
+    let peer_a_ledger = WorkLedger::new(None);
+
+    let created = create_canonical_work(
+        &peer_a_api,
+        &keys,
+        &peer_a_ledger,
+        "cloud",
+        "org:org_acme",
+        WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Race decision".into(),
+            summary: String::new(),
+            status: WorkLedgerStatus::NeedsDecision,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: "org:org_acme".into(),
+            org_id: "org_acme".into(),
+            project_key: None,
+            project_name: None,
+            created_by: WorkActor {
+                member_id: "mem_arjun".into(),
+                user_id: Some("user_arjun".into()),
+                name: "Arjun".into(),
+                agent: None,
+            },
+            owner: None,
+            participants: Vec::new(),
+            decisions: vec![WorkLedgerDecision {
+                decision_id: "dec_race".into(),
+                kind: Some("work_request".into()),
+                question: "Pick A or B".into(),
+                title: Some("Race".into()),
+                options: vec!["Accept".into(), "Decline".into()],
+                requested_by: WorkActor {
+                    member_id: "mem_arjun".into(),
+                    user_id: Some("user_arjun".into()),
+                    name: "Arjun".into(),
+                    agent: None,
+                },
+                assigned_to_member: "mem_edon".into(),
+                state: "open".into(),
+                answer_label: None,
+                answer_note: None,
+                answered_by: None,
+                opened_at_ms: 1_700_000_000_000,
+                answered_at_ms: None,
+            }],
+            deliverables: Vec::new(),
+            files: Vec::new(),
+            group: None,
+            stage: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        },
+    )
+    .await
+    .expect("create item");
+
+    // Seed local core cache with stale version 1 where dec_race is still open.
+    core.peer().ledger.upsert_item(created.clone());
+
+    // Another client answers dec_race first on the server, advancing server to version 2 / seq 2.
+    let _ = append_canonical_event(
+        &peer_a_api,
+        &keys,
+        &peer_a_ledger,
+        "cloud",
+        &created.work_id,
+        None,
+        WorkLedgerEventBody {
+            schema_version: 1,
+            kind: WorkLedgerEventKind::DecisionAnswered,
+            actor: WorkActor {
+                member_id: "mem_arjun".into(),
+                user_id: Some("user_arjun".into()),
+                name: "Arjun".into(),
+                agent: None,
+            },
+            summary: "Answered first".into(),
+            text: None,
+            status: Some(WorkLedgerStatus::InProgress),
+            decision_id: Some("dec_race".into()),
+            answer_label: Some("accept".into()),
+            answer_note: None,
+            deliverable: None,
+            a2a_thread_id: None,
+            a2a_to_member: None,
+            a2a_to_agent: None,
+            a2a_hop: None,
+            a2a_turn: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
+            created_at_ms: 1_700_000_001_000,
+        },
+        Some(|body: &mut WorkLedgerItemBody| {
+            body.decisions[0].state = "answered".into();
+            body.decisions[0].answer_label = Some("accept".into());
+            body.status = WorkLedgerStatus::InProgress;
+        }),
+    )
+    .await
+    .expect("peer A wins decision");
+
+    let call = PersonCall {
+        id: "call_race".into(),
+        project: "/tmp/p".into(),
+        can_hand_back: false,
+        title: Some("Race".into()),
+        asker: CallAsker {
+            agent_id: String::new(),
+            name: "Arjun".into(),
+            cli: String::new(),
+            chief: false,
+        },
+        joined: Vec::new(),
+        about: None,
+        from_person: None,
+        from_note: None,
+        forwarded: None,
+        returned_by: None,
+        page: None,
+        more_pages: Vec::new(),
+        shown_in: Vec::new(),
+        link: None,
+        tab: None,
+        front: None,
+        question: "Pick A or B".into(),
+        headline: String::new(),
+        context: None,
+        assumption: None,
+        options: Vec::new(),
+        pick: None,
+        against: None,
+        evidence: Vec::new(),
+        opened: Vec::new(),
+        action: None,
+        brief: None,
+        place: None,
+        multi: false,
+        raised_at: 0,
+        state: CallState::Answered,
+        snoozed_until: None,
+        answer: Some(CallAnswer {
+            option: Some("accept".into()),
+            options: Vec::new(),
+            note: None,
+            words: None,
+            by: CallClient::App,
+            edited_fields: Vec::new(),
+            at: 0,
+            waited_ms: 0,
+        }),
+        outcome: None,
+        proof: None,
+        lane: sikemux_view::attention::AttentionLane::Immediate,
+        deck_release_at: None,
+        outbound_hold: false,
+        work: Some(CallWork::Request {
+            files: Vec::new(),
+            from_agent: None,
+        }),
+        task_id: None,
+        work_id: None,
+        org_project_request: None,
+        approval_preview: None,
+        updating: None,
+        replied_version: None,
+        updated_at: None,
+    };
+
+    let key = format!("ledger:{}:dec_race", created.work_id);
+    // Attempt 0 sees 409 Conflict -> attempt 1 re-syncs version 2 -> sees dec_race is already
+    // answered -> MUST abort cleanly without appending a spurious DecisionAnswered event.
+    let applied =
+        apply_work_request_call_answer(&core, &peer_b_api, &keys, "cloud", &call, &key, None).await;
+    assert!(
+        !applied,
+        "lost CAS race against an already-answered decision must return false"
+    );
+
+    let server_item = peer_b_api
+        .get_item(&created.work_id)
+        .await
+        .expect("fetch server item");
+    assert_eq!(
+        server_item.version, 2,
+        "aborted CAS retry must not bump item version"
+    );
+    assert_eq!(
+        server_item.latest_event_seq, 2,
+        "aborted CAS retry must not append a spurious DecisionAnswered event"
+    );
 }
