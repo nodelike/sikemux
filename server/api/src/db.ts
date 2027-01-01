@@ -43,6 +43,8 @@ import type {
   StashPreview,
   StashTarget,
   VaultHostMode,
+  WorkLedgerEventKind,
+  WorkLedgerStatus,
 } from "@sikemux/protocol";
 import pg from "pg";
 
@@ -1326,6 +1328,58 @@ export interface Tables {
     wrapped_dek: string;
     created_at: CreatedAt;
     updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  work_items: {
+    work_id: string;
+    scope_id: string;
+    epoch: number;
+    version: ColumnType<number, number | undefined, number>;
+    status: ColumnType<
+      WorkLedgerStatus,
+      WorkLedgerStatus | undefined,
+      WorkLedgerStatus
+    >;
+    creator_user_id: string;
+    owner_user_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    requester_user_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    updated_by_user_id: string;
+    updated_by_device_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    ciphertext: string;
+    nonce: string;
+    aad: string;
+    latest_event_seq: ColumnType<number, number | undefined, number>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  work_events: {
+    work_id: string;
+    seq: number;
+    event_id: string;
+    scope_id: string;
+    epoch: number;
+    kind: WorkLedgerEventKind;
+    actor_user_id: string;
+    actor_device_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    ciphertext: string;
+    nonce: string;
+    aad: string;
+    created_at: CreatedAt;
   };
 }
 

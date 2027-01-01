@@ -43,6 +43,16 @@ struct AccountEvent: Codable, Hashable, Sendable {
     var askVersion: Int?
     /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
     var askStatus: String?
+    /// The canonical E2EE Work item that changed, on work_ledger.changed.
+    var workId: String?
+    /// Scope identifier of the canonical Work item, on work_ledger.changed.
+    var workScopeId: String?
+    /// Monotonic CAS version of the canonical Work item after the change, on work_ledger.changed.
+    var workVersion: Int?
+    /// Latest append-only event sequence number on the canonical Work item, on work_ledger.changed.
+    var workEventSeq: Int?
+    /// Coarse non-PII status of the canonical Work item after the change, on work_ledger.changed.
+    var workStatus: String?
 }
 
 enum AccountEventType: String, Codable, Hashable, Sendable {
@@ -63,6 +73,7 @@ enum AccountEventType: String, Codable, Hashable, Sendable {
     case federationChanged = "federation.changed"
     case deadDropReady = "dead_drop.ready"
     case askInboxChanged = "ask_inbox.changed"
+    case workLedgerChanged = "work_ledger.changed"
     /// A value added after this build, which it cannot act on.
     case unknown
 

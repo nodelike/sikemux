@@ -84,6 +84,21 @@ pub struct AccountEvent {
     /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ask_status: Option<String>,
+    /// The canonical E2EE Work item that changed, on work_ledger.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// Scope identifier of the canonical Work item, on work_ledger.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_scope_id: Option<String>,
+    /// Monotonic CAS version of the canonical Work item after the change, on work_ledger.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_version: Option<i64>,
+    /// Latest append-only event sequence number on the canonical Work item, on work_ledger.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_event_seq: Option<i64>,
+    /// Coarse non-PII status of the canonical Work item after the change, on work_ledger.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_status: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,6 +137,8 @@ pub enum AccountEventType {
     DeadDropReady,
     #[serde(rename = "ask_inbox.changed")]
     AskInboxChanged,
+    #[serde(rename = "work_ledger.changed")]
+    WorkLedgerChanged,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,

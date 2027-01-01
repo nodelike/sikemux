@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "work-ledger.json",
+  "$defs": {
+    "WorkLedgerId": {
+      "description": "Stable canonical identifier for a shared E2EE Work item.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "WorkLedgerScopeId": {
+      "description": "Cloud State scope identifier (personal:<userId>, org:<orgId>, space:<spaceId>, project:<orgId>:<projectId>).",
+      "type": "string",
+      "pattern": "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "WorkLedgerEventId": {
+      "description": "Client-generated idempotency identifier for an append-only Work Ledger event.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "WorkLedgerStatus": {
+      "description": "Coarse non-PII lifecycle status of a canonical E2EE Work item (org-agnostic).",
+      "type": "string",
+      "enum": [
+        "open",
+        "in_progress",
+        "needs_you",
+        "waiting",
+        "done",
+        "cancelled"
+      ]
+    },
+    "WorkLedgerEventKind": {
+      "description": "Coarse non-PII kind for an append-only Work Ledger event.",
+      "type": "string",
+      "enum": [
+        "created",
+        "updated",
+        "comment",
+        "decision_opened",
+        "decision_answered",
+        "artifact_attached",
+        "status_changed",
+        "assigned"
+      ]
+    },
+    "WorkLedgerStatusFilter": {
+      "description": "Comma-separated status filter or 'active' for listing Work Ledger items.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "WorkLedgerCursor": {
+      "description": "Opaque base64url keyset cursor for paginating Work Ledger items.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "WorkLedgerTimestamp": {
+      "description": "ISO-8601 timestamp for incremental Work Ledger sync.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "WorkLedgerLimit": {
+      "description": "Page size (1 to 100) for Work Ledger listings.",
+      "type": "string",
+      "pattern": "^([1-9][0-9]?|100)$"
+    },
+    "WorkLedgerAfterSeq": {
+      "description": "Non-negative sequence cursor for incremental Work Ledger event reads.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,9})$"
+    },
+    "WorkLedgerCiphertext": {
+      "description": "Unpadded base64url AES-256-GCM ciphertext + 16-byte authentication tag sealed under the ScopeEpoch key.",
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 262144,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "WorkLedgerNonce": {
+      "description": "Unpadded base64url 12-byte AES-256-GCM nonce.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{16}$"
+    },
+    "WorkLedgerAad": {
+      "description": "Canonical AAD binding scope, epoch, workId, and version/eventId.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "WorkLedgerItem": {
+      "description": "Canonical E2EE Work item stored by the server with zero plaintext payload.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workId",
+        "scopeId",
+        "epoch",
+        "version",
+        "status",
+        "creatorUserId",
+        "ownerUserId",
+        "requesterUserId",
+        "updatedByUserId",
+        "updatedByDeviceId",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "latestEventSeq",
+        "createdAt",
+        "updatedAt"
+      ],
+      "properties": {
+        "workId": { "$ref": "#/$defs/WorkLedgerId" },
+        "scopeId": { "$ref": "#/$defs/WorkLedgerScopeId" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "version": { "type": "integer", "minimum": 1 },
+        "status": { "$ref": "#/$defs/WorkLedgerStatus" },
+        "creatorUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUserId": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "requesterUserId": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedByDeviceId": {
+          "anyOf": [
+            { "$ref": "devices.json#/$defs/DeviceKey" },
+            { "type": "null" }
+          ]
+        },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" },
+        "latestEventSeq": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "WorkLedgerEvent": {
+      "description": "Append-only E2EE event attached to a canonical Work item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workId",
+        "seq",
+        "eventId",
+        "scopeId",
+        "epoch",
+        "kind",
+        "actorUserId",
+        "actorDeviceId",
+        "ciphertext",
+        "nonce",
+        "aad",
+        "createdAt"
+      ],
+      "properties": {
+        "workId": { "$ref": "#/$defs/WorkLedgerId" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "eventId": { "$ref": "#/$defs/WorkLedgerEventId" },
+        "scopeId": { "$ref": "#/$defs/WorkLedgerScopeId" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "kind": { "$ref": "#/$defs/WorkLedgerEventKind" },
+        "actorUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorDeviceId": {
+          "anyOf": [
+            { "$ref": "devices.json#/$defs/DeviceKey" },
+            { "type": "null" }
+          ]
+        },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "WorkLedgerInitialEventInput": {
+      "description": "Optional initial E2EE event appended atomically when creating a Work item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "kind", "ciphertext", "nonce", "aad"],
+      "properties": {
+        "eventId": { "$ref": "#/$defs/WorkLedgerEventId" },
+        "kind": { "$ref": "#/$defs/WorkLedgerEventKind" },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" }
+      }
+    },
+    "WorkLedgerItemCreateRequest": {
+      "description": "Create a new canonical E2EE Work item sealed under an active ScopeEpoch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workId", "scopeId", "epoch", "ciphertext", "nonce", "aad"],
+      "properties": {
+        "workId": { "$ref": "#/$defs/WorkLedgerId" },
+        "scopeId": { "$ref": "#/$defs/WorkLedgerScopeId" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "status": { "$ref": "#/$defs/WorkLedgerStatus" },
+        "ownerUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "requesterUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" },
+        "initialEvent": { "$ref": "#/$defs/WorkLedgerInitialEventInput" }
+      }
+    },
+    "WorkLedgerItemUpdateRequest": {
+      "description": "Optimistic-concurrency CAS update to a canonical E2EE Work item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["expectedVersion", "epoch", "ciphertext", "nonce", "aad"],
+      "properties": {
+        "expectedVersion": { "type": "integer", "minimum": 1 },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "status": { "$ref": "#/$defs/WorkLedgerStatus" },
+        "ownerUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "clearOwner": {
+          "description": "When true, clears ownerUserId to null.",
+          "type": "boolean"
+        },
+        "requesterUserId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" }
+      }
+    },
+    "WorkLedgerEventAppendRequest": {
+      "description": "Append an idempotent E2EE event to a canonical Work item, optionally updating the item snapshot via CAS in the same transaction.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["eventId", "epoch", "kind", "ciphertext", "nonce", "aad"],
+      "properties": {
+        "eventId": { "$ref": "#/$defs/WorkLedgerEventId" },
+        "epoch": { "type": "integer", "minimum": 1 },
+        "kind": { "$ref": "#/$defs/WorkLedgerEventKind" },
+        "ciphertext": { "$ref": "#/$defs/WorkLedgerCiphertext" },
+        "nonce": { "$ref": "#/$defs/WorkLedgerNonce" },
+        "aad": { "$ref": "#/$defs/WorkLedgerAad" },
+        "itemUpdate": { "$ref": "#/$defs/WorkLedgerItemUpdateRequest" }
+      }
+    },
+    "WorkLedgerEventAppendResponse": {
+      "description": "Result of appending a Work Ledger event (and optional CAS item snapshot update).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "item", "deduplicated"],
+      "properties": {
+        "event": { "$ref": "#/$defs/WorkLedgerEvent" },
+        "item": { "$ref": "#/$defs/WorkLedgerItem" },
+        "deduplicated": { "type": "boolean" }
+      }
+    },
+    "WorkLedgerItemListResponse": {
+      "description": "Paginated list of canonical E2EE Work items in a scope.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scopeId", "items", "nextCursor", "serverTime"],
+      "properties": {
+        "scopeId": { "$ref": "#/$defs/WorkLedgerScopeId" },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkLedgerItem" }
+        },
+        "nextCursor": { "type": ["string", "null"] },
+        "serverTime": { "type": "string", "format": "date-time" }
+      }
+    },
+    "WorkLedgerEventListResponse": {
+      "description": "Ordered slice of append-only E2EE events for a Work item.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workId", "events", "latestSeq", "hasMore"],
+      "properties": {
+        "workId": { "$ref": "#/$defs/WorkLedgerId" },
+        "events": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WorkLedgerEvent" }
+        },
+        "latestSeq": { "type": "integer", "minimum": 0 },
+        "hasMore": { "type": "boolean" }
+      }
+    },
+    "WorkLedgerConflictDetail": {
+      "description": "Structured conflict metadata returned on HTTP 409 CAS version mismatch.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workId",
+        "expectedVersion",
+        "currentVersion",
+        "currentStatus",
+        "latestEventSeq",
+        "updatedAt",
+        "item"
+      ],
+      "properties": {
+        "workId": { "$ref": "#/$defs/WorkLedgerId" },
+        "expectedVersion": { "type": "integer", "minimum": 0 },
+        "currentVersion": { "type": "integer", "minimum": 1 },
+        "currentStatus": { "$ref": "#/$defs/WorkLedgerStatus" },
+        "latestEventSeq": { "type": "integer", "minimum": 0 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "item": { "$ref": "#/$defs/WorkLedgerItem" }
+      }
+    },
+    "WorkLedgerConflictError": {
+      "description": "HTTP 409 response body returned on Work Ledger CAS conflict.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["error", "conflict"],
+      "properties": {
+        "error": {
+          "$ref": "common.json#/$defs/ErrorDetail"
+        },
+        "conflict": { "$ref": "#/$defs/WorkLedgerConflictDetail" }
+      }
+    }
+  }
+}

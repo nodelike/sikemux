@@ -31,7 +31,8 @@
         "catalog.changed",
         "federation.changed",
         "dead_drop.ready",
-        "ask_inbox.changed"
+        "ask_inbox.changed",
+        "work_ledger.changed"
       ]
     },
     "RevokeReason": {
@@ -81,6 +82,31 @@
           "description": "Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.",
           "type": "string",
           "pattern": "^(open|answered|withdrawn|snoozed|expired)$"
+        },
+        "workId": {
+          "description": "The canonical E2EE Work item that changed, on work_ledger.changed.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+        },
+        "workScopeId": {
+          "description": "Scope identifier of the canonical Work item, on work_ledger.changed.",
+          "type": "string",
+          "pattern": "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$"
+        },
+        "workVersion": {
+          "description": "Monotonic CAS version of the canonical Work item after the change, on work_ledger.changed.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "workEventSeq": {
+          "description": "Latest append-only event sequence number on the canonical Work item, on work_ledger.changed.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "workStatus": {
+          "description": "Coarse non-PII status of the canonical Work item after the change, on work_ledger.changed.",
+          "type": "string",
+          "pattern": "^(open|in_progress|needs_you|waiting|done|cancelled)$"
         }
       },
       "required": ["id", "type", "at"],

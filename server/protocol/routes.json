@@ -5199,6 +5199,179 @@
           "body": "AskInboxConflictError"
         }
       }
+    },
+    {
+      "method": "post",
+      "path": "/v1/work-ledger/items",
+      "operationId": "createWorkLedgerItem",
+      "summary": "Create a canonical E2EE Work item sealed under an active ScopeEpoch and notify scope members over /v1/live",
+      "auth": "sessionOrDevice",
+      "request": "WorkLedgerItemCreateRequest",
+      "responses": {
+        "201": {
+          "description": "Canonical E2EE Work item created and live notification broadcast.",
+          "body": "WorkLedgerItem"
+        },
+        "400": {
+          "description": "Invalid scopeId, workId, canonical AAD, or ciphertext envelope.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not authorized to write to this scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Referenced scope epoch does not exist.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Work item with this workId already exists.",
+          "body": "WorkLedgerConflictError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/work-ledger/scopes/{scopeId}/items",
+      "operationId": "listWorkLedgerItems",
+      "summary": "List canonical E2EE Work items in a scope with keyset pagination and incremental sync",
+      "auth": "sessionOrDevice",
+      "query": {
+        "status": "WorkLedgerStatusFilter",
+        "ownerUserId": "WorkLedgerId",
+        "requesterUserId": "WorkLedgerId",
+        "since": "WorkLedgerTimestamp",
+        "cursor": "WorkLedgerCursor",
+        "limit": "WorkLedgerLimit"
+      },
+      "responses": {
+        "200": {
+          "description": "Paginated canonical E2EE Work items in the requested scope.",
+          "body": "WorkLedgerItemListResponse"
+        },
+        "400": {
+          "description": "Invalid scopeId, filter, timestamp, cursor, or limit.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not authorized to read this scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/work-ledger/items/{workId}",
+      "operationId": "getWorkLedgerItem",
+      "summary": "Fetch a single canonical E2EE Work item by workId",
+      "auth": "sessionOrDevice",
+      "responses": {
+        "200": {
+          "description": "The canonical E2EE Work item.",
+          "body": "WorkLedgerItem"
+        },
+        "403": {
+          "description": "Caller is not authorized to read this item's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No Work item matches workId.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/work-ledger/items/{workId}",
+      "operationId": "updateWorkLedgerItem",
+      "summary": "Update a canonical E2EE Work item using optimistic Postgres CAS on version",
+      "auth": "sessionOrDevice",
+      "request": "WorkLedgerItemUpdateRequest",
+      "responses": {
+        "200": {
+          "description": "Work item updated via CAS, version incremented, and live notification broadcast.",
+          "body": "WorkLedgerItem"
+        },
+        "400": {
+          "description": "Invalid update payload, epoch, or canonical AAD.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not authorized to write to this item's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No Work item matches workId or epoch does not exist.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Optimistic CAS version mismatch; response includes latest server item.",
+          "body": "WorkLedgerConflictError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/work-ledger/items/{workId}/events",
+      "operationId": "appendWorkLedgerEvent",
+      "summary": "Append an idempotent E2EE event to a canonical Work item, optionally applying a CAS snapshot update in the same transaction",
+      "auth": "sessionOrDevice",
+      "request": "WorkLedgerEventAppendRequest",
+      "responses": {
+        "200": {
+          "description": "Idempotent retry matched an existing eventId.",
+          "body": "WorkLedgerEventAppendResponse"
+        },
+        "201": {
+          "description": "Append-only E2EE event committed and live notification broadcast.",
+          "body": "WorkLedgerEventAppendResponse"
+        },
+        "400": {
+          "description": "Invalid event payload, epoch, or canonical AAD.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not authorized to write to this item's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No Work item matches workId or epoch does not exist.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Optimistic CAS version mismatch on itemUpdate.",
+          "body": "WorkLedgerConflictError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/work-ledger/items/{workId}/events",
+      "operationId": "listWorkLedgerEvents",
+      "summary": "List append-only E2EE events for a canonical Work item after afterSeq",
+      "auth": "sessionOrDevice",
+      "query": {
+        "afterSeq": "WorkLedgerAfterSeq",
+        "limit": "WorkLedgerLimit"
+      },
+      "responses": {
+        "200": {
+          "description": "Ordered slice of append-only E2EE events for this Work item.",
+          "body": "WorkLedgerEventListResponse"
+        },
+        "400": {
+          "description": "Invalid workId, afterSeq, or limit.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not authorized to read this item's scope.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No Work item matches workId.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

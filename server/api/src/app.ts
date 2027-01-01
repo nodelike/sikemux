@@ -34,6 +34,7 @@ import {
 import type { BugReportGate } from "./config.ts";
 import { askInboxRoutes } from "./ask-inbox/routes.ts";
 import { cloudStateRoutes } from "./cloud-state/routes.ts";
+import { workLedgerRoutes } from "./work-ledger/routes.ts";
 import { deviceRoutes } from "./devices/routes.ts";
 import { healthRoutes } from "./health/routes.ts";
 import type { HookHosts } from "./hooks/hosts.ts";
@@ -228,6 +229,8 @@ export function createApp(services: Services) {
   app.route("/v1/cloud-state", cloudStateRoutes(resolved));
   // Person-scoped E2EE ask envelopes carry ciphertext and per-device wrapped DEK slots, so ask-inbox limits its own bodies too.
   app.route("/v1/ask-inbox", askInboxRoutes(resolved));
+  // Canonical E2EE Work Ledger carries ScopeEpoch-sealed item snapshots and events, so work-ledger limits its own bodies too.
+  app.route("/v1/work-ledger", workLedgerRoutes(resolved));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(resolved));
   // A shared page is uploaded whole, so pages limit their own bodies too.

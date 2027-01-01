@@ -24,6 +24,7 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
     const accountDeleted = eb("type", "=", "account.deleted");
     const stash = eb("type", "in", STASH_EVENTS);
     const askInbox = eb("type", "=", "ask_inbox.changed");
+    const workLedger = eb("type", "=", "work_ledger.changed");
     if (role === "host") {
       const mods = eb("type", "=", "mods.changed");
       return eb.and([
@@ -32,6 +33,7 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
           accountDeleted,
           stash,
           askInbox,
+          workLedger,
           eb("type", "in", [
             "vault.changed",
             "plan.changed",
@@ -58,6 +60,7 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
       accountDeleted,
       stash,
       askInbox,
+      workLedger,
       eb("subject_role", "=", "host"),
     ]);
   };
@@ -107,6 +110,28 @@ export async function backlog(
         )
           event.askVersion = version;
         if (typeof status === "string") event.askStatus = status;
+      }
+    } else if (row.subject && row.type === "work_ledger.changed") {
+      event.workId = row.subject;
+      if (row.meta && typeof row.meta === "object") {
+        const scopeId = row.meta["scopeId"];
+        const version = row.meta["workVersion"];
+        const eventSeq = row.meta["latestEventSeq"];
+        const status = row.meta["workStatus"];
+        if (typeof scopeId === "string") event.workScopeId = scopeId;
+        if (
+          typeof version === "number" &&
+          Number.isSafeInteger(version) &&
+          version >= 1
+        )
+          event.workVersion = version;
+        if (
+          typeof eventSeq === "number" &&
+          Number.isSafeInteger(eventSeq) &&
+          eventSeq >= 0
+        )
+          event.workEventSeq = eventSeq;
+        if (typeof status === "string") event.workStatus = status;
       }
     } else if (row.subject) event.key = row.subject;
     if (row.subject_role) event.role = row.subject_role;

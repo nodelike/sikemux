@@ -225,6 +225,19 @@ import type {
   WorkAddressProven,
   WorkAddressVerifyFinish,
   WorkAddressVerifyStart,
+  WorkLedgerAfterSeq,
+  WorkLedgerCursor,
+  WorkLedgerEventAppendRequest,
+  WorkLedgerEventAppendResponse,
+  WorkLedgerEventListResponse,
+  WorkLedgerId,
+  WorkLedgerItem,
+  WorkLedgerItemCreateRequest,
+  WorkLedgerItemListResponse,
+  WorkLedgerItemUpdateRequest,
+  WorkLedgerLimit,
+  WorkLedgerStatusFilter,
+  WorkLedgerTimestamp,
 } from "./types.ts";
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -1303,6 +1316,57 @@ export function apiClient(send: Send) {
         "PATCH",
         `/v1/ask-inbox/${encodeURIComponent(id)}`,
         body,
+      ),
+    /** Create a canonical E2EE Work item sealed under an active ScopeEpoch and notify scope members over /v1/live. */
+    createWorkLedgerItem: (body: WorkLedgerItemCreateRequest) =>
+      send<WorkLedgerItem>("POST", `/v1/work-ledger/items`, body),
+    /** List canonical E2EE Work items in a scope with keyset pagination and incremental sync. */
+    listWorkLedgerItems: (
+      scopeId: string,
+      query: {
+        status?: WorkLedgerStatusFilter;
+        ownerUserId?: WorkLedgerId;
+        requesterUserId?: WorkLedgerId;
+        since?: WorkLedgerTimestamp;
+        cursor?: WorkLedgerCursor;
+        limit?: WorkLedgerLimit;
+      } = {},
+    ) =>
+      send<WorkLedgerItemListResponse>(
+        "GET",
+        `/v1/work-ledger/scopes/${encodeURIComponent(scopeId)}/items${search(query)}`,
+      ),
+    /** Fetch a single canonical E2EE Work item by workId. */
+    getWorkLedgerItem: (workId: string) =>
+      send<WorkLedgerItem>(
+        "GET",
+        `/v1/work-ledger/items/${encodeURIComponent(workId)}`,
+      ),
+    /** Update a canonical E2EE Work item using optimistic Postgres CAS on version. */
+    updateWorkLedgerItem: (workId: string, body: WorkLedgerItemUpdateRequest) =>
+      send<WorkLedgerItem>(
+        "PATCH",
+        `/v1/work-ledger/items/${encodeURIComponent(workId)}`,
+        body,
+      ),
+    /** Append an idempotent E2EE event to a canonical Work item, optionally applying a CAS snapshot update in the same transaction. */
+    appendWorkLedgerEvent: (
+      workId: string,
+      body: WorkLedgerEventAppendRequest,
+    ) =>
+      send<WorkLedgerEventAppendResponse>(
+        "POST",
+        `/v1/work-ledger/items/${encodeURIComponent(workId)}/events`,
+        body,
+      ),
+    /** List append-only E2EE events for a canonical Work item after afterSeq. */
+    listWorkLedgerEvents: (
+      workId: string,
+      query: { afterSeq?: WorkLedgerAfterSeq; limit?: WorkLedgerLimit } = {},
+    ) =>
+      send<WorkLedgerEventListResponse>(
+        "GET",
+        `/v1/work-ledger/items/${encodeURIComponent(workId)}/events${search(query)}`,
       ),
   };
 }

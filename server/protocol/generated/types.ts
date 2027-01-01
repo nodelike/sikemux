@@ -56,6 +56,16 @@ export interface AccountEvent {
   askVersion?: number;
   /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
   askStatus?: string;
+  /** The canonical E2EE Work item that changed, on work_ledger.changed. */
+  workId?: string;
+  /** Scope identifier of the canonical Work item, on work_ledger.changed. */
+  workScopeId?: string;
+  /** Monotonic CAS version of the canonical Work item after the change, on work_ledger.changed. */
+  workVersion?: number;
+  /** Latest append-only event sequence number on the canonical Work item, on work_ledger.changed. */
+  workEventSeq?: number;
+  /** Coarse non-PII status of the canonical Work item after the change, on work_ledger.changed. */
+  workStatus?: string;
 }
 
 export type AccountEventType =
@@ -75,7 +85,8 @@ export type AccountEventType =
   | "catalog.changed"
   | "federation.changed"
   | "dead_drop.ready"
-  | "ask_inbox.changed";
+  | "ask_inbox.changed"
+  | "work_ledger.changed";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -94,6 +105,7 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "federation.changed",
   "dead_drop.ready",
   "ask_inbox.changed",
+  "work_ledger.changed",
 ];
 
 /** The account's E2EE keybag and active/revoked Account Root Key slots. */
@@ -4430,6 +4442,196 @@ export interface WorkAddressVerifyStart {
   url: string;
 }
 
+/** Canonical AAD binding scope, epoch, workId, and version/eventId. */
+export type WorkLedgerAad = string;
+
+/** Non-negative sequence cursor for incremental Work Ledger event reads. */
+export type WorkLedgerAfterSeq = string;
+
+/** Unpadded base64url AES-256-GCM ciphertext + 16-byte authentication tag sealed under the ScopeEpoch key. */
+export type WorkLedgerCiphertext = string;
+
+/** Structured conflict metadata returned on HTTP 409 CAS version mismatch. */
+export interface WorkLedgerConflictDetail {
+  workId: WorkLedgerId;
+  expectedVersion: number;
+  currentVersion: number;
+  currentStatus: WorkLedgerStatus;
+  latestEventSeq: number;
+  updatedAt: string;
+  item: WorkLedgerItem;
+}
+
+/** HTTP 409 response body returned on Work Ledger CAS conflict. */
+export interface WorkLedgerConflictError {
+  error: ErrorDetail;
+  conflict: WorkLedgerConflictDetail;
+}
+
+/** Opaque base64url keyset cursor for paginating Work Ledger items. */
+export type WorkLedgerCursor = string;
+
+/** Append-only E2EE event attached to a canonical Work item. */
+export interface WorkLedgerEvent {
+  workId: WorkLedgerId;
+  seq: number;
+  eventId: WorkLedgerEventId;
+  scopeId: WorkLedgerScopeId;
+  epoch: number;
+  kind: WorkLedgerEventKind;
+  actorUserId: string;
+  actorDeviceId: DeviceKey | null;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+  createdAt: string;
+}
+
+/** Append an idempotent E2EE event to a canonical Work item, optionally updating the item snapshot via CAS in the same transaction. */
+export interface WorkLedgerEventAppendRequest {
+  eventId: WorkLedgerEventId;
+  epoch: number;
+  kind: WorkLedgerEventKind;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+  itemUpdate?: WorkLedgerItemUpdateRequest;
+}
+
+/** Result of appending a Work Ledger event (and optional CAS item snapshot update). */
+export interface WorkLedgerEventAppendResponse {
+  event: WorkLedgerEvent;
+  item: WorkLedgerItem;
+  deduplicated: boolean;
+}
+
+/** Client-generated idempotency identifier for an append-only Work Ledger event. */
+export type WorkLedgerEventId = string;
+
+/** Coarse non-PII kind for an append-only Work Ledger event. */
+export type WorkLedgerEventKind =
+  | "created"
+  | "updated"
+  | "comment"
+  | "decision_opened"
+  | "decision_answered"
+  | "artifact_attached"
+  | "status_changed"
+  | "assigned";
+export const workLedgerEventKindValues: readonly WorkLedgerEventKind[] = [
+  "created",
+  "updated",
+  "comment",
+  "decision_opened",
+  "decision_answered",
+  "artifact_attached",
+  "status_changed",
+  "assigned",
+];
+
+/** Ordered slice of append-only E2EE events for a Work item. */
+export interface WorkLedgerEventListResponse {
+  workId: WorkLedgerId;
+  events: WorkLedgerEvent[];
+  latestSeq: number;
+  hasMore: boolean;
+}
+
+/** Stable canonical identifier for a shared E2EE Work item. */
+export type WorkLedgerId = string;
+
+/** Optional initial E2EE event appended atomically when creating a Work item. */
+export interface WorkLedgerInitialEventInput {
+  eventId: WorkLedgerEventId;
+  kind: WorkLedgerEventKind;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+}
+
+/** Canonical E2EE Work item stored by the server with zero plaintext payload. */
+export interface WorkLedgerItem {
+  workId: WorkLedgerId;
+  scopeId: WorkLedgerScopeId;
+  epoch: number;
+  version: number;
+  status: WorkLedgerStatus;
+  creatorUserId: string;
+  ownerUserId: string | null;
+  requesterUserId: string | null;
+  updatedByUserId: string;
+  updatedByDeviceId: DeviceKey | null;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+  latestEventSeq: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Create a new canonical E2EE Work item sealed under an active ScopeEpoch. */
+export interface WorkLedgerItemCreateRequest {
+  workId: WorkLedgerId;
+  scopeId: WorkLedgerScopeId;
+  epoch: number;
+  status?: WorkLedgerStatus;
+  ownerUserId?: string;
+  requesterUserId?: string;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+  initialEvent?: WorkLedgerInitialEventInput;
+}
+
+/** Paginated list of canonical E2EE Work items in a scope. */
+export interface WorkLedgerItemListResponse {
+  scopeId: WorkLedgerScopeId;
+  items: WorkLedgerItem[];
+  nextCursor: string | null;
+  serverTime: string;
+}
+
+/** Optimistic-concurrency CAS update to a canonical E2EE Work item. */
+export interface WorkLedgerItemUpdateRequest {
+  expectedVersion: number;
+  epoch: number;
+  status?: WorkLedgerStatus;
+  ownerUserId?: string;
+  /** When true, clears ownerUserId to null. */
+  clearOwner?: boolean;
+  requesterUserId?: string;
+  ciphertext: WorkLedgerCiphertext;
+  nonce: WorkLedgerNonce;
+  aad: WorkLedgerAad;
+}
+
+/** Page size (1 to 100) for Work Ledger listings. */
+export type WorkLedgerLimit = string;
+
+/** Unpadded base64url 12-byte AES-256-GCM nonce. */
+export type WorkLedgerNonce = string;
+
+/** Cloud State scope identifier (personal:<userId>, org:<orgId>, space:<spaceId>, project:<orgId>:<projectId>). */
+export type WorkLedgerScopeId = string;
+
+/** Coarse non-PII lifecycle status of a canonical E2EE Work item (org-agnostic). */
+export type WorkLedgerStatus =
+  "open" | "in_progress" | "needs_you" | "waiting" | "done" | "cancelled";
+export const workLedgerStatusValues: readonly WorkLedgerStatus[] = [
+  "open",
+  "in_progress",
+  "needs_you",
+  "waiting",
+  "done",
+  "cancelled",
+];
+
+/** Comma-separated status filter or 'active' for listing Work Ledger items. */
+export type WorkLedgerStatusFilter = string;
+
+/** ISO-8601 timestamp for incremental Work Ledger sync. */
+export type WorkLedgerTimestamp = string;
+
 /** The vault key, sealed for one host. */
 export interface WrappedKey {
   hostKey: DeviceKey;
@@ -4951,5 +5153,29 @@ export interface Definitions {
   WorkAddressProven: WorkAddressProven;
   WorkAddressVerifyFinish: WorkAddressVerifyFinish;
   WorkAddressVerifyStart: WorkAddressVerifyStart;
+  WorkLedgerAad: WorkLedgerAad;
+  WorkLedgerAfterSeq: WorkLedgerAfterSeq;
+  WorkLedgerCiphertext: WorkLedgerCiphertext;
+  WorkLedgerConflictDetail: WorkLedgerConflictDetail;
+  WorkLedgerConflictError: WorkLedgerConflictError;
+  WorkLedgerCursor: WorkLedgerCursor;
+  WorkLedgerEvent: WorkLedgerEvent;
+  WorkLedgerEventAppendRequest: WorkLedgerEventAppendRequest;
+  WorkLedgerEventAppendResponse: WorkLedgerEventAppendResponse;
+  WorkLedgerEventId: WorkLedgerEventId;
+  WorkLedgerEventKind: WorkLedgerEventKind;
+  WorkLedgerEventListResponse: WorkLedgerEventListResponse;
+  WorkLedgerId: WorkLedgerId;
+  WorkLedgerInitialEventInput: WorkLedgerInitialEventInput;
+  WorkLedgerItem: WorkLedgerItem;
+  WorkLedgerItemCreateRequest: WorkLedgerItemCreateRequest;
+  WorkLedgerItemListResponse: WorkLedgerItemListResponse;
+  WorkLedgerItemUpdateRequest: WorkLedgerItemUpdateRequest;
+  WorkLedgerLimit: WorkLedgerLimit;
+  WorkLedgerNonce: WorkLedgerNonce;
+  WorkLedgerScopeId: WorkLedgerScopeId;
+  WorkLedgerStatus: WorkLedgerStatus;
+  WorkLedgerStatusFilter: WorkLedgerStatusFilter;
+  WorkLedgerTimestamp: WorkLedgerTimestamp;
   WrappedKey: WrappedKey;
 }

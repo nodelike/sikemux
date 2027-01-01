@@ -52,6 +52,16 @@ data class AccountEvent(
     val askVersion: Long? = null,
     /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
     val askStatus: String? = null,
+    /** The canonical E2EE Work item that changed, on work_ledger.changed. */
+    val workId: String? = null,
+    /** Scope identifier of the canonical Work item, on work_ledger.changed. */
+    val workScopeId: String? = null,
+    /** Monotonic CAS version of the canonical Work item after the change, on work_ledger.changed. */
+    val workVersion: Long? = null,
+    /** Latest append-only event sequence number on the canonical Work item, on work_ledger.changed. */
+    val workEventSeq: Long? = null,
+    /** Coarse non-PII status of the canonical Work item after the change, on work_ledger.changed. */
+    val workStatus: String? = null,
 )
 
 @Immutable
@@ -76,6 +86,7 @@ enum class AccountEventType(
     FederationChanged("federation.changed"),
     DeadDropReady("dead_drop.ready"),
     AskInboxChanged("ask_inbox.changed"),
+    WorkLedgerChanged("work_ledger.changed"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),
