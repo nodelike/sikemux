@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sikemux_fold::UpdateKind;
+use sikemux_view::questions::QuestionChoice;
 
 /// A call OpenCode is making, as far as it has said.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -291,6 +292,13 @@ pub fn todo_plan(input: &Value) -> Value {
     sikemux_fold::update::plan(entries)
 }
 
+/// Whether `form` comes from OpenCode's LLM `question` tool (which hands off via cancel-with-note
+/// and expects the answer back as a chat message) rather than a runtime dialog that expects a
+/// direct form reply.
+pub fn is_question_form(form: &Value) -> bool {
+    form.pointer("/metadata/kind").and_then(Value::as_str) == Some("question")
+}
+
 /// A form OpenCode puts to the person, as the ask tool's questions: each field the question
 /// in its description, its title the header, and its options the choices.
 pub fn form_questions(form: &Value) -> Value {
@@ -321,4 +329,196 @@ pub fn form_questions(form: &Value) -> Value {
         })
         .collect();
     json!({ "questions": questions })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormOption {
+    pub value: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormField {
+    pub key: String,
+    pub kind: String,
+    pub header: String,
+    pub prompt: String,
+    pub custom: bool,
+    pub options: Vec<FormOption>,
+}
+
+impl FormField {
+    pub fn choices(&self) -> Vec<QuestionChoice> {
+        let choice = |label: String, detail: Option<String>| QuestionChoice {
+            label,
+            detail,
+            picture: None,
+            recommended: false,
+        };
+        if !self.options.is_empty() {
+            return self
+                .options
+                .iter()
+                .map(|option| choice(option.label.clone(), option.detail.clone()))
+                .collect();
+        }
+        match self.kind.as_str() {
+            "boolean" => vec![
+                choice("Yes".to_owned(), None),
+                choice("No".to_owned(), None),
+            ],
+            "external" => vec![
+                choice("Done".to_owned(), None),
+                choice("Cancel".to_owned(), None),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Encodes the person's answer for OpenCode's `POST /api/session/{id}/form/{form}/reply`.
+    /// Returns `None` when the answer cancels or cannot satisfy a closed choice list.
+    pub fn encode_answer(&self, answer: &str, choice: Option<usize>) -> Option<Value> {
+        match self.kind.as_str() {
+            "external" => match choice {
+                Some(0) => Some(json!(true)),
+                Some(_) => None,
+                None => (!answer.trim().eq_ignore_ascii_case("cancel")).then(|| json!(true)),
+            },
+            "boolean" => match choice {
+                Some(0) => Some(json!(true)),
+                Some(1) => Some(json!(false)),
+                Some(_) => None,
+                None => match answer.trim().to_ascii_lowercase().as_str() {
+                    "yes" | "true" | "y" | "1" => Some(json!(true)),
+                    "no" | "false" | "n" | "0" => Some(json!(false)),
+                    _ => None,
+                },
+            },
+            "multiselect" => {
+                if let Some(option) = choice.and_then(|idx| self.options.get(idx)) {
+                    return Some(json!([option.value]));
+                }
+                let values: Vec<String> = answer
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .filter_map(|part| {
+                        self.match_option(part)
+                            .or_else(|| self.custom.then(|| part.to_owned()))
+                    })
+                    .collect();
+                (!values.is_empty()).then(|| json!(values))
+            }
+            "integer" => answer
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(|number| json!(number)),
+            "number" => answer
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .map(|number| json!(number)),
+            _ => {
+                if let Some(option) = choice.and_then(|idx| self.options.get(idx)) {
+                    return Some(json!(option.value));
+                }
+                if !self.options.is_empty() {
+                    return self
+                        .match_option(answer.trim())
+                        .or_else(|| self.custom.then(|| answer.to_owned()))
+                        .map(|value| json!(value));
+                }
+                Some(json!(answer))
+            }
+        }
+    }
+
+    fn match_option(&self, answer: &str) -> Option<String> {
+        self.options
+            .iter()
+            .find(|option| {
+                option.value == answer
+                    || option.value.eq_ignore_ascii_case(answer)
+                    || option.label.eq_ignore_ascii_case(answer)
+            })
+            .map(|option| option.value.clone())
+    }
+}
+
+/// An OpenCode runtime form (such as `websearch.provider` or `mcp-elicitation`) kept open
+/// until the person answers its fields and Sikemux replies to OpenCode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormDialog {
+    pub session: String,
+    pub fields: Vec<FormField>,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub answers: Map<String, Value>,
+}
+
+pub fn form_dialog(form: &Value) -> Option<FormDialog> {
+    let session = text(form, "sessionID")?.to_owned();
+    let form_title = text(form, "title");
+    let form_message = form
+        .pointer("/metadata/message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty());
+    let fields: Vec<FormField> = form["fields"]
+        .as_array()?
+        .iter()
+        .filter(|field| field["hidden"] != true)
+        .filter_map(|field| {
+            let key = text(field, "key")?.to_owned();
+            let kind = text(field, "type").unwrap_or("string").to_owned();
+            let title = text(field, "title");
+            let header = title.or(form_title).unwrap_or("OpenCode").to_owned();
+            let base_prompt = text(field, "description")
+                .or(title)
+                .or(form_message)
+                .or(form_title)
+                .unwrap_or(&key);
+            let prompt = match text(field, "url") {
+                Some(url) if !base_prompt.contains(url) => format!("{base_prompt}\n\n{url}"),
+                _ => base_prompt.to_owned(),
+            };
+            let options: Vec<FormOption> = field["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let value = text(option, "value").or(text(option, "label"))?.to_owned();
+                    let label = text(option, "label").unwrap_or(&value).to_owned();
+                    let detail = text(option, "description").map(str::to_owned);
+                    Some(FormOption {
+                        value,
+                        label,
+                        detail,
+                    })
+                })
+                .collect();
+            Some(FormField {
+                key,
+                kind,
+                header,
+                prompt,
+                custom: field["custom"].as_bool().unwrap_or(false),
+                options,
+            })
+        })
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    Some(FormDialog {
+        session,
+        fields,
+        index: 0,
+        answers: Map::new(),
+    })
 }

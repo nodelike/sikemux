@@ -33,7 +33,7 @@ use super::servers;
 use super::session::{Backend, Opened, Prompt, Sink, Steered};
 use options::{model_ref, read_ref, BUILD, EFFORT_ID, MODE_ID};
 pub use options::{read_options, Catalog};
-use state::{Effect, Session};
+use state::{DialogStep, Effect, Session};
 
 /// What answers OpenCode on a permission it asked for.
 #[derive(Serialize, Deserialize)]
@@ -115,6 +115,9 @@ impl Driver {
                     form,
                     input,
                 } => self.put_question(session, form, &input),
+                Effect::Dialog { id, session, field } => self.put_dialog(id, session, &field),
+                Effect::DialogSettled(id) => self.sink.withdraw_dialogs(Some(&id)),
+                Effect::CancelForm { session, form } => self.cancel_form(session, form, None),
                 Effect::Compacted => self.sink.compacted(0),
                 Effect::CompactionOver => self.sink.compaction_over(),
                 Effect::Settled(id) => self.sink.withdraw_permission(&id),
@@ -128,8 +131,41 @@ impl Driver {
     /// Sikemux said in place of the answer, which reaches it later as a message.
     fn put_question(&self, session: String, form: String, input: &Value) {
         let told = self.sink.question(input);
-        let message: String = url::form_urlencoded::byte_serialize(told.as_bytes()).collect();
-        let path = format!("/api/session/{session}/form/{form}?message={message}");
+        self.cancel_form(session, form, Some(told));
+    }
+
+    /// Puts an OpenCode runtime form field to the person as a docked dialog whose reply goes back
+    /// to OpenCode's form endpoint instead of the chat transcript.
+    fn put_dialog(&self, id: String, session: String, field: &tools::FormField) {
+        let asked = self
+            .sink
+            .ask_dialog(id.clone(), &field.header, &field.prompt, field.choices());
+        if let Err(error) = asked {
+            eprintln!("sikemux core: OpenCode's form was not put to the person: {error}");
+            self.session.locked().dialogs.remove(&id);
+            self.cancel_form(session, id, None);
+        }
+    }
+
+    fn reply_form(&self, session: String, form: String, answer: Value) {
+        let path = format!("/api/session/{session}/form/{form}/reply");
+        let client = self.client.clone();
+        sikemux_base::runtime::spawn_task(async move {
+            if let Err(error) = client.post(&path, json!({ "answer": answer })).await {
+                eprintln!("sikemux core: OpenCode did not take the form reply: {error}");
+            }
+        });
+    }
+
+    fn cancel_form(&self, session: String, form: String, message: Option<String>) {
+        let path = match message {
+            Some(told) => {
+                let encoded: String =
+                    url::form_urlencoded::byte_serialize(told.as_bytes()).collect();
+                format!("/api/session/{session}/form/{form}?message={encoded}")
+            }
+            None => format!("/api/session/{session}/form/{form}"),
+        };
         let client = self.client.clone();
         sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = client.delete(&path).await {
@@ -708,6 +744,7 @@ impl Backend for Opencode {
                 .and_then(Value::as_str)
                 .is_some_and(|title| !title.is_empty());
         }
+        sink.withdraw_dialogs(None);
         sink.loaded();
         if launch
             .resume_id
@@ -806,9 +843,6 @@ impl Backend for Opencode {
                 Err(error) => return Err(prompt_refused(error).await),
             };
             driver.sent(&prompt, &sent);
-            driver
-                .sink
-                .prompted(&prompt.text, &prompt.paths, !prompt.letter);
             Ok(Steered::Injected)
         }
     }
@@ -929,6 +963,7 @@ impl Backend for Opencode {
             commands: _,
             permission_mode: _,
         } = self;
+        driver.sink.withdraw_dialogs(None);
         drop(events);
         drop(reading);
         drop(driver);
@@ -1017,6 +1052,26 @@ impl Backend for Opencode {
             permission_mode: kept.permission_mode,
             events: EventTask(events),
         })
+    }
+
+    fn answer_dialog(&mut self, id: &str, answer: String, choice: Option<usize>) {
+        let step = self
+            .driver
+            .session
+            .locked()
+            .answer_dialog(id, &answer, choice);
+        match step {
+            Some(DialogStep::Next { session, field }) => {
+                self.driver.put_dialog(id.to_owned(), session, &field);
+            }
+            Some(DialogStep::Reply { session, answer }) => {
+                self.driver.reply_form(session, id.to_owned(), answer);
+            }
+            Some(DialogStep::Cancel { session }) => {
+                self.driver.cancel_form(session, id.to_owned(), None);
+            }
+            None => {}
+        }
     }
 
     fn responder(&self, reply: Asked) -> Respond {

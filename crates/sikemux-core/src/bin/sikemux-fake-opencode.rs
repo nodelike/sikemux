@@ -37,6 +37,11 @@ struct Fake {
     listeners: Mutex<Vec<TcpStream>>,
     sessions: Mutex<HashMap<String, Value>>,
     answers: Mutex<HashMap<String, Sender<String>>>,
+    form_replies: Mutex<HashMap<String, Sender<Result<Value, String>>>>,
+    steers: Mutex<HashMap<String, Sender<String>>>,
+    websearch_gate: Mutex<()>,
+    websearch_provider: Mutex<Option<String>>,
+    websearch_asked: AtomicU64,
     seq: AtomicU64,
     log: Mutex<Vec<Value>>,
     interrupted: AtomicBool,
@@ -305,7 +310,13 @@ impl Fake {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                std::thread::spawn(move || fake.turn(&session, &text));
+                if request.body.get("delivery").and_then(Value::as_str) == Some("steer") {
+                    if let Some(waiting) = self.steers.locked().remove(*id) {
+                        let _ = waiting.send(text);
+                    }
+                } else {
+                    std::thread::spawn(move || fake.turn(&session, &text));
+                }
             }
             ("POST", ["api", "session", id, "compact"]) => {
                 answer(&stream, 200, json!({}));
@@ -313,7 +324,18 @@ impl Fake {
                 let session = (*id).to_owned();
                 std::thread::spawn(move || fake.compact(&session));
             }
-            ("DELETE", ["api", "session", _, "form", id]) => {
+            ("POST", ["api", "session", session_id, "form", id, "reply"]) => {
+                answer(&stream, 200, json!({}));
+                let reply = request.body.get("answer").cloned().unwrap_or(Value::Null);
+                self.emit(
+                    "form.replied",
+                    json!({ "id": id, "sessionID": session_id, "answer": reply }),
+                );
+                if let Some(waiting) = self.form_replies.locked().remove(*id) {
+                    let _ = waiting.send(Ok(reply));
+                }
+            }
+            ("DELETE", ["api", "session", session_id, "form", id]) => {
                 answer(&stream, 200, json!({}));
                 let message = url::Url::parse(&format!("http://fake{}", request.path))
                     .ok()
@@ -323,8 +345,15 @@ impl Fake {
                             .map(|(_, message)| message.into_owned())
                     })
                     .unwrap_or_default();
+                self.emit(
+                    "form.cancelled",
+                    json!({ "id": id, "sessionID": session_id }),
+                );
                 if let Some(waiting) = self.answers.locked().remove(*id) {
-                    let _ = waiting.send(message);
+                    let _ = waiting.send(message.clone());
+                }
+                if let Some(waiting) = self.form_replies.locked().remove(*id) {
+                    let _ = waiting.send(Err(message));
                 }
             }
             ("POST", ["api", "session", id, "command"]) => {
@@ -593,10 +622,15 @@ impl Fake {
                 say("started");
                 subagent = Some(child);
             }
-            "question" => {
+            "question" | "question_hold" => {
                 let form = format!("frm_{}", uuid());
                 let (answered, heard) = channel();
                 self.answers.locked().insert(form.clone(), answered);
+                let steered = (verb == "question_hold").then(|| {
+                    let (tx, rx) = channel();
+                    self.steers.locked().insert(session.to_owned(), tx);
+                    rx
+                });
                 self.emit(
                     "form.created",
                     json!({ "form": {
@@ -611,6 +645,101 @@ impl Fake {
                 );
                 let told = heard.recv().unwrap_or_default();
                 say(&format!("told: {told}"));
+                if let Some(rx) = steered {
+                    let answer = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+                    say(&format!("\nsteered: {answer}"));
+                }
+            }
+            "websearch" => {
+                let call = format!("call_{}", uuid());
+                self.emit(
+                    "session.tool.input.started",
+                    json!({ "sessionID": session, "id": call, "name": "websearch" }),
+                );
+                self.emit(
+                    "session.tool.called",
+                    json!({ "sessionID": session, "id": call, "input": { "query": "test" } }),
+                );
+                let provider = {
+                    let _permit = self.websearch_gate.locked();
+                    let existing = self.websearch_provider.locked().clone();
+                    match existing {
+                        Some(provider) => Ok(provider),
+                        None => {
+                            self.websearch_asked.fetch_add(1, Ordering::SeqCst);
+                            let form = format!("frm_{}", uuid());
+                            let (tx, rx) = channel();
+                            self.form_replies.locked().insert(form.clone(), tx);
+                            self.emit(
+                                "form.created",
+                                json!({ "form": {
+                                    "id": form,
+                                    "sessionID": session,
+                                    "title": "Web Search",
+                                    "metadata": { "kind": "websearch.provider" },
+                                    "fields": [{
+                                        "key": "choice",
+                                        "description": "Allow OpenCode to search the web for up-to-date information?",
+                                        "type": "string",
+                                        "required": true,
+                                        "custom": false,
+                                        "options": [
+                                            { "value": "allow", "label": "Allow search via Exa, Firecrawl" },
+                                            { "value": "choose", "label": "Choose another provider" },
+                                            { "value": "disable", "label": "Disable web search" },
+                                        ],
+                                    }],
+                                } }),
+                            );
+                            match rx.recv_timeout(Duration::from_secs(10)) {
+                                Ok(Ok(reply)) => {
+                                    match reply.get("choice").and_then(Value::as_str) {
+                                        Some("allow") => {
+                                            *self.websearch_provider.locked() =
+                                                Some("random".to_owned());
+                                            Ok("random".to_owned())
+                                        }
+                                        Some("disable") => {
+                                            *self.websearch_provider.locked() =
+                                                Some("disabled".to_owned());
+                                            Err("Web search is disabled".to_owned())
+                                        }
+                                        other => Err(format!("unexpected choice: {other:?}")),
+                                    }
+                                }
+                                _ => Err("Web search cancelled".to_owned()),
+                            }
+                        }
+                    }
+                };
+                match provider {
+                    Ok(provider) => {
+                        let asked = self.websearch_asked.load(Ordering::SeqCst);
+                        self.emit(
+                            "session.tool.success",
+                            json!({
+                                "sessionID": session,
+                                "id": call,
+                                "content": [{ "type": "text", "text": format!("results from {provider}") }],
+                                "metadata": {},
+                            }),
+                        );
+                        say(&format!("searched via {provider} (asked {asked}x)"));
+                    }
+                    Err(reason) => {
+                        self.emit(
+                            "session.tool.failed",
+                            json!({
+                                "sessionID": session,
+                                "id": call,
+                                "content": [],
+                                "metadata": {},
+                                "error": { "message": reason },
+                            }),
+                        );
+                        say(&format!("search failed: {reason}"));
+                    }
+                }
             }
             "fail" => {
                 ending = "session.execution.failed";

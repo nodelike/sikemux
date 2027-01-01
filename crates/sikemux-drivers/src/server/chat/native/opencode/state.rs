@@ -45,10 +45,40 @@ pub enum Effect {
         form: String,
         input: Value,
     },
+    /// OpenCode opened a runtime form (such as `websearch.provider` or `mcp-elicitation`) that
+    /// expects a direct reply via `POST /api/session/{session}/form/{id}/reply`.
+    Dialog {
+        id: String,
+        session: String,
+        field: tools::FormField,
+    },
+    /// A runtime form was replied to or cancelled on OpenCode's side, so its docked question closes.
+    DialogSettled(String),
+    /// A runtime form had no answerable fields, so cancel it cleanly.
+    CancelForm {
+        session: String,
+        form: String,
+    },
     /// A compaction ended: the next call starts from its summary.
     Compacted,
     /// A compaction ended either way.
     CompactionOver,
+}
+
+/// What answering one field of an open OpenCode runtime form produces next.
+#[derive(Debug, PartialEq)]
+pub enum DialogStep {
+    Next {
+        session: String,
+        field: tools::FormField,
+    },
+    Reply {
+        session: String,
+        answer: Value,
+    },
+    Cancel {
+        session: String,
+    },
 }
 
 /// The turn at work, and whose it is.
@@ -144,6 +174,9 @@ pub struct Session {
     quiet: bool,
     /// The forms already put to the person.
     forms: HashSet<String>,
+    /// Open runtime forms waiting on the person's reply, by form id.
+    #[serde(default)]
+    pub dialogs: HashMap<String, tools::FormDialog>,
     /// OpenCode's id for each message the chat sent, by the chat's id for it.
     pub messages: HashMap<String, String>,
 }
@@ -244,6 +277,13 @@ impl Session {
                 };
             }
             "form.created" => return self.form(&data["form"]),
+            "form.replied" | "form.cancelled" => {
+                let id = text(data, "id");
+                return match self.dialogs.remove(id) {
+                    Some(_) => vec![Effect::DialogSettled(id.to_owned())],
+                    None => Vec::new(),
+                };
+            }
             "session.created" => return self.spawned(data),
             _ => {}
         }
@@ -452,7 +492,10 @@ impl Session {
                 Effect::In(..)
                 | Effect::Ask { .. }
                 | Effect::Settled(_)
-                | Effect::Question { .. } => Some(effect),
+                | Effect::Question { .. }
+                | Effect::Dialog { .. }
+                | Effect::DialogSettled(_)
+                | Effect::CancelForm { .. } => Some(effect),
                 Effect::End(..)
                 | Effect::Called(_)
                 | Effect::Selected
@@ -473,18 +516,75 @@ impl Session {
         out
     }
 
-    /// OpenCode asks the person something, such as with its question tool.
+    /// OpenCode asks the person something, either with its LLM `question` tool (handed off via
+    /// cancel-with-note so the answer returns as a message) or with a runtime form (replied to
+    /// directly via `POST /api/session/{session}/form/{id}/reply`).
     fn form(&mut self, form: &Value) -> Vec<Effect> {
         let session = text(form, "sessionID");
         let id = text(form, "id");
         if !self.holds(session) || !self.forms.insert(id.to_owned()) {
             return Vec::new();
         }
-        vec![Effect::Question {
+        if tools::is_question_form(form) {
+            return vec![Effect::Question {
+                session: session.to_owned(),
+                form: id.to_owned(),
+                input: tools::form_questions(form),
+            }];
+        }
+        let Some(dialog) = tools::form_dialog(form) else {
+            return vec![Effect::CancelForm {
+                session: session.to_owned(),
+                form: id.to_owned(),
+            }];
+        };
+        let Some(field) = dialog.fields.first().cloned() else {
+            return Vec::new();
+        };
+        self.dialogs.insert(id.to_owned(), dialog);
+        vec![Effect::Dialog {
+            id: id.to_owned(),
             session: session.to_owned(),
-            form: id.to_owned(),
-            input: tools::form_questions(form),
+            field,
         }]
+    }
+
+    pub fn answer_dialog(
+        &mut self,
+        id: &str,
+        answer: &str,
+        choice: Option<usize>,
+    ) -> Option<DialogStep> {
+        let encoded = {
+            let dialog = self.dialogs.get(id)?;
+            let field = dialog.fields.get(dialog.index)?;
+            field.encode_answer(answer, choice)
+        };
+        let Some(value) = encoded else {
+            let dialog = self.dialogs.remove(id)?;
+            return Some(DialogStep::Cancel {
+                session: dialog.session,
+            });
+        };
+        let next = {
+            let dialog = self.dialogs.get_mut(id)?;
+            let key = dialog.fields.get(dialog.index)?.key.clone();
+            dialog.answers.insert(key, value);
+            dialog.index += 1;
+            dialog
+                .fields
+                .get(dialog.index)
+                .cloned()
+                .map(|field| (dialog.session.clone(), field))
+        };
+        if let Some((session, field)) = next {
+            return Some(DialogStep::Next { session, field });
+        }
+        let dialog = self.dialogs.remove(id)?;
+        Some(DialogStep::Reply {
+            session: dialog.session,
+            answer: Value::Object(dialog.answers),
+        })
     }
 
     fn compaction_started(&mut self) -> Vec<Effect> {
@@ -875,6 +975,180 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::End(1, TurnEnd::Completed(_)))),
             "user turn after quiet compaction must complete normally"
+        );
+    }
+
+    #[test]
+    fn websearch_provider_form_routes_to_dialog_and_replies_with_choice_value() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        let effects = session.handle(&json!({
+            "type": "form.created",
+            "data": {
+                "form": {
+                    "id": "frm_ws_1",
+                    "sessionID": "ses-1",
+                    "title": "Web Search",
+                    "metadata": { "kind": "websearch.provider" },
+                    "fields": [{
+                        "key": "choice",
+                        "description": "Allow OpenCode to search the web for up-to-date information?",
+                        "type": "string",
+                        "required": true,
+                        "custom": false,
+                        "options": [
+                            { "value": "allow", "label": "Allow search via Exa, Firecrawl" },
+                            { "value": "choose", "label": "Choose another provider" },
+                            { "value": "disable", "label": "Disable web search" },
+                        ],
+                    }],
+                }
+            }
+        }));
+        assert_eq!(effects.len(), 1);
+        let Effect::Dialog {
+            id,
+            session: sid,
+            field,
+        } = &effects[0]
+        else {
+            panic!("expected Effect::Dialog for websearch.provider form");
+        };
+        assert_eq!(id, "frm_ws_1");
+        assert_eq!(sid, "ses-1");
+        assert_eq!(field.header, "Web Search");
+        assert_eq!(
+            field.prompt,
+            "Allow OpenCode to search the web for up-to-date information?"
+        );
+        let choices: Vec<&str> = field
+            .choices()
+            .into_iter()
+            .map(|c| Box::leak(c.label.into_boxed_str()) as &str)
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                "Allow search via Exa, Firecrawl",
+                "Choose another provider",
+                "Disable web search"
+            ]
+        );
+
+        let step = session.answer_dialog("frm_ws_1", "Allow search via Exa, Firecrawl", Some(0));
+        assert_eq!(
+            step,
+            Some(DialogStep::Reply {
+                session: "ses-1".to_owned(),
+                answer: json!({ "choice": "allow" }),
+            })
+        );
+        // Once answered, form.replied does not emit a duplicate settle and duplicate form.created
+        // from catch-up is ignored.
+        assert!(session
+            .handle(&json!({
+                "type": "form.replied",
+                "data": { "id": "frm_ws_1", "sessionID": "ses-1", "answer": { "choice": "allow" } }
+            }))
+            .is_empty());
+        assert!(session
+            .handle(&json!({
+                "type": "form.created",
+                "data": { "form": { "id": "frm_ws_1", "sessionID": "ses-1", "fields": [] } }
+            }))
+            .is_empty());
+    }
+
+    #[test]
+    fn settled_runtime_form_emits_dialog_settled_and_question_form_stays_question() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        let created = session.handle(&json!({
+            "type": "form.created",
+            "data": {
+                "form": {
+                    "id": "frm_ws_2",
+                    "sessionID": "ses-1",
+                    "title": "Web Search",
+                    "metadata": { "kind": "websearch.provider" },
+                    "fields": [{
+                        "key": "choice",
+                        "description": "Allow?",
+                        "type": "string",
+                        "options": [{ "value": "allow", "label": "Allow" }],
+                    }],
+                }
+            }
+        }));
+        assert!(matches!(created.as_slice(), [Effect::Dialog { .. }]));
+
+        let cancelled = session.handle(&json!({
+            "type": "form.cancelled",
+            "data": { "id": "frm_ws_2", "sessionID": "ses-1" }
+        }));
+        assert!(matches!(
+            cancelled.as_slice(),
+            [Effect::DialogSettled(id)] if id == "frm_ws_2"
+        ));
+
+        let question = session.handle(&json!({
+            "type": "form.created",
+            "data": {
+                "form": {
+                    "id": "frm_q_1",
+                    "sessionID": "ses-1",
+                    "title": "Questions",
+                    "metadata": { "kind": "question" },
+                    "fields": [{
+                        "key": "q0",
+                        "title": "Colour",
+                        "description": "Which colour?",
+                        "type": "string",
+                        "options": [{ "value": "Red", "label": "Red" }],
+                    }],
+                }
+            }
+        }));
+        assert!(matches!(
+            question.as_slice(),
+            [Effect::Question { form, .. }] if form == "frm_q_1"
+        ));
+    }
+
+    #[test]
+    fn multi_field_runtime_form_steps_through_fields_and_submits_combined_answer() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        let created = session.handle(&json!({
+            "type": "form.created",
+            "data": {
+                "form": {
+                    "id": "frm_mcp_1",
+                    "sessionID": "ses-1",
+                    "title": "github is requesting input",
+                    "metadata": { "kind": "mcp-elicitation", "server": "github" },
+                    "fields": [
+                        { "key": "repo", "title": "Repository", "type": "string" },
+                        { "key": "private", "title": "Private?", "type": "boolean" },
+                    ],
+                }
+            }
+        }));
+        assert!(matches!(
+            created.as_slice(),
+            [Effect::Dialog { field, .. }] if field.key == "repo"
+        ));
+
+        let next = session.answer_dialog("frm_mcp_1", "nodelike/sikemux", None);
+        assert!(matches!(
+            next,
+            Some(DialogStep::Next { ref field, .. }) if field.key == "private"
+        ));
+
+        let reply = session.answer_dialog("frm_mcp_1", "Yes", Some(0));
+        assert_eq!(
+            reply,
+            Some(DialogStep::Reply {
+                session: "ses-1".to_owned(),
+                answer: json!({ "repo": "nodelike/sikemux", "private": true }),
+            })
         );
     }
 }

@@ -1310,3 +1310,210 @@ async fn a_yolo_opencode_chat_keeps_the_persons_own_denies() {
     chat.turn_ended().await;
     assert!(chat.text().ends_with("denied"), "{}", chat.text());
 }
+
+async fn wait_for_question(client: &CoreClient, agent_id: &str, needle: &str) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let questions = client
+            .call("questions", serde_json::json!({}))
+            .await
+            .expect("list questions");
+        if let Some(id) = questions.as_array().and_then(|list| {
+            list.iter().find_map(|item| {
+                let same_agent = item["agentId"].as_str() == Some(agent_id);
+                let is_open = item["state"].as_str() == Some("open");
+                let has_text = item["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(needle));
+                (same_agent && is_open && has_text)
+                    .then(|| item["id"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        }) {
+            return id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never saw open question containing {needle:?} for {agent_id}: {questions}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answering_an_opencode_question_while_running_emits_one_qna_card_live_and_after_reload() {
+    let home = tempfile::tempdir().expect("home");
+    let core = TestCore::start();
+    let agent = "opencode-qna-once";
+    let (client, mut chat) = opencode_chat(&core, agent, home.path()).await;
+
+    prompt(&client, agent, &message_id(), "question_hold").await;
+    let question_id = wait_for_question(&client, agent, "Which colour?").await;
+    client
+        .call(
+            "answerQuestion",
+            serde_json::json!({
+                "id": question_id,
+                "choice": 0,
+                "answer": "Red",
+            }),
+        )
+        .await
+        .expect("answer question");
+
+    chat.turn_ended().await;
+    assert!(
+        chat.text().contains("steered:") && chat.text().contains("Red"),
+        "expected running OpenCode turn to receive steered answer, got: {}",
+        chat.text()
+    );
+
+    let count_qna = |rows: &[sikemux_view::chat::ChatMessage]| {
+        prompts(rows)
+            .into_iter()
+            .filter(|text| text.contains("<question-answer"))
+            .count()
+    };
+
+    assert_eq!(
+        count_qna(&chat.view.rows),
+        1,
+        "live chat rows must have exactly 1 Q&A card, got: {:?}",
+        prompts(&chat.view.rows)
+    );
+    let ChatAttachment::Live { mark, view } =
+        client.acp_attach(agent.into()).await.expect("live attach")
+    else {
+        panic!("expected live attachment");
+    };
+    let live_view: ChatView = serde_json::from_value(view).expect("live view");
+    assert_eq!(
+        count_qna(&live_view.rows),
+        1,
+        "fresh live attach must have exactly 1 Q&A card, got: {:?}",
+        prompts(&live_view.rows)
+    );
+
+    // Read the persisted chat history from disk and re-fold it from scratch to verify reload/re-fold
+    // produces exactly 1 Q&A card.
+    let history_path = core
+        ._dir
+        .path()
+        .join("data")
+        .join("chat-history")
+        .join(format!("{}.jsonl", mark.feed));
+    let deadline = Instant::now() + WAIT;
+    let history = loop {
+        if let Ok(content) = std::fs::read_to_string(&history_path) {
+            if content.contains("<question-answer") {
+                break content;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "persisted chat history never flushed to {}",
+            history_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let events: Vec<Value> = history
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("history json"))
+        .collect();
+    let stored_qna = events
+        .iter()
+        .filter(|record| {
+            record["event"]["kind"] == "prompt"
+                && record["event"]["payload"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<question-answer"))
+        })
+        .count();
+    assert_eq!(
+        stored_qna, 1,
+        "persisted chat history must store exactly 1 Q&A prompt event, got {stored_qna}:\n{history}"
+    );
+
+    let mut refold = sikemux_fold::Fold::new(PermissionMode::Bypass);
+    for (idx, record) in events.iter().enumerate() {
+        let Some(event) = record.get("event") else {
+            continue;
+        };
+        let kind: sikemux_core::server::chat::ChatEventKind =
+            serde_json::from_value(event["kind"].clone()).expect("event kind");
+        let index = record["index"].as_u64().unwrap_or(idx as u64);
+        let at = event["payload"]["at"].as_u64().unwrap_or(0);
+        refold.apply(index, kind, &event["payload"], at);
+    }
+    let refolded = refold.view(false);
+    assert_eq!(
+        count_qna(&refolded.rows),
+        1,
+        "re-folded chat history must have exactly 1 Q&A card, got: {:?}",
+        prompts(&refolded.rows)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opencode_websearch_provider_form_replies_once_and_does_not_reask_or_duplicate_cards() {
+    let home = tempfile::tempdir().expect("home");
+    let core = TestCore::start();
+    let agent = "opencode-websearch-form";
+    let (client, mut chat) = opencode_chat(&core, agent, home.path()).await;
+
+    prompt(&client, agent, &message_id(), "websearch").await;
+    let dialog_id = wait_for_question(
+        &client,
+        agent,
+        "Allow OpenCode to search the web for up-to-date information?",
+    )
+    .await;
+    client
+        .call(
+            "answerQuestion",
+            serde_json::json!({
+                "id": dialog_id,
+                "choice": 0,
+                "answer": "Allow search via Exa, Firecrawl",
+            }),
+        )
+        .await
+        .expect("answer websearch dialog");
+
+    chat.turn_ended().await;
+    assert!(
+        chat.text().contains("searched via random (asked 1x)"),
+        "expected websearch to succeed after form reply, got: {}",
+        chat.text()
+    );
+    assert_eq!(
+        prompts(&chat.view.rows)
+            .into_iter()
+            .filter(|text| text.contains("<question-answer"))
+            .count(),
+        0,
+        "runtime dialog replies must not inject Q&A cards into the transcript: {:?}",
+        prompts(&chat.view.rows)
+    );
+
+    // Second websearch turn must reuse the persisted provider without re-asking.
+    prompt(&client, agent, &message_id(), "websearch").await;
+    chat.turn_ended().await;
+    assert!(
+        chat.text().ends_with("searched via random (asked 1x)"),
+        "expected second websearch turn to skip re-asking, got: {}",
+        chat.text()
+    );
+    let remaining = client
+        .call("questions", serde_json::json!({}))
+        .await
+        .expect("questions after second turn");
+    let open_for_agent = remaining
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| q["agentId"].as_str() == Some(agent) && q["state"].as_str() == Some("open"))
+        .count();
+    assert_eq!(open_for_agent, 0, "unexpected open questions: {remaining}");
+}
