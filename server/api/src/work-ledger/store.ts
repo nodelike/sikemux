@@ -499,6 +499,10 @@ export async function createWorkItem(
   return db.transaction().execute(async (trx) => {
     await holdStanding(trx, caller.userId);
     await authorizeScopeAccess(trx, scopeId, caller.userId, "write", extension);
+    await sql`select pg_advisory_xact_lock_shared(hashtext(${`scope:${scopeId}`}))`.execute(
+      trx,
+    );
+    await authorizeScopeAccess(trx, scopeId, caller.userId, "write", extension);
 
     await assertActiveWriteEpoch(trx, scopeId, body.epoch);
     assertCanonicalItemAad({
@@ -761,6 +765,17 @@ export async function updateWorkItem(
       "write",
       extension,
     );
+    await sql`select pg_advisory_xact_lock_shared(hashtext(${`scope:${lookup.scope_id}`}))`.execute(
+      trx,
+    );
+    await authorizeWorkItemAccess(
+      trx,
+      workId,
+      lookup.scope_id,
+      caller.userId,
+      "write",
+      extension,
+    );
 
     const existing = await trx
       .selectFrom("work_items")
@@ -881,6 +896,17 @@ export async function appendWorkEvent(
       throw notFound(`Work item '${workId}' not found.`);
     }
 
+    await authorizeWorkItemAccess(
+      trx,
+      workId,
+      lookup.scope_id,
+      caller.userId,
+      "write",
+      extension,
+    );
+    await sql`select pg_advisory_xact_lock_shared(hashtext(${`scope:${lookup.scope_id}`}))`.execute(
+      trx,
+    );
     await authorizeWorkItemAccess(
       trx,
       workId,

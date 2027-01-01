@@ -223,16 +223,24 @@ pub(crate) fn prepare_outbound_thread(
         if thread.state != A2AThreadState::Active {
             return Err(format!("A2A thread `{thread_id}` is {:?}.", thread.state));
         }
-        let next_turn = thread.turns_seen.saturating_add(1);
-        if next_turn > thread.max_turns {
-            return Err(format!("A2A turn cap reached ({next_turn})."));
+        let max_turns_u8 = thread.max_turns.clamp(1, HARD_MAX_TURNS);
+        let max_hops_u8 = thread.max_hops.clamp(1, HARD_MAX_HOPS);
+        let next_turn = u16::from(thread.turns_seen) + 1;
+        if next_turn > u16::from(max_turns_u8) {
+            return Err(format!(
+                "A2A turn cap reached ({next_turn}/{max_turns_u8})."
+            ));
+        }
+        let next_hop = u16::from(thread.last_hop) + 1;
+        if next_hop > u16::from(max_hops_u8) {
+            return Err(format!("A2A hop cap reached ({next_hop}/{max_hops_u8})."));
         }
         return Ok(OutboundThreadContext {
             thread_id,
-            hop: thread.last_hop.saturating_add(1).min(HARD_MAX_HOPS),
-            turn: next_turn,
-            max_hops: thread.max_hops.clamp(1, HARD_MAX_HOPS),
-            max_turns: thread.max_turns.clamp(1, HARD_MAX_TURNS),
+            hop: u8::try_from(next_hop).unwrap_or(HARD_MAX_HOPS),
+            turn: u8::try_from(next_turn).unwrap_or(HARD_MAX_TURNS),
+            max_hops: max_hops_u8,
+            max_turns: max_turns_u8,
         });
     }
     Ok(OutboundThreadContext {
@@ -329,6 +337,16 @@ pub(crate) fn record_inbound_received(
 ) -> Result<InboundThreadUpdate, String> {
     let now = epoch_ms();
     let mut stored = core.peer().a2a.stored.locked();
+    if let Some(existing) = stored.threads.get(thread_id) {
+        if existing.scope_id != scope_id
+            || !orgs_match(core, &existing.org_id, org_id)
+            || existing.peer_member != peer_member
+        {
+            return Err(format!(
+                "A2A thread `{thread_id}` does not match its bound scope, org, or peer."
+            ));
+        }
+    }
     let entry = stored
         .threads
         .entry(thread_id.to_owned())
@@ -354,23 +372,29 @@ pub(crate) fn record_inbound_received(
             session_agent_id: None,
             queued_pull_count: 0,
         });
+    if let Some(cap) = incoming_max_hops {
+        entry.max_hops = entry.max_hops.min(cap).clamp(1, HARD_MAX_HOPS);
+    }
+    if let Some(cap) = incoming_max_turns {
+        entry.max_turns = entry.max_turns.min(cap).clamp(1, HARD_MAX_TURNS);
+    }
     if entry.state != A2AThreadState::Active {
         return Err(format!("A2A thread `{thread_id}` is {:?}.", entry.state));
     }
-    let next_turn = entry.turns_seen.saturating_add(1).max(incoming_turn);
-    let next_hop = incoming_hop.max(entry.last_hop.saturating_add(1));
-    let max_turns = entry.max_turns;
-    let max_hops = entry.max_hops;
-    if next_turn > max_turns || next_hop > max_hops {
+    let max_turns_u8 = entry.max_turns.clamp(1, HARD_MAX_TURNS);
+    let max_hops_u8 = entry.max_hops.clamp(1, HARD_MAX_HOPS);
+    let next_turn = (u16::from(entry.turns_seen) + 1).max(u16::from(incoming_turn));
+    let next_hop = u16::from(incoming_hop).max(u16::from(entry.last_hop) + 1);
+    if next_turn > u16::from(max_turns_u8) || next_hop > u16::from(max_hops_u8) {
         entry.state = A2AThreadState::Paused;
         entry.updated_at = now;
         core.peer().a2a.kept.save_soon(&*stored);
         return Err(format!(
-            "A2A loop-breaker tripped on `{thread_id}` (turn {next_turn}/{max_turns}, hop {next_hop}/{max_hops})."
+            "A2A loop-breaker tripped on `{thread_id}` (turn {next_turn}/{max_turns_u8}, hop {next_hop}/{max_hops_u8})."
         ));
     }
-    entry.turns_seen = next_turn;
-    entry.last_hop = next_hop;
+    entry.turns_seen = u8::try_from(next_turn).unwrap_or(HARD_MAX_TURNS);
+    entry.last_hop = u8::try_from(next_hop).unwrap_or(HARD_MAX_HOPS);
     entry.updated_at = now;
     entry.last_message = Some(body_text.chars().take(160).collect());
     entry.work_id = Some(work_id.to_owned());
@@ -543,8 +567,13 @@ pub(crate) fn thread_feed(
     );
     let rows: Vec<ChatMessage> = events
         .into_iter()
-        .map(|ev| {
-            let from_peer = ev.body.actor.member_id == record.peer_member;
+        .filter_map(|ev| {
+            let from_peer = super::work_ledger::authenticated_a2a_event_is_from_peer(
+                core,
+                &record.org_id,
+                &record.peer_member,
+                &ev,
+            )?;
             let text = ev.body.text.unwrap_or_else(|| ev.body.summary.clone());
             let named = ev
                 .body
@@ -560,7 +589,7 @@ pub(crate) fn thread_feed(
                 })
                 .into_iter()
                 .collect();
-            ChatMessage {
+            Some(ChatMessage {
                 id: ev.event_id.clone(),
                 role: if from_peer {
                     ChatRole::User
@@ -589,7 +618,7 @@ pub(crate) fn thread_feed(
                 left_out: Vec::new(),
                 from_event: Some(ev.seq),
                 ask: None,
-            }
+            })
         })
         .collect();
     let agent_id = record.session_agent_id.clone();
@@ -627,7 +656,15 @@ pub(crate) async fn thread_reply(
         let Some(rec) = stored.threads.get_mut(thread_id) else {
             return Err(format!("Unknown thread `{thread_id}`"));
         };
-        rec.turns_seen = rec.turns_seen.saturating_add(1);
+        let next_turn = u16::from(rec.turns_seen) + 1;
+        let max_turns = u16::from(rec.max_turns.clamp(1, HARD_MAX_TURNS));
+        if next_turn > max_turns {
+            rec.state = A2AThreadState::Paused;
+            rec.updated_at = epoch_ms();
+            core.peer().a2a.kept.save_soon(&*stored);
+            return Err(format!("A2A turn cap reached ({next_turn}/{max_turns})."));
+        }
+        rec.turns_seen = u8::try_from(next_turn).unwrap_or(HARD_MAX_TURNS);
         rec.updated_at = epoch_ms();
         rec.last_message = Some(text.chars().take(160).collect());
         let cloned = rec.clone();

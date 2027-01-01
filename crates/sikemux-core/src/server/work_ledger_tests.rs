@@ -9,12 +9,14 @@ use sikemux_remote::server::work_ledger::MockWorkLedgerServer;
 use sikemux_view::work::{WorkLifecycle, WorkState};
 
 use super::{
-    append_canonical_event, build_html_deliverable, build_screenshot_deliverable,
-    create_canonical_work, project_single_item, reconcile_synced_item_into_core,
-    resolve_ledger_decision_ref, sync_item_and_events, sync_scope, update_canonical_work_cas,
-    ForwardedQuestionBinding, WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerEventBody,
-    WorkLedgerEventKind, WorkLedgerItemBody, WorkLedgerKeyProvider, WorkLedgerStatus,
-    MAX_DELIVERABLE_HTML_BYTES, MAX_DELIVERABLE_SCREENSHOT_BYTES,
+    append_canonical_event, apply_work_request_call_answer, build_html_deliverable,
+    build_screenshot_deliverable, cancel_send, create_canonical_work,
+    parse_work_request_ledger_key, project_single_item, reconcile_synced_item_into_core,
+    resolve_ledger_decision_ref, send_artifact, send_chat, send_html, send_screenshot,
+    sync_item_and_events, sync_scope, update_canonical_work_cas, ForwardedQuestionBinding,
+    WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerEventBody, WorkLedgerEventKind,
+    WorkLedgerItemBody, WorkLedgerKeyProvider, WorkLedgerStatus, MAX_DELIVERABLE_HTML_BYTES,
+    MAX_DELIVERABLE_SCREENSHOT_BYTES,
 };
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -747,7 +749,7 @@ async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
                     image_url: None,
                     you: true,
                     online: Some(true),
-                    hosts: None,
+                    hosts: Some(vec!["dev_bob".into()]),
                 },
                 ShareMember {
                     id: "mem_alice".into(),
@@ -755,7 +757,7 @@ async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
                     image_url: None,
                     you: false,
                     online: Some(true),
-                    hosts: None,
+                    hosts: Some(vec!["dev_alice".into()]),
                 },
             ],
             shares: vec![],
@@ -768,8 +770,8 @@ async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
     let scope = "org:org_acme";
     let server = MockWorkLedgerServer::new();
     server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
-    let alice_api = server.client_for("user_alice", None);
-    let bob_api = server.client_for("user_bob", None);
+    let alice_api = server.client_for("user_alice", Some("dev_alice"));
+    let bob_api = server.client_for("user_bob", Some("dev_bob"));
     let keys = TestScopeKeys::new(scope, 1, [0x99u8; 32]);
     let alice_ledger = WorkLedger::new(None);
 
@@ -906,7 +908,7 @@ async fn p1_5_decision_options_send_back_and_reclaim_reconcile_cleanly() {
                     image_url: None,
                     you: true,
                     online: Some(true),
-                    hosts: None,
+                    hosts: Some(vec!["dev_bob".into()]),
                 },
                 ShareMember {
                     id: "mem_alice".into(),
@@ -914,7 +916,7 @@ async fn p1_5_decision_options_send_back_and_reclaim_reconcile_cleanly() {
                     image_url: None,
                     you: false,
                     online: Some(true),
-                    hosts: None,
+                    hosts: Some(vec!["dev_alice".into()]),
                 },
             ],
             shares: vec![],
@@ -927,8 +929,8 @@ async fn p1_5_decision_options_send_back_and_reclaim_reconcile_cleanly() {
     let scope = "org:org_acme";
     let server = MockWorkLedgerServer::new();
     server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
-    let alice_api = server.client_for("user_alice", None);
-    let bob_api = server.client_for("user_bob", None);
+    let alice_api = server.client_for("user_alice", Some("dev_alice"));
+    let bob_api = server.client_for("user_bob", Some("dev_bob"));
     let keys = TestScopeKeys::new(scope, 1, [0xAAu8; 32]);
     let alice_ledger = WorkLedger::new(None);
 
@@ -1070,46 +1072,894 @@ async fn p1_6_html_and_screenshot_deliverables_seal_payload_and_enforce_caps() {
     .is_err());
 
     // 2) Screenshot base64 payload preserved; over-cap or missing rejected.
-    let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
     let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
     let shot_ok = build_screenshot_deliverable(
         "capture.png".into(),
         None,
         Some(encoded.clone()),
         Some("Dashboard".into()),
+        &[],
     )
     .await
     .expect("valid base64 screenshot");
     assert_eq!(shot_ok.image_base64.as_deref(), Some(encoded.as_str()));
     assert_eq!(shot_ok.mime_type.as_deref(), Some("image/png"));
 
-    // Screenshot from file path also preserved.
+    // Screenshot from file path inside allowed root also preserved (real WebP magic bytes).
     let tmp = tempfile::tempdir().unwrap();
+    let webp_bytes = b"RIFF\x12\x00\x00\x00WEBPVP8 ".to_vec();
+    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(&webp_bytes);
     let img_path = tmp.path().join("shot.webp");
-    tokio::fs::write(&img_path, &png_bytes).await.unwrap();
+    tokio::fs::write(&img_path, &webp_bytes).await.unwrap();
+    let allowed_roots = vec![tmp.path().to_path_buf()];
     let shot_file = build_screenshot_deliverable(
         "shot.webp".into(),
         Some(img_path.to_string_lossy().into_owned()),
         None,
         None,
+        &allowed_roots,
     )
     .await
     .expect("valid file screenshot");
-    assert_eq!(shot_file.image_base64.as_deref(), Some(encoded.as_str()));
+    assert_eq!(shot_file.image_base64.as_deref(), Some(webp_b64.as_str()));
     assert_eq!(shot_file.mime_type.as_deref(), Some("image/webp"));
 
     // Missing payload or over-cap payload fails explicitly.
     assert!(
-        build_screenshot_deliverable("none.png".into(), None, None, None)
+        build_screenshot_deliverable("none.png".into(), None, None, None, &allowed_roots)
             .await
             .is_err()
     );
     let oversized_b64 =
         base64::engine::general_purpose::STANDARD
             .encode(vec![0u8; MAX_DELIVERABLE_SCREENSHOT_BYTES + 1]);
+    assert!(build_screenshot_deliverable(
+        "huge.png".into(),
+        None,
+        Some(oversized_b64),
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_calls::peer_a2a::{
+        A2AThreadFeedParams, A2AThreadsParams, SetTeammateA2ATrustParams,
+    };
+    use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_bob".into()]),
+                },
+                ShareMember {
+                    id: "mem_alice".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_alice".into()]),
+                },
+                ShareMember {
+                    id: "mem_evil".into(),
+                    name: "Evil".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_evil".into()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    // Trust Alice, deny Evil.
+    crate::server::teammate_asks::set_a2a_trust_rpc(
+        &core,
+        SetTeammateA2ATrustParams {
+            org_id: "org_acme".into(),
+            member: "mem_alice".into(),
+            posture: A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            name: Some("Alice".into()),
+        },
+    )
+    .await
+    .unwrap();
+    crate::server::teammate_asks::set_a2a_trust_rpc(
+        &core,
+        SetTeammateA2ATrustParams {
+            org_id: "org_acme".into(),
+            member: "mem_evil".into(),
+            posture: A2ATrustPosture::Revoked,
+            name: Some("Evil".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob", "user_evil"]);
+    let alice_api = server.client_for("user_alice", Some("dev_alice"));
+    let evil_api = server.client_for("user_evil", Some("dev_evil"));
+    let bob_api = server.client_for("user_bob", Some("dev_bob"));
+    let keys = TestScopeKeys::new(scope, 1, [0x77u8; 32]);
+    let peer_ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "Spoof check");
+    body.decisions.clear();
+    let created = create_canonical_work(&alice_api, &keys, &peer_ledger, "cloud", scope, body)
+        .await
+        .unwrap();
+
+    // 1) Evil sends an A2aMessage under server-authenticated `user_evil` / `dev_evil`,
+    //    but lies in the ciphertext claiming `actor.member_id = "mem_alice"`.
+    let spoofed_ev = WorkLedgerEventBody {
+        schema_version: 1,
+        kind: WorkLedgerEventKind::A2aMessage,
+        actor: WorkActor {
+            member_id: "mem_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: Some("Chief".into()),
+        },
+        summary: "Spoofed message pretending to be Alice".into(),
+        text: Some("Spoofed message pretending to be Alice".into()),
+        status: None,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: Some("a2a-spoof-thread".into()),
+        a2a_to_member: Some("mem_bob".into()),
+        a2a_to_agent: Some("Chief".into()),
+        a2a_hop: Some(1),
+        a2a_turn: Some(1),
+        a2a_max_hops: Some(5),
+        a2a_max_turns: Some(5),
+        created_at_ms: 1_700_000_100_000,
+    };
+    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
+        &evil_api,
+        &keys,
+        &peer_ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_spoof_1".into()),
+        spoofed_ev,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let synced = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+    reconcile_synced_item_into_core(&core, &synced).await;
+
     assert!(
-        build_screenshot_deliverable("huge.png".into(), None, Some(oversized_b64), None)
+        crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default()).is_empty(),
+        "spoofed actor_member_id mismatching server-authenticated actor MUST be dropped fail-closed"
+    );
+
+    // 2) Legitimate Alice message succeeds, while Evil's earlier spoofed event is filtered from thread_feed.
+    let legit_ev = WorkLedgerEventBody {
+        schema_version: 1,
+        kind: WorkLedgerEventKind::A2aMessage,
+        actor: WorkActor {
+            member_id: "mem_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: Some("Chief".into()),
+        },
+        summary: "Real Alice message".into(),
+        text: Some("Real Alice message".into()),
+        status: None,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: Some("a2a-spoof-thread".into()),
+        a2a_to_member: Some("mem_bob".into()),
+        a2a_to_agent: Some("Chief".into()),
+        a2a_hop: Some(1),
+        a2a_turn: Some(1),
+        a2a_max_hops: Some(5),
+        a2a_max_turns: Some(5),
+        created_at_ms: 1_700_000_101_000,
+    };
+    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
+        &alice_api,
+        &keys,
+        &peer_ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_legit_alice".into()),
+        legit_ev,
+        None,
+    )
+    .await
+    .unwrap();
+    let synced2 = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+    reconcile_synced_item_into_core(&core, &synced2).await;
+
+    let feed = crate::server::peer_a2a::thread_feed(
+        &core,
+        A2AThreadFeedParams {
+            thread_id: "a2a-spoof-thread".into(),
+            before: None,
+            turns: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(feed.rows.len(), 1);
+    assert_eq!(feed.rows[0].id, "evt_legit_alice");
+
+    // 3) Cross-scope / cross-peer `thread_id` hijack attempt in `record_inbound_received` fails.
+    assert!(crate::server::peer_a2a::record_inbound_received(
+        &core,
+        "a2a-spoof-thread",
+        "org:org_other",
+        "org_acme",
+        &created.work_id,
+        "mem_alice",
+        Some("Alice".into()),
+        "",
+        "Hijack scope",
+        1,
+        2,
+        Some(5),
+        Some(5),
+        false,
+    )
+    .is_err());
+    assert!(crate::server::peer_a2a::record_inbound_received(
+        &core,
+        "a2a-spoof-thread",
+        scope,
+        "org_acme",
+        &created.work_id,
+        "mem_evil",
+        Some("Evil".into()),
+        "",
+        "Hijack peer",
+        1,
+        2,
+        Some(5),
+        Some(5),
+        false,
+    )
+    .is_err());
+
+    // 4) Mismatched `item.body.org_id` vs AAD-authenticated `item.scope_id` fails closed.
+    let mut bad_scope_item = synced2;
+    bad_scope_item.scope_id = "org:org_unrelated".into();
+    bad_scope_item.body.decisions.push(WorkLedgerDecision {
+        decision_id: "dec_spoof".into(),
+        question: "Should never surface".into(),
+        title: Some("Bad scope".into()),
+        options: vec!["Approve".into()],
+        requested_by: WorkActor {
+            member_id: "mem_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: None,
+        },
+        assigned_to_member: "mem_bob".into(),
+        state: "open".into(),
+        answer_label: None,
+        answer_note: None,
+        answered_by: None,
+        opened_at_ms: 1_700_000_102_000,
+        answered_at_ms: None,
+    });
+    reconcile_synced_item_into_core(&core, &bad_scope_item).await;
+    assert!(
+        sikemux_repo::server::person_calls::open_keyed_all(
+            &core,
+            sikemux_repo::server::person_calls::TEAMMATE_WORK_REQUEST
+        )
+        .is_empty(),
+        "item with mismatched scope_id vs body.org_id MUST not reconcile"
+    );
+}
+
+#[tokio::test]
+async fn p0_b_receiver_story_deck_answer_strips_teammate_work_request_prefix() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_repo::server::person_calls;
+    use sikemux_view::calls::{CallAnswer, CallClient};
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_bob".into()]),
+                },
+                ShareMember {
+                    id: "mem_alice".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_alice".into()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", Some("dev_alice"));
+    let bob_api = server.client_for("user_bob", Some("dev_bob"));
+    let keys = TestScopeKeys::new(scope, 1, [0xB2u8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "Contract sign-off");
+    body.decisions[0].assigned_to_member = "mem_bob".into();
+    let created = create_canonical_work(&alice_api, &keys, &alice_ledger, "cloud", scope, body)
+        .await
+        .unwrap();
+
+    let bob_synced = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+    reconcile_synced_item_into_core(&core, &bob_synced).await;
+
+    let open_calls = person_calls::open_keyed_all(&core, person_calls::TEAMMATE_WORK_REQUEST);
+    assert_eq!(open_calls.len(), 1);
+    let call_id = open_calls[0].0.clone();
+    let full_key = person_calls::key_of(&core, &call_id).expect("real call key");
+    assert!(
+        full_key.starts_with(person_calls::TEAMMATE_WORK_REQUEST),
+        "expected real key to have TEAMMATE_WORK_REQUEST prefix, got `{full_key}`"
+    );
+    assert_eq!(
+        parse_work_request_ledger_key(&full_key),
+        Some((created.work_id.as_str(), "dec_1"))
+    );
+
+    let mut call = person_calls::open_call(&core, &call_id).expect("call");
+    call.answer = Some(CallAnswer {
+        option: Some("Approve".into()),
+        options: Vec::new(),
+        note: Some("Looks great".into()),
+        words: None,
+        by: CallClient::App,
+        edited_fields: Vec::new(),
+        at: 1_700_000_200_000,
+        waited_ms: 0,
+    });
+
+    let persisted = apply_work_request_call_answer(
+        &core,
+        &bob_api,
+        &keys,
+        "cloud",
+        &call,
+        &full_key,
+        Some("Approved via Story Deck".into()),
+    )
+    .await;
+    assert!(
+        persisted,
+        "Story Deck answer MUST persist to canonical ledger"
+    );
+
+    // Verify Alice sees the answered decision on the server!
+    let alice_synced =
+        sync_item_and_events(&alice_api, &keys, &alice_ledger, "cloud", &created.work_id)
             .await
-            .is_err()
+            .unwrap();
+    assert_eq!(alice_synced.body.decisions[0].state, "answered");
+    assert_eq!(
+        alice_synced.body.decisions[0].answer_label.as_deref(),
+        Some("Approve")
+    );
+    assert_eq!(
+        alice_synced.body.decisions[0].answer_note.as_deref(),
+        Some("Approved via Story Deck")
+    );
+}
+
+#[tokio::test]
+async fn p0_c_screenshot_hardening_and_client_check() {
+    use crate::server::access::Peer as ClientPeer;
+    use crate::server::ServerCore;
+    use sikemux_calls::send_teammate::{
+        CancelSendParams, SendArtifactParams, SendChatParams, SendHtmlParams, SendScreenshotParams,
+    };
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let allowed_roots = vec![allowed.path().to_path_buf()];
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+
+    // 1) Secret path rejected even inside an allowed root (.env, .ssh/id_ed25519).
+    let env_path = allowed.path().join(".env");
+    tokio::fs::write(&env_path, &png_bytes).await.unwrap();
+    assert!(build_screenshot_deliverable(
+        "capture.png".into(),
+        Some(env_path.to_string_lossy().into_owned()),
+        None,
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+
+    let ssh_dir = allowed.path().join(".ssh");
+    tokio::fs::create_dir_all(&ssh_dir).await.unwrap();
+    let ssh_key = ssh_dir.join("id_ed25519");
+    tokio::fs::write(&ssh_key, &png_bytes).await.unwrap();
+    assert!(build_screenshot_deliverable(
+        "capture.png".into(),
+        Some(ssh_key.to_string_lossy().into_owned()),
+        None,
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+
+    // 2) Path outside allowed roots rejected.
+    let outside_png = outside.path().join("outside.png");
+    tokio::fs::write(&outside_png, &png_bytes).await.unwrap();
+    assert!(build_screenshot_deliverable(
+        "outside.png".into(),
+        Some(outside_png.to_string_lossy().into_owned()),
+        None,
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+
+    // 3) Symlink inside allowed root pointing outside (or anywhere) rejected.
+    #[cfg(unix)]
+    {
+        let link_path = allowed.path().join("escape.png");
+        std::os::unix::fs::symlink(&outside_png, &link_path).unwrap();
+        assert!(build_screenshot_deliverable(
+            "escape.png".into(),
+            Some(link_path.to_string_lossy().into_owned()),
+            None,
+            None,
+            &allowed_roots,
+        )
+        .await
+        .is_err());
+    }
+
+    // 4) Pre-decode base64 cap rejects oversized string BEFORE decoding.
+    let huge_non_b64 = "!".repeat(MAX_DELIVERABLE_SCREENSHOT_BYTES * 2);
+    let err = build_screenshot_deliverable(
+        "huge.png".into(),
+        None,
+        Some(huge_non_b64),
+        None,
+        &allowed_roots,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum"),
+        "oversized base64 must fail on pre-decode length check, got: {err}"
+    );
+
+    // 5) Non-image magic bytes and mismatched extension rejected.
+    let plain_path = allowed.path().join("fake.png");
+    tokio::fs::write(&plain_path, b"SECRET_API_KEY=1234567890")
+        .await
+        .unwrap();
+    assert!(build_screenshot_deliverable(
+        "fake.png".into(),
+        Some(plain_path.to_string_lossy().into_owned()),
+        None,
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+
+    let mismatch_path = allowed.path().join("wrong.webp");
+    tokio::fs::write(&mismatch_path, &png_bytes).await.unwrap();
+    assert!(build_screenshot_deliverable(
+        "wrong.webp".into(),
+        Some(mismatch_path.to_string_lossy().into_owned()),
+        None,
+        None,
+        &allowed_roots,
+    )
+    .await
+    .is_err());
+
+    // 6) Non-app/local ClientPeer rejected on send_screenshot and sibling send_* / cancel_send RPCs.
+    use base64::Engine as _;
+    let core = Core::new(BuildIdentity::default(), Some(allowed.path())).expect("core");
+    let local_peer = ClientPeer::Local;
+    assert!(send_screenshot(
+        &core,
+        &local_peer,
+        SendScreenshotParams {
+            org: "org_acme".into(),
+            member: "mem_alice".into(),
+            name: "ok.png".into(),
+            path: None,
+            base64: Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
+            note: None,
+            project: None,
+        },
+    )
+    .await
+    .is_err());
+    assert!(send_html(
+        &core,
+        &local_peer,
+        SendHtmlParams {
+            org: "org_acme".into(),
+            member: "mem_alice".into(),
+            title: "Doc".into(),
+            html: "<p>hi</p>".into(),
+            note: None,
+            project: None,
+        },
+    )
+    .await
+    .is_err());
+    assert!(send_artifact(
+        &core,
+        &local_peer,
+        SendArtifactParams {
+            org: "org_acme".into(),
+            member: "mem_alice".into(),
+            page_id: "page-1".into(),
+            note: None,
+        },
+    )
+    .await
+    .is_err());
+    assert!(send_chat(
+        &core,
+        &local_peer,
+        SendChatParams {
+            org: "org_acme".into(),
+            member: "mem_alice".into(),
+            agent_id: "agent-1".into(),
+            note: None,
+        },
+    )
+    .await
+    .is_err());
+    assert!(cancel_send(
+        &core,
+        &local_peer,
+        CancelSendParams {
+            item_id: "wk_1".into(),
+        },
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_calls::peer_a2a::{A2AThreadsParams, SetTeammateA2ATrustParams};
+    use sikemux_view::peer_a2a::{A2AThreadState, A2ATrustLevel, A2ATrustPosture};
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_bob".into()]),
+                },
+                ShareMember {
+                    id: "mem_alice".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_alice".into()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    // 1) 255u8 turn cap trips cleanly in both `record_inbound_received` and `prepare_outbound_thread`.
+    let first = crate::server::peer_a2a::record_inbound_received(
+        &core,
+        "a2a-255-cap",
+        "org:org_acme",
+        "org_acme",
+        "wk_255",
+        "mem_alice",
+        Some("Alice".into()),
+        "",
+        "turn 255",
+        1,
+        255,
+        Some(128),
+        Some(255),
+        false,
+    )
+    .expect("turn 255 should be accepted");
+    assert_eq!(first.turn, 255);
+    assert_eq!(first.max_turns, 255);
+
+    // Outbound prepare at 255/255 MUST trip (not saturate to 255 <= 255).
+    assert!(
+        crate::server::peer_a2a::prepare_outbound_thread(
+            &core,
+            "agent-1",
+            "org:org_acme",
+            "mem_alice",
+            Some("a2a-255-cap"),
+        )
+        .is_err(),
+        "outbound prepare at 255/255 MUST trip"
+    );
+
+    // Inbound turn after 255 MUST trip and pause the thread.
+    assert!(
+        crate::server::peer_a2a::record_inbound_received(
+            &core,
+            "a2a-255-cap",
+            "org:org_acme",
+            "org_acme",
+            "wk_255",
+            "mem_alice",
+            Some("Alice".into()),
+            "",
+            "turn 256",
+            2,
+            255,
+            Some(128),
+            Some(255),
+            false,
+        )
+        .is_err(),
+        "inbound turn 256 MUST trip at DEFAULT_MAX_TURNS = 255"
+    );
+    let paused = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
+        .into_iter()
+        .find(|t| t.thread_id == "a2a-255-cap")
+        .expect("thread exists");
+    assert_eq!(paused.state, A2AThreadState::Paused);
+
+    // 2) Policy tightening on an existing thread clamps `max_turns` / `max_hops` immediately.
+    let t1 = crate::server::peer_a2a::record_inbound_received(
+        &core,
+        "a2a-tighten",
+        "org:org_acme",
+        "org_acme",
+        "wk_tighten",
+        "mem_alice",
+        Some("Alice".into()),
+        "",
+        "turn 1",
+        1,
+        1,
+        Some(20),
+        Some(20),
+        false,
+    )
+    .unwrap();
+    assert_eq!(t1.max_turns, 20);
+    let t2 = crate::server::peer_a2a::record_inbound_received(
+        &core,
+        "a2a-tighten",
+        "org:org_acme",
+        "org_acme",
+        "wk_tighten",
+        "mem_alice",
+        Some("Alice".into()),
+        "",
+        "turn 2",
+        2,
+        2,
+        Some(20),
+        Some(20),
+        false,
+    )
+    .unwrap();
+    assert_eq!(t2.turn, 2);
+    // Org policy now tightens max_turns down to 2 -> turn 3 MUST trip immediately!
+    assert!(
+        crate::server::peer_a2a::record_inbound_received(
+            &core,
+            "a2a-tighten",
+            "org:org_acme",
+            "org_acme",
+            "wk_tighten",
+            "mem_alice",
+            Some("Alice".into()),
+            "",
+            "turn 3 after tightening",
+            3,
+            3,
+            Some(20),
+            Some(2),
+            false,
+        )
+        .is_err(),
+        "tightened org policy max_turns MUST clamp existing thread and trip"
+    );
+
+    // 3) Monotonic `last_reconciled_a2a_seq` prevents replay permanently and survives `upsert_item`.
+    crate::server::teammate_asks::set_a2a_trust_rpc(
+        &core,
+        SetTeammateA2ATrustParams {
+            org_id: "org_acme".into(),
+            member: "mem_alice".into(),
+            posture: A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            name: Some("Alice".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", Some("dev_alice"));
+    let bob_api = server.client_for("user_bob", Some("dev_bob"));
+    let keys = TestScopeKeys::new(scope, 1, [0x44u8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "Monotonic replay check");
+    body.decisions.clear();
+    let created = create_canonical_work(&alice_api, &keys, &alice_ledger, "cloud", scope, body)
+        .await
+        .unwrap();
+
+    let ev = WorkLedgerEventBody {
+        schema_version: 1,
+        kind: WorkLedgerEventKind::A2aMessage,
+        actor: WorkActor {
+            member_id: "mem_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: Some("Chief".into()),
+        },
+        summary: "Once only".into(),
+        text: Some("Once only".into()),
+        status: None,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: Some("a2a-monotonic-1".into()),
+        a2a_to_member: Some("mem_bob".into()),
+        a2a_to_agent: None,
+        a2a_hop: Some(1),
+        a2a_turn: Some(1),
+        a2a_max_hops: Some(10),
+        a2a_max_turns: Some(10),
+        created_at_ms: 1_700_000_300_000,
+    };
+    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
+        &alice_api,
+        &keys,
+        &alice_ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_mono_1".into()),
+        ev,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let synced = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+    reconcile_synced_item_into_core(&core, &synced).await;
+    let hw = core.peer().ledger.last_reconciled_a2a_seq(&created.work_id);
+    assert!(
+        hw >= 2,
+        "high-water mark must advance past reconciled A2A seq"
+    );
+
+    // Even if `upsert_item` is called with a fresh item having `last_reconciled_a2a_seq: 0`,
+    // `upsert_item` preserves the persisted high-water mark and re-reconciling never replays.
+    let mut fresh_zero = synced.clone();
+    fresh_zero.last_reconciled_a2a_seq = 0;
+    core.peer().ledger.upsert_item(fresh_zero.clone());
+    assert_eq!(
+        core.peer().ledger.last_reconciled_a2a_seq(&created.work_id),
+        hw
+    );
+    reconcile_synced_item_into_core(&core, &fresh_zero).await;
+    let mono_thread = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
+        .into_iter()
+        .find(|t| t.thread_id == "a2a-monotonic-1")
+        .expect("monotonic thread");
+    assert_eq!(
+        mono_thread.turns_seen, 1,
+        "re-reconciling MUST NOT replay seq <= last_reconciled_a2a_seq"
     );
 }

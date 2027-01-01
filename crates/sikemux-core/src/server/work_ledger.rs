@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +48,7 @@ use sikemux_remote::server::work_ledger::{
 use sikemux_view::calls::{CallOutcome, CallResult, PersonCall};
 use sikemux_view::teammates::Teammate;
 use sikemux_view::work::{BatonHop, WorkLifecycle, WorkState, WorkStreamItem, WorkTrustTier};
+use tokio::io::AsyncReadExt as _;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::access::Peer as ClientPeer;
@@ -74,8 +75,9 @@ const MAX_TITLE_CHARS: usize = 160;
 const MAX_DETAILS_BYTES: usize = 16 * 1024;
 const MAX_DELIVERABLE_HTML_BYTES: usize = 128 * 1024;
 const MAX_DELIVERABLE_SCREENSHOT_BYTES: usize = 96 * 1024;
+const MAX_DELIVERABLE_SCREENSHOT_B64_CHARS: usize =
+    MAX_DELIVERABLE_SCREENSHOT_BYTES.div_ceil(3) * 4;
 const MAX_FILES: usize = 16;
-const MAX_SEEN_A2A_EVENTS: usize = 4096;
 const AGENT_RATE_WINDOW_MS: u64 = 60 * 1000;
 const AGENT_RATE_MAX_PER_MIN: usize = 20;
 
@@ -306,6 +308,10 @@ pub(crate) struct SyncedWorkEvent {
     pub(crate) event_id: String,
     pub(crate) seq: u64,
     pub(crate) epoch: u32,
+    #[serde(default)]
+    pub(crate) actor_user_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) actor_device_id: Option<String>,
     pub(crate) created_at_ms: u64,
     pub(crate) body: WorkLedgerEventBody,
 }
@@ -320,6 +326,8 @@ pub(crate) struct SyncedWorkItem {
     pub(crate) version: u64,
     pub(crate) etag: String,
     pub(crate) last_synced_seq: u64,
+    #[serde(default)]
+    pub(crate) last_reconciled_a2a_seq: u64,
     pub(crate) updated_at_ms: u64,
     pub(crate) body: WorkLedgerItemBody,
     #[serde(default)]
@@ -357,8 +365,6 @@ struct StoredLedger {
     question_bindings: BTreeMap<String, ForwardedQuestionBinding>,
     #[serde(default)]
     scope_cursors: BTreeMap<String, String>,
-    #[serde(default)]
-    seen_a2a_events: VecDeque<String>,
 }
 
 /// Persisted canonical E2EE Work Ledger mirror owned by `Peer`.
@@ -400,8 +406,13 @@ impl WorkLedger {
         Ok(())
     }
 
-    pub(crate) fn upsert_item(&self, item: SyncedWorkItem) {
+    pub(crate) fn upsert_item(&self, mut item: SyncedWorkItem) {
         let mut state = self.state.locked();
+        if let Some(prev) = state.items.get(&item.work_id) {
+            item.last_reconciled_a2a_seq = item
+                .last_reconciled_a2a_seq
+                .max(prev.last_reconciled_a2a_seq);
+        }
         state.items.insert(item.work_id.clone(), item);
         self.kept.save_soon(&*state);
     }
@@ -469,17 +480,22 @@ impl WorkLedger {
         events
     }
 
-    fn claim_unseen_a2a_event(&self, event_id: &str) -> bool {
+    pub(crate) fn last_reconciled_a2a_seq(&self, work_id: &str) -> u64 {
+        self.state
+            .locked()
+            .items
+            .get(work_id)
+            .map_or(0, |item| item.last_reconciled_a2a_seq)
+    }
+
+    pub(crate) fn advance_reconciled_a2a_seq(&self, work_id: &str, seq: u64) {
         let mut state = self.state.locked();
-        if state.seen_a2a_events.iter().any(|seen| seen == event_id) {
-            return false;
+        if let Some(item) = state.items.get_mut(work_id) {
+            if seq > item.last_reconciled_a2a_seq {
+                item.last_reconciled_a2a_seq = seq;
+                self.kept.save_soon(&*state);
+            }
         }
-        state.seen_a2a_events.push_back(event_id.to_owned());
-        while state.seen_a2a_events.len() > MAX_SEEN_A2A_EVENTS {
-            state.seen_a2a_events.pop_front();
-        }
-        self.kept.save_soon(&*state);
-        true
     }
 
     #[cfg(test)]
@@ -578,10 +594,13 @@ pub(crate) trait WorkLedgerKeyProvider: Send + Sync {
 }
 
 /// Live ScopeEpoch key provider backed by the server's cached `ScopeKeyManager`.
+/// Never holds `scopes` across HTTP `.await` calls; per-scope single-flight gates coalesce
+/// refreshes for the same scope without blocking unrelated scopes.
 struct LiveScopeKeyProvider {
     cloud_api: Arc<dyn CloudStateApi>,
     scopes: Arc<tokio::sync::Mutex<sikemux_remote::server::cloud_state::ScopeKeyManager>>,
     read_cache: Mutex<HashMap<(String, u32), WorkLedgerKey>>,
+    scope_inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl LiveScopeKeyProvider {
@@ -593,7 +612,17 @@ impl LiveScopeKeyProvider {
             cloud_api,
             scopes,
             read_cache: Mutex::default(),
+            scope_inflight: Mutex::default(),
         }
+    }
+
+    fn scope_gate(&self, scope_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.scope_inflight.locked();
+        Arc::clone(
+            gates
+                .entry(scope_id.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 }
 
@@ -603,6 +632,7 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
         scope_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = CoreResult<(u32, WorkLedgerKey)>> + Send + 'a>> {
         Box::pin(async move {
+            use sikemux_remote::server::cloud_state::{ScopeKeyManager, ScopeSealKey};
             let (epoch, seal_key) = if scope_id.starts_with("personal:") {
                 let fast = {
                     let mgr = self.scopes.lock().await;
@@ -611,19 +641,25 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
                 if let Some(hit) = fast {
                     hit
                 } else {
-                    let mut mgr = self.scopes.lock().await;
-                    mgr.active_write_key(self.cloud_api.as_ref(), scope_id)
-                        .await?
+                    let gate = self.scope_gate(scope_id);
+                    let _guard = gate.lock().await;
+                    ScopeKeyManager::active_write_key_shared(
+                        &self.scopes,
+                        self.cloud_api.as_ref(),
+                        scope_id,
+                    )
+                    .await?
                 }
             } else {
-                let mut mgr = self.scopes.lock().await;
-                let (epoch, epoch_key) = mgr
-                    .ensure_shared_scope_epoch(self.cloud_api.as_ref(), scope_id)
-                    .await?;
-                (
-                    epoch,
-                    sikemux_remote::server::cloud_state::ScopeSealKey::Shared(epoch_key),
+                let gate = self.scope_gate(scope_id);
+                let _guard = gate.lock().await;
+                let (epoch, epoch_key) = ScopeKeyManager::ensure_shared_scope_epoch_shared(
+                    &self.scopes,
+                    self.cloud_api.as_ref(),
+                    scope_id,
                 )
+                .await?;
+                (epoch, ScopeSealKey::Shared(epoch_key))
             };
             let derived = seal_key.derive_work_ledger_key(scope_id, epoch)?;
             self.read_cache
@@ -639,6 +675,7 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
         epoch: u32,
     ) -> Pin<Box<dyn Future<Output = CoreResult<WorkLedgerKey>> + Send + 'a>> {
         Box::pin(async move {
+            use sikemux_remote::server::cloud_state::ScopeKeyManager;
             if let Some(cached) = self
                 .read_cache
                 .locked()
@@ -654,9 +691,23 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
             let seal_key = if let Some(hit) = fast {
                 hit
             } else {
-                let mut mgr = self.scopes.lock().await;
-                mgr.read_key_for_epoch(self.cloud_api.as_ref(), scope_id, epoch)
-                    .await?
+                let gate = self.scope_gate(scope_id);
+                let _guard = gate.lock().await;
+                if let Some(cached) = self
+                    .read_cache
+                    .locked()
+                    .get(&(scope_id.to_owned(), epoch))
+                    .cloned()
+                {
+                    return Ok(cached);
+                }
+                ScopeKeyManager::read_key_for_epoch_shared(
+                    &self.scopes,
+                    self.cloud_api.as_ref(),
+                    scope_id,
+                    epoch,
+                )
+                .await?
             };
             let derived = seal_key.derive_work_ledger_key(scope_id, epoch)?;
             self.read_cache
@@ -759,12 +810,15 @@ pub(crate) async fn create_canonical_work(
         version: created.version,
         etag: format_work_item_etag(&created.work_id, created.version),
         last_synced_seq: created_seq,
+        last_reconciled_a2a_seq: 0,
         updated_at_ms,
         body,
         events: vec![SyncedWorkEvent {
             event_id: initial_event_id,
             seq: created_seq,
             epoch: created.epoch,
+            actor_user_id: created.creator_user_id.clone(),
+            actor_device_id: created.updated_by_device_id.clone(),
             created_at_ms: updated_at_ms,
             body: initial_event_body,
         }],
@@ -976,6 +1030,8 @@ where
                         event_id: resp.event.event_id,
                         seq: resp.event.seq,
                         epoch: resp.event.epoch,
+                        actor_user_id: resp.event.actor_user_id,
+                        actor_device_id: resp.event.actor_device_id,
                         created_at_ms: ev_ms,
                         body: event_body.clone(),
                     });
@@ -1066,6 +1122,8 @@ pub(crate) async fn sync_item_and_events(
                     event_id: wire_ev.event_id,
                     seq: wire_ev.seq,
                     epoch: wire_ev.epoch,
+                    actor_user_id: wire_ev.actor_user_id,
+                    actor_device_id: wire_ev.actor_device_id,
                     created_at_ms: ev_ms,
                     body: ev_body,
                 });
@@ -1079,6 +1137,7 @@ pub(crate) async fn sync_item_and_events(
     events.sort_by_key(|ev| ev.seq);
 
     let updated_at_ms = parse_rfc3339(&wire_item.updated_at).unwrap_or(body.updated_at_ms);
+    let last_reconciled_a2a_seq = existing.as_ref().map_or(0, |e| e.last_reconciled_a2a_seq);
     let synced = SyncedWorkItem {
         work_id: wire_item.work_id.clone(),
         server_id: server_id.to_owned(),
@@ -1087,6 +1146,7 @@ pub(crate) async fn sync_item_and_events(
         version: wire_item.version,
         etag: format_work_item_etag(&wire_item.work_id, wire_item.version),
         last_synced_seq: after_seq,
+        last_reconciled_a2a_seq,
         updated_at_ms,
         body,
         events,
@@ -1340,6 +1400,9 @@ fn resolve_a2a_target_agent(
 }
 
 pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem) {
+    if !scope_matches_org(core, &item.scope_id, &item.body.org_id) {
+        return;
+    }
     let my_member = my_member_id_for_org(core, &item.body.org_id);
     // 1) Reconcile sender-side forwarded decisions (answered / sent_back / reclaimed) back to local
     //    Story Deck calls and waiting agent questions.
@@ -1537,13 +1600,51 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
         let org_max_hops = org_policy.as_ref().and_then(|p| p.a2a_max_hops);
         let org_max_turns = org_policy.as_ref().and_then(|p| p.a2a_max_turns);
 
+        let mut high_water = item
+            .last_reconciled_a2a_seq
+            .max(core.peer().ledger.last_reconciled_a2a_seq(&item.work_id));
+
         for ev in &item.events {
             if ev.body.kind != WorkLedgerEventKind::A2aMessage {
                 continue;
             }
-            if ev.body.actor.member_id == me {
+            if ev.seq <= high_water {
                 continue;
             }
+
+            let auth_member = match resolve_authenticated_event_actor(
+                core,
+                &item.body.org_id,
+                &ev.actor_user_id,
+                ev.actor_device_id.as_deref(),
+            ) {
+                Some(AuthenticatedEventActor::SelfActor) => {
+                    high_water = high_water.max(ev.seq);
+                    core.peer()
+                        .ledger
+                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    continue;
+                }
+                Some(AuthenticatedEventActor::Member(member)) => {
+                    if member != ev.body.actor.member_id {
+                        // Fail closed: ciphertext claimed a different OrgMemberId than the
+                        // server-authenticated actor.
+                        high_water = high_water.max(ev.seq);
+                        core.peer()
+                            .ledger
+                            .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                        continue;
+                    }
+                    member
+                }
+                None => {
+                    high_water = high_water.max(ev.seq);
+                    core.peer()
+                        .ledger
+                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    continue;
+                }
+            };
             let addressed_to_me = match ev.body.a2a_to_member.as_deref() {
                 Some(target_member) => target_member == me,
                 None => item
@@ -1553,6 +1654,10 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     .is_some_and(|owner| owner.member_id == me),
             };
             if !addressed_to_me {
+                high_water = high_water.max(ev.seq);
+                core.peer()
+                    .ledger
+                    .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
                 continue;
             }
             let posture = core
@@ -1560,14 +1665,24 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 .mailbox
                 .asks
                 .teammates
-                .posture_for(&item.body.org_id, &ev.body.actor.member_id);
-            let Some(A2ATrustPosture::Allowed { level }) = posture else {
-                continue;
+                .posture_for(&item.body.org_id, &auth_member);
+            let effective_level = match posture {
+                Some(A2ATrustPosture::Allowed { level }) => {
+                    clamp_a2a_trust_level(level, org_ceiling)
+                }
+                Some(A2ATrustPosture::Revoked) => {
+                    high_water = high_water.max(ev.seq);
+                    core.peer()
+                        .ledger
+                        .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
+                    continue;
+                }
+                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) | None => continue,
             };
-            let effective_level = clamp_a2a_trust_level(level, org_ceiling);
-            if !core.peer().ledger.claim_unseen_a2a_event(&ev.event_id) {
-                continue;
-            }
+            high_water = high_water.max(ev.seq);
+            core.peer()
+                .ledger
+                .advance_reconciled_a2a_seq(&item.work_id, ev.seq);
             let thread_id = ev
                 .body
                 .a2a_thread_id
@@ -1595,7 +1710,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 &item.scope_id,
                 &item.body.org_id,
                 &item.work_id,
-                &ev.body.actor.member_id,
+                &auth_member,
                 Some(ev.body.actor.name.clone()),
                 &folder,
                 body_text,
@@ -1616,10 +1731,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                         now,
                         &super::messages::log::MessageEntry {
                             at: now,
-                            from: Some(format!(
-                                "a2a:{}:{}",
-                                item.scope_id, ev.body.actor.member_id
-                            )),
+                            from: Some(format!("a2a:{}:{}", item.scope_id, auth_member)),
                             from_name: Some(ev.body.actor.name.clone()),
                             kind: Some(sikemux_calls::messages::MessageKind::Message),
                             to: "pull_only".to_owned(),
@@ -1645,7 +1757,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                         project_scope: item.scope_id.clone(),
                         bound_folder: folder.clone(),
                         thread_id: thread_id.to_owned(),
-                        peer_member: ev.body.actor.member_id.clone(),
+                        peer_member: auth_member.clone(),
                         marked_at: now,
                         permanent: false,
                         trust_level: Some(effective_level),
@@ -1682,10 +1794,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                             now,
                             &super::messages::log::MessageEntry {
                                 at: now,
-                                from: Some(format!(
-                                    "a2a:{}:{}",
-                                    item.scope_id, ev.body.actor.member_id
-                                )),
+                                from: Some(format!("a2a:{}:{}", item.scope_id, auth_member)),
                                 from_name: Some(ev.body.actor.name.clone()),
                                 kind: Some(sikemux_calls::messages::MessageKind::Message),
                                 to: target.agent_id.clone(),
@@ -2022,34 +2131,29 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
     });
 }
 
-pub(crate) async fn work_request_call_answered(
+pub(crate) fn parse_work_request_ledger_key(key: &str) -> Option<(&str, &str)> {
+    let trimmed = key
+        .strip_prefix(person_calls::TEAMMATE_WORK_REQUEST)
+        .unwrap_or(key);
+    let rest = trimmed.strip_prefix("ledger:")?;
+    let (work_id, decision_id) = rest.split_once(':')?;
+    (!work_id.is_empty() && !decision_id.is_empty()).then_some((work_id, decision_id))
+}
+
+pub(crate) async fn apply_work_request_call_answer(
     core: &Arc<Core>,
+    api: &dyn WorkLedgerApi,
+    keys: &dyn WorkLedgerKeyProvider,
+    server_id: &str,
     call: &PersonCall,
     key: &str,
     typed: Option<String>,
-) {
-    person_calls::set_outcome(
-        core,
-        &call.id,
-        CallOutcome {
-            result: CallResult::Heard,
-            healthy: None,
-            roll_back: false,
-            why: None,
-            at: epoch_ms(),
-        },
-    );
-    let Some(rest) = key.strip_prefix("ledger:") else {
-        return;
-    };
-    let Some((work_id, decision_id)) = rest.split_once(':') else {
-        return;
+) -> bool {
+    let Some((work_id, decision_id)) = parse_work_request_ledger_key(key) else {
+        return false;
     };
     let Some(cached) = core.peer().ledger.get_item(work_id) else {
-        return;
-    };
-    let Some((api, keys, server_id)) = live_client_for_org(core, &cached.body.org_id).await else {
-        return;
+        return false;
     };
     let answer_label = call
         .answer
@@ -2091,11 +2195,11 @@ pub(crate) async fn work_request_call_answered(
         a2a_max_turns: None,
         created_at_ms: epoch_ms(),
     };
-    let _ = append_canonical_event(
-        api.as_ref(),
-        keys.as_ref(),
+    let ok = append_canonical_event(
+        api,
+        keys,
         &core.peer().ledger,
-        &server_id,
+        server_id,
         work_id,
         None,
         event,
@@ -2119,8 +2223,48 @@ pub(crate) async fn work_request_call_answered(
             };
         }),
     )
-    .await;
+    .await
+    .is_ok();
     core.changed(What::Read(Topic::Boards));
+    ok
+}
+
+pub(crate) async fn work_request_call_answered(
+    core: &Arc<Core>,
+    call: &PersonCall,
+    key: &str,
+    typed: Option<String>,
+) {
+    person_calls::set_outcome(
+        core,
+        &call.id,
+        CallOutcome {
+            result: CallResult::Heard,
+            healthy: None,
+            roll_back: false,
+            why: None,
+            at: epoch_ms(),
+        },
+    );
+    let Some((work_id, _decision_id)) = parse_work_request_ledger_key(key) else {
+        return;
+    };
+    let Some(cached) = core.peer().ledger.get_item(work_id) else {
+        return;
+    };
+    let Some((api, keys, server_id)) = live_client_for_org(core, &cached.body.org_id).await else {
+        return;
+    };
+    let _ = apply_work_request_call_answer(
+        core,
+        api.as_ref(),
+        keys.as_ref(),
+        &server_id,
+        call,
+        key,
+        typed,
+    )
+    .await;
 }
 
 /// Agent tool `agent.teammate`: creates or updates ONE canonical E2EE Work item in the shared org
@@ -2969,18 +3113,194 @@ pub(crate) fn build_html_deliverable(
     })
 }
 
-fn infer_image_mime_type(path: Option<&str>, name: &str) -> &'static str {
+fn is_secret_file_path(raw: &str) -> bool {
+    if may_hold_secret(raw) {
+        return true;
+    }
+    let path = Path::new(raw);
+    for component in path.components() {
+        let Some(seg) = component.as_os_str().to_str() else {
+            continue;
+        };
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".kube"
+                | ".docker"
+                | ".env"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "credentials"
+                | "authorized_keys"
+                | "known_hosts"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | "id_dsa"
+                | "secrets.json"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "secrets.toml"
+        ) || lower.starts_with(".env.")
+            || lower.starts_with("id_rsa.")
+            || lower.starts_with("id_ed25519.")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.ends_with(".p12")
+            || lower.ends_with(".pfx")
+            || lower.ends_with(".kdbx")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.get(..3) == Some(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if bytes.get(..6) == Some(b"GIF87a") || bytes.get(..6) == Some(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn expected_image_mime_from_extension(
+    path: Option<&str>,
+    name: &str,
+) -> Option<Option<&'static str>> {
     let ext = path
         .and_then(|p| Path::new(p).extension())
         .or_else(|| Path::new(name).extension())
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => "image/png",
+        .map(str::to_ascii_lowercase)?;
+    let mapped = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    };
+    Some(mapped)
+}
+
+fn allowed_screenshot_roots(core: &Core) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = core.data_dir() {
+        candidates.push(dir.to_path_buf());
     }
+    if let Some(dir) = sikemux_process::paths::data_dir() {
+        candidates.push(dir);
+    }
+    candidates.push(std::env::temp_dir());
+    for project in core.workspaces().projects() {
+        candidates.push(project.path);
+    }
+    let mut out = Vec::new();
+    for root in candidates {
+        if let Ok(canon) = std::fs::canonicalize(&root) {
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    out
+}
+
+async fn read_validated_screenshot_file(
+    file_path: &str,
+    allowed_roots: &[PathBuf],
+) -> CoreResult<Vec<u8>> {
+    if is_secret_file_path(file_path) {
+        return Err(CoreError::from(
+            "screenshot path points to a restricted secret or credential location",
+        ));
+    }
+    let raw_path = Path::new(file_path);
+    let sym_meta = tokio::fs::symlink_metadata(raw_path).await.map_err(|err| {
+        CoreError::from(format!("failed to inspect screenshot `{file_path}`: {err}"))
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(CoreError::from("screenshot path cannot be a symbolic link"));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(CoreError::from("screenshot path must be a regular file"));
+    }
+    if sym_meta.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES as u64 {
+        return Err(CoreError::from(format!(
+            "screenshot file ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
+            sym_meta.len()
+        )));
+    }
+
+    let canon = tokio::fs::canonicalize(raw_path).await.map_err(|err| {
+        CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
+    })?;
+    if is_secret_file_path(&canon.to_string_lossy()) {
+        return Err(CoreError::from(
+            "screenshot path resolves to a restricted secret or credential location",
+        ));
+    }
+    let mut canon_roots = Vec::with_capacity(allowed_roots.len());
+    for root in allowed_roots {
+        if let Ok(r) = tokio::fs::canonicalize(root).await {
+            canon_roots.push(r);
+        } else {
+            canon_roots.push(root.clone());
+        }
+    }
+    if !canon_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(CoreError::from(
+            "screenshot path must reside inside an active project, temp, or Sikemux data directory",
+        ));
+    }
+
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(&canon).await.map_err(|err| {
+        CoreError::from(format!("failed to open screenshot `{file_path}`: {err}"))
+    })?;
+    let opened_meta = file.metadata().await.map_err(|err| {
+        CoreError::from(format!(
+            "failed to stat opened screenshot `{file_path}`: {err}"
+        ))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(CoreError::from("screenshot path must be a regular file"));
+    }
+    if opened_meta.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES as u64 {
+        return Err(CoreError::from(format!(
+            "screenshot file ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
+            opened_meta.len()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_DELIVERABLE_SCREENSHOT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|err| {
+            CoreError::from(format!("failed to read screenshot `{file_path}`: {err}"))
+        })?;
+    if buf.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES {
+        return Err(CoreError::from(format!(
+            "screenshot payload ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
+            buf.len()
+        )));
+    }
+    Ok(buf)
 }
 
 pub(crate) async fn build_screenshot_deliverable(
@@ -2988,21 +3308,27 @@ pub(crate) async fn build_screenshot_deliverable(
     path: Option<String>,
     base64: Option<String>,
     note: Option<String>,
+    allowed_roots: &[PathBuf],
 ) -> CoreResult<WorkLedgerDeliverable> {
-    let raw_bytes: Vec<u8> =
-        if let Some(b64) = base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            BASE64_STANDARD.decode(b64).map_err(|err| {
-                CoreError::from(format!("invalid screenshot base64 payload: {err}"))
-            })?
-        } else if let Some(file_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            tokio::fs::read(file_path).await.map_err(|err| {
-                CoreError::from(format!("failed to read screenshot `{file_path}`: {err}"))
-            })?
-        } else {
-            return Err(CoreError::from(
+    let raw_bytes: Vec<u8> = if let Some(b64) =
+        base64.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        if b64.len() > MAX_DELIVERABLE_SCREENSHOT_B64_CHARS {
+            return Err(CoreError::from(format!(
+                    "screenshot base64 payload ({} chars) exceeds maximum encrypted payload limit ({MAX_DELIVERABLE_SCREENSHOT_B64_CHARS} chars)",
+                    b64.len()
+                )));
+        }
+        BASE64_STANDARD
+            .decode(b64)
+            .map_err(|err| CoreError::from(format!("invalid screenshot base64 payload: {err}")))?
+    } else if let Some(file_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        read_validated_screenshot_file(file_path, allowed_roots).await?
+    } else {
+        return Err(CoreError::from(
             "screenshot deliverable requires either non-empty base64 data or a readable file path",
         ));
-        };
+    };
 
     if raw_bytes.is_empty() {
         return Err(CoreError::from("screenshot payload is empty"));
@@ -3013,17 +3339,29 @@ pub(crate) async fn build_screenshot_deliverable(
             raw_bytes.len()
         )));
     }
-    let mime = infer_image_mime_type(path.as_deref(), &name);
+    let detected_mime = detect_image_mime(&raw_bytes).ok_or_else(|| {
+        CoreError::from("screenshot payload must be a valid PNG, JPEG, WebP, or GIF image")
+    })?;
+    if let Some(expected_opt) = expected_image_mime_from_extension(path.as_deref(), &name) {
+        if expected_opt != Some(detected_mime) {
+            return Err(CoreError::from(format!(
+                "screenshot content ({detected_mime}) does not match declared file extension"
+            )));
+        }
+    }
     let encoded = BASE64_STANDARD.encode(&raw_bytes);
     Ok(WorkLedgerDeliverable {
         id: format!("shot_{}", uuid::Uuid::now_v7().simple()),
         kind: "screenshot".into(),
         title: name,
-        summary: note
-            .clone()
-            .or_else(|| Some(format!("{} bytes {mime} screenshot", raw_bytes.len()))),
+        summary: note.clone().or_else(|| {
+            Some(format!(
+                "{} bytes {detected_mime} screenshot",
+                raw_bytes.len()
+            ))
+        }),
         note,
-        mime_type: Some(mime.to_owned()),
+        mime_type: Some(detected_mime.to_owned()),
         html: None,
         image_base64: Some(encoded),
         attached_at_ms: epoch_ms(),
@@ -3032,9 +3370,10 @@ pub(crate) async fn build_screenshot_deliverable(
 
 pub(crate) async fn send_artifact(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: SendArtifactParams,
 ) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(peer)?;
     share_deliverable_to_ledger(
         core,
         &params.org,
@@ -3061,9 +3400,10 @@ pub(crate) async fn send_artifact(
 
 pub(crate) async fn send_html(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: SendHtmlParams,
 ) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(peer)?;
     let deliverable = build_html_deliverable(params.title, params.html, params.note)?;
     share_deliverable_to_ledger(
         core,
@@ -3077,9 +3417,10 @@ pub(crate) async fn send_html(
 
 pub(crate) async fn send_chat(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: SendChatParams,
 ) -> CoreResult<SendDeliveryResult> {
+    person_calls::check_reclaim_client(peer)?;
     let title = core
         .names()
         .name(&params.agent_id)
@@ -3106,11 +3447,19 @@ pub(crate) async fn send_chat(
 
 pub(crate) async fn send_screenshot(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: SendScreenshotParams,
 ) -> CoreResult<SendDeliveryResult> {
-    let deliverable =
-        build_screenshot_deliverable(params.name, params.path, params.base64, params.note).await?;
+    person_calls::check_reclaim_client(peer)?;
+    let allowed_roots = allowed_screenshot_roots(core);
+    let deliverable = build_screenshot_deliverable(
+        params.name,
+        params.path,
+        params.base64,
+        params.note,
+        &allowed_roots,
+    )
+    .await?;
     share_deliverable_to_ledger(
         core,
         &params.org,
@@ -3123,9 +3472,10 @@ pub(crate) async fn send_screenshot(
 
 pub(crate) async fn cancel_send(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: CancelSendParams,
 ) -> CoreResult<bool> {
+    person_calls::check_reclaim_client(peer)?;
     let Some(item) = core.peer().ledger.get_item(&params.item_id) else {
         return Ok(false);
     };
@@ -3313,6 +3663,121 @@ fn local_folder_for_item(core: &Core, item: &SyncedWorkItem) -> Option<String> {
         }
     }
     None
+}
+
+enum AuthenticatedEventActor {
+    SelfActor,
+    Member(String),
+}
+
+fn scope_org_segment(scope_id: &str) -> Option<&str> {
+    if let Some(rest) = scope_id.strip_prefix("org:") {
+        return (!rest.is_empty() && !rest.contains(':')).then_some(rest);
+    }
+    if let Some(rest) = scope_id.strip_prefix("project:") {
+        let (org_part, project_part) = rest.split_once(':')?;
+        return (!org_part.is_empty() && !project_part.is_empty()).then_some(org_part);
+    }
+    None
+}
+
+pub(crate) fn scope_matches_org(core: &Core, scope_id: &str, org_id: &str) -> bool {
+    let Some(scope_org) = scope_org_segment(scope_id) else {
+        return false;
+    };
+    let trimmed = org_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if scope_org == trimmed || shares::orgs_equal(core, scope_org, trimmed) {
+        return true;
+    }
+    if let Some((_, raw)) = trimmed.rsplit_once(':') {
+        if raw == scope_org {
+            return true;
+        }
+    }
+    core.servers()
+        .for_org_str(trimmed)
+        .is_some_and(|(_, raw)| raw.as_str() == scope_org)
+}
+
+fn resolve_authenticated_event_actor(
+    core: &Core,
+    org_id: &str,
+    actor_user_id: &str,
+    actor_device_id: Option<&str>,
+) -> Option<AuthenticatedEventActor> {
+    let uid = actor_user_id.trim();
+    if uid.is_empty() {
+        return None;
+    }
+    if my_user_id_for_org(core, org_id).as_deref() == Some(uid) {
+        return Some(AuthenticatedEventActor::SelfActor);
+    }
+    let registry = peer::known_registry(core)?;
+    let org_list = registry
+        .orgs
+        .iter()
+        .find(|list| shares::orgs_equal(core, &list.org, org_id))?;
+
+    if let Some(dev) = actor_device_id.map(str::trim).filter(|d| !d.is_empty()) {
+        if let Some(member) = org_list.members.iter().find(|m| {
+            m.hosts
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|h| h.trim() == dev)
+        }) {
+            return Some(if member.you {
+                AuthenticatedEventActor::SelfActor
+            } else {
+                AuthenticatedEventActor::Member(member.id.clone())
+            });
+        }
+        if let Some(share) = org_list.shares.iter().find(|s| s.host.trim() == dev) {
+            if let Some(member) = org_list.members.iter().find(|m| m.id == share.member) {
+                return Some(if member.you {
+                    AuthenticatedEventActor::SelfActor
+                } else {
+                    AuthenticatedEventActor::Member(member.id.clone())
+                });
+            }
+        }
+    }
+
+    if let Some(member) = org_list.members.iter().find(|m| m.id == uid) {
+        return Some(if member.you {
+            AuthenticatedEventActor::SelfActor
+        } else {
+            AuthenticatedEventActor::Member(member.id.clone())
+        });
+    }
+    None
+}
+
+/// Classifies an A2A event for `peer_a2a::thread_feed`: returns `Some(true)` if authenticated as
+/// `expected_peer_member`, `Some(false)` if authenticated as self, or `None` if spoofed/foreign.
+pub(crate) fn authenticated_a2a_event_is_from_peer(
+    core: &Core,
+    org_id: &str,
+    expected_peer_member: &str,
+    ev: &SyncedWorkEvent,
+) -> Option<bool> {
+    match resolve_authenticated_event_actor(
+        core,
+        org_id,
+        &ev.actor_user_id,
+        ev.actor_device_id.as_deref(),
+    ) {
+        Some(AuthenticatedEventActor::SelfActor) => Some(false),
+        Some(AuthenticatedEventActor::Member(member))
+            if member == expected_peer_member && member == ev.body.actor.member_id =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
 }
 
 fn my_member_id_for_org(core: &Core, org_id: &str) -> Option<String> {

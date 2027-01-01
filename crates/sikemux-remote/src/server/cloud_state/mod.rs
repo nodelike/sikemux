@@ -247,4 +247,277 @@ mod tests {
             .is_err());
         assert!(store.delete("sikemux-vault-recovery", "usr_alice").is_err());
     }
+
+    #[tokio::test]
+    async fn p1_c_scope_key_manager_shared_methods_release_lock_across_http_await() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        struct BlockingKtApi<T> {
+            inner: T,
+            blocked_scope: String,
+            blocked_once: AtomicBool,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl<T: CloudStateApi + 'static> CloudStateApi for BlockingKtApi<T> {
+            fn get_keybag(
+                &self,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Option<AccountKeybag>>>
+            {
+                self.inner.get_keybag()
+            }
+            fn put_keybag(
+                &self,
+                body: &AccountKeybagPut,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<AccountKeybag>> {
+                self.inner.put_keybag(body)
+            }
+            fn add_keybag_slot(
+                &self,
+                body: &AccountKeySlotInput,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<AccountKeybag>> {
+                self.inner.add_keybag_slot(body)
+            }
+            fn delete_keybag_slot(
+                &self,
+                slot_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<()>> {
+                self.inner.delete_keybag_slot(slot_id)
+            }
+            fn put_identity_key(
+                &self,
+                body: &UserIdentityKeyPut,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<UserIdentityKey>> {
+                self.inner.put_identity_key(body)
+            }
+            fn get_identity_key(
+                &self,
+                user_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Option<UserIdentityKey>>>
+            {
+                self.inner.get_identity_key(user_id)
+            }
+            fn create_scope_epoch(
+                &self,
+                scope_id: &str,
+                body: &ScopeEpochCreate,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<ScopeEpoch>> {
+                self.inner.create_scope_epoch(scope_id, body)
+            }
+            fn list_scope_epochs(
+                &self,
+                scope_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Vec<ScopeEpoch>>> {
+                self.inner.list_scope_epochs(scope_id)
+            }
+            fn list_scope_members(
+                &self,
+                scope_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<ScopeMemberList>> {
+                self.inner.list_scope_members(scope_id)
+            }
+            fn get_scope_epoch(
+                &self,
+                scope_id: &str,
+                epoch: u32,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Option<ScopeEpoch>>> {
+                self.inner.get_scope_epoch(scope_id, epoch)
+            }
+            fn put_scope_epoch_wraps(
+                &self,
+                scope_id: &str,
+                epoch: u32,
+                body: &ScopeEpochWrapsPut,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<()>> {
+                self.inner.put_scope_epoch_wraps(scope_id, epoch, body)
+            }
+            fn revoke_scope_member(
+                &self,
+                scope_id: &str,
+                body: &ScopeMemberRevoke,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<ScopeMemberRevokeResult>>
+            {
+                self.inner.revoke_scope_member(scope_id, body)
+            }
+            fn get_transparency_log(
+                &self,
+                scope_id: &str,
+                after_id: Option<i64>,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<KeyTransparencyLog>> {
+                let should_block = scope_id == self.blocked_scope
+                    && !self.blocked_once.swap(true, Ordering::SeqCst);
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                let scope_owned = scope_id.to_owned();
+                Box::pin(async move {
+                    if should_block {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    self.inner
+                        .get_transparency_log(&scope_owned, after_id)
+                        .await
+                })
+            }
+            fn get_quota(
+                &self,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateQuota>> {
+                self.inner.get_quota()
+            }
+            fn upload_start(
+                &self,
+                body: &CloudStateObjectUploadStart,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateObjectUploadTicket>>
+            {
+                self.inner.upload_start(body)
+            }
+            fn upload_blob(
+                &self,
+                upload_url: &str,
+                bytes: Vec<u8>,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<()>> {
+                self.inner.upload_blob(upload_url, bytes)
+            }
+            fn upload_commit(
+                &self,
+                object_id: &str,
+                body: &CloudStateObjectUploadCommit,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateObjectMeta>> {
+                self.inner.upload_commit(object_id, body)
+            }
+            fn list_objects(
+                &self,
+                scope_id: &str,
+                tier: Option<CloudStateTier>,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateObjectList>> {
+                self.inner.list_objects(scope_id, tier)
+            }
+            fn get_object(
+                &self,
+                object_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Option<CloudStateObjectGet>>>
+            {
+                self.inner.get_object(object_id)
+            }
+            fn download_blob(
+                &self,
+                download_url: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Vec<u8>>> {
+                self.inner.download_blob(download_url)
+            }
+            fn download_blob_range(
+                &self,
+                download_url: &str,
+                start: u64,
+                end_inclusive: u64,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<Vec<u8>>> {
+                self.inner
+                    .download_blob_range(download_url, start, end_inclusive)
+            }
+            fn delete_object(
+                &self,
+                object_id: &str,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateObjectDeleteResult>>
+            {
+                self.inner.delete_object(object_id)
+            }
+            fn append_delta(
+                &self,
+                object_id: &str,
+                body: &CloudStateDeltaAppend,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateDelta>> {
+                self.inner.append_delta(object_id, body)
+            }
+            fn list_deltas(
+                &self,
+                object_id: &str,
+                after_seq: Option<u64>,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateDeltaList>> {
+                self.inner.list_deltas(object_id, after_seq)
+            }
+            fn compact_object(
+                &self,
+                object_id: &str,
+                body: &CloudStateCompactRequest,
+            ) -> client::BoxFuture<'_, super::super::CoreResult<CloudStateCompactResult>>
+            {
+                self.inner.compact_object(object_id, body)
+            }
+        }
+
+        let server = MockCloudStateServer::new();
+        let alice_api = server.client_for("usr_alice");
+        let secrets = MemorySecretStore::new();
+        let enrolled = enroll_first_host(
+            &alice_api,
+            &secrets,
+            "cloud",
+            "usr_alice",
+            &device_key(0x33),
+            None,
+        )
+        .await
+        .expect("alice enrolls");
+
+        let scope_a = "org:acme_a";
+        let scope_b = "org:acme_b";
+        server.set_scope_members(
+            scope_a,
+            vec![("usr_alice".into(), ScopeMemberRole::Owner)],
+            "usr_alice",
+        );
+        server.set_scope_members(
+            scope_b,
+            vec![("usr_alice".into(), ScopeMemberRole::Owner)],
+            "usr_alice",
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let blocking_api = Arc::new(BlockingKtApi {
+            inner: alice_api,
+            blocked_scope: scope_a.to_owned(),
+            blocked_once: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let scopes = Arc::new(tokio::sync::Mutex::new(ScopeKeyManager::new(
+            enrolled.session,
+        )));
+
+        let scopes_a = Arc::clone(&scopes);
+        let api_a = Arc::clone(&blocking_api);
+        let task_a = tokio::spawn(async move {
+            ScopeKeyManager::ensure_shared_scope_epoch_shared(&scopes_a, api_a.as_ref(), scope_a)
+                .await
+        });
+
+        // Wait until task A is suspended inside the HTTP `get_transparency_log` call.
+        entered.notified().await;
+
+        // While task A is suspended in HTTP `.await`, the `scopes` mutex MUST NOT be held,
+        // so unrelated scope B completes immediately without deadlocking or blocking!
+        assert!(
+            scopes.try_lock().is_ok(),
+            "ScopeKeyManager mutex MUST NOT be held across HTTP .await"
+        );
+        let (ep_b, _) = ScopeKeyManager::ensure_shared_scope_epoch_shared(
+            &scopes,
+            blocking_api.as_ref(),
+            scope_b,
+        )
+        .await
+        .expect("scope B completes while scope A HTTP is in flight");
+        assert_eq!(ep_b, 1);
+
+        release.notify_one();
+        let (ep_a, _) = task_a
+            .await
+            .expect("task A joined")
+            .expect("scope A completes");
+        assert_eq!(ep_a, 1);
+    }
 }

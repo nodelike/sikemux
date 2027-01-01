@@ -1,4 +1,5 @@
 import { randomBytes, webcrypto } from "node:crypto";
+import { sql } from "kysely";
 import {
   WORK_LEDGER_EVENT_TYPE,
   buildWorkEventAad,
@@ -1224,5 +1225,142 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
       .where("type", "=", WORK_LEDGER_EVENT_TYPE)
       .execute();
     expect(bobEvents).toHaveLength(0);
+  });
+
+  it("P1-A: serializes writes behind scope advisory lock against concurrent revocation and rotation", async () => {
+    const scopeId = "org:acme_p1a_lock";
+    const scopeKey = randomBytes(32);
+
+    await seedScopeEpoch(database, scopeId, ALICE, [BOB], 1);
+
+    const workId = "wk_p1a_race_item_1";
+    const createAad = buildWorkItemAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      version: 1,
+    });
+    const createSealed = await sealJson(scopeKey, createAad, {
+      title: "Shared work",
+    });
+    expect(
+      (
+        await app.request("/v1/work-ledger/items", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            workId,
+            scopeId,
+            epoch: 1,
+            ciphertext: createSealed.ciphertext,
+            nonce: createSealed.nonce,
+            aad: createAad,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // Hold the same exclusive scope advisory lock used by revokeScopeMember /
+    // createOrRotateScopeEpoch, mark Bob revoked and epoch 1 rotate_required = true,
+    // and launch concurrent writes from both Bob (revoked) and Alice (stale epoch).
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      signalLocked = resolve;
+    });
+
+    const revokeTx = database.db.transaction().execute(async (trx) => {
+      await sql`select pg_advisory_xact_lock(hashtext(${`scope:${scopeId}`}))`.execute(
+        trx,
+      );
+      signalLocked();
+      await lockHeld;
+      await trx
+        .updateTable("scope_members")
+        .set({ revoked_at: new Date() })
+        .where("scope_id", "=", scopeId)
+        .where("user_id", "=", BOB)
+        .execute();
+      await trx
+        .updateTable("scope_epochs")
+        .set({ rotate_required: true })
+        .where("scope_id", "=", scopeId)
+        .where("epoch", "=", 1)
+        .execute();
+    });
+
+    await locked;
+
+    const bobEvId = "ev_bob_racing_revoke";
+    const bobEvAad = buildWorkEventAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      eventId: bobEvId,
+    });
+    const bobEvSealed = await sealJson(scopeKey, bobEvAad, {
+      body: "Racing revoke",
+    });
+
+    const aliceUpdAad = buildWorkItemAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      version: 2,
+    });
+    const aliceUpdSealed = await sealJson(scopeKey, aliceUpdAad, {
+      title: "Racing rotate",
+    });
+
+    const bobWrite = app.request(`/v1/work-ledger/items/${workId}/events`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        eventId: bobEvId,
+        epoch: 1,
+        kind: "comment",
+        ciphertext: bobEvSealed.ciphertext,
+        nonce: bobEvSealed.nonce,
+        aad: bobEvAad,
+      }),
+    });
+
+    const aliceWrite = app.request(`/v1/work-ledger/items/${workId}`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${aliceToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        expectedVersion: 1,
+        epoch: 1,
+        ciphertext: aliceUpdSealed.ciphertext,
+        nonce: aliceUpdSealed.nonce,
+        aad: aliceUpdAad,
+      }),
+    });
+
+    // Give both handlers time to pass initial auth and block on the shared scope lock.
+    await new Promise((r) => setTimeout(r, 80));
+    releaseLock();
+
+    const [, bobRes, aliceRes] = await Promise.all([
+      revokeTx,
+      bobWrite,
+      aliceWrite,
+    ]);
+    // Bob was revoked under the lock -> re-auth fails closed as 404 (no existence oracle).
+    expect(bobRes.status).toBe(404);
+    // Alice's epoch 1 became rotate_required under the lock -> 409 Conflict.
+    expect(aliceRes.status).toBe(409);
   });
 });
