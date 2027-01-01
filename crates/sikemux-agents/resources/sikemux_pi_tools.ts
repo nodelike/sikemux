@@ -166,7 +166,8 @@ function runsCommand(tool: string, input: Record<string, unknown>): boolean {
   switch (tool.slice(SIKEMUX_TOOL_PREFIX.length)) {
     case "process_start":
       return true;
-    case "trigger_add":
+    case "wait_schedule":
+    case "wait":
       return typeof input.check === "string";
     default:
       return false;

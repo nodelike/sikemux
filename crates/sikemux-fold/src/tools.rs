@@ -63,6 +63,32 @@ fn gateway_inner_name(raw_input: Option<&Value>) -> Option<&str> {
         .filter(|inner| !inner.is_empty() && *inner != "call")
 }
 
+/// Maps pre-Phase-4 built-in names saved in historical transcripts onto the
+/// canonical 6-verb spec names so old chats still fold cleanly.
+fn canonical_transcript_tool(name: &str, action: Option<&str>) -> Option<&'static str> {
+    match (name, action) {
+        ("events_wait", _) => Some("wait_on"),
+        ("task", Some("add")) | ("task_add", _) => Some("work_create"),
+        ("task", Some("list") | None) | ("task_list", _) => Some("work_read"),
+        ("task", Some("claim")) | ("task_claim", _) => Some("work_claim"),
+        ("task", Some("update")) | ("task_update", _) => Some("work_update"),
+        ("agent", Some("list")) | ("agent_list", _) => Some("worker_list"),
+        ("agent", Some("send")) | ("agent_send", _) => Some("message"),
+        ("agent", Some("spawn")) | ("agent_spawn", _) => Some("worker_spawn"),
+        ("agent", Some("read")) | ("agent_read", _) => Some("worker_read"),
+        ("agent", Some("wait")) | ("agent_wait", _) => Some("wait_on"),
+        ("agent", Some("close")) | ("agent_close", _) => Some("worker_close"),
+        ("agent", Some("stop")) | ("agent_stop", _) => Some("worker_stop"),
+        ("agent", Some("account")) | ("agent_account", _) => Some("worker_account"),
+        ("agent", Some("sessions")) | ("agent_sessions", _) => Some("worker_sessions"),
+        ("agent", Some("hire")) | ("agent_hire", _) => Some("worker_hire"),
+        ("trigger", Some("add")) | ("trigger_add", _) => Some("wait_schedule"),
+        ("trigger", Some("list") | None) | ("trigger_list", _) => Some("wait_list"),
+        ("trigger", Some("remove")) | ("trigger_remove", _) => Some("wait_cancel"),
+        _ => None,
+    }
+}
+
 /// The tool of ours a call ran: a gateway `call` by the tool it names, a family's by the action
 /// it names, as `browser` with `action: "click"` runs browser_click, else the one it names.
 pub(super) fn sikemux_tool_of<'a>(
@@ -83,7 +109,13 @@ pub(super) fn sikemux_tool_of<'a>(
     } else {
         base
     };
-    match text(args.get("action")) {
+    let action = text(args.get("action"));
+    if ours {
+        if let Some(mapped) = canonical_transcript_tool(name, action) {
+            return Cow::Borrowed(mapped);
+        }
+    }
+    match action {
         Some(action) if ours && FAMILIES.contains(&name) => Cow::Owned(format!("{name}_{action}")),
         _ => Cow::Borrowed(name),
     }
@@ -558,7 +590,10 @@ pub(super) fn reached_agent_names(raw: &Map<String, Value>) -> Vec<String> {
     };
     let args = super::row::arguments(raw.get("rawInput"));
     let tool = sikemux_tool_of(title, raw.get("rawInput"), &args);
-    if !matches!(tool.as_ref(), "agent_spawn" | "agent_send") {
+    if !matches!(
+        tool.as_ref(),
+        "worker_spawn" | "message" | "worker_steer" | "agent_spawn" | "agent_send"
+    ) {
         return Vec::new();
     }
     let Some(answer) = printed(raw.get("rawOutput"), raw.get("content")) else {
@@ -1084,7 +1119,10 @@ fn tool_teammate_ask(
     content: Option<&Value>,
 ) -> Option<TeammateAskDetail> {
     let args = super::row::arguments(raw_input);
-    if sikemux_tool_of(title, raw_input, &args) != "agent_read" {
+    if !matches!(
+        sikemux_tool_of(title, raw_input, &args).as_ref(),
+        "worker_read" | "agent_read"
+    ) {
         return None;
     }
     let answer_json = printed(raw_output, content)?;
@@ -1161,7 +1199,10 @@ fn sent(title: &str, input: Option<&Value>) -> Option<PartTree> {
 /// What an agent sends another with this call, with the argument key that carried it.
 fn message_field<'a>(title: &str, input: Option<&'a Value>) -> Option<(&'a str, &'a str)> {
     let args = super::row::arguments_in(input)?;
-    if sikemux_tool_of(title, input, args) != "agent_send" {
+    if !matches!(
+        sikemux_tool_of(title, input, args).as_ref(),
+        "message" | "worker_steer" | "agent_send"
+    ) {
         return None;
     }
     ["text", "message", "content", "body", "value"]

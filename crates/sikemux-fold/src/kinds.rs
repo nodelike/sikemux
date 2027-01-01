@@ -158,9 +158,11 @@ fn named(
             })
         }
         "ExitPlanMode" | "EnterPlanMode" => (F::Other, I::Mode, None),
-        "agent_send" | "agent_teammate" | "SendMessage" => (F::Agents, I::Message, agent()),
+        "message" | "worker_steer" | "agent_send" | "agent_teammate" | "SendMessage" => {
+            (F::Agents, I::Message, agent())
+        }
         "send_message" => (F::Agents, I::Message, arg("Recipient")),
-        "agent_spawn" => (F::Agents, I::Start, arg("name")),
+        "worker_spawn" | "agent_spawn" => (F::Agents, I::Start, arg("name")),
         "Agent" | "Task" => (F::Agents, I::Start, arg("subagent_type")),
         "invoke_subagent" => (F::Agents, I::Start, arg("Role").or_else(|| arg("TypeName"))),
         "define_subagent" => (F::Agents, I::Edit, arg("Name")),
@@ -174,15 +176,17 @@ fn named(
             Some("status" | "models") => (F::Agents, I::Read, None),
             _ => (F::Agents, I::Edit, arg("name")),
         },
-        "agent_close" | "agent_stop" => (F::Agents, I::Stop, agent()),
-        "agent_account" => (F::Agents, I::Move, agent()),
-        "agent_hire" => (F::Agents, I::Edit, agent()),
-        "agent_read" | "agent_list" | "agent_sessions" | "ListAgents" => {
-            (F::Agents, I::Read, agent())
+        "worker_close" | "worker_stop" | "agent_close" | "agent_stop" => {
+            (F::Agents, I::Stop, agent())
         }
-        "agent_wait" => (F::Waiting, I::Wait, agent()),
-        "events_wait" | "Monitor" | "ScheduleWakeup" | "schedule" | "process_read"
-        | "task_read" | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
+        "worker_account" | "agent_account" => (F::Agents, I::Move, agent()),
+        "worker_hire" | "agent_hire" => (F::Agents, I::Edit, agent()),
+        "worker_read" | "worker_list" | "worker_sessions" | "agent_read" | "agent_list"
+        | "agent_sessions" | "ListAgents" => (F::Agents, I::Read, agent()),
+        "wait_on" | "agent_wait" => (F::Waiting, I::Wait, agent()),
+        "wait_schedule" | "wait_list" | "wait_cancel" | "wait_barrier" | "events_wait"
+        | "Monitor" | "ScheduleWakeup" | "schedule" | "process_read" | "task_read"
+        | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
         "manage_task" => match arg("Action").as_deref() {
             Some("kill") => (F::Shell, I::Stop, None),
             Some("status") => (F::Waiting, I::Wait, None),
@@ -218,8 +222,9 @@ fn named(
         | "preview_logs" => (F::Browser, I::Read, None),
         "browser_viewport" | "browser_close_tab" | "browser_dialog" | "browser_batch"
         | "browser_handoff" | "resize_window" | "preview_stop" => (F::Browser, I::Use, None),
-        "task_add" | "task_claim" | "task_update" => (F::Trackers, I::Edit, None),
-        "task_list" => (F::Trackers, I::Read, None),
+        "work_create" | "work_claim" | "work_update" | "work_close" | "task_add" | "task_claim"
+        | "task_update" => (F::Trackers, I::Edit, None),
+        "work_read" | "task_list" => (F::Trackers, I::Read, None),
         "memory_add" | "memory_update" | "decide" => (F::Other, I::Edit, None),
         "memory_list" => (F::Other, I::Read, None),
         "sim_tap" | "sim_swipe" | "sim_button" | "sim_touch_path" | "sim_touch2_path" => {

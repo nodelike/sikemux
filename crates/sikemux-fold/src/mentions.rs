@@ -14,7 +14,10 @@ impl Fold {
     ) {
         let args = row::arguments(call.raw_input.as_ref());
         let tool = tools::sikemux_tool_of(&call.title, call.raw_input.as_ref(), &args);
-        if matches!(tool.as_ref(), "agent_spawn" | "agent_send") {
+        if matches!(
+            tool.as_ref(),
+            "worker_spawn" | "message" | "worker_steer" | "agent_spawn" | "agent_send"
+        ) {
             for target in call.row.target.split(',') {
                 if let Some(rest) = target.trim().strip_prefix('@') {
                     let name = rest.split_once(" on ").map_or(rest, |(name, _)| name);

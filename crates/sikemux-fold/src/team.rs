@@ -16,7 +16,7 @@ const MAX_LINE_CHARS: usize = 240;
 pub const REPORT_OPENING: &str = "Finished its turn. Its final answer:";
 /// How a batch of calm worker reports opens, before its worker lines.
 pub const CALM_HEADING: &str =
-    "How turns of agents you started ended, sent by Sikemux; agent_read has the rest:";
+    "How turns of agents you started ended, sent by Sikemux; worker(action: \"read\") has the rest:";
 /// A run this quick says nothing by how long it lasted.
 const MIN_TOOK_MS: u64 = 1000;
 

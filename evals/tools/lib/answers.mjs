@@ -245,14 +245,17 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
     case 'process_stop':
     case 'process_restart':
       return { value: { executionId: args.executionId, status: tool === 'process_stop' ? 'stopped' : 'running' } };
-    case 'events_wait':
+    case 'wait_on':
+      if (args.agents) {
+        return { value: { events: [], cursor: String(++state.cursor), timedOut: true, note: 'Nothing you wait for has happened yet. Wait again with this cursor, or end your turn and let workers wake you.' } };
+      }
       return {
         value: {
           events: [{ kind: 'process.exited', executionId: args.executionId ?? 'exec-eval-1', exitCode: 0 }],
           cursor: String(++state.cursor),
         },
       };
-    case 'trigger_add': {
+    case 'wait_schedule': {
       if (args.process !== undefined && !/^exec-eval-\d+$/.test(String(args.process)))
         return { error: 'process must be an executionId process_start gave in this project' };
       const on = args.process ?? args.agent ?? args.ci;
@@ -261,18 +264,23 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
         : 'When it fires, it sends this chat its prompt, as a message you read like any other.';
       return { value: { trigger: 1, note } };
     }
-    case 'agent_list':
+    case 'worker_list':
       return { value: { project, agents } };
-    case 'agent_send': {
-      const wanted = String(args.to);
+    case 'message':
+    case 'worker_steer': {
+      const wanted = String(args.to ?? '');
+      if (!wanted && args.work_id) {
+        return { value: { id: String(args.work_id), thread: String(args.thread ?? args.work_id), delivery: 'saved_and_notified', next: 'wait_for_update (do_not_retry)' } };
+      }
       const agent = agents.find((one) => one.name.toLowerCase() === wanted.toLowerCase() || one.agentId === wanted);
       if (agent?.you) return { error: 'That agent is you' };
-      if (!agent) return { error: `No open agent is called ${wanted}; agent_list shows the agents you can message` };
+      if (!agent) return { error: `No open agent is called ${wanted}; worker(action: "list") shows the workers you can message` };
       if (args.answers !== undefined && !(agent.asked ?? []).includes(args.answers))
         return { error: `${agent.name} has no open question ${args.answers} that it asked you; it was answered already, or leave out answers to send this as a plain message` };
-      return { value: { to: agent.name, agentId: agent.agentId, delivery: 'newTurn', note: `${agent.name} was idle and started a turn to read this.` } };
+      const id = String(args.work_id ?? agent.agentId);
+      return { value: { id, thread: String(args.thread ?? id), delivery: 'started_turn', next: 'wait_for_update (do_not_retry)' } };
     }
-    case 'agent_spawn':
+    case 'worker_spawn':
       if (args.resume && args.checkout) return { error: 'resume reopens a session where it ran; leave checkout out' };
       return {
         value: {
@@ -281,15 +289,13 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
           cli: args.cli ?? 'claude',
           reportsBack: true,
           note: 'Fern is starting in its own tab and gets your prompt once it is ready. Each time its turn ends, its final answer comes to you as a message.',
-          next: 'Its answer wakes you, so end your turn once your own work is done rather than waiting, polling or calling agent_wait.',
+          next: 'Its answer wakes you, so end your turn once your own work is done rather than waiting or polling.',
         },
       };
-    case 'agent_read':
+    case 'worker_read':
       return { value: { name: args.agent, turns: [], status: 'idle' } };
-    case 'agent_sessions':
+    case 'worker_sessions':
       return { value: { sessions: [] } };
-    case 'agent_wait':
-      return { value: { events: [], cursor: String(++state.cursor), timedOut: true, note: 'Nothing you wait for has happened yet. Wait again with this cursor, or carry on: an agent you started reports to you by itself.' } };
     case 'who_wrote':
       return { value: { target: 'file', path: args.target, commits: [], owners: [{ kind: 'person', name: 'the person', action: 'ask the person' }], note: '' } };
     case 'git_commit':
@@ -317,13 +323,16 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
       return { value: { project, roots: [project], processes: [] } };
     case 'ui_open':
       return { value: { opened: args.kind ?? 'file' } };
-    case 'task_list':
+    case 'work_read':
       return { value: { tasks: [] } };
-    case 'task_add':
-      return { value: { task: 1, title: args.title, status: 'open' } };
-    case 'task_update':
-      if (args.task === undefined && args.asked === undefined) return { error: 'Pass task or asked' };
-      return { value: { task: args.task ?? args.asked, status: args.status ?? 'done', result: args.result ?? null } };
+    case 'work_create':
+      return { value: { work_id: 'work_1', task: 1, title: args.title, status: 'open' } };
+    case 'work_claim':
+      return { value: { work_id: String(args.work_id ?? 'work_1'), status: 'progress' } };
+    case 'work_update':
+    case 'work_close':
+      if (args.work_id === undefined && args.asked === undefined) return { error: 'Pass work_id or asked' };
+      return { value: { work_id: String(args.work_id ?? args.asked), status: args.status ?? 'done', result: args.result ?? null } };
     case 'decide':
       if (!args.text && !args.retire && !args.environments) return { error: 'Say what was decided in text' };
       return { value: { decision: args.decision ?? 377, text: args.text ?? null } };

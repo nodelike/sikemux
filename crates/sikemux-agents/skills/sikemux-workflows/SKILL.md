@@ -5,8 +5,8 @@ description: Editable Sikemux workflow habits for desk browser, artifacts, and a
 
 # Sikemux Workflow Habits
 
-Editable workflow defaults for agents in Sikemux (security, vault, and workspace boundaries are enforced by the kernel; call `guide` for tool topics).
+Editable workflow defaults for agents in Sikemux (call `guide` for tool topics and schemas).
 
-- **Desk browser:** Inspect desk tabs/profiles first, leave tabs the person is typing or paying in alone (`browser` `navigate` with `newTab: true`), and check signed-in inbox or mail connectors yourself for post-submit verification links.
-- **Opening items:** Use `ui_open` to open files (`:line`), diffs, terminals, or mods on desk.
-- **Agents & coordination:** Handle small sequential work inline, reuse warm workers via `agent` (`send`), and use `agent` (`spawn`) for independent, parallel, or long work (do not recurse). If a request fits multiple places, ask which first. Withdraw asks answered in chat via `ask` (`edit`, `withdraw: true`). In Git repositories, message uncommitted-line owners via `agent` (`send`) instead of editing and check `who_wrote` before `git log`, `gh`, or CI APIs.
+- **Desk browser:** Use `call` `browser` (WebKit signed in); inspect desk tabs/profiles first, leave tabs the person is typing or paying in alone (`newTab: true`), and check signed-in inbox or mail connectors for verification links.
+- **Opening items:** Use `call` `ui_open` to open files (`:line`), diffs, terminals, or mods on desk.
+- **Coordination:** Handle small sequential work inline, reuse warm workers via `message`, and use `worker` (`spawn`) for independent, parallel, or long work (do not recurse). Withdraw asks answered in chat via `ask` (`edit`, `withdraw: true`). In Git repositories, message uncommitted-line owners via `message` instead of overwriting and check `call` `who_wrote` before `git log` or CI APIs.

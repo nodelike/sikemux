@@ -113,27 +113,45 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `doc read` | Read XLSX, DOCX, or PDF text/metadata. |
 | `doc write` | Create/update .xlsx workbooks or .docx documents. |
 
-## events
+## work
 
 | Tool | What it does |
 |---|---|
-| `events_wait` | Wait for process, UI, file, pid. |
+| `work create` | Create work or send an E2EE teammate work request. |
+| `work read` | Read one work item by work_id or list open work. |
+| `work update` | Update a work item by work_id. |
+| `work claim` | Claim a work item by work_id. |
+| `work close` | Close a work item as done or dropped. |
 
-## agent
+## message
 
 | Tool | What it does |
 |---|---|
-| `agent list` | List agents, hosts, teammates. |
-| `agent send` | Message an agent. |
-| `agent spawn` | Start an agent. |
-| `agent sessions` | Search past agent sessions. |
-| `agent read` | Read an agent, ask a local agent aside, or ask a teammate via active A2A. |
-| `agent wait` | Wait until agents stop. |
-| `agent close` | Close agents. |
-| `agent stop` | Stop your agents' turns now. |
-| `agent account` | Move agents' chats to another account. |
-| `agent hire` | @Chief: create a standing-work owner. |
-| `agent teammate` | Send typed Story Deck work_request (with pages/files), artifact, or status to teammate. |
+| `message` | Post a team note or reply on a work_id thread or to a teammate/agent. |
+
+## worker
+
+| Tool | What it does |
+|---|---|
+| `worker spawn` | Spawn child worker(s) bound to a work_id. |
+| `worker list` | List workers, hosts, teammates. |
+| `worker read` | Read a worker, ask a local worker aside, or ask a teammate. |
+| `worker steer` | Steer a running worker or wake an idle one. |
+| `worker stop` | Stop workers' turns now. |
+| `worker close` | Close workers. |
+| `worker sessions` | Search past worker sessions. |
+| `worker account` | Move workers' chats to another account. |
+| `worker hire` | @Chief: create a standing-work owner. |
+
+## wait
+
+| Tool | What it does |
+|---|---|
+| `wait on` | Short wait (\<=50s) for a worker, process, file, pid, or events. |
+| `wait schedule` | Wake chat later on timer, check, CI, process, worker, mail, webhook, or work_id. |
+| `wait list` | List active waits and schedules. |
+| `wait cancel` | Cancel a scheduled wait. |
+| `wait barrier` | Multi-party wait barrier (all_of, any_of, quorum) on a work_id with delegation and chasers. |
 
 ## who
 
@@ -157,16 +175,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `ask` | Ask lead/person/teammate. |
-
-## task
-
-| Tool | What it does |
-|---|---|
-| `task add` | Add a task. |
-| `task list` | List tasks. |
-| `task claim` | Claim a task. |
-| `task update` | Change a task. |
+| `ask` | Raise a Decision card to a person, teammate, contact, or group. |
 
 ## decide
 
@@ -189,14 +198,6 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `research ingest` | Save a primary source (projects trusted bodies to mirror). |
 | `research read_source` | Read an anchored/paginated source excerpt (taint-enforced). |
 | `research save` | Create, update (deltas or markdown/fromFile CAS), or retire a Topic Card. |
-
-## trigger
-
-| Tool | What it does |
-|---|---|
-| `trigger add` | Prompt this chat later. |
-| `trigger list` | List your triggers. |
-| `trigger remove` | Stop a trigger. |
 
 ## git
 
@@ -273,7 +274,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
 | `external_request_reply` | Post an E2EE sender follow-up message, revised artifact, or file attachments into an active external approval thread. |
 | `external_request_status` | Update live agent status (idle or working) and optional page revision on an active external approval thread. |
-| `external_request_read` | Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present. |
+| `external_request_read` | Read and decrypt an external approval thread and optional attachment; marks session untrusted. |
 
 ## microsoft
 
@@ -333,16 +334,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `org policies` | Read org/RBAC/autonomy policies, OIDC mappings, repos, git connections, federations. |
 | `org plan` | Validate ops, tier, blast radius, and diff before apply. |
 | `org apply` | Execute planId (Tier B blocks on human approval). |
-| `org project_access` | Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply. |
+| `org project_access` | Org project access & stakeholder directory: lookup, contacts, metadata, requests, grants. |
 
 ## stakeholder
 
 | Tool | What it does |
 |---|---|
-| `stakeholder_contacts` | Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:\<id> records with freeform organization/role/focus/owns/notes. |
-
-## work
-
-| Tool | What it does |
-|---|---|
-| `work_wait` | Multi-party WorkWait barriers (all_of, any_of, quorum) across member:\<id>, contact:\<id>, ask:\<id>, request:\<token>, trigger:\<id> with atomic delegation and bounded auto-chaser reminders. |
+| `stakeholder_contacts` | Zero-PII external contacts store: list, get, upsert, delete, or resolve contact:\<id> records. |

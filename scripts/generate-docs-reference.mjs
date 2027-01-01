@@ -279,45 +279,19 @@ const spaceChiefTemplate = extractRustString(
   .replaceAll("{space_name}", "<space>")
   .replaceAll("{SEAT_RULES}", seatRules);
 
-const processesSection = manifestSrc.slice(
-  manifestSrc.indexOf("let processes_line = if git {"),
-);
-const processesLineGit = extractRustString(
-  processesSection,
-  "let processes_line = if git {",
-  "manifest.rs processes_line (git)",
-);
-const processesLineNonGit = extractRustString(
-  processesSection,
-  "} else {",
-  "manifest.rs processes_line (non-git)",
-);
-const agentsSection = manifestSrc.slice(
-  manifestSrc.indexOf("let agents_line = if git {"),
-);
-const agentsLineGit = extractRustString(
-  agentsSection,
-  "let agents_line = if git {",
-  "manifest.rs agents_line (git)",
-);
-const agentsLineNonGit = extractRustString(
-  agentsSection,
-  "} else {",
-  "manifest.rs agents_line (non-git)",
-);
-const baseToolInstructionsTemplate = extractRustString(
-  agentsSection,
-  "let mut instructions = format!(",
+const baseToolInstructionsNonGit = extractRustString(
+  manifestSrc,
+  "pub fn instructions_for_workspace",
   "manifest.rs instructions_for_workspace",
 )
   .replaceAll("{guide}", "guide")
   .replaceAll("{GATEWAY_CALL}", "call");
-const baseToolInstructions = baseToolInstructionsTemplate
-  .replaceAll("{processes_line}", processesLineGit)
-  .replaceAll("{agents_line}", agentsLineGit);
-const baseToolInstructionsNonGit = baseToolInstructionsTemplate
-  .replaceAll("{processes_line}", processesLineNonGit)
-  .replaceAll("{agents_line}", agentsLineNonGit);
+const gitToolLine = extractRustString(
+  manifestSrc,
+  "if git {\n        instructions.push_str(",
+  "manifest.rs git line",
+).trimStart();
+const baseToolInstructions = `${baseToolInstructionsNonGit}\n${gitToolLine}`;
 const simulatorToolLine = extractRustString(
   manifestSrc,
   "if simulator {\n        instructions.push_str(",

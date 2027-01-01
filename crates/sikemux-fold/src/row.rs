@@ -86,12 +86,15 @@ pub(super) fn name_agents(
     let ours = spec(&name).is_some();
     if !ours
         || !matches!(tool.row.family, ToolFamily::Agents | ToolFamily::Waiting)
-        || matches!(name.as_ref(), "agent_list" | "agent_sessions")
+        || matches!(
+            name.as_ref(),
+            "agent_list" | "agent_sessions" | "worker_list" | "worker_sessions"
+        )
     {
         return;
     }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim);
-    if name == "agent_read" {
+    if matches!(name.as_ref(), "agent_read" | "worker_read") {
         if let Some(ask_row) = output.and_then(|answer| teammate_ask_row(answer, &args)) {
             let target = match (&ask_row.agent, &ask_row.target) {
                 (Some(agent), _) => format!("{} · @{agent}", ask_row.person.name),
@@ -122,9 +125,13 @@ pub(super) fn name_agents(
     let found = from_output.or_else(|| {
         let agents = agents?;
         match (name.as_ref(), text("resume"), text("title")) {
-            ("agent_spawn", Some(session), _) => agents.called(session).map(|found| vec![found]),
-            ("agent_spawn", None, Some(task)) => agents.hired(task).map(|found| vec![found]),
-            ("agent_spawn", None, None) => None,
+            ("agent_spawn" | "worker_spawn", Some(session), _) => {
+                agents.called(session).map(|found| vec![found])
+            }
+            ("agent_spawn" | "worker_spawn", None, Some(task)) => {
+                agents.hired(task).map(|found| vec![found])
+            }
+            ("agent_spawn" | "worker_spawn", None, None) => None,
             _ => called(&args, agents.as_ref()),
         }
     });
@@ -138,7 +145,7 @@ pub(super) fn name_agents(
         if let Some(verb) = &row.verb {
             row.activity = Some(activity(verb, &target));
         }
-        if name == "agent_spawn" {
+        if matches!(name.as_ref(), "agent_spawn" | "worker_spawn") {
             row.model = found
                 .first()
                 .and_then(|(id, _)| agents.and_then(|agents| agents.model(id)))
@@ -160,7 +167,7 @@ pub(super) fn name_agents(
         if let Some(verb) = &row.verb {
             row.activity = Some(activity(verb, &target));
         }
-        if name == "agent_spawn" && row.model.is_none() {
+        if matches!(name.as_ref(), "agent_spawn" | "worker_spawn") && row.model.is_none() {
             row.model = output_model.or_else(|| text("model").map(str::to_owned));
         }
         row.subject = Some(target.clone());
@@ -226,10 +233,10 @@ pub(super) fn agent_arg_value(args: &Map<String, Value>) -> Option<&Value> {
 fn agent_arg_value_for<'a>(tool_name: &str, args: &'a Map<String, Value>) -> Option<&'a Value> {
     agent_arg_value(args).or_else(|| {
         let extra: &[&str] = match tool_name {
-            "agent_read" => &["name", "id"],
-            "agent_send" | "agent_close" | "agent_stop" | "agent_wait" | "agent_account" => {
-                &["id", "ids"]
-            }
+            "agent_read" | "worker_read" => &["name", "id"],
+            "message" | "worker_steer" | "worker_close" | "worker_stop" | "wait_on"
+            | "worker_account" | "agent_send" | "agent_close" | "agent_stop" | "agent_wait"
+            | "agent_account" => &["id", "ids"],
             _ => &[],
         };
         lookup_alias(args, extra)
@@ -284,20 +291,20 @@ fn output_agents(tool: &str, answer: &Value) -> (Vec<(Option<String>, String)>, 
             .map(str::to_owned);
         items.push((id, name));
     };
-    let model = (tool == "agent_spawn")
+    let model = matches!(tool, "agent_spawn" | "worker_spawn")
         .then(|| str_of(answer, "model").map(str::to_owned))
         .flatten();
     match tool {
-        "agent_spawn" => {
+        "agent_spawn" | "worker_spawn" => {
             push(
                 str_of(answer, "agentId"),
                 str_of(answer, "name").or_else(|| str_of(answer, "to")),
             );
         }
-        "agent_read" => {
+        "agent_read" | "worker_read" => {
             push(str_of(answer, "agentId"), str_of(answer, "name"));
         }
-        "agent_send" => {
+        "agent_send" | "message" | "worker_steer" => {
             if let Some(sent) = answer.get("sent").and_then(Value::as_array) {
                 for entry in sent {
                     push(str_of(entry, "agentId"), str_of(entry, "to"));
@@ -306,21 +313,21 @@ fn output_agents(tool: &str, answer: &Value) -> (Vec<(Option<String>, String)>, 
                 push(str_of(answer, "agentId"), str_of(answer, "to"));
             }
         }
-        "agent_wait" => {
+        "agent_wait" | "wait_on" => {
             if let Some(waited) = answer.get("agents").and_then(Value::as_array) {
                 for entry in waited {
                     push(str_of(entry, "agentId"), str_of(entry, "name"));
                 }
             }
         }
-        "agent_close" => {
+        "agent_close" | "worker_close" => {
             if let Some(closed) = answer.get("closed").and_then(Value::as_array) {
                 for entry in closed {
                     push(None, entry.as_str());
                 }
             }
         }
-        "agent_stop" => {
+        "agent_stop" | "worker_stop" => {
             for key in ["stopped", "stillStopping"] {
                 if let Some(stopped) = answer.get(key).and_then(Value::as_array) {
                     for entry in stopped {
@@ -329,14 +336,14 @@ fn output_agents(tool: &str, answer: &Value) -> (Vec<(Option<String>, String)>, 
                 }
             }
         }
-        "agent_account" => {
+        "agent_account" | "worker_account" => {
             if let Some(moved) = answer.get("moved").and_then(Value::as_array) {
                 for entry in moved {
                     push(None, entry.as_str());
                 }
             }
         }
-        "agent_hire" => {
+        "agent_hire" | "worker_hire" => {
             push(None, str_of(answer, "agent"));
         }
         _ => {}
@@ -530,7 +537,7 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
     let task = || text("task_id").or_else(|| text("shell_id"));
     let exec_id = matches!(
         called.as_ref(),
-        "process_read" | "process_stop" | "events_wait"
+        "process_read" | "process_stop" | "events_wait" | "wait_on"
     )
     .then(|| resolve_arg_text(called.as_ref(), "executionId", &args))
     .flatten();
@@ -557,7 +564,7 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
             row.activity = Some(activity(verb, &row.target));
         }
     }
-    if called.as_ref() != "events_wait" {
+    if !matches!(called.as_ref(), "events_wait" | "wait_on") {
         return;
     }
     row.detail = match (text("until"), text("file"), text("text")) {
@@ -1688,6 +1695,7 @@ fn aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
         "index" => &["element", "ref", "number"],
         "tabId" => &["tab", "tab_id", "tabid"],
         "trigger" => &["id", "triggerid", "trigger_id"],
+        "work_id" => &["id", "task", "taskid", "task_id", "workid", "work"],
         "task" => &["id", "taskid", "task_id"],
         "decision" => &["id", "decision_id", "decisionid"],
         "target" if tool_name == "who_wrote" => &[
@@ -1702,7 +1710,7 @@ fn aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
         "title"
             if matches!(
                 tool_name,
-                "trigger_add" | "ask" | "page_show" | "page_share"
+                "trigger_add" | "wait_schedule" | "ask" | "page_show" | "page_share"
             ) =>
         {
             &["label"]
@@ -1710,7 +1718,13 @@ fn aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
         "text"
             if matches!(
                 tool_name,
-                "agent_send" | "decide" | "memory_add" | "memory_update" | "signoz_logs"
+                "message"
+                    | "worker_steer"
+                    | "agent_send"
+                    | "decide"
+                    | "memory_add"
+                    | "memory_update"
+                    | "signoz_logs"
             ) =>
         {
             &["message", "content", "body", "value", "what"]
@@ -1742,7 +1756,12 @@ fn resolve_arg_text(tool_name: &str, key: &str, args: &Map<String, Value>) -> Op
             }
         }
     }
-    if matches!(key, "agent" | "agents") || (key == "to" && tool_name.starts_with("agent_")) {
+    if matches!(key, "agent" | "agents")
+        || (key == "to"
+            && (tool_name == "message"
+                || tool_name.starts_with("worker_")
+                || tool_name.starts_with("agent_")))
+    {
         if let Some(value) = agent_arg_value_for(tool_name, args) {
             if let Some(text) = value_text(key, value) {
                 return Some(text);

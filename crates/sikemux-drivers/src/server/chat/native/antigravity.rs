@@ -288,9 +288,9 @@ fn command_label(update: &Value) -> Option<String> {
 /// Appended to Antigravity's system prompt so Sikemux's tools win over colliding Antigravity
 /// built-ins (`schedule`, `<artifacts>`/`brain/`, `file://` links, `send_message`, `swarm`).
 pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
-- Waits & schedules: call Sikemux `trigger` (`action: \"add\"`, not `schedule`) for waits >1 min or recurring schedules so they survive close.\n\
+- Waits & schedules: call Sikemux `wait` (`action: \"schedule\"`, not `schedule`) for waits >1 min or recurring schedules so they survive close.\n\
 - Artifacts & links: ignore `<artifacts>`/`brain/` and `file://`; use bare paths and Sikemux `page`.\n\
-- Teammates: reach Sikemux agents with `agent` (prefix `@`), never `send_message` or `swarm`.";
+- Teammates: reach Sikemux agents with `message`/`worker` (prefix `@`), never `send_message` or `swarm`.";
 
 /// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
 /// request carries the full original choices and headers into Sikemux's question deck.
