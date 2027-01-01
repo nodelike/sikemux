@@ -3477,7 +3477,6 @@
   "{count} people": "{count} 人",
   "{count} people watching": "{count} 人正在观看",
   "{count} photos": "{count} 张照片",
-  "{count} picks": "{count} 次选择",
   "{count} places match": "{count} 处匹配",
   "{count} problems; Sikemux ignores the file until they are fixed.": "{count} 个问题；修复前 Sikemux 会忽略该文件。",
   "{count} project automations active": "{count} 个项目自动化已启用",

@@ -3477,7 +3477,6 @@
   "{count} people": "{count}명",
   "{count} people watching": "{count}명이 보는 중",
   "{count} photos": "사진 {count}장",
-  "{count} picks": "선택 {count}번",
   "{count} places match": "일치하는 위치 {count}곳",
   "{count} problems; Sikemux ignores the file until they are fixed.": "문제 {count}개. 수정될 때까지 Sikemux는 이 파일을 무시합니다.",
   "{count} project automations active": "프로젝트 자동화 {count}개 활성",

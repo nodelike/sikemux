@@ -1,0 +1,82 @@
+[
+  {
+    "when": "look into the slow checkout",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Checkout timeout",
+          "group": "Web",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Checkout wait",
+          "kind": "taste",
+          "question": "How long should checkout wait for the bank before it gives up?",
+          "choices": [
+            {
+              "label": "20 seconds",
+              "detail": "Covers the slowest bank seen this month."
+            },
+            {
+              "label": "Keep 8 seconds",
+              "detail": "Fails fast, and the shopper tries again."
+            }
+          ],
+          "pick": "20 seconds"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "look into moving the store",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Move the store to Frankfurt",
+          "group": "Hosting",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Store move",
+          "kind": "taste",
+          "question": "Should the store move to Frankfurt this weekend?",
+          "choices": [
+            {
+              "label": "Move on Saturday night",
+              "detail": "The quietest hours, and the old store stays ready for a day."
+            },
+            {
+              "label": "Wait for the sale to end",
+              "detail": "No risk to the sale, but pages stay slow for two more weeks."
+            }
+          ],
+          "pick": "Move on Saturday night"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "",
+    "steps": [
+      {
+        "say": "Nothing is stuck. Open asks sit on their Work, so answer them there."
+      }
+    ]
+  }
+]

@@ -90,6 +90,8 @@ pub struct Desks {
     pub(crate) items: HashMap<String, Vec<DeskItem>>,
     /// The mod to show once its core lists it on the agent's desk.
     mod_wanted: Option<WantedMod>,
+    /// What a picture is called on the desk, when its file's own name is only a code.
+    titles: HashMap<PathBuf, String>,
     /// The item each desk shows in front of its pages, while it shows one.
     pub(crate) front: HashMap<String, DeskItem>,
     /// Each desk's tabs, keyed by [`tab_key`], in the order they came onto it.
@@ -524,6 +526,7 @@ impl Desks {
             shells: HashSet::new(),
             pending_shells: HashMap::new(),
             last_front: HashMap::new(),
+            titles: HashMap::new(),
             favicons: Default::default(),
             placed_runs: HashMap::new(),
             runs_read: false,
@@ -1040,6 +1043,11 @@ impl Desks {
 
     fn holds(&self, agent: &str, item: &DeskItem) -> bool {
         (self.items.get(agent)).is_some_and(|items| items.iter().any(|held| held.same(item)))
+    }
+
+    /// What the file at `path` is called on a desk.
+    pub(crate) fn file_title(&self, path: &Path) -> String {
+        (self.titles.get(path).cloned()).unwrap_or_else(|| crate::ui::path::file_name(path))
     }
 
     /// Points the desks' files at `from`, or under it, to the same names under `to`.

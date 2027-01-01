@@ -9,6 +9,7 @@ use sikemux_wire::protocol::PermissionMode;
 
 use super::layout::{gutter_group, match_row, nothing_matches, setting_row};
 use super::PlaybookTab;
+use crate::chat::composer::{mode_icon, mode_label};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_2H, TEXT_SM, TEXT_XS, TEXT_XS_H};
 use crate::ui::{self, Button, Variant};
@@ -22,52 +23,71 @@ struct Rule {
     decides: Option<&'static str>,
 }
 
-/// Inside the team it depends on `mode`, the one new chats start in.
-fn zones(mode: PermissionMode) -> Vec<Rule> {
+/// What an agent does on its own in each of a chat's modes, with `default` the one new chats
+/// start in.
+fn modes(default: PermissionMode) -> Vec<Rule> {
+    let rule = |mode: PermissionMode, words: &'static str| Rule {
+        icon: mode_icon(mode),
+        covers: mode_label(mode),
+        words,
+        decides: (mode == default).then(|| t!("Default for new chats")),
+    };
     vec![
-        Rule {
-            icon: Icon::Users,
-            covers: t!("Inside your team"),
-            words: t!("Agents read, write, run commands and hand work to each other. A chat in Safe mode asks before it acts."),
-            decides: Some(match mode {
-                PermissionMode::WorkspaceWrite => t!("Asks first"),
-                PermissionMode::Auto | PermissionMode::Bypass => t!("No need to ask"),
-            }),
-        },
-        Rule {
-            icon: Icon::LogOut,
-            covers: t!("Leaving your team"),
-            words: t!("Nothing goes out, goes live or gets paid for until someone here agrees."),
-            decides: Some(t!("A person says yes")),
-        },
+        rule(
+            PermissionMode::WorkspaceWrite,
+            t!("Asks before every command and file change."),
+        ),
+        rule(
+            PermissionMode::Auto,
+            t!("Goes ahead on its own. Asks before publishing, paying, giving access or pushing commits, and refuses dangerous commands."),
+        ),
+        rule(
+            PermissionMode::Bypass,
+            t!("Never asks before a command or a file change, and nothing checks them first."),
+        ),
     ]
 }
 
-fn exits() -> Vec<Rule> {
+/// What the core checks when an agent uses Sikemux's own tools, whatever mode its chat is in.
+fn checks() -> Vec<Rule> {
+    let person = || Some(t!("A person decides"));
+    let never = || Some(t!("Always refused"));
     vec![
         Rule {
             icon: Icon::Globe,
-            covers: t!("The outside world"),
-            words: t!("Sending a message, a file or a post to anyone who isn't on your team."),
-            decides: None,
+            covers: t!("Sending things out"),
+            words: t!("Sending an email, sharing a page, or asking something of another organization."),
+            decides: person(),
         },
         Rule {
             icon: Icon::CreditCard,
-            covers: t!("Live systems, money, and no way back"),
-            words: t!("Changing what customers use, spending money, or deleting something for good."),
-            decides: None,
+            covers: t!("Money and access"),
+            words: t!("Steps in the browser that look like a payment, a permission screen or a security check."),
+            decides: person(),
         },
         Rule {
             icon: Icon::Building,
-            covers: t!("Between organizations, or personal and work"),
-            words: t!("Taking a secret or a file from one side to the other."),
-            decides: None,
+            covers: t!("Projects and organizations"),
+            words: t!("Changing how one is set up."),
+            decides: person(),
         },
         Rule {
             icon: Icon::Key,
-            covers: t!("Passwords and devices"),
-            words: t!("Using a saved password anywhere but the exact site it was saved for. A device you removed gets nothing, and commands that wreck a host never run."),
-            decides: None,
+            covers: t!("Saved passwords"),
+            words: t!("Filling one on a site other than the one it was saved for."),
+            decides: never(),
+        },
+        Rule {
+            icon: Icon::Lock,
+            covers: t!("Between organizations"),
+            words: t!("Writing from one organization's work into another's."),
+            decides: never(),
+        },
+        Rule {
+            icon: Icon::Warning,
+            covers: t!("Commands that can't be undone"),
+            words: t!("Wiping a disk, dropping a database or force-pushing main."),
+            decides: never(),
         },
     ]
 }
@@ -117,9 +137,9 @@ pub(super) fn filter_count(
     cx: &App,
 ) -> usize {
     people(bench, folder, query, cx).len()
-        + matching(zones(mode(bench)), query).len()
+        + matching(modes(mode(bench)), query).len()
         + trust::count(playbook, query)
-        + matching(exits(), query).len()
+        + matching(checks(), query).len()
 }
 
 /// The Team & Safety tab: who is in the project, and when an agent needs a person's yes.
@@ -186,25 +206,25 @@ pub(super) fn page(
         ));
     }
 
-    let mut trust: Vec<AnyElement> = (matching(zones(mode(bench)), query).into_iter())
+    let mut trust: Vec<AnyElement> = (matching(modes(mode(bench)), query).into_iter())
         .map(|rule| rule_row(rule, cx))
         .collect();
     trust.extend(trust::rows(
         bench, playbook, folder, query, narrow, this, cx,
     ));
-    let always: Vec<AnyElement> = (matching(exits(), query).into_iter())
+    let checked: Vec<AnyElement> = (matching(checks(), query).into_iter())
         .map(|rule| rule_row(rule, cx))
         .collect();
     for (title, desc, rows) in [
         (
             t!("Trust"),
-            t!("When agents go ahead, and when a person decides."),
+            t!("How much an agent asks is set by its chat's mode."),
             trust,
         ),
         (
-            t!("Always asks"),
-            t!("The only times an agent must stop and ask, whatever mode its chat is in."),
-            always,
+            t!("Checked in every mode"),
+            t!("When agents use Sikemux's own tools, like email and the browser. YOLO can't skip these."),
+            checked,
         ),
     ] {
         if rows.is_empty() {

@@ -720,7 +720,10 @@ pub(super) fn pane(
         .child(match (table, slides) {
             (Some(table), _) => sheet_bar(this, key, viewer, table, cx),
             (None, Some(slides)) => deck_bar(this, key, viewer, slides, cx),
-            (None, None) => bar(this, key, viewer, cx).into_any_element(),
+            (None, None) => {
+                let name = bench.desks.read(cx).file_title(path);
+                bar(this, key, viewer, name, cx).into_any_element()
+            }
         })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
         .children(table.map(|table| status_bar(this, table, cx)))
@@ -1534,10 +1537,15 @@ fn deck_share(
 /// The bar over a viewer: the file's name, size and type, the picture's
 /// zoom, and buttons that read it again, open it in its own app, or show it
 /// in Finder.
-fn bar(this: &Entity<Workbench>, key: &FileKey, viewer: &Viewer, cx: &App) -> impl IntoElement {
+fn bar(
+    this: &Entity<Workbench>,
+    key: &FileKey,
+    viewer: &Viewer,
+    name: String,
+    cx: &App,
+) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
     let path = key.path.as_path();
-    let name = crate::ui::path::file_name(path);
     let about = viewer.about.as_ref();
     let zoom = |id: &'static str, label: &'static str, to: fn(f32) -> Option<f32>| {
         let (this, key) = (this.clone(), key.clone());

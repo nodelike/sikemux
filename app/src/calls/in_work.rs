@@ -1,7 +1,7 @@
 //! An open ask as its Work shows it: on the Work's own page with no card around it, settled from
 //! the one composer under that page.
 
-use gpui_kit::{AnyElement, ClickEvent, Div, StatefulInteractiveElement};
+use gpui_kit::{AnyElement, ClickEvent, Div, Role, StatefulInteractiveElement, TestSupportExt};
 use sikemux_view::calls::{
     ApprovalPreview, ApprovalRecipient, ApprovalRecipientRole, ApprovalRecipientScope, CallOption,
 };
@@ -19,6 +19,10 @@ const PICTURES_ROOMY: f32 = 520.;
 /// The tallest a picture on the ask stands.
 const PICTURE_TALLEST: f32 = 212.;
 const SETTLE_HEIGHT: f32 = 30.;
+/// The most lines of evidence shown whole, and how many of a longer list stand until the rest is
+/// asked for, so the choices stay in sight.
+const EVIDENCE_WHOLE: usize = 3;
+const EVIDENCE_FIRST: usize = 2;
 
 /// Whether `call` is answered by one of a few named ways, which stand in the composer, in place
 /// of a choice over it.
@@ -53,6 +57,10 @@ pub(super) fn settle_buttons(
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
 ) -> Vec<AnyElement> {
+    // Nothing to settle until the new version is here, but by words or after "Answer anyway".
+    if settles.waiting && !written {
+        return Vec::new();
+    }
     let button = |option: Option<&str>, words: SharedString, variant: Variant| {
         let (bench, id, owner) = (bench.clone(), call.id.clone(), owner.to_owned());
         let option = option.map(str::to_owned);
@@ -76,7 +84,7 @@ pub(super) fn settle_buttons(
     };
     let keys = keys.text_color(match settles.sending {
         true => t.text_tertiary,
-        false => t.on_accent.opacity(0.7),
+        false => t.on_accent,
     });
     if in_ways(call) {
         let Some(first) = first_way(call) else {
@@ -199,7 +207,7 @@ impl Workbench {
             "up" => Press::Up,
             "down" => Press::Down,
             digit => match digit.parse::<usize>() {
-                Ok(digit @ 1..=9) => Press::Choose(digit),
+                Ok(digit @ 1..=9) => Press::Choose(digit - 1),
                 _ => return false,
             },
         };
@@ -208,9 +216,11 @@ impl Workbench {
 }
 
 /// One more ask open on a Work, on a line: who asks, the question, and its age or when it comes
-/// back. A click has the Work show it, through `show`.
+/// back. A click has the Work show it, through `show`. It lights up to the round corners of the
+/// frame it is the first or the last of.
 pub(crate) fn also_row(
     call: &PersonCall,
+    (first, last): (bool, bool),
     bench: &WeakEntity<Workbench>,
     show: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
@@ -239,6 +249,7 @@ pub(crate) fn also_row(
         _ => ui::mark(&call.asker.cli, 14., cx).into_any_element(),
     };
     let quiet = snoozed.is_some();
+    let corner = theme::radius_3() - px(1.);
     div()
         .id(SharedString::from(format!("work-also-{}", call.id)))
         .role(gpui::Role::Button)
@@ -249,6 +260,8 @@ pub(crate) fn also_row(
         .items_center()
         .gap(px(10.))
         .text_size(theme::ui_text(theme::TEXT_SM))
+        .when(first, |row| row.rounded_t(corner))
+        .when(last, |row| row.rounded_b(corner))
         .hover(move |row| row.bg(hover))
         .clicks(move |_, window, cx| show(window, cx))
         .child(
@@ -297,12 +310,13 @@ pub(super) fn ask(
 ) -> Div {
     let Through { cards, .. } = through;
     let t = Tokens::get(cx).clone();
-    let (chosen, sending, waiting) = {
+    let (chosen, sending, waiting, evidence_open) = {
         let cards = cards.read(cx);
         (
             cards.chosen(call),
             cards.sending(&call.id),
             cards.waits_for_update(call),
+            cards.evidence_open(&call.id),
         )
     };
     let tail = aside(call, through, &t, cx);
@@ -330,7 +344,17 @@ pub(super) fn ask(
             let drawn = prose.pen.markdown(id, context, window, cx);
             prose.selectable(prose::block(drawn)).mt(SPACE_2)
         });
+    let lines = prose.rendered.evidence.len();
+    let folded = match lines > EVIDENCE_WHOLE {
+        true => lines - EVIDENCE_FIRST,
+        false => 0,
+    };
+    let evidence_shown = match evidence_open {
+        true => lines,
+        false => lines - folded,
+    };
     let evidence: Vec<Div> = (prose.rendered.evidence.iter().enumerate())
+        .take(evidence_shown)
         .map(|(ix, evidence)| {
             let id = SharedString::from(format!("work-ask-evidence-{ix}-{}", call.id));
             let style = &prose.styles.evidence;
@@ -351,6 +375,8 @@ pub(super) fn ask(
                 .child(prose.selectable(prose::block(drawn)).flex_1())
         })
         .collect();
+    let more_evidence =
+        (folded > 0).then(|| evidence_toggle(call, folded, evidence_open, cards, &t));
     let against = prose.against_row(
         SharedString::from(format!("work-ask-against-{}", call.id)),
         window,
@@ -402,6 +428,7 @@ pub(super) fn ask(
         .children(stands)
         .children(context)
         .children(evidence)
+        .children(more_evidence)
         .children(against.map(|against| div().mt(SPACE_2).child(against)))
         .children(letter)
         .children(held)
@@ -409,7 +436,43 @@ pub(super) fn ask(
         .children(runs.map(|runs| runs.mt(SPACE_3)))
         .children(updating)
         .children(choices)
-        .children(takeover(call, sending, through, cx))
+        .children(
+            (!waiting)
+                .then(|| takeover(call, sending, through, cx))
+                .flatten(),
+        )
+}
+
+/// Shows the `folded` lines of evidence past the first ones, or puts them away again.
+fn evidence_toggle(
+    call: &PersonCall,
+    folded: usize,
+    open: bool,
+    cards: &Entity<Cards>,
+    t: &Tokens,
+) -> Div {
+    let words: SharedString = match open {
+        true => t!("Show less").into(),
+        false => t!("Show {count} more", count = folded).into(),
+    };
+    let (cards, id, ink) = (cards.clone(), call.id.clone(), t.text_primary);
+    div().mt(px(6.)).pl(px(20.)).flex().child(
+        div()
+            .id(SharedString::from(format!("work-ask-evidence-more-{id}")))
+            .role(Role::Button)
+            .aria_label(words.clone())
+            .test_support()
+            .cursor_pointer()
+            .text_size(theme::ui_text(theme::TEXT_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.accent)
+            .hover(move |it| it.text_color(ink))
+            .child(words)
+            .clicks(move |_, _, cx| {
+                cx.stop_propagation();
+                cards.update(cx, |cards, cx| cards.toggle_evidence(&id, cx));
+            }),
+    )
 }
 
 /// The quiet end of the line that says who asks: what the ask is, Snooze, and the rest of what
@@ -541,11 +604,16 @@ fn choice(
     call: &PersonCall,
     option: &CallOption,
     on: bool,
-    row: AnyElement,
+    row: BaseButton,
     tall: f32,
     through: Through,
     t: &Tokens,
 ) -> AnyElement {
+    let corner = theme::radius_3() - px(1.);
+    let row = match option.picture {
+        Some(_) => row.rounded_b(corner),
+        None => row.rounded(corner),
+    };
     let shown = option.picture.as_deref().map(|path| {
         let id = SharedString::from(format!("work-choice-picture-{}-{}", call.id, option.id));
         let title = option.label.clone();
@@ -591,7 +659,7 @@ fn looks_at(
             let _ = bench.update(cx, |bench, cx| match here {
                 true => {
                     let desk = bench.desk_showing(&place, &call);
-                    bench.open_picture_in_tab(&desk, path.clone(), title.to_string(), cx);
+                    bench.open_picture_on_desk(&desk, path.clone(), &title, cx);
                 }
                 false => {
                     let shown = Picture::File(path.clone());
@@ -602,19 +670,26 @@ fn looks_at(
     }
 }
 
-/// Who a message goes to: a teammate by name, anyone else with the address it reaches them at.
+/// Who a message goes to: a teammate by name alone, anyone else with the address it reaches them
+/// at.
 fn reaches(call: &PersonCall, ix: usize, person: &ApprovalRecipient, t: &Tokens) -> Div {
+    let teammate = person.scope == ApprovalRecipientScope::Internal;
     let named = (person.member_name.as_ref())
         .or(person.display.as_ref())
-        .unwrap_or(&person.address);
-    let hidden = person.scope != ApprovalRecipientScope::Internal && *named != person.address;
+        .filter(|name| !name.trim().is_empty() && !(teammate && name.contains('@')));
+    let hidden = !teammate && named.is_some_and(|name| *name != person.address);
+    let named = match named {
+        Some(name) => name.clone(),
+        None if teammate => t!("Teammate").to_owned(),
+        None => person.address.clone(),
+    };
     let id = |part: &str| SharedString::from(format!("work-ask-mail-{part}-{ix}-{}", call.id));
     div()
         .flex()
         .flex_wrap()
         .items_center()
         .gap_x(px(6.))
-        .child(selectable::plain(id("name"), named.clone()))
+        .child(selectable::plain(id("name"), named))
         .children(hidden.then(|| {
             div()
                 .text_color(t.text_tertiary)
@@ -775,13 +850,14 @@ fn being_updated(call: &PersonCall, waiting: bool, through: Through, cx: &mut Ap
     )
 }
 
-/// What ends a takeover, while the tab it handed over is on the person's desk.
+/// What ends a takeover, while the tab it handed over is on the person's desk and the desk's own
+/// bar, with the same two buttons, is out of sight.
 fn takeover(call: &PersonCall, sending: bool, through: Through, cx: &App) -> Option<Div> {
     let bench = through.bench;
     let tab = call.tab.as_ref()?;
     let strong = bench.upgrade()?;
     let state = tab_takeover_state(strong.read(cx), through.target.place(), tab, cx);
-    if state != TabTakeoverState::Projected {
+    if state != TabTakeoverState::Projected || strong.read(cx).hands_back_on_desk(&tab.tab_id, cx) {
         return None;
     }
     let (ask, owner, held) = (call.id.clone(), tab.agent_id.clone(), tab.tab_id.clone());

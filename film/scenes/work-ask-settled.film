@@ -1,0 +1,45 @@
+# A Work right after its ask is settled: the ask leaves the page, the Work runs again and a toast
+# says what was chosen. One settled by its button in Dark, one in Light by keys alone.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-settled.json
+project storefront shop-site
+chat Yuno
+title "Cart prices"
+say "Look into the cart prices"
+settle 4
+chat Rimuru
+title "Sale banner"
+say "Pick the sale banner"
+settle 4
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Faster cart prices"
+settle 3
+click "Redis"
+settle 1
+snap work-ask-settling-dark
+click "Go with this"
+settle 2
+snap work-ask-settled-dark
+key cmd-alt-7
+settle 2
+prefer themeId aura-day
+settle 3
+click "Spring sale banner"
+settle 3
+key 1
+settle 1
+snap work-ask-settling-light
+key cmd-enter
+settle 2
+snap work-ask-settled-light

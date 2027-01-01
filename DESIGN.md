@@ -33,10 +33,19 @@ made for other apps.
   your own words…` and `Go with this`. It sits on the card surface (`surface_card`: white in a
   light theme, the raised step in a dark one) with one hairline, never a tint of warn or accent.
   Its own page only gives it more room: a banner, a bigger question and the whole context.
-- Inside its Work an ask has no card. It is the top of the page's one column: who, the question,
-  what is attached, the choices, each in its own hairline. An artifact, link or live tab is a row
-  that opens on the desk beside the Work, never a preview in it; a choice's picture opens there
-  too, without choosing it. Other asks on that Work are rows under it, `Also on this work`.
+- Inside its Work an ask has no card. It is the top of the page's one column, its words before
+  what is attached: who, the question, the context, the evidence, what would be sent, the rows,
+  what would run, then the choices, each in its own hairline. An artifact, link or live tab is a
+  row that opens on the desk beside the Work, never a preview in it; a picture opens there too, in
+  our own viewer, without choosing it. Other asks on that Work are rows under it, `Also on this
+  work`.
+- Evidence is a plain line behind a quiet tick, up to three of them. A longer list shows its first
+  two and `Show 5 more`, so the choices stay in sight.
+- A settled ask leaves its Work at once. The Work goes back to `Running`, and a toast says what was
+  chosen, or `Answer sent` for the person's own words. When the Work was that one ask alone, the
+  toast also says it is off the list.
+- `Return unfinished` and `Done` show once: on the bar over the lent tab while that is in sight,
+  on the ask when it is not.
 - What a Work opens stands on the right and the Work takes the chat's place on the left, so the
   thing and the question are read together with one box between them. `Back to the chat` in the
   Work's bar brings the chat back. Closing the last tab gives the Work the desk again, as it stood.
@@ -52,9 +61,10 @@ made for other apps.
   writes to the asker's chat and leaves the ask open, and its hint says so.
 - While an ask's agent works a new version in, its foot says so in one line, dots then the
   agent's and the artifact's own pills, over `Snooze` and `Answer anyway`. Until that is
-  pressed the old preview dims and the option titles and `pick` go quiet, while `Open` and the
-  reasons stay readable. The artifact's name shortens, then its pill gives way to "is updating…",
-  before the line wraps, and no banner goes on top. No count, dot or bell counts the ask.
+  pressed only the person's own words can settle it: no other button shows, the old preview dims
+  and the option titles and `pick` go quiet, while `Open` and the reasons stay readable. The
+  artifact's name shortens, then its pill gives way to "is updating…", before the line wraps, and
+  no banner goes on top. No count, dot or bell counts the ask.
 - An ask's row over the composer, in Asks and under the bell never changes shape while it is being
   updated: same height, bell, asker and words. The dots take the time's place at the far right, and
   `updating` goes before them, with the agent's pill after it when that agent is not the asker. In

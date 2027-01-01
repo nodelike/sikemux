@@ -72,6 +72,8 @@ pub struct Settles {
     pub id: String,
     pub(super) chosen: Option<String>,
     pub(super) sending: bool,
+    /// Its choices wait for the asker to finish updating it.
+    pub(super) waiting: bool,
 }
 
 impl Settles {
@@ -81,6 +83,7 @@ impl Settles {
             id: call.id.clone(),
             chosen: cards.chosen(call).first().cloned(),
             sending: cards.is_answered_optimistically(&call.id),
+            waiting: cards.waits_for_update(call),
         }
     }
 }
@@ -432,12 +435,15 @@ impl Workbench {
     /// Settles the ask over the composer named `owner` with what that composer holds: what ⌘⏎
     /// does there.
     pub(crate) fn settle_from(&mut self, owner: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = (self.composing(owner))
+        let Some((id, waiting)) = (self.composing(owner))
             .and_then(|composing| composing.settles.as_ref())
-            .map(|settles| settles.id.clone())
+            .map(|settles| (settles.id.clone(), settles.waiting))
         else {
             return;
         };
+        if waiting && !is_written(self, owner, cx) {
+            return;
+        }
         let way = (self.call_at(&id)).and_then(|(_, call)| super::in_work::first_way(call));
         self.settle_with(&id, owner, way.as_deref(), window, cx);
     }
@@ -472,11 +478,21 @@ impl Workbench {
         let Some(params) = params else {
             return;
         };
-        let toast = (call.options.iter())
-            .find(|kept| Some(&kept.id) == params.option.as_ref())
-            .filter(|_| call.settles_on_a_pick())
-            .map(|picked| took(call, picked));
-        let sent = self.send_answer(params, toast, cx);
+        let picked = (call.options.iter()).find(|kept| Some(&kept.id) == params.option.as_ref());
+        let said = match picked {
+            Some(picked) if call.settles_on_a_pick() => took(call, picked),
+            picked => {
+                let said = match picked {
+                    Some(picked) => t!("Chose {label}", label = short_option_label(picked)),
+                    None => t!("Answer sent").to_owned(),
+                };
+                match crate::work::ends_with(self, call, cx) {
+                    true => t!("{said} · off your list", said = said),
+                    false => said,
+                }
+            }
+        };
+        let sent = self.send_answer(params, Some(said), cx);
         self.emptied(owner, window, cx);
         let owner = owner.to_owned();
         cx.spawn_in(window, async move |bench, cx| {

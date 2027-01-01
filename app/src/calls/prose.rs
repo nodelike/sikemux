@@ -525,9 +525,11 @@ impl AskProse {
         self.focus.focus(window, cx);
     }
 
-    /// Whether the ask itself has the keys.
-    pub(crate) fn is_focused(&self, window: &Window) -> bool {
-        self.focus.is_focused(window)
+    /// Whether the ask has the keys, or a row or button pressed in it does. A menu open over it
+    /// keeps its own.
+    pub(crate) fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.focus.contains_focused(window, cx)
+            && (window.context_stack().last()).is_some_and(|own| own.contains("CallsProse"))
     }
 
     /// Call `id` down the page that holds it, with what follows a drag across its words.

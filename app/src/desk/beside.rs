@@ -4,7 +4,7 @@ use gpui_kit::{App, Context, WeakEntity};
 use sikemux_view::layout::PaneKind;
 
 use super::render::view_of;
-use super::DeskKind;
+use super::{DeskKind, DisplayedPage};
 use crate::workbench::{PartSet, Workbench};
 
 /// The Work standing in its chat's place, and how its desk stood before.
@@ -41,6 +41,25 @@ impl Workbench {
     /// Whether `agent`'s Work stands in its chat's place.
     pub(crate) fn work_beside(&self, agent: &str, cx: &App) -> bool {
         self.keeping_work() == Some(agent) && self.stored_desk_kind(agent, cx) != DeskKind::Tasks
+    }
+
+    /// Whether the desk in sight shows the lent tab `tab_id` under the bar that hands it back.
+    pub(crate) fn hands_back_on_desk(&self, tab_id: &str, cx: &App) -> bool {
+        let desks = self.desks.read(cx);
+        let Some(agent) = desks.projected_to(tab_id) else {
+            return false;
+        };
+        // A page's own dialog stands where that bar would.
+        let shown = matches!(
+            desks.displayed_page(agent),
+            Some(DisplayedPage::Projected(lent))
+                if lent.tab.id == tab_id && lent.tab.dialog.is_none()
+        );
+        shown
+            && !desks.opening_artifacts.contains_key(agent)
+            && self.desk_in_front(agent)
+            && self.desk_in_sight(agent)
+            && self.desk_kind(agent, cx) == DeskKind::Pages
     }
 
     fn hold_work(&mut self, cx: &App) {

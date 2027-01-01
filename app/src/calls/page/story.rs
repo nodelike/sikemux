@@ -554,7 +554,7 @@ pub(in crate::calls) fn link_tile(
         .rounded(theme::radius_3())
         .border(crate::theme::border())
         .border_color(t.border)
-        .bg(t.surface_composer)
+        .bg(t.surface_card)
         .hover(move |style| style.bg(hover))
         .child(ui::icon(mark, 14.).text_color(t.text_secondary))
         .child(

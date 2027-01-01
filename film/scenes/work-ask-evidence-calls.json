@@ -1,0 +1,63 @@
+[
+  {
+    "id": "evidence-short",
+    "project": "storefront",
+    "title": "Checkout wait",
+    "asker": {
+      "agentId": "",
+      "name": "Yuno",
+      "cli": "claude"
+    },
+    "question": "How long should checkout wait for the bank before it gives up?",
+    "options": [],
+    "canHandBack": false,
+    "raisedAt": 120000,
+    "state": "open",
+    "evidence": [
+      {
+        "what": "41 of 1,208 checkouts ran out of time last week."
+      },
+      {
+        "what": "The slowest bank answered in `14.2 s`."
+      }
+    ]
+  },
+  {
+    "id": "evidence-long",
+    "project": "storefront",
+    "title": "Store move",
+    "asker": {
+      "agentId": "",
+      "name": "Rimuru",
+      "cli": "claude"
+    },
+    "question": "Should the store move to Frankfurt this weekend?",
+    "options": [],
+    "canHandBack": false,
+    "raisedAt": 120000,
+    "state": "open",
+    "evidence": [
+      {
+        "what": "Seven in ten orders come from Germany, France and the Netherlands."
+      },
+      {
+        "what": "A product page takes `1.9 s` from Berlin today and `0.6 s` from the Frankfurt copy."
+      },
+      {
+        "what": "All 318 checks pass on the Frankfurt copy."
+      },
+      {
+        "what": "The orders copied over match the live store, line for line."
+      },
+      {
+        "what": "Going back took 4 minutes in Thursday's practice run."
+      },
+      {
+        "what": "Frankfurt costs $18 more a month."
+      },
+      {
+        "what": "No sale or mail-out is planned for Saturday night."
+      }
+    ]
+  }
+]

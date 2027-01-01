@@ -532,11 +532,8 @@ fn head(
         let shown = lit && front_item.is_some_and(|front| front.same(item));
         let (mark, label) = match item {
             DeskItem::File(path) => {
-                let name = path.file_name().map_or_else(
-                    || path.to_string_lossy().into_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                (crate::files::file_glyph(&name, cx), name)
+                let glyph = crate::files::file_glyph(&crate::ui::path::file_name(path), cx);
+                (glyph, bench.desks.read(cx).file_title(path))
             }
             DeskItem::Terminal {
                 place,

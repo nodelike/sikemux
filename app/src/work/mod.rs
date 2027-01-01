@@ -466,7 +466,7 @@ impl Page {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // What is typed in the composer is words, never the ask's keys.
-        if (self.focus.is_focused(window) || self.ask.is_focused(window))
+        if (self.focus.is_focused(window) || self.ask.has_keys(window, cx))
             && self.ask_key(event, window, cx)
         {
             cx.stop_propagation();
@@ -943,6 +943,14 @@ pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
     crate::calls::project_of(bench, agent)
         .map(|folder| model::project(sources(bench, &folder, cx)))
         .unwrap_or_default()
+}
+
+/// Whether `call`'s Work is that one ask alone, so answering it takes the Work off the board.
+pub(crate) fn ends_with(bench: &Workbench, call: &PersonCall, cx: &App) -> bool {
+    let board = model::project(sources(bench, &call.project, cx));
+    let ends = (board.everything())
+        .any(|item| item.task.is_none() && item.asks.as_slice() == std::slice::from_ref(&call.id));
+    ends
 }
 
 /// How many Works of the project at `folder` need the person.

@@ -3477,7 +3477,6 @@
   "{count} people": "{count} 人",
   "{count} people watching": "{count} 人が閲覧中",
   "{count} photos": "{count} 枚の写真",
-  "{count} picks": "{count} 件の選択",
   "{count} places match": "{count} か所が一致",
   "{count} problems; Sikemux ignores the file until they are fixed.": "{count} 件の問題があります。修正されるまで Sikemux はこのファイルを無視します。",
   "{count} project automations active": "プロジェクトのオートメーション {count} 件が有効",

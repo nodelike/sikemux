@@ -467,20 +467,23 @@ fn also(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opti
     let bench = page.bench.upgrade()?;
     // With no ask shown, the Work's own line tells and opens the one it waits on.
     let told = page.shown_ask(item).or(item.call.as_deref());
-    let rows: Vec<AnyElement> = (item.asks.iter())
+    let calls: Vec<_> = (item.asks.iter())
         .filter(|id| Some(id.as_str()) != told)
-        .filter_map(|id| {
-            let (_, call) = bench.read(cx).call_at(id)?;
+        .filter_map(|id| Some((id, bench.read(cx).call_at(id)?.1)))
+        .collect();
+    let count = calls.len();
+    let rows: Vec<AnyElement> = (calls.into_iter().enumerate())
+        .map(|(at, (id, call))| {
             let (this, id) = (this.clone(), id.clone());
             let show = move |window: &mut Window, cx: &mut App| {
                 let _ = this.update(cx, |page, cx| page.show_ask(&id, window, cx));
             };
-            Some(crate::calls::also_row(call, &page.bench, show, cx))
+            let ends = (at == 0, at + 1 == count);
+            crate::calls::also_row(call, ends, &page.bench, show, cx)
         })
         .collect();
     let t = Tokens::get(cx);
     (!rows.is_empty()).then(|| {
-        let count = rows.len();
         let rows = rows.into_iter().enumerate().map(|(at, row)| {
             div()
                 .when(at > 0, |it| it.border_t_1().border_color(t.line))

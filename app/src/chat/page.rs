@@ -22,6 +22,8 @@ use sikemux_calls::call;
 use sikemux_calls::harness::PageParams;
 
 const ROW_HEIGHT: f32 = 72.;
+/// The corners of the frame around a page's row.
+const FRAME_CORNER: f32 = 10.;
 pub(super) const THUMB_WIDTH: f32 = 136.;
 /// The least a row's picture and its title are left with where the row is short of room.
 const THUMB_NARROW: f32 = 48.;
@@ -156,7 +158,10 @@ pub(super) fn tabs(
             };
             let open = opens_page(&page.id, looks);
             let open_pinned = opens_page_pinned(&page.id, looks);
-            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx).render(cx)
+            let mut row =
+                tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx);
+            row.at_foot = at + 1 == pages.len();
+            row.render(cx)
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)
@@ -176,11 +181,11 @@ pub(crate) fn tab_frame(id: SharedString, rows: Vec<AnyElement>, cx: &App) -> An
         .w_full()
         .flex()
         .flex_col()
-        .rounded(px(10.))
+        .rounded(px(FRAME_CORNER))
         .overflow_hidden()
         .border(crate::theme::border())
         .border_color(t.border)
-        .bg(t.surface_raised)
+        .bg(t.surface_card)
         .children(rows)
         .into_any_element()
 }
@@ -232,6 +237,8 @@ pub(crate) fn tab_row_with_pin(
         actions: None,
         button: Some((t!("Open").into(), Icon::Presentation)),
         below_another,
+        at_top: !below_another,
+        at_foot: true,
         open: Some(open),
         open_pinned,
     }
@@ -241,6 +248,7 @@ pub(crate) fn tab_row_with_pin(
 /// `status`, then `actions` and `button`, which runs `open`, as a click anywhere on the row
 /// does. With no `open`, the row only shows. The row is a hover group named by its `id`. A
 /// long `title` goes on to a second line where it `wraps`, and is cut short where it does not.
+/// A row `at_top` or `at_foot` of its frame lights up to the frame's own round corners.
 pub(crate) struct Row {
     pub id: SharedString,
     pub thumb: AnyElement,
@@ -252,6 +260,8 @@ pub(crate) struct Row {
     pub actions: Option<AnyElement>,
     pub button: Option<(SharedString, Icon)>,
     pub below_another: bool,
+    pub at_top: bool,
+    pub at_foot: bool,
     pub open: Option<Opens>,
     pub open_pinned: Option<Opens>,
 }
@@ -270,6 +280,8 @@ impl Row {
             actions,
             button,
             below_another,
+            at_top,
+            at_foot,
             open,
             open_pinned,
         } = self;
@@ -325,6 +337,8 @@ impl Row {
             .when(below_another, |row| {
                 row.border_t(crate::theme::border()).border_color(t.border)
             })
+            .when(at_top, |row| row.rounded_t(px(FRAME_CORNER - 1.)))
+            .when(at_foot, |row| row.rounded_b(px(FRAME_CORNER - 1.)))
             .when_some(open.clone(), |row, open| {
                 row.role(gpui::Role::Button)
                     .aria_label(title.clone())

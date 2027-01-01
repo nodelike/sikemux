@@ -22,7 +22,7 @@ fn offers<'a>(
         .flat_map(|playbook| &playbook.graduation_candidates)
         .filter(move |offer| {
             let hay = format!(
-                "trust stop asking {} {} {}",
+                "trust suggest a rule stop asking {} {} {}",
                 offer.proposed_rule, offer.sample_question, offer.picked_label
             );
             match_row(query, &hay.to_lowercase())
@@ -30,7 +30,10 @@ fn offers<'a>(
 }
 
 fn shows_threshold(query: &str) -> bool {
-    match_row(query, "trust offer to stop asking picks match decide")
+    match_row(
+        query,
+        "trust suggest a rule stop asking after answers match pick decide",
+    )
 }
 
 pub(super) fn count(playbook: Option<&Playbook>, query: &str) -> usize {
@@ -58,8 +61,8 @@ pub(super) fn rows(
         let (this_thr, pol_thr) = (this.clone(), policy.clone());
         let pill = clickable_pill(
             "home-trust-min-picks",
-            t!("{count} picks", count = min_picks),
-            true,
+            t!("Change"),
+            false,
             move |_, cx| {
                 let mut next = pol_thr.clone();
                 next.auto_graduate_min_picks = cycle_u32(min_picks, &[8, 5, 12, 16]);
@@ -68,7 +71,7 @@ pub(super) fn rows(
                     save_attention_policy(
                         bench,
                         next,
-                        t!("Auto-rule threshold set to {count} picks", count = n),
+                        t!("Rules are suggested after {count} answers", count = n),
                         cx,
                     );
                 });
@@ -76,10 +79,10 @@ pub(super) fn rows(
             cx,
         );
         rows.push(setting_row(
-            t!("Offer to stop asking"),
+            t!("Suggest a rule after {count} answers", count = min_picks),
             Some(
                 t!(
-                    "When {pct}% of your picks match the agent's",
+                    "When {pct}% or more match the agent's pick",
                     pct = match_pct
                 )
                 .into(),

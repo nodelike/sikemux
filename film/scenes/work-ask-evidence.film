@@ -1,0 +1,47 @@
+# What an ask rests on, in its Work: two lines in full, then seven folded to the first two and
+# opened. The asks are real; the lines come from the scene, as agents send none yet. Each shot in
+# Dark and in Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-evidence.json
+project storefront shop-site
+chat Yuno
+title "Checkout timeout"
+say "Look into the slow checkout"
+settle 4
+chat Rimuru
+title "Store move"
+say "Look into moving the store"
+settle 4
+calls work-ask-evidence-calls.json
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Checkout timeout"
+settle 3
+snap work-ask-evidence-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-evidence-light
+key cmd-alt-7
+settle 2
+click "Move the store to Frankfurt"
+settle 3
+snap work-ask-evidence-long-light
+prefer themeId aura-noir
+settle 3
+snap work-ask-evidence-long-dark
+click "Show 5 more"
+settle 1
+snap work-ask-evidence-all-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-evidence-all-light

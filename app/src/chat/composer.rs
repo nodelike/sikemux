@@ -482,11 +482,7 @@ impl RenderOnce for Composer {
         let text_size = px(14.5 * self.text_scale);
         let thin = !self.slim && crate::see_through::chat_boxes_thin(&t);
         let hint = self.draft.read(cx).value().is_empty().then(|| {
-            let ink = match thin {
-                true => t.text_tertiary,
-                false => t.text_disabled,
-            };
-            let words = (self.hint.clone(), ink, text_size, self.lines);
+            let words = (self.hint.clone(), t.text_tertiary, text_size, self.lines);
             draft_hint(words, self.suggested, cx)
         });
         let stopping = self.running && !drafted;
@@ -1353,7 +1349,7 @@ fn mode_word(mode: PermissionMode) -> &'static str {
     }
 }
 
-fn mode_label(mode: PermissionMode) -> &'static str {
+pub(crate) fn mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Bypass => "YOLO",
         PermissionMode::Auto => t!("Auto"),
@@ -1369,7 +1365,7 @@ fn mode_about(mode: PermissionMode) -> &'static str {
     }
 }
 
-fn mode_icon(mode: PermissionMode) -> Icon {
+pub(crate) fn mode_icon(mode: PermissionMode) -> Icon {
     match mode {
         PermissionMode::Bypass => Icon::BoltFill,
         PermissionMode::Auto => Icon::ShieldBolt,

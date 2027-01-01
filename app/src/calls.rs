@@ -134,6 +134,8 @@ pub struct Cards {
     answering_anyway: HashMap<String, u64>,
     /// The calls whose command, run on a yes, shows.
     actions_open: HashSet<String>,
+    /// The calls whose whole evidence shows, past the first lines of it.
+    evidence_open: HashSet<String>,
     /// Calls answered locally whose authoritative `DeviceView` removal has not yet arrived.
     optimistic: HashMap<String, OptimisticAnswer>,
     session_outcomes: Vec<DeckOutcome>,
@@ -300,6 +302,17 @@ impl Cards {
     fn toggle_action(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.actions_open.remove(id) {
             self.actions_open.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn evidence_open(&self, id: &str) -> bool {
+        self.evidence_open.contains(id)
+    }
+
+    fn toggle_evidence(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.evidence_open.remove(id) {
+            self.evidence_open.insert(id.to_owned());
         }
         cx.notify();
     }
@@ -617,6 +630,7 @@ impl Cards {
         self.answering_anyway
             .retain(|id, _| open.contains(id.as_str()));
         self.actions_open.retain(|id| open.contains(id.as_str()));
+        self.evidence_open.retain(|id| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }

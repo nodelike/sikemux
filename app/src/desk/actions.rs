@@ -1131,6 +1131,22 @@ impl Workbench {
         self.put_on_desk(agent, DeskItem::File(path), true, cx);
     }
 
+    /// Opens the picture at `path` on the agent's desk under `title`, as an ask calls it.
+    pub(crate) fn open_picture_on_desk(
+        &mut self,
+        agent: &str,
+        path: PathBuf,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !title.trim().is_empty() {
+            self.desks.update(cx, |desks, _| {
+                desks.titles.insert(path.clone(), title.to_owned());
+            });
+        }
+        self.put_on_desk(agent, DeskItem::File(path), true, cx);
+    }
+
     /// Opens local files dropped onto `agent`'s desk, skipping plain folders and focusing the
     /// last opened file.
     pub(crate) fn open_dropped_files_on_desk(

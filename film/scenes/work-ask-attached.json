@@ -40,6 +40,14 @@
         "ms": 3000
       },
       {
+        "tool": "mcp__sikemux-tools__browser_viewport",
+        "call": "browser.viewport",
+        "input": {
+          "preset": "fit"
+        },
+        "ms": 400
+      },
+      {
         "tool": "mcp__sikemux-tools__ask",
         "call": "agent.ask",
         "input": {

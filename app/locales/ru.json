@@ -3477,7 +3477,6 @@
   "{count} people": "человек: {count}",
   "{count} people watching": "смотрят: {count}",
   "{count} photos": "фото: {count}",
-  "{count} picks": "выборов: {count}",
   "{count} places match": "совпадений: {count}",
   "{count} problems; Sikemux ignores the file until they are fixed.": "Проблем: {count}; Sikemux игнорирует файл, пока они не исправлены.",
   "{count} project automations active": "Активных автоматизаций проекта: {count}",

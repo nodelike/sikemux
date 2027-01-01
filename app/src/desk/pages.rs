@@ -534,21 +534,6 @@ impl Workbench {
         self.say_if_it_failed(opened, cx);
     }
 
-    /// Opens the picture at `path` in a tab on `agent`'s desk, named `title`.
-    pub(crate) fn open_picture_in_tab(
-        &mut self,
-        agent: &str,
-        path: PathBuf,
-        title: String,
-        cx: &mut Context<Self>,
-    ) {
-        let opened = self.bring_artifact_forward(agent, title, None, false, cx, move |engine| {
-            let url = engine.local_file_url(&path);
-            async move { url }
-        });
-        self.say_if_it_failed(opened, cx);
-    }
-
     fn say_if_it_failed(&self, opened: Task<Result<(), String>>, cx: &mut Context<Self>) {
         cx.spawn(async move |bench, cx| {
             if let Err(error) = opened.await {

@@ -254,6 +254,8 @@ pub(super) fn tab_tile(
         actions: None,
         button: waiting.then(|| (t!("Take over").into(), Icon::Hand)),
         below_another: false,
+        at_top: true,
+        at_foot: true,
         open,
         open_pinned: None,
     };
@@ -338,6 +340,8 @@ pub(super) fn front_row(
         actions: None,
         button: open.is_some().then(|| (button.0.into(), button.1)),
         below_another: false,
+        at_top: true,
+        at_foot: true,
         open,
         open_pinned: None,
     };
@@ -361,6 +365,7 @@ pub(super) fn linked_page(
     } = through;
     let owner = call.about.as_ref().unwrap_or(&call.asker);
     let stale = cards.read(cx).waits_for_update(call);
+    let count = call.pages().count();
     let rows: Vec<AnyElement> = (call.pages().enumerate())
         .map(|(at, page)| {
             let (picture, load) = {
@@ -406,6 +411,7 @@ pub(super) fn linked_page(
             };
             let mut row = crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx);
             row.mark = mark;
+            row.at_foot = at + 1 == count;
             if stale {
                 row.thumb = div()
                     .size_full()
@@ -731,7 +737,7 @@ pub(super) fn foot(
         Workbench::go_with,
     )
     .trail(ui::kbd("⌘↩", cx).text_color(match ready && !sending {
-        true => t.on_accent.opacity(0.7),
+        true => t.on_accent,
         false => t.text_tertiary,
     }));
     let open_ask = (!on_page && !call.asker.agent_id.is_empty()).then(|| {
@@ -1007,7 +1013,7 @@ pub(super) fn context_words(call: &PersonCall) -> Option<String> {
 }
 
 /// One option of `call` as a row that chooses it, with the chief's pick marked and holding the
-/// point `against` it.
+/// point `against` it. Whoever frames it rounds its corners to the frame's.
 pub(super) fn option_row(
     call: &PersonCall,
     option: &sikemux_view::calls::CallOption,
@@ -1016,7 +1022,7 @@ pub(super) fn option_row(
     against: Option<prose::InPick>,
     cards: &Entity<Cards>,
     t: &Tokens,
-) -> AnyElement {
+) -> BaseButton {
     let on = chosen.contains(&option.id);
     let select = against.as_ref().map(|against| against.select.clone());
     // The radio and the pick stand on the label's first line, however tall the row grows.
@@ -1077,7 +1083,6 @@ pub(super) fn option_row(
         .child(key)
         .child(label)
         .children(pick)
-        .into_any_element()
 }
 
 /// The surface an ask's card stands on where a page holds it.
@@ -1091,7 +1096,7 @@ pub(super) fn ask_frame(t: &Tokens) -> gpui_kit::Div {
 
 /// The options as one bordered block of rows, with the note field as its last.
 pub(super) fn answers(
-    rows: impl Iterator<Item = AnyElement>,
+    rows: impl Iterator<Item = BaseButton>,
     note: impl IntoElement,
     t: &Tokens,
 ) -> gpui_kit::Div {
@@ -1108,7 +1113,10 @@ pub(super) fn answers(
                 .when(ix > 0, |row| {
                     row.border_t(crate::theme::border()).border_color(t.line)
                 })
-                .child(row),
+                .child(match ix {
+                    0 => row.rounded_t(px(7.)),
+                    _ => row,
+                }),
         );
     }
     block.child(note)

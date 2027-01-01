@@ -586,7 +586,7 @@ fn install_tokens(palette: &Palette, cx: &mut App) {
     kit.radius_lg = radius_4();
     kit.background = tokens.surface;
     kit.foreground = tokens.text_primary;
-    kit.muted_foreground = tokens.text_disabled;
+    kit.muted_foreground = tokens.text_tertiary;
     kit.popover = tokens.surface_overlay;
     kit.overlay = scrim();
     kit.popover_foreground = tokens.text_primary;

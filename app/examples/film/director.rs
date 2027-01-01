@@ -430,7 +430,7 @@ impl Director {
 
     /// Puts the scene's calls in this host's view, each asked by the agent of its asker's name,
     /// in the project of its project's name. One under the title of a call the core holds lends it
-    /// what it would send, which only a signed-in connector can raise for real.
+    /// what it would send, which only a signed-in connector can raise for real, and its evidence.
     pub(super) fn seed_calls(&mut self) {
         let Some(bench) = self.bench.clone().filter(|_| !self.calls.is_empty()) else {
             return;
@@ -447,13 +447,15 @@ impl Director {
                         shown.id == call.id || (shown.title.is_some() && shown.title == call.title)
                     });
                     if let Some(at) = held {
-                        let shown = view.calls.get(at);
-                        if shown
-                            .is_some_and(|shown| shown.approval_preview != call.approval_preview)
-                        {
+                        let lends = |shown: &sikemux_view::calls::PersonCall| {
+                            shown.approval_preview != call.approval_preview
+                                || shown.evidence != call.evidence
+                        };
+                        if view.calls.get(at).is_some_and(lends) {
                             let calls = &mut std::sync::Arc::make_mut(view).calls;
                             if let Some(shown) = calls.get_mut(at) {
                                 shown.approval_preview.clone_from(&call.approval_preview);
+                                shown.evidence.clone_from(&call.evidence);
                                 bench.calls.update(cx, |_, cx| cx.notify());
                                 cx.notify();
                             }
