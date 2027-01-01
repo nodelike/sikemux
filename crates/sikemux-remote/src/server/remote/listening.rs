@@ -456,7 +456,6 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
         JOIN_ALPN.to_vec(),
         super::LINK_ALPN.to_vec(),
         sikemux_wire::look::LOOK_ALPN.to_vec(),
-        sikemux_accounts::peer::PEER_ALPN.to_vec(),
     ];
     let endpoint = if direct_only {
         Endpoint::builder(presets::Minimal)
@@ -852,7 +851,10 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         return;
     }
     if connection.alpn() == sikemux_accounts::peer::PEER_ALPN {
-        (core.remote_above().serve_peer)(core.clone(), server.server_id.clone(), connection).await;
+        connection.close(
+            sikemux_client::remote::NOT_PAIRED.into(),
+            b"legacy peer sync has been superseded by the canonical work ledger",
+        );
         return;
     }
     let id = connection.remote_id().to_string();

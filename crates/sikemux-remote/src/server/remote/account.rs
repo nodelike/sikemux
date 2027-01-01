@@ -325,10 +325,6 @@ impl live::Account for HostAccount {
                 let registry = crate::server::account::shares::read_all(&reconciling).await;
                 (reconciling.remote_above().shares_heard)(&reconciling, registry);
                 (reconciling.remote_above().catalog_changed)(&reconciling);
-                (reconciling.remote_above().dead_drop_ready)(
-                    &reconciling,
-                    server.server_id.clone(),
-                );
                 (reconciling.remote_above().ask_inbox_changed)(
                     &reconciling,
                     server.server_id.clone(),
@@ -483,7 +479,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
     let mut orgs_changed = false;
     let mut shares_changed = false;
     let mut catalog_changed = false;
-    let mut dead_drop_ready = false;
     let mut ask_inbox_receipts = Vec::new();
     let mut work_ledger_receipts = Vec::new();
     let mut added_device_keys = Vec::new();
@@ -499,7 +494,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
             }
             AccountEventType::SharesChanged => shares_changed = true,
             AccountEventType::CatalogChanged => catalog_changed = true,
-            AccountEventType::DeadDropReady => dead_drop_ready = true,
             AccountEventType::AskInboxChanged => {
                 if let Some(receipt) =
                     crate::accounts::ask_inbox::parse_ask_inbox_sync_receipt(event)
@@ -582,9 +576,6 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
         });
     } else if let (true, Some(core)) = (catalog_changed, core.arc()) {
         (core.remote_above().catalog_changed)(&core);
-    }
-    if let (true, Some(core)) = (dead_drop_ready, core.arc()) {
-        (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
     }
     if let (false, Some(core)) = (ask_inbox_receipts.is_empty(), core.arc()) {
         (core.remote_above().ask_inbox_changed)(

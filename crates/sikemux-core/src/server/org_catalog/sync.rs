@@ -5222,20 +5222,47 @@ mod tests {
             crate::server::memory::has_org_store_for_test(&core, &mem_key),
             (true, true)
         );
-        // (2) Seed peer cached board for the revoked org project.
-        core.peer().keep_board_for_test(
-            None,
-            "org-acme".into(),
-            sikemux_view::teammates::Teammate {
-                member: "member-alex".into(),
-                name: "Alex".into(),
-                picture: None,
-                you: false,
-            },
-            proj_key.clone(),
-            1234,
-            sikemux_accounts::peer::SharedBoard::default(),
-        );
+        // (2) Seed cached canonical Work Ledger item for the revoked org project.
+        let revoked_scope =
+            sikemux_remote::server::cloud_state::org_project_scope_id("org-acme", "op-revoked");
+        core.peer()
+            .ledger
+            .upsert_item(crate::server::work_ledger::SyncedWorkItem {
+                work_id: "wrk_revoked_1".into(),
+                server_id: "cloud".into(),
+                scope_id: revoked_scope.clone(),
+                epoch: 1,
+                version: 1,
+                etag: "\"v1\"".into(),
+                last_synced_seq: 1,
+                updated_at_ms: 1234,
+                body: crate::server::work_ledger::WorkLedgerItemBody {
+                    schema_version: 1,
+                    title: "Revoked work".into(),
+                    summary: String::new(),
+                    status: crate::server::work_ledger::WorkLedgerStatus::Open,
+                    lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+                    scope_id: revoked_scope.clone(),
+                    org_id: "org-acme".into(),
+                    project_key: Some(proj_key.clone()),
+                    project_name: Some("Revoked".into()),
+                    created_by: crate::server::work_ledger::WorkActor {
+                        member_id: "member-alex".into(),
+                        name: "Alex".into(),
+                        agent: None,
+                    },
+                    owner: None,
+                    participants: Vec::new(),
+                    decisions: Vec::new(),
+                    deliverables: Vec::new(),
+                    files: Vec::new(),
+                    group: None,
+                    stage: None,
+                    created_at_ms: 1234,
+                    updated_at_ms: 1234,
+                },
+                events: Vec::new(),
+            });
         // (3) Seed cached org catalog entry.
         core.org_catalog_sync().store_cached(
             "org-acme".into(),
@@ -5292,8 +5319,8 @@ mod tests {
             "org memory RAM + SQLite must be wiped"
         );
         assert!(
-            !core.peer().has_board_for_test("org-acme", &proj_key),
-            "cached teammate org board must be wiped"
+            !core.peer().ledger.has_scope_items_for_test(&revoked_scope),
+            "cached canonical work ledger items for revoked org project must be wiped"
         );
         assert!(
             crate::server::triggers::for_playbook(&core, &trig_folder).is_empty(),

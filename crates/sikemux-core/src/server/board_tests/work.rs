@@ -2530,7 +2530,6 @@ fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() 
 #[test]
 fn teammate_task_id_never_collides_with_local_board_task_id() {
     use crate::server::board_state::BoardParts;
-    use crate::server::parts::Parts;
 
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("marketingiq");
@@ -2666,19 +2665,7 @@ fn teammate_task_id_never_collides_with_local_board_task_id() {
     assert_eq!(remote_call.ask_id, None);
 
     // Even when a project has NO local #1312, detail_sync(work_id: 1312) must not return
-    // the teammate's remote #1312.
-    let share_key = format!("folder:{project}");
-    core.peer().keep_board_for_test(
-        None,
-        "org-fernhill".to_owned(),
-        teammate_task.person.clone(),
-        share_key,
-        DAY_100,
-        sikemux_accounts::peer::SharedBoard {
-            tasks: vec![teammate_task.row],
-            ..Default::default()
-        },
-    );
+    // a teammate's remote #1312.
     let detail_local = crate::server::work::detail_sync(
         &core,
         sikemux_calls::work::WorkDetailParams {

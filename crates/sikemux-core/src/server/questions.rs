@@ -573,7 +573,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     }
     let resolved_teammate = if let Some(target_name) = to_teammate.as_deref() {
         let project = super::caller::project_of(core, request);
-        let resolved = super::peer_work::resolve_agent_teammate(core, &project, target_name)?;
+        let resolved = super::work_ledger::resolve_agent_teammate(core, &project, target_name)?;
         let mut scan_texts: Vec<&str> = vec![text.as_str()];
         if let Some(h) = header.as_deref() {
             scan_texts.push(h);
@@ -581,7 +581,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         for choice in &choices {
             scan_texts.push(choice.label.as_str());
         }
-        super::peer_work::check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
+        super::work_ledger::check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
         Some(resolved)
     } else {
         None
@@ -729,13 +729,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         escalation::tell_calls(core);
         let call = super::person_calls::asked_by(core, &question.id)
             .ok_or_else(|| "Could not raise call to forward to teammate".to_owned())?;
-        match super::peer_send::forward_ask_for_agent(
+        match super::work_ledger::forward_ask_for_agent(
             core,
             call,
             target.org,
             target.person.member,
             None,
             Some(&agent_id),
+            Some(question.id.clone()),
         )
         .await
         {

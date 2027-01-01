@@ -40,6 +40,19 @@ impl ScopeSealKey {
         }
         .ok_or_else(|| CoreError::from("could not unwrap cloud state ObjectDek"))
     }
+
+    pub fn derive_work_ledger_key(
+        &self,
+        scope_id: &str,
+        epoch: u32,
+    ) -> CoreResult<sikemux_crypto::work_ledger::WorkLedgerKey> {
+        let bytes = match self {
+            Self::Personal(kek) => kek.as_bytes(),
+            Self::Shared(epoch_key) => epoch_key.as_bytes(),
+        };
+        sikemux_crypto::work_ledger::derive_work_ledger_key(bytes, scope_id, epoch)
+            .map_err(|err| CoreError::from(format!("derive work ledger key: {err}")))
+    }
 }
 
 /// Manages KT verification, Scope Epoch unwrapping/caching, historical epoch unwrapping, and

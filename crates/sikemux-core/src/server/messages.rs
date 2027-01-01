@@ -45,10 +45,7 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use format::with_brief_and_tail;
-pub(crate) use format::{
-    task, task_with_tail, wrap_external_agent_message, Answered, Answering, Carried,
-    ExternalMessageFrame, Sender,
-};
+pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,
@@ -696,7 +693,7 @@ fn peer_first_word(name: &str) -> &str {
 }
 
 pub(crate) struct ResolvedPeerA2A {
-    pub(crate) target: super::peer_send::A2ATarget,
+    pub(crate) target: super::work_ledger::A2ATarget,
     scope_id: String,
     bound_folder: String,
     project_binding: sikemux_accounts::peer::ProjectBinding,
@@ -837,7 +834,7 @@ pub(crate) fn resolve_peer_a2a_target(
     let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
     let peer_label = format!("@{} ({})", to_agent, tm.person.name);
     Some(Ok(ResolvedPeerA2A {
-        target: super::peer_send::A2ATarget {
+        target: super::work_ledger::A2ATarget {
             org: tm.org_id.clone(),
             local_project_id,
             member: tm.person.member.clone(),
@@ -895,7 +892,7 @@ pub(crate) async fn try_send_peer_a2a(
             "Organization policy disables agent-to-agent coordination for this org.".into(),
         ));
     }
-    if let Err(err) = core.peer().outbox.check_agent_rate_limit(from) {
+    if let Err(err) = core.peer().ledger.check_agent_rate_limit(from) {
         return Some(Err(err));
     }
     let requested_thread_id = match super::caller::text_param(&request.params, "threadId", 128) {
@@ -963,26 +960,19 @@ pub(crate) async fn try_send_peer_a2a(
         max_turns: Some(ctx.max_turns),
         created_at_ms: epoch_ms(),
     };
-    let res = match super::peer_send::send_a2a_message(
+    let res = match super::work_ledger::send_a2a_message(
         core,
         &resolved.target,
         message.clone(),
         Some(Path::new(&resolved.bound_folder)),
         Some(from),
-        true,
     )
     .await
     {
         Ok(res) => res,
         Err(err) => return Some(Err(err)),
     };
-    let outcome = match res.delivery {
-        super::peer_send::A2ADeliveryMethod::Direct => MessageOutcome::Delivered,
-        super::peer_send::A2ADeliveryMethod::QueuedPullOnly
-        | super::peer_send::A2ADeliveryMethod::DeadDrop
-        | super::peer_send::A2ADeliveryMethod::PendingTrust
-        | super::peer_send::A2ADeliveryMethod::Outbox => MessageOutcome::Waiting,
-    };
+    let outcome = MessageOutcome::Delivered;
     super::peer_a2a::record_outbound_sent(
         core,
         &resolved.bound_folder,
@@ -995,23 +985,16 @@ pub(crate) async fn try_send_peer_a2a(
         from_agent_name,
         outcome,
     );
-    let mut out = json!({
+    let out = json!({
         "to": resolved.peer_handle,
         "delivery": res.delivery.as_str(),
         "recipientOnline": res.recipient_online,
+        "workId": res.work_id,
         "threadId": ctx.thread_id,
         "messageId": message.message_id,
         "hop": ctx.hop,
         "turn": ctx.turn,
     });
-    if res.delivery == super::peer_send::A2ADeliveryMethod::PendingTrust {
-        if let Some(fields) = out.as_object_mut() {
-            fields.insert("awaitingApproval".into(), true.into());
-        }
-    }
-    if let (Some(note), Some(fields)) = (res.note, out.as_object_mut()) {
-        fields.insert("note".into(), note.into());
-    }
     Some(Ok(out))
 }
 

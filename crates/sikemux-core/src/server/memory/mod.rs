@@ -54,7 +54,7 @@ pub(crate) mod moving;
 mod now_check;
 mod offer_match;
 mod org;
-mod org_cloud_state;
+pub(crate) mod org_cloud_state;
 mod personal_sync;
 mod promote;
 mod record;

@@ -73,8 +73,6 @@ pub struct RemoteAbove {
     /// A linked host connected on `server`: its link is served until it ends.
     pub serve_link:
         fn(Arc<Core>, Arc<crate::server::registry::ServerContext>, Connection) -> Serving,
-    /// Answers a teammate's host reading a project shared with their org on the receiving server.
-    pub serve_peer: fn(Arc<Core>, crate::accounts::ServerId, Connection) -> Serving,
     /// What this host draws behind its panes, for a browser on the account.
     pub host_look: fn(&Core) -> LookReply,
     /// The account no longer has these hosts on `server`, so their links go on that server only.
@@ -98,8 +96,6 @@ pub struct RemoteAbove {
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
     /// An org project catalog changed (or orgs refreshed); sync catalog state in-memory.
     pub catalog_changed: fn(&Arc<Core>),
-    /// An E2EE dead-drop message is waiting on `server_id` for this host to pull and unseal.
-    pub dead_drop_ready: fn(&Arc<Core>, crate::accounts::ServerId),
     /// Person-scoped E2EE ask inbox changed (or reconnected when receipts is empty) on `server_id`.
     pub ask_inbox_changed: fn(
         &Arc<Core>,

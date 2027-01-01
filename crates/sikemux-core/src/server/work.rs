@@ -495,7 +495,19 @@ pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStream
     let teammate_tasks = super::peer::tasks(core, folder);
     let context = build_context(core, folder, now_ms, calls, teammate_tasks);
 
-    board_work::work_stream(core, folder, context)
+    let mut view = board_work::work_stream(core, folder, context);
+    let ledger_items = super::work_ledger::projected_items(core, folder, now_ms);
+    if !ledger_items.is_empty() {
+        view.items.extend(ledger_items);
+        sikemux_base::sort::by(&mut view.items, |left, right| {
+            left.state
+                .sort_rank()
+                .cmp(&right.state.sort_rank())
+                .then_with(|| Reverse(left.updated_at).cmp(&Reverse(right.updated_at)))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
+    view
 }
 
 /// Handles "Check now" for a `BlockedExternal` work item by firing any linked external

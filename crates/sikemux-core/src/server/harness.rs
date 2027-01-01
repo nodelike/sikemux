@@ -1014,7 +1014,7 @@ async fn dispatch(
             ))
         }
         "agent.teammate" => DispatchOutcome::Pending(Box::pin(async move {
-            super::peer_work::agent_teammate_tool(core, &request).await
+            super::work_ledger::agent_teammate_tool(core, &request).await
         })),
         "agent.wrote" => DispatchOutcome::Pending(Box::pin(async move {
             super::who_wrote::tool(core, &request).await
@@ -1037,7 +1037,7 @@ async fn dispatch(
                 (work_request_id, value.get("task").and_then(Value::as_u64))
             {
                 let project = super::caller::project_of(core, &request);
-                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+                super::work_ledger::bind_task_to_work_request(core, &req_id, &project, task_id);
             }
             Ok(value)
         })),
@@ -1070,7 +1070,7 @@ async fn dispatch(
                     .or_else(|| request.params.get("task").and_then(Value::as_u64)),
             ) {
                 let project = super::caller::project_of(core, &request);
-                super::peer_work::bind_task_to_work_request(core, &req_id, &project, task_id);
+                super::work_ledger::bind_task_to_work_request(core, &req_id, &project, task_id);
             }
             Ok(value)
         })),

@@ -543,7 +543,7 @@ mod tests {
         .expect("core");
 
         pictures::tidy(&core, false);
-        core.peer().save_soon_for_test();
+        core.peer().ledger.save_soon_for_test();
         core.waits().took("ci:test", 1_250);
         core.inbox().started("agent-1");
 
@@ -551,7 +551,7 @@ mod tests {
 
         for file in [
             "pictures.json",
-            "teammate-boards.json",
+            "work-ledger.json",
             "waits.json",
             "turns.json",
         ] {

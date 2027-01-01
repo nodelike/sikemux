@@ -509,9 +509,6 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hosts_relink: |core| core.hosts().relink.now(),
         serve_link: |core, server, connection| Box::pin(hosts::serve(core, server, connection)),
-        serve_peer: |core, server_id, connection| {
-            Box::pin(super::peer::serve(core, server_id, connection))
-        },
         host_look: backdrop::host_look,
         forget_hosts_off_account: hosts::account::forget_hosts_off_account_on,
         host_rows: hosts::rows,
@@ -541,9 +538,8 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::peer::heard(core);
             super::memory::shares_changed(core);
         },
-        dead_drop_ready: super::peer_a2a::dead_drop_ready,
         ask_inbox_changed: super::ask_inbox::on_live_receipts,
-        work_ledger_changed: |_, _, _| {},
+        work_ledger_changed: super::work_ledger::on_live_receipts,
         ask_inbox_device_added: super::ask_inbox::on_device_added,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
@@ -761,7 +757,7 @@ pub(super) fn repo_above() -> RepoAbove {
         memory_call_answered: super::memory::waiting_answered,
         teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
         teammate_work_request_answered: |core, call, key, typed| {
-            Box::pin(super::peer_work::work_request_call_answered(
+            Box::pin(super::work_ledger::work_request_call_answered(
                 core, call, key, typed,
             ))
         },
@@ -773,8 +769,8 @@ pub(super) fn repo_above() -> RepoAbove {
             )
         },
         memory_land_diff: memory::on_land_diff,
-        peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
-        peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
+        peer_reply_forwarded_ask: super::work_ledger::reply_forwarded_ask,
+        peer_cancel_forwarded_ask: super::work_ledger::cancel_forwarded_ask_async,
         board_ask_snooze_changed: |core, project, task_id, ask_id| {
             board::on_ask_snooze_changed(core, project, task_id, ask_id);
         },
@@ -908,7 +904,7 @@ pub(super) fn board_above() -> BoardAbove {
         },
         card_done: |core, project, id, result| {
             super::advisor::maybe_grade_completed_card(core, project, id, result);
-            super::peer_work::on_task_done(core, project, id, result);
+            super::work_ledger::on_task_done(core, project, id, result);
             finished::moved(core);
         },
         org_moved: |core, cwd, provider, model| {

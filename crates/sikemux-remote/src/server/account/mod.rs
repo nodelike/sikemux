@@ -8,7 +8,6 @@
 //! picture, and the core's remote access which account owns the host. A host
 //! with no browser signs in by a code approved elsewhere, and keeps no record.
 
-pub mod a2a;
 mod allowance;
 pub mod api;
 mod code;
@@ -702,12 +701,6 @@ fn start_unknown_key_auth_config_refresh(
                 let outcome = refresh_auth_config_inner(&core, &server, true).await;
                 guard.set_outcome(outcome);
                 drop(guard);
-                if matches!(
-                    outcome,
-                    super::registry::AuthConfigRefreshOutcome::KeyPopulated { key_changed: true }
-                ) {
-                    (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
-                }
             });
             Some(done_rx)
         }

@@ -125,17 +125,17 @@ fn decode_doc_zstd(bytes: &[u8]) -> Result<CloudProjectMemoryDoc, CloudOrgMemory
         .map_err(|e| CloudOrgMemoryError::Transport(format!("parse project memory: {e}")))
 }
 
-/// Resolves the HTTP `CloudStateApi` client, raw server org ID, and cached `ScopeKeyManager`
-/// for `org_id` if the owning server is signed in and has an unlocked Cloud State keychain.
-pub(super) async fn session_for_org(
+/// Resolves the HTTP `CloudStateApi` client, `ServerContext`, and cached `ScopeKeyManager`
+/// for `server_id` if the server is signed in and has an unlocked Cloud State keychain.
+pub(crate) async fn session_for_server(
     core: &Arc<Core>,
-    org_id: &sikemux_accounts::CanonicalOrgId,
+    server_id: &sikemux_accounts::ServerId,
 ) -> Option<(
     Arc<dyn CloudStateApi>,
-    sikemux_accounts::RawOrgId,
+    Arc<crate::server::registry::ServerContext>,
     Arc<Mutex<ScopeKeyManager>>,
 )> {
-    let (server, raw_org) = core.servers().for_org(org_id)?;
+    let server = core.servers().get(server_id)?;
     server.remote.signed_in_api()?;
     let user_id = server.remote.owner()?;
     let cache_key = (server.server_id.as_str().to_owned(), user_id.clone());
@@ -144,7 +144,7 @@ pub(super) async fn session_for_org(
     {
         let cache = core.memory().org_scopes.lock().await;
         if let Some(existing) = cache.get(&cache_key) {
-            return Some((api, raw_org, existing.clone()));
+            return Some((api, server, existing.clone()));
         }
     }
 
@@ -165,6 +165,21 @@ pub(super) async fn session_for_org(
         .entry(cache_key)
         .or_insert_with(|| Arc::new(Mutex::new(ScopeKeyManager::new(session))))
         .clone();
+    Some((api, server, mgr))
+}
+
+/// Resolves the HTTP `CloudStateApi` client, raw server org ID, and cached `ScopeKeyManager`
+/// for `org_id` if the owning server is signed in and has an unlocked Cloud State keychain.
+pub(crate) async fn session_for_org(
+    core: &Arc<Core>,
+    org_id: &sikemux_accounts::CanonicalOrgId,
+) -> Option<(
+    Arc<dyn CloudStateApi>,
+    sikemux_accounts::RawOrgId,
+    Arc<Mutex<ScopeKeyManager>>,
+)> {
+    let (server, raw_org) = core.servers().for_org(org_id)?;
+    let (api, _, mgr) = session_for_server(core, &server.server_id).await?;
     Some((api, raw_org, mgr))
 }
 
