@@ -125,6 +125,8 @@ pub(crate) struct WorkItem {
     pub task: Option<u64>,
     /// The call it answers, while one is open.
     pub call: Option<String>,
+    /// Every call still open on it, `call` among them, the next to answer first.
+    pub asks: Vec<String>,
     /// Optional openable external link (e.g. PR or ticket URL) when there is no local source.
     pub external_url: Option<String>,
     pub title: String,
@@ -355,11 +357,17 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
     };
     let holders = holders(&from);
     for item in &stream.items {
-        let call = (item.ask_id.as_deref()).and_then(|id| from.calls.iter().find(|c| c.id == id));
-        if item.state == WorkState::NeedsYou && !waits(item, &from.calls) {
+        // Once its last ask is answered here, a Work goes on with its agent and a lone ask is gone.
+        let answered = item.state == WorkState::NeedsYou && !waits(item, &from.calls);
+        if answered && item.task_id.is_none() {
             continue;
         }
-        let shown = of_item(item, call.copied(), &holders, from.pages);
+        let call = ask_of(item, &from.calls);
+        let mut shown = of_item(item, call, &holders, from.pages);
+        shown.asks = asks_of(item, &from.calls);
+        if answered {
+            shown.state = WorkState::Running;
+        }
         match shown.state {
             WorkState::NeedsYou => board.needs_you.push(shown),
             WorkState::Done if !item.is_done_today() => {}
@@ -382,10 +390,30 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
     board
 }
 
-/// Whether `item` still needs the person: its ask, when it has one, is not answered yet.
+/// The ask `item` shows: the one the core chose, or once that is answered here, the next one
+/// still waiting for the person.
+fn ask_of<'a>(item: &WorkStreamItem, calls: &[&'a PersonCall]) -> Option<&'a PersonCall> {
+    let find = |id: &str| calls.iter().copied().find(|call| call.id == id);
+    (item.ask_id.as_deref()).and_then(find).or_else(|| {
+        (item.linked_ask_ids.iter())
+            .filter_map(|id| find(id))
+            .find(|call| call.waits_on_person())
+    })
+}
+
+/// Every ask still open on `item`, in the core's order.
+fn asks_of(item: &WorkStreamItem, calls: &[&PersonCall]) -> Vec<String> {
+    let linked = item.linked_ask_ids.iter();
+    let lone = (item.ask_id.iter()).filter(|id| !item.linked_ask_ids.contains(id));
+    (lone.chain(linked))
+        .filter(|id| calls.iter().any(|call| call.id == **id))
+        .cloned()
+        .collect()
+}
+
+/// Whether `item` still needs the person: one of its asks, when it has any, is not answered yet.
 fn waits(item: &WorkStreamItem, calls: &[&PersonCall]) -> bool {
-    item.state == WorkState::NeedsYou
-        && (item.ask_id.as_deref()).is_none_or(|id| calls.iter().any(|call| call.id == id))
+    item.state == WorkState::NeedsYou && (item.ask_id.is_none() || ask_of(item, calls).is_some())
 }
 
 /// How many Works need the person, without laying out the board.
@@ -436,7 +464,8 @@ fn of_item(
     WorkItem {
         key: item.id.clone(),
         task: item.task_id,
-        call: item.ask_id.clone().filter(|_| call.is_some()),
+        call: call.map(|call| call.id.clone()),
+        asks: Vec::new(),
         external_url: item.external_url.clone(),
         title: item.title.clone(),
         state: item.state,
@@ -578,6 +607,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 key: format!("call:{}", call.id),
                 task: None,
                 call: Some(call.id.clone()),
+                asks: vec![call.id.clone()],
                 external_url: None,
                 title: call.name().to_owned(),
                 state: WorkState::NeedsYou,
@@ -634,6 +664,7 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 key: format!("task:{id}"),
                 task: Some(id),
                 call: None,
+                asks: Vec::new(),
                 external_url: None,
                 title: row.title.clone(),
                 state: WorkState::Done,

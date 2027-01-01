@@ -106,7 +106,11 @@ impl StandIn {
                 height - placed.origin.y - placed.size.height
             };
             let mut picture = self.picture(&webview, visible, placed.size.width * density)?;
-            round_bottom(&mut picture, (bottom_radius(&webview) * density) as f32);
+            let scale = placed.size.width / visible.size.width;
+            round_bottom(
+                &mut picture,
+                (bottom_radius(&webview) * scale * density) as f32,
+            );
             image::imageops::overlay(
                 shot,
                 &picture,

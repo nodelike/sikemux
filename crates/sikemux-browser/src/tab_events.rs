@@ -181,7 +181,14 @@ impl TabEvents for TabListener {
     }
 
     fn titled(&self, title: String) {
-        self.note(|page| page.title = title);
+        self.note(|page| {
+            // WebKit titles a bare picture after its file; the name it was opened under says more.
+            let file = (page.artifact_file.as_deref()).and_then(|file| file.file_name()?.to_str());
+            let named_after_file = file.is_some_and(|file| title.starts_with(file));
+            if page.title.is_empty() || !named_after_file {
+                page.title = title;
+            }
+        });
     }
 
     fn moved(&self, url: String, can_go_back: bool, can_go_forward: bool) {

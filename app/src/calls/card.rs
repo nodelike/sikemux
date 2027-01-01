@@ -23,6 +23,7 @@ use super::{
     STRIP_HEIGHT, STRIP_LEAD,
 };
 use crate::core::Target;
+use crate::desk::open_from;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::picture::Picture;
@@ -44,6 +45,8 @@ pub(super) struct Through<'a> {
     pub(super) target: &'a Target,
     pub(super) cards: &'a Entity<Cards>,
     pub(super) bench: &'a WeakEntity<Workbench>,
+    /// Whether the card is part of a Work, which stays in sight beside what is opened from it.
+    pub(super) on_work: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,12 +182,14 @@ fn row_opens(
     dismiss: Option<&crate::ui::list_picker::Dismiss>,
     act: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
 ) -> crate::chat::page::Opens {
-    let (bench, dismiss) = (through.bench.clone(), dismiss.cloned());
+    let (bench, dismiss, on_work) = (through.bench.clone(), dismiss.cloned(), through.on_work);
     std::rc::Rc::new(move |window, cx| {
         if let Some(dismiss) = &dismiss {
             dismiss(window, cx);
         }
-        let _ = bench.update(cx, |bench, cx| act(bench, cx));
+        open_from(on_work, &bench, cx, |cx| {
+            let _ = bench.update(cx, |bench, cx| act(bench, cx));
+        });
     })
 }
 
@@ -352,6 +357,7 @@ pub(super) fn linked_page(
         target,
         cards,
         bench,
+        on_work,
     } = through;
     let owner = call.about.as_ref().unwrap_or(&call.asker);
     let stale = cards.read(cx).waits_for_update(call);
@@ -386,8 +392,10 @@ pub(super) fn linked_page(
                     if let Some(dismiss) = &dismiss {
                         dismiss(window, cx);
                     }
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.open_call_page_with_window(&call, &page, window, cx)
+                    open_from(on_work, &bench, cx, |cx| {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.open_call_page_with_window(&call, &page, window, cx)
+                        });
                     });
                 })
             };
@@ -415,7 +423,7 @@ pub(super) fn linked_page(
 }
 
 /// Whether `call` only tells what a teammate did with a request, which takes no option and no words.
-fn is_notice(call: &PersonCall) -> bool {
+pub(super) fn is_notice(call: &PersonCall) -> bool {
     call.work.is_some() && !call.is_work_request()
 }
 
@@ -681,11 +689,14 @@ pub(super) fn foot(
         target,
         cards,
         bench,
+        on_work,
     } = through;
     let t = Tokens::get(cx).clone();
     let on_page = dismiss.is_none();
     let status = updating::pill(call, target, 11.5_f32.into(), bench, cx)
-        .and_then(|agent| updating::status(call, agent, dismiss, 11.5_f32.into(), bench, cx))
+        .and_then(|agent| {
+            updating::status(call, agent, dismiss, 11.5_f32.into(), (bench, on_work), cx)
+        })
         .map(|line| div().mt(px(14.)).flex().child(line));
     let dismiss = dismiss.cloned().unwrap_or_else(|| Rc::new(|_, _| {}));
     let (chosen, sending, waiting) = {
@@ -1035,9 +1046,11 @@ pub(super) fn option_row(
         }))
         .children(against.map(|against| against.line));
     let (cards, call) = (cards.clone(), call.clone());
+    let name = SharedString::from(option.label.clone());
     let option = option.id.clone();
     let hover = t.surface_hover;
     BaseButton::new(SharedString::from(format!("call-{}-{option}", call.id)))
+        .accessibility_label(name)
         .w_full()
         .min_h(px(crate::theme::dense(ROW_HEIGHT)))
         .py(px(8.))
@@ -1068,7 +1081,7 @@ pub(super) fn option_row(
 }
 
 /// The surface an ask's card stands on where a page holds it.
-pub(crate) fn ask_frame(t: &Tokens) -> gpui_kit::Div {
+pub(super) fn ask_frame(t: &Tokens) -> gpui_kit::Div {
     div()
         .rounded(theme::radius_3())
         .border(theme::border())
@@ -1164,12 +1177,7 @@ pub(super) fn what_runs(
         .hover(move |style| style.text_color(hover))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            cards.update(cx, |cards, cx| {
-                if let Some(held) = cards.held.get_mut(&id) {
-                    held.action_open = !held.action_open;
-                }
-                cx.notify();
-            });
+            cards.update(cx, |cards, cx| cards.toggle_action(&id, cx));
         })
         .child(
             ui::icon(Icon::Chevron, 10.)
@@ -1304,8 +1312,26 @@ pub(super) fn picture(
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let opened = Picture::File(PathBuf::from(path));
+    let (bench, title) = (bench.clone(), SharedString::from(title));
+    picture_tile(id, path, fill, t).clicks(move |_, window, cx| {
+        cx.stop_propagation();
+        bench
+            .update(cx, |bench, cx| {
+                bench.show_picture_titled(opened.clone(), title.clone(), window, cx)
+            })
+            .ok();
+    })
+}
+
+/// A picture on the card, whose click is the caller's.
+pub(super) fn picture_tile(
+    id: SharedString,
+    path: &str,
+    fill: Fill,
+    t: &Tokens,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let shown = Picture::File(PathBuf::from(path));
-    let (bench, opened, title) = (bench.clone(), shown.clone(), SharedString::from(title));
     div()
         .id(id)
         .relative()
@@ -1315,29 +1341,24 @@ pub(super) fn picture(
         .border(crate::theme::border())
         .border_color(t.line)
         .cursor_pointer()
-        .child(match fill {
-            Fill::Cover => img(shown.source_at(px(PICTURE_SIZE)))
-                .size_full()
+        .child(
+            match fill {
+                Fill::Cover => img(shown.source_at(px(PICTURE_SIZE)))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+                Fill::Contain => img(shown.source_at(px(PICTURE_SIZE)))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+                Fill::Top(ratio, width) => {
+                    let height = (width / ratio).max(EVIDENCE_HEIGHT);
+                    img(shown.source_at(px(PICTURE_SIZE)))
+                        .w(px(height * ratio))
+                        .h(px(height))
+                }
                 .object_fit(ObjectFit::Cover),
-            Fill::Contain => img(shown.source_at(px(PICTURE_SIZE)))
-                .size_full()
-                .object_fit(ObjectFit::Contain),
-            Fill::Top(ratio, width) => {
-                let height = (width / ratio).max(EVIDENCE_HEIGHT);
-                img(shown.source_at(px(PICTURE_SIZE)))
-                    .w(px(height * ratio))
-                    .h(px(height))
             }
-            .object_fit(ObjectFit::Cover),
-        })
-        .clicks(move |_, window, cx| {
-            cx.stop_propagation();
-            bench
-                .update(cx, |bench, cx| {
-                    bench.show_picture_titled(opened.clone(), title.clone(), window, cx)
-                })
-                .ok();
-        })
+            .rounded(px(7.)),
+        )
 }
 
 /// An evidence item's own words, when they are short enough to be a name on its picture (Now,

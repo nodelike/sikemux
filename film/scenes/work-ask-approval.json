@@ -1,0 +1,44 @@
+[
+  {
+    "when": "send the refund email",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Refund for order 4182",
+          "group": "Orders",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Confirm send email (orders)",
+          "question": "Account: orders [Home]\nTo: Priya Nair <priya@northwind.example> [external]\nSubject: Your October refund is on its way\n\nHi Priya,\n\nThe refund for order 4182 left us this morning. It should reach your card within three working days.\n\nThanks for your patience,\nAcme Supply Co.",
+          "choices": [
+            {
+              "label": "Send email",
+              "detail": "Send this message now"
+            },
+            {
+              "label": "Cancel",
+              "detail": "Keep as draft / do not send"
+            }
+          ]
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "",
+    "steps": [
+      {
+        "say": "Nothing is stuck. Open asks sit on their Work, so answer them there."
+      }
+    ]
+  }
+]

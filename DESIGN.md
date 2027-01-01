@@ -29,16 +29,26 @@ made for other apps.
   the choices. Its options are bordered boxes that show their whole reason under the label. Only
   the filled radio marks the chosen one; the asker's own says `pick` beside its label in quiet
   text, never a filled tag. The button that settles it shows `⌘↩`, and no other key is drawn.
-- An ask reads the same wherever it opens: over a chat, under the bell, on its own page and inside
-  its Work, one card with the choices, `Or answer in your own words…` and `Go with this`. It sits
-  on the card surface (`surface_card`: white in a light theme, the raised step in a dark one) with
-  one hairline, never a tint of warn or accent. Its own page only gives it more room: a banner, a
-  bigger question and the whole context.
+- An ask is one card over a chat, under the bell and on its own page: the choices, `Or answer in
+  your own words…` and `Go with this`. It sits on the card surface (`surface_card`: white in a
+  light theme, the raised step in a dark one) with one hairline, never a tint of warn or accent.
+  Its own page only gives it more room: a banner, a bigger question and the whole context.
+- Inside its Work an ask has no card. It is the top of the page's one column: who, the question,
+  what is attached, the choices, each in its own hairline. An artifact, link or live tab is a row
+  that opens on the desk beside the Work, never a preview in it; a choice's picture opens there
+  too, without choosing it. Other asks on that Work are rows under it, `Also on this work`.
+- What a Work opens stands on the right and the Work takes the chat's place on the left, so the
+  thing and the question are read together with one box between them. `Back to the chat` in the
+  Work's bar brings the chat back. Closing the last tab gives the Work the desk again, as it stood.
+- That page has one box, on purpose. `Return` writes to the chat and leaves the ask open; `⌘↩` or
+  the filled button settles it, with what is typed going along as a note, or as the answer when
+  nothing is chosen. What is chosen stands in the box as a chip that lets go of it. `1` to `9`
+  choose only while no box has the focus.
 - An ask's `Against it:` sits inside the option that is the pick, under its reason, at the
   reason's size and ink with the label a step stronger. It stays there when another option is
   chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
   or selecting its words never chooses the option.
-- An ask is only answered on its card. The composer under it, on its own page and on its Work,
+- Anywhere but its Work an ask is only answered on its card. The composer under it on its own page
   writes to the asker's chat and leaves the ask open, and its hint says so.
 - While an ask's agent works a new version in, its foot says so in one line, dots then the
   agent's and the artifact's own pills, over `Snooze` and `Answer anyway`. Until that is
@@ -239,9 +249,9 @@ made for other apps.
   All list. It opens in place, each line offering Add to chat and Remove, and is gone when empty.
 - A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
   it or not. Its empty draft names who reads it: `Add a note or tell @Nami what to do next…`, or
-  `Tell @Nami what to do or pass on to Ankit…` once a teammate is on it, never "everyone". An open
-  ask is answered in its own card above, so the composer only ever sends a note. The page fades out
-  over its last 36px above the composer. Dropped Work shows none.
+  `Tell @Nami what to do or pass on to Ankit…` once a teammate is on it, never "everyone". With an
+  ask open the same box settles it, and the hint says both. The page fades out over its last 36px
+  above the composer. Dropped Work shows none.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.

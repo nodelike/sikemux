@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{App, Context, Task, Window};
 use sikemux_calls::call;
 use sikemux_view::calls::{
     AnswerCallParams, BatchAnswerCallsParams, CallAnswer, CallClient, CallState, PersonCall,
@@ -61,11 +61,16 @@ impl Workbench {
         })
     }
 
-    /// The agent whose desk shows `call` at `place`: the one in front when its chat lists it, else
-    /// the first whose chat does.
+    /// The agent whose desk shows `call` at `place`: the one in front when its Work is being read
+    /// or its chat lists the call, else the first whose chat does.
     pub(crate) fn desk_showing(&self, place: &Place, call: &PersonCall) -> String {
-        (self.front_agent().map(|(.., agent)| agent))
-            .filter(|agent| *place == self.place() && listed_in(call, agent))
+        let reading = self.keeping_work().map(str::to_owned);
+        let listing = || {
+            let (.., front) = self.front_agent()?;
+            listed_in(call, &front).then_some(front)
+        };
+        (reading.or_else(listing))
+            .filter(|_| *place == self.place())
             .unwrap_or_else(|| call.desk().to_owned())
     }
 
@@ -476,7 +481,7 @@ impl Workbench {
         let Some(params) = self.calls.read(cx).answer(call, cx) else {
             return;
         };
-        self.send_answer(params, None, cx);
+        self.send_answer(params, None, cx).detach();
     }
 
     /// Answers a takeover call `id` as done.
@@ -486,7 +491,7 @@ impl Workbench {
             words: Some("Done".to_owned()),
             ..AnswerCallParams::default()
         };
-        self.send_answer(params, None, cx);
+        self.send_answer(params, None, cx).detach();
     }
 
     /// Sends the answer `params` holds immediately with optimistic UI and a confirmation toast.
@@ -496,7 +501,7 @@ impl Workbench {
         toast_msg: String,
         cx: &mut Context<Self>,
     ) {
-        self.send_answer(params, Some(toast_msg), cx);
+        self.send_answer(params, Some(toast_msg), cx).detach();
     }
 
     pub(crate) fn undo_call(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -558,19 +563,20 @@ impl Workbench {
     }
 
     /// Sends the answer `params` holds immediately, updating open lists, badges, and chat
-    /// settled notices optimistically and rolling back if the core rejects it.
-    fn send_answer(
+    /// settled notices optimistically and rolling back if the core rejects it. Says whether the
+    /// core took it.
+    pub(super) fn send_answer(
         &mut self,
         params: AnswerCallParams,
         toast_msg: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<bool> {
         let id = params.id.clone();
         let Some((place, call)) = self.call_at(&id) else {
-            return;
+            return Task::ready(false);
         };
         if self.calls.read(cx).is_answered_optimistically(&id) {
-            return;
+            return Task::ready(false);
         }
         let call = call.clone();
         let mut answer_at = now_ms().max(call.raised_at.saturating_add(1));
@@ -596,6 +602,7 @@ impl Workbench {
         let asked = Target::new(&self.asks, place).request_typed::<call::AnswerCall>(params);
         cx.spawn(async move |bench, cx| {
             let failed = asked.await.err();
+            let taken = failed.is_none();
             bench
                 .update(cx, |bench, cx| match failed {
                     None => {
@@ -620,8 +627,8 @@ impl Workbench {
                     }
                 })
                 .ok();
+            taken
         })
-        .detach();
     }
 
     /// Resolves a homogeneous batch of pending approvals on `place` via `answerCallsBatch`

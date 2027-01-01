@@ -1,0 +1,48 @@
+[
+  {
+    "when": "try a new cart layout",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Cart page layout",
+          "group": "Web",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Cart layout",
+          "kind": "taste",
+          "question": "Which layout should the cart open with on a laptop?",
+          "choices": [
+            {
+              "label": "Order first",
+              "detail": "Items on top, the total under them.",
+              "picture": "cart.jpg"
+            },
+            {
+              "label": "Payment first",
+              "detail": "The ways to pay sit above the items.",
+              "picture": "invoice.jpg"
+            }
+          ],
+          "pick": "Order first"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "",
+    "steps": [
+      {
+        "say": "Nothing is stuck. Open asks sit on their Work, so answer them there."
+      }
+    ]
+  }
+]

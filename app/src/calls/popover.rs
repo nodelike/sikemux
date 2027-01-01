@@ -101,6 +101,7 @@ impl InChat {
             target: &self.target,
             cards: &self.cards,
             bench: &self.bench,
+            on_work: false,
         };
         let toggle = move |cx: &mut App| {
             this.update(cx, |chat, cx| {
@@ -154,6 +155,7 @@ impl RenderOnce for RowOnDesk {
             target: &target,
             cards: &cards,
             bench: &self.bench,
+            on_work: false,
         };
         page::chat_row(&self.call, &self.desk, through, page::RowFrame::Unnamed, cx)
     }
@@ -346,6 +348,7 @@ pub(super) fn popover(
         target: &target,
         cards,
         bench: &weak,
+        on_work: false,
     };
     let (rendered, select, focus, scroll) =
         cards.update(cx, |cards, cx| cards.popover_prose(&open, cx));

@@ -1,0 +1,33 @@
+# Choices with pictures in a Work: side by side on the page, and one looked at on the desk without
+# choosing it. Each shot in Dark and in Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-pictures.json
+project storefront tasks
+chat Rimuru
+title "Cart layout"
+say "Try a new cart layout"
+settle 6
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Cart page layout"
+settle 3
+snap work-ask-pictures-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-pictures-light
+click 527,396
+settle 4
+snap work-ask-picture-opened-light
+prefer themeId aura-noir
+settle 3
+snap work-ask-picture-opened-dark

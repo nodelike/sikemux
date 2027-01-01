@@ -205,6 +205,8 @@ pub struct Workbench {
     pub panes: crate::panes::Panes,
     pub desks: Entity<crate::desk::Desks>,
     pub(crate) desk_news: crate::desk::DeskNews,
+    /// The Work kept in sight while its desk shows what was opened from it.
+    pub(crate) kept_work: Option<crate::desk::KeptWork>,
     pub sims: Entity<crate::sim::pane::Simulators>,
     pub desktop: Arc<sikemux_desktop::DesktopManager>,
     _sim_news: Subscription,
@@ -577,6 +579,7 @@ impl Workbench {
             parts: Parts::new(cx),
             panes: crate::panes::Panes::default(),
             desk_news: crate::desk::DeskNews::new(&desks, window, cx),
+            kept_work: None,
             desks,
             _sim_news: cx.subscribe(&sims, Self::hear_sims),
             sims,

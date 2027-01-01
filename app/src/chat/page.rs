@@ -9,7 +9,8 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, Global, Image, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, WeakEntity, Window,
+    MouseButton, ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, WeakEntity, Window,
 };
 use sikemux_view::chat::PageRef;
 
@@ -314,7 +315,8 @@ impl Row {
         div()
             .id(id.clone())
             .group(id.clone())
-            .h(px(ROW_HEIGHT))
+            .min_h(px(ROW_HEIGHT))
+            .py(px(6.))
             .flex()
             .items_center()
             .gap(px(14.))
@@ -324,7 +326,9 @@ impl Row {
                 row.border_t(crate::theme::border()).border_color(t.border)
             })
             .when_some(open.clone(), |row, open| {
-                row.hover(|row| row.bg(t.surface_hover))
+                row.role(gpui::Role::Button)
+                    .aria_label(title.clone())
+                    .hover(|row| row.bg(t.surface_hover))
                     .clicks(runs(open, open_pinned.clone()))
             })
             .when_some(open_pinned, |row, pinned| {
@@ -343,20 +347,24 @@ impl Row {
                     .flex_col()
                     .gap(px(2.))
                     .child(
-                        ui::text(title, 14., FontWeight::MEDIUM).map(|title| match wraps {
-                            true => title.whitespace_normal().line_clamp(2).text_ellipsis(),
-                            false => title.truncate(),
-                        }),
+                        ui::text(title, 14., FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .map(|title| match wraps {
+                                true => title.whitespace_normal().line_clamp(2).text_ellipsis(),
+                                false => title.truncate(),
+                            }),
                     )
                     .child(
                         div()
                             .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(10.))
+                            .gap_x(px(10.))
                             .child(
                                 div()
                                     .min_w_0()
+                                    .max_w_full()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))

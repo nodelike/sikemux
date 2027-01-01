@@ -1222,6 +1222,7 @@ impl Workbench {
         from: Target,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
+        self.let_work_go(id, cx);
         match self.plan_open_agent(id, from.place()) {
             OpenAgentPlan::InFront { project } => {
                 let strip = Strip::Project(project.clone());

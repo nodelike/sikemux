@@ -3,6 +3,7 @@
 mod actions;
 mod address;
 mod artifact_bar;
+mod beside;
 mod dialog;
 mod downloads;
 mod engine;
@@ -38,12 +39,13 @@ use crate::workbench::{Strip, Workbench};
 
 pub use actions::prepare;
 pub(crate) use actions::DeskNews;
+pub(crate) use beside::{open_from, KeptWork};
 pub(crate) use engine::window_pointer;
 pub(crate) use engine::PageFiles;
 pub use engine::{run, spawn};
 use engine::{runtime, DeskHost};
 pub use render::pane;
-pub(crate) use render::{call_page, page_focus, terminal_button};
+pub(crate) use render::{call_page, page_focus, tasks_desk, terminal_button, work_focus};
 use render::{idle_blank, shown_address};
 #[cfg(test)]
 use {

@@ -37,7 +37,7 @@
 //! its input, as the agent's tools server would, and answers with what they said; a relative
 //! `path` in it, or one of its `paths`, is the project's, and `"$page"` is the id of the page the session last showed, or
 //! found first with `page.list`, `"$worker"` of the agent it last started, `"$ask"` of the ask it
-//! last raised. `$terminal` anywhere in
+//! last raised, `"$tab"` of the browser tab it last opened. `$terminal` anywhere in
 //! a step is the id of the terminal the prompt told it about. While
 //! `FAKE_CLAUDE_CLOCK` names a file holding a time in milliseconds, those
 //! pauses follow that time rather than the real one, so a recording that
@@ -610,6 +610,7 @@ impl Claude {
                     Some("page.show") => named.page = made("/page/id"),
                     Some("page.list") => named.page = made("/pages/0/id"),
                     Some("agent.spawn") => named.worker = made("/agentId"),
+                    Some("browser.navigate") => named.tab = made("/tabId"),
                     Some("agent.ask") if input.get("edit").is_none() => {
                         named.ask = made("/questionId");
                     }
@@ -816,21 +817,25 @@ fn sikemux_tool(method: &str, params: &Value) -> String {
     }
 }
 
-/// The page it last showed or found, the agent it last started and the ask it last raised, by id.
+/// The page it last showed or found, the agent it last started, the ask it last raised and the
+/// browser tab it last opened, by id.
 #[derive(Clone, Default)]
 struct Named {
     page: String,
     worker: String,
     ask: String,
+    tab: String,
 }
 
-/// `input` with every `"$page"`, `"$worker"` and `"$ask"` in it made the id `named` holds.
+/// `input` with every `"$page"`, `"$worker"`, `"$ask"` and `"$tab"` in it made the id `named`
+/// holds.
 fn with_ids(input: &Value, named: &Named) -> Value {
     let within = |value: &Value| with_ids(value, named);
     match input {
         Value::String(text) if text == "$page" => json!(named.page),
         Value::String(text) if text == "$worker" => json!(named.worker),
         Value::String(text) if text == "$ask" => json!(named.ask),
+        Value::String(text) if text == "$tab" => json!(named.tab),
         Value::Array(items) => items.iter().map(within).collect(),
         Value::Object(fields) => (fields.iter())
             .map(|(key, value)| (key.clone(), within(value)))

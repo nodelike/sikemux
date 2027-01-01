@@ -429,7 +429,8 @@ impl Director {
     }
 
     /// Puts the scene's calls in this host's view, each asked by the agent of its asker's name,
-    /// in the project of its project's name.
+    /// in the project of its project's name. One under the title of a call the core holds lends it
+    /// what it would send, which only a signed-in connector can raise for real.
     pub(super) fn seed_calls(&mut self) {
         let Some(bench) = self.bench.clone().filter(|_| !self.calls.is_empty()) else {
             return;
@@ -442,7 +443,21 @@ impl Director {
                 };
                 let mut new_calls = Vec::new();
                 for call in &calls {
-                    if view.calls.iter().any(|shown| shown.id == call.id) {
+                    let held = (view.calls.iter()).position(|shown| {
+                        shown.id == call.id || (shown.title.is_some() && shown.title == call.title)
+                    });
+                    if let Some(at) = held {
+                        let shown = view.calls.get(at);
+                        if shown
+                            .is_some_and(|shown| shown.approval_preview != call.approval_preview)
+                        {
+                            let calls = &mut std::sync::Arc::make_mut(view).calls;
+                            if let Some(shown) = calls.get_mut(at) {
+                                shown.approval_preview.clone_from(&call.approval_preview);
+                                bench.calls.update(cx, |_, cx| cx.notify());
+                                cx.notify();
+                            }
+                        }
                         continue;
                     }
                     let mut call = call.clone();
@@ -1356,8 +1371,7 @@ impl Director {
             }
             "calls" => {
                 let path = step.text(0)?;
-                let read = std::fs::read(path)
-                    .with_context(|| format!("line {}: reading {path}", step.line))?;
+                let read = read_beside(&self.scenes, step, 0)?;
                 let mut calls: Vec<sikemux_view::calls::PersonCall> = serde_json::from_slice(&read)
                     .with_context(|| format!("line {}: {path} holds no calls", step.line))?;
                 let now = sikemux_process::clock::epoch_ms();

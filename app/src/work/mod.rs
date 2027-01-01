@@ -24,12 +24,15 @@ use sikemux_calls::work::{
     WorkCheckExternalParams, WorkDetailParams, WorkPromoteRunParams, WorkRunNowParams,
     WorkRunsParams, WorkSetLifecycleParams, WorkSetPausedParams,
 };
+use sikemux_view::calls::PersonCall;
 use sikemux_view::now::AskSaid;
 use sikemux_view::work::{WorkLifecycle, WorkRun};
 
 use crate::calls::reply;
 use crate::workbench::Workbench;
 use model::{Holder, Lifecycle, Sources, WorkBoard, WorkItem, WorkState};
+
+pub(crate) use parts::external_tag;
 
 /// Activity lines shown before the earlier ones fold away.
 const EVENTS: usize = 5;
@@ -115,6 +118,8 @@ pub struct Page {
     memo_scroll: ScrollHandle,
     /// The words of the ask on the open memo.
     ask: crate::calls::AskProse,
+    /// The ask picked from those open on the Work, over the one it waits on.
+    asked: Option<String>,
     focus: FocusHandle,
     _cards: Subscription,
 }
@@ -157,6 +162,7 @@ impl Page {
                 to_top: false,
                 memo_scroll: ScrollHandle::new(),
                 ask: crate::calls::AskProse::new(cx),
+                asked: None,
                 focus: cx.focus_handle(),
                 _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
             }
@@ -422,6 +428,7 @@ impl Page {
             item.state == WorkState::NeedsYou && item.snoozed_until.is_none() && item.call.is_some()
         });
         self.open = Some(key);
+        self.asked = None;
         self.request_open = false;
         self.activity_handoffs = false;
         self.activity_all = false;
@@ -457,22 +464,41 @@ impl Page {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
-        if crate::calls::goes(event, cx) && self.focus.is_focused(window) {
-            let asked = (self.open.as_deref())
-                .and_then(|key| self.board(cx).find(key)?.call.clone())
-                .is_some_and(|call| {
-                    self.with_bench(cx, |bench, cx| bench.go_with(&call, cx));
-                    true
-                });
-            if asked {
-                cx.stop_propagation();
-            }
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // What is typed in the composer is words, never the ask's keys.
+        if (self.focus.is_focused(window) || self.ask.is_focused(window))
+            && self.ask_key(event, window, cx)
+        {
+            cx.stop_propagation();
+            return;
         }
         if event.keystroke.key == "escape" && self.open.is_some() {
             self.back(cx);
             cx.stop_propagation();
         }
+    }
+
+    /// Gives the ask on the open Work the key `event`: ⌘⏎ settles it with what is chosen and
+    /// written, and a digit or an arrow moves its choice. Return alone never settles it.
+    fn ask_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        let board = self.board(cx);
+        let Some(item) = (self.open.as_deref()).and_then(|key| board.find(key)) else {
+            return false;
+        };
+        let Some(ask) = self.shown_ask(item) else {
+            return false;
+        };
+        let settles = crate::calls::goes(event, cx);
+        let taken = self.bench.update(cx, |bench, cx| {
+            if !settles {
+                return bench.choice_key(ask, event, window, cx);
+            }
+            if let Some((owner, _)) = self.writes_to(bench, item, cx) {
+                bench.settle_from(&owner, window, cx);
+            }
+            true
+        });
+        taken.unwrap_or_default()
     }
 
     fn with_bench(&self, cx: &mut App, act: impl FnOnce(&mut Workbench, &mut Context<Workbench>)) {
@@ -587,32 +613,95 @@ impl Page {
     }
 
     fn open_output(&self, page: &str, item: &WorkItem, cx: &mut App) {
-        let (page, agent) = (page.to_owned(), item.agent.clone());
-        self.with_bench(cx, |bench, cx| {
-            let at = bench.target();
-            bench.open_page(&page, agent.as_deref(), at, cx);
+        crate::desk::open_from(true, &self.bench, cx, |cx| {
+            self.with_bench(cx, |bench, cx| {
+                let desk = bench.keeping_work().map(str::to_owned);
+                let desk = desk.or_else(|| item.agent.clone());
+                let at = bench.target();
+                bench.open_page(page, desk.as_deref(), at, cx);
+            });
         });
     }
 
-    /// The composer that writes about `item`, and what its empty draft says: a note to whoever
-    /// asked, which leaves the ask open, else one to whoever holds or finished it, else one to the
-    /// chief. An ask that settles on a pick takes its note on its own card.
-    fn writes_to(&self, bench: &Workbench, item: &WorkItem) -> Option<(String, String)> {
-        let asked = (item.call.as_ref())
-            .and_then(|id| Some((id, bench.call_at(id)?.1)))
-            .filter(|(_, call)| reply::can_follow_up(call));
-        if let Some((id, call)) = asked {
-            return Some((reply::note_owner(id), hint(item, &call.asker.name)));
+    /// The ask `item` shows: the one picked from those open on it, else the one it waits on.
+    fn shown_ask<'a>(&'a self, item: &'a WorkItem) -> Option<&'a str> {
+        let due = || {
+            (item.call.as_deref())
+                .filter(|_| item.state == WorkState::NeedsYou && item.snoozed_until.is_none())
+        };
+        (self.asked.as_deref())
+            .filter(|id| item.asks.iter().any(|ask| ask == id))
+            .or_else(due)
+    }
+
+    /// Shows the ask `id` of the open Work in place of the one it shows.
+    fn show_ask(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked = Some(id.to_owned());
+        self.memo_scroll
+            .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+        self.ask.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The composer that writes about `item`, and what its empty draft says. Its words go to
+    /// whoever asked, else to whoever holds or finished the Work, else to the chief. An open ask
+    /// is settled from the same composer, whoever its words would go to.
+    fn writes_to(&self, bench: &Workbench, item: &WorkItem, cx: &App) -> Option<(String, String)> {
+        let asked = (self.shown_ask(item)).and_then(|id| Some((id, bench.call_at(id)?.1)));
+        let asks = |call: &PersonCall, to: Option<&str>| {
+            let chosen = !bench.calls.read(cx).chosen(call).is_empty();
+            ask_hint(call, to, chosen)
+        };
+        if let Some((id, call)) = asked.filter(|(_, call)| reply::can_follow_up(call)) {
+            let hint = asks(call, Some(&call.asker.name));
+            return Some((reply::note_owner(id), hint));
         }
-        let task = item.task.filter(|_| item.dropped.is_none())?;
-        let held = (item.agent.as_deref()).and_then(|agent| bench.agent_by_id(agent));
-        let to = held.or_else(|| {
-            let project = bench.agent_by_id(&self.agent)?.project;
-            let project = bench.projects().iter().find(|it| it.id == project)?;
-            bench.agent_by_id(crate::agents::chief_id(project)?)
-        })?;
-        let hint = hint(item, &to.name.unwrap_or_default());
-        Some((reply::work_owner(task, &to.id), hint))
+        let task = item.task.filter(|_| item.dropped.is_none());
+        let to = task.and_then(|task| {
+            let held = (item.agent.as_deref()).and_then(|agent| bench.agent_by_id(agent));
+            let to = held.or_else(|| {
+                let project = bench.agent_by_id(&self.agent)?.project;
+                let project = bench.projects().iter().find(|it| it.id == project)?;
+                bench.agent_by_id(crate::agents::chief_id(project)?)
+            })?;
+            Some((reply::work_owner(task, &to.id), to.name.unwrap_or_default()))
+        });
+        match (asked, to) {
+            (Some((_, call)), Some((owner, name))) => Some((owner, asks(call, Some(&name)))),
+            (Some((id, call)), None) => Some((reply::owner(id), asks(call, None))),
+            (None, Some((owner, name))) => Some((owner, hint(item, &name))),
+            (None, None) => None,
+        }
+    }
+}
+
+/// What the empty composer over an open ask says: what it does to the ask, and whom else it
+/// reaches, `to`.
+fn ask_hint(call: &PersonCall, to: Option<&str>, chosen: bool) -> String {
+    let to = to.filter(|name| !name.is_empty());
+    if chosen {
+        return t!("Add a note (optional)…").to_owned();
+    }
+    if call.settles_on_a_pick() {
+        return match to {
+            Some(name) => t!("Add a note, or ask @{name} anything…", name = name),
+            None => t!("Add a note (optional)…").to_owned(),
+        };
+    }
+    let asker = match &call.from_person {
+        Some(person) => person.name.clone(),
+        None => format!("@{}", call.asker.name),
+    };
+    match to {
+        Some(name) if call.from_person.is_none() && name == call.asker.name => {
+            t!("Answer @{name}, or ask anything…", name = name)
+        }
+        Some(name) => t!(
+            "Answer {asker}, or ask @{name} anything…",
+            asker = asker,
+            name = name
+        ),
+        None => t!("Answer {asker}…", asker = asker),
     }
 }
 

@@ -1,0 +1,40 @@
+# An ask in its Work with an artifact, a link and the live tab its agent hands over: rows on the
+# page, each opening on the desk beside it. Each shot in Dark and in Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-attached.json
+project storefront shop-site
+patch pages-notes.diff
+chat Rimuru
+title "Cart prices"
+say "Look into the cart prices"
+settle 14
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Faster cart prices"
+settle 3
+snap work-ask-attached-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-attached-light
+click "Open"
+settle 4
+snap work-ask-opened-light
+prefer themeId aura-noir
+settle 3
+snap work-ask-opened-dark
+click "Take over"
+settle 4
+snap work-ask-tab-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-tab-light

@@ -502,7 +502,11 @@ fn context_block(
     let blocks: Vec<AnyElement> = (body.into_iter().chain(context).map(selectable))
         .chain(against)
         .chain(evidence.into_iter().map(selectable))
-        .chain(call.action.as_deref().map(|action| runs(call, action, t)))
+        .chain(
+            call.action
+                .as_deref()
+                .map(|action| what_runs_block(call, action, t)),
+        )
         .map(IntoElement::into_any_element)
         .chain(opened_by(call, through, t, cx))
         .collect();
@@ -516,7 +520,12 @@ fn context_block(
     })
 }
 
-fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -> AnyElement {
+pub(in crate::calls) fn link_tile(
+    call: &PersonCall,
+    link: &CallLink,
+    through: Through,
+    t: &Tokens,
+) -> AnyElement {
     let mark = crate::chat::link::service_mark(&link.url).unwrap_or(Icon::Globe);
     let url = (link.label != link.url).then(|| {
         div()
@@ -527,10 +536,15 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
             .child(link.url.clone())
     });
     let bench = through.bench.clone();
-    let (place, held) = (through.target.place().clone(), call.clone());
+    let (place, held, on_work) = (
+        through.target.place().clone(),
+        call.clone(),
+        through.on_work,
+    );
     let href = link.url.clone();
     let hover = crate::see_through::hovered_surface(t);
     BaseButton::new(SharedString::from(format!("call-link-{}", call.id)))
+        .accessibility_label(link.label.clone())
         .w_full()
         .h(px(44.))
         .px(px(14.))
@@ -562,14 +576,20 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
         )
         .child(ui::icon(Icon::ExternalLink, 12.).text_color(t.text_tertiary))
         .on_click(move |_, window, cx| {
-            let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
-                .unwrap_or_else(|_| held.desk().to_owned());
-            crate::chat::link::open(&href, &desk, &bench, window, cx);
+            open_from(on_work, &bench, cx, |cx| {
+                let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
+                    .unwrap_or_else(|_| held.desk().to_owned());
+                crate::chat::link::open(&href, &desk, &bench, window, cx);
+            });
         })
         .into_any_element()
 }
 
-fn runs(call: &PersonCall, action: &str, t: &Tokens) -> gpui_kit::Div {
+pub(in crate::calls) fn what_runs_block(
+    call: &PersonCall,
+    action: &str,
+    t: &Tokens,
+) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()

@@ -9,7 +9,7 @@ use gpui_kit::{
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
 use sikemux_pages::page_id_of;
-use sikemux_view::calls::CallFront;
+use sikemux_view::calls::{CallFront, PersonCall};
 use sikemux_view::layout::PaneKind;
 
 use super::engine::{run, runtime};
@@ -517,7 +517,7 @@ impl Workbench {
 
     /// Brings the agent and its desk's pages to the front, with the page wanted in the keys.
     pub(crate) fn bring_pages_forward(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.open_agent(agent, cx);
+        self.bring_for_desk(agent, cx);
         self.desks.update(cx, |desks, cx| {
             desks.turn_to_pages(agent, cx);
             desks.want_page_focused(agent);
@@ -531,6 +531,25 @@ impl Workbench {
             let url = engine.local_file_url(&path);
             async move { url }
         });
+        self.say_if_it_failed(opened, cx);
+    }
+
+    /// Opens the picture at `path` in a tab on `agent`'s desk, named `title`.
+    pub(crate) fn open_picture_in_tab(
+        &mut self,
+        agent: &str,
+        path: PathBuf,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self.bring_artifact_forward(agent, title, None, false, cx, move |engine| {
+            let url = engine.local_file_url(&path);
+            async move { url }
+        });
+        self.say_if_it_failed(opened, cx);
+    }
+
+    fn say_if_it_failed(&self, opened: Task<Result<(), String>>, cx: &mut Context<Self>) {
         cx.spawn(async move |bench, cx| {
             if let Err(error) = opened.await {
                 let _ = bench.update(cx, |bench, cx| bench.notify(toast::error(error), cx));
@@ -993,7 +1012,7 @@ impl Workbench {
             return;
         };
         if engine.project_tab(&call_tab.tab_id, &desk).is_ok() {
-            self.open_agent(&desk, cx);
+            self.bring_for_desk(&desk, cx);
             self.desks.update(cx, |desks, cx| {
                 desks.cancel_opening_artifact(&desk, cx);
                 desks.turn_to_pages(&desk, cx);
@@ -1017,7 +1036,7 @@ impl Workbench {
                 )
             })
             .unwrap_or_else(|| self.default_tab_profile_for_agent(&call_tab.agent_id));
-        self.open_agent(&desk, cx);
+        self.bring_for_desk(&desk, cx);
         self.desks.update(cx, |desks, cx| {
             desks.cancel_opening_artifact(&desk, cx);
             desks.turn_to_pages(&desk, cx);
@@ -1056,7 +1075,7 @@ impl Workbench {
         };
         match front {
             CallFront::Simulator { agent_id, .. } => {
-                self.open_agent(&agent_id, cx);
+                self.bring_for_desk(&agent_id, cx);
                 self.show_simulator(&agent_id, cx);
             }
             CallFront::Tab {
@@ -1066,11 +1085,15 @@ impl Workbench {
                 ..
             } => {
                 let open = self.desks.read(cx).live_tab(&agent_id, &tab_id).is_some();
-                self.bring_pages_forward(&agent_id, cx);
-                self.ensure_desk_open(&agent_id, cx);
-                if open {
+                let desk = self.keeping_work().unwrap_or(&agent_id).to_owned();
+                self.bring_pages_forward(&desk, cx);
+                self.ensure_desk_open(&desk, cx);
+                if open && desk != agent_id {
+                    self.with_engine(cx, |engine| engine.project_tab(&tab_id, &desk));
+                    self.read_strips(cx);
+                } else if open {
                     self.with_engine(cx, |engine| engine.switch_tab(&agent_id, &tab_id));
-                } else if self.show_on_desk(&agent_id, &url, cx) {
+                } else if self.show_on_desk(&desk, &url, cx) {
                     self.notify(
                         toast::info(t!("That tab had closed, so it opened again")),
                         cx,
@@ -1078,6 +1101,14 @@ impl Workbench {
                 }
             }
         }
+    }
+
+    /// The open ask that handed the tab `tab_id` over.
+    pub(super) fn takeover_ask(&self, tab_id: &str) -> Option<&PersonCall> {
+        self.this_view()?.calls.iter().find(|call| {
+            call.state == sikemux_view::calls::CallState::Open
+                && call.tab.as_ref().is_some_and(|tab| tab.tab_id == tab_id)
+        })
     }
 
     /// Resolves the open takeover ask for `tab_id` as done, releases projection and person locks,
@@ -1090,17 +1121,9 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let who = self.agent_handle(owner_agent_id);
-        let matched_call_id = call_id.map(str::to_owned).or_else(|| {
-            self.this_view().and_then(|view| {
-                view.calls
-                    .iter()
-                    .find(|call| {
-                        call.state == sikemux_view::calls::CallState::Open
-                            && call.tab.as_ref().is_some_and(|tab| tab.tab_id == tab_id)
-                    })
-                    .map(|call| call.id.clone())
-            })
-        });
+        let matched_call_id = call_id
+            .map(str::to_owned)
+            .or_else(|| self.takeover_ask(tab_id).map(|call| call.id.clone()));
         if let Some(engine) = self.desks.read(cx).engine.clone() {
             if matched_call_id.is_some() {
                 engine.unproject_tab(tab_id);

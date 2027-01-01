@@ -25,9 +25,6 @@ const SIDE_WIDE: f32 = 40.;
 const SIDE_NARROW: f32 = 16.;
 /// How far above the message box the page starts to fade.
 const FOOT_FADE: f32 = 36.;
-/// The room around an ask's card in its frame, and the padding the card brings of its own.
-const ASK_PAD: f32 = 8.;
-const ASK_INSET: f32 = 10.;
 /// A note longer than this reads in a quote card under its line.
 const QUOTE: usize = 120;
 /// Lines of a request shown before the rest folds away.
@@ -62,6 +59,7 @@ pub(super) fn memo(
         ask.or_else(|| stage(page, item, said.as_deref(), &this, cx))
             .map(IntoElement::into_any_element),
     );
+    blocks.extend(also(page, item, &this, cx).map(IntoElement::into_any_element));
     blocks.extend(
         said.and_then(|said| request(page, item, &said, side, &this, cx))
             .map(IntoElement::into_any_element),
@@ -446,8 +444,8 @@ fn request(
     )
 }
 
-/// The ask waiting on the person, on the card every ask is answered from, and the layer that
-/// follows a drag across its words.
+/// The ask the Work shows, straight on its page, and the layer that follows a drag across its
+/// words. The composer under the page settles it.
 fn ask(
     page: &mut Page,
     item: &WorkItem,
@@ -455,19 +453,56 @@ fn ask(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(Div, Canvas<()>)> {
-    if item.state != WorkState::NeedsYou || item.snoozed_until.is_some() {
-        return None;
-    }
-    let column = (page.pane_width.get() - side * 2.).clamp(0., COLUMN);
+    let id = page.shown_ask(item)?.to_owned();
     let put = crate::calls::Put {
         title: &item.title,
-        room: column - 2. * (ASK_PAD + ASK_INSET) - 2.,
+        room: (page.pane_width.get() - side * 2.).clamp(0., COLUMN),
         scroll: page.memo_scroll.clone(),
     };
-    let (card, drag) = (page.ask).draw(item.call.as_deref()?, put, &page.bench, window, cx)?;
+    (page.ask).draw(&id, put, &page.bench, window, cx)
+}
+
+/// The other asks open on `item`, each of which the page can show in place of the one it does.
+fn also(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
+    let bench = page.bench.upgrade()?;
+    // With no ask shown, the Work's own line tells and opens the one it waits on.
+    let told = page.shown_ask(item).or(item.call.as_deref());
+    let rows: Vec<AnyElement> = (item.asks.iter())
+        .filter(|id| Some(id.as_str()) != told)
+        .filter_map(|id| {
+            let (_, call) = bench.read(cx).call_at(id)?;
+            let (this, id) = (this.clone(), id.clone());
+            let show = move |window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |page, cx| page.show_ask(&id, window, cx));
+            };
+            Some(crate::calls::also_row(call, &page.bench, show, cx))
+        })
+        .collect();
     let t = Tokens::get(cx);
-    let framed = crate::calls::ask_frame(t).p(px(ASK_PAD)).child(card);
-    Some((framed, drag))
+    (!rows.is_empty()).then(|| {
+        let count = rows.len();
+        let rows = rows.into_iter().enumerate().map(|(at, row)| {
+            div()
+                .when(at > 0, |it| it.border_t_1().border_color(t.line))
+                .child(row)
+        });
+        div()
+            .child(parts::section_head(
+                t!("Also on this work"),
+                Some(count),
+                cx,
+            ))
+            .child(
+                div()
+                    .mt(SPACE_1H)
+                    .rounded(theme::radius_3())
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_card)
+                    .overflow_hidden()
+                    .children(rows),
+            )
+    })
 }
 
 fn source_button(
@@ -1441,8 +1476,11 @@ fn writing(
 ) -> Option<(String, gpui_kit::Entity<crate::chat::ComposerView>)> {
     (page.bench)
         .update(cx, |bench, cx| {
-            let (owner, hint) = page.writes_to(bench, item)?;
-            let view = bench.work_view(&owner, hint.into(), window, cx)?;
+            let (owner, hint) = page.writes_to(bench, item, cx)?;
+            let settles = (page.shown_ask(item))
+                .and_then(|id| bench.call_at(id))
+                .map(|(_, call)| crate::calls::reply::Settles::of(call, bench, cx));
+            let view = bench.work_view(&owner, hint.into(), settles, window, cx)?;
             Some((owner, view))
         })
         .ok()

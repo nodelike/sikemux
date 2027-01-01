@@ -1,0 +1,39 @@
+# Two open asks on one piece of Work: the first on the page with the other under it, then the other,
+# which hands over a live tab. Each shot in Dark and in Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-many.json
+project storefront shop-site
+chat Yuno
+title "Sale checkout"
+say "Get the spring sale ready"
+settle 14
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Spring sale checkout"
+settle 3
+snap work-ask-many-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-many-light
+click 709,553
+settle 2
+snap work-ask-takeover-light
+prefer themeId aura-noir
+settle 3
+snap work-ask-takeover-dark
+click "Take over"
+settle 4
+snap work-ask-taken-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-taken-light

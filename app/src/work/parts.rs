@@ -306,7 +306,7 @@ pub(super) fn stamp(words: impl Into<gpui_kit::SharedString>, cx: &App) -> Div {
 }
 
 /// The quiet tag an outside party wears beside its name.
-pub(super) fn external_tag() -> ui::Tag {
+pub(crate) fn external_tag() -> ui::Tag {
     ui::Tag::new(t!("External"))
 }
 

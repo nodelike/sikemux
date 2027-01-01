@@ -1,6 +1,6 @@
 [
   {
-    "when": "store console",
+    "when": "redesign the store console",
     "steps": [
       {
         "tool": "mcp__sikemux-tools__task",
@@ -40,7 +40,7 @@
     ]
   },
   {
-    "when": "annual plan",
+    "when": "put the annual plan at",
     "steps": [
       {
         "tool": "mcp__sikemux-tools__task",

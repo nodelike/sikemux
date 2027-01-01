@@ -1,5 +1,5 @@
-# Work a teammate asked for, once it is taken: its page wide and beside the chat, where a note goes
-# to the agent on it, who can pass it on to the teammate. Shot in Dark, then Light.
+# Work a teammate asked for, which @Chief takes by itself: its page wide and beside the chat, where a
+# note goes to the agent on it, who can pass it on to the teammate. Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -12,23 +12,13 @@ core setSpaces teammate-work-spaces.json
 core openSpaceChief {"space":"acme"}
 settle 6
 work-request Arjun Juno "Pick a direction for the checkout redesign" "We have two directions for the new checkout and need one by Thursday.\n\n- **A** keeps the order summary beside the form.\n- **B** folds it into a drawer on phones.\n\nCan you check both against the brief and say which one we should build?" "src/checkout/summary.tsx,docs/checkout-brief.md"
-settle 4
+# @Chief rests 30 s after its first turn before it takes work nobody is waiting on.
 key ctrl-4
-settle 3
-click "Pick a direction for the checkout redesign"
+settle 42
+key cmd-alt-7
 settle 3
 key cmd-k
 settle 2
-click 714,625
-settle 1
-click "Add a note for Arjun (optional)…"
-type "Both, with a narrow phone in hand. Back by Wednesday."
-settle 1
-snap work-shared-note-dark
-key enter
-settle 10
-key cmd-alt-7
-settle 3
 snap work-shared-list-dark
 click "Pick a direction for the checkout redesign"
 settle 3

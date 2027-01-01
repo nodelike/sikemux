@@ -23,6 +23,7 @@ use sikemux_view::calls::{
 
 use crate::chat::{PillFace, Press};
 use crate::core::Target;
+use crate::desk::open_from;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3};
@@ -32,6 +33,7 @@ use crate::workbench::Workbench;
 mod actions;
 pub(crate) mod answered;
 mod card;
+mod in_work;
 pub(crate) mod list;
 mod page;
 mod popover;
@@ -39,8 +41,8 @@ mod prose;
 pub(crate) mod reply;
 mod updating;
 pub(crate) use actions::AskWanted;
-pub(crate) use card::ask_frame;
 use card::*;
+pub(crate) use in_work::also_row;
 pub(crate) use page::{composer_column, project_of, takes_files, waiting_on_desk, Foot, Page};
 pub use popover::InChat;
 use popover::*;
@@ -130,6 +132,8 @@ pub struct Cards {
     chosen: HashMap<String, Vec<String>>,
     /// The update each call was answered through anyway, by when that update began.
     answering_anyway: HashMap<String, u64>,
+    /// The calls whose command, run on a yes, shows.
+    actions_open: HashSet<String>,
     /// Calls answered locally whose authoritative `DeviceView` removal has not yet arrived.
     optimistic: HashMap<String, OptimisticAnswer>,
     session_outcomes: Vec<DeckOutcome>,
@@ -158,8 +162,6 @@ pub struct Cards {
 
 struct Held {
     field: Entity<InputState>,
-    /// What runs on a yes shows.
-    action_open: bool,
     _typed: Subscription,
 }
 
@@ -292,7 +294,14 @@ impl Cards {
     }
 
     fn action_open(&self, id: &str) -> bool {
-        self.held.get(id).is_some_and(|held| held.action_open)
+        self.actions_open.contains(id)
+    }
+
+    fn toggle_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.actions_open.remove(id) {
+            self.actions_open.insert(id.to_owned());
+        }
+        cx.notify();
     }
 
     fn sending(&self, id: &str) -> bool {
@@ -337,7 +346,6 @@ impl Cards {
             call.id.clone(),
             Held {
                 field: field.clone(),
-                action_open: false,
                 _typed: typed,
             },
         );
@@ -530,7 +538,17 @@ impl Cards {
     fn answer(&self, call: &PersonCall, cx: &App) -> Option<AnswerCallParams> {
         let held = self.held.get(&call.id)?;
         let typed = held.field.read(cx).value().trim().to_owned();
-        let typed = (!typed.is_empty()).then_some(typed);
+        self.answer_with(call, (!typed.is_empty()).then_some(typed), Vec::new())
+    }
+
+    /// What answers `call` with the option chosen on it and `typed` as its note, or with `typed`
+    /// alone. Files only go along with one of the two.
+    fn answer_with(
+        &self,
+        call: &PersonCall,
+        typed: Option<String>,
+        paths: Vec<String>,
+    ) -> Option<AnswerCallParams> {
         let id = call.id.clone();
         let chosen = self.chosen(call);
         // A notice has one answer; a request must be given one, as words alone read as a yes.
@@ -542,12 +560,14 @@ impl Cards {
             None => typed.map(|words| AnswerCallParams {
                 id,
                 words: Some(words),
+                paths,
                 ..AnswerCallParams::default()
             }),
             Some(option) => Some(AnswerCallParams {
                 id,
                 option: Some(option.clone()),
                 note: typed,
+                paths,
                 ..AnswerCallParams::default()
             }),
         }
@@ -596,6 +616,7 @@ impl Cards {
         self.chosen.retain(|id, _| open.contains(id.as_str()));
         self.answering_anyway
             .retain(|id, _| open.contains(id.as_str()));
+        self.actions_open.retain(|id| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }

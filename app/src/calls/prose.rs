@@ -9,6 +9,7 @@ use gpui_transcript::{Copy, DocSelect, Kind, LinkIcon, Markdown, OnLink, Pen, St
 use sikemux_view::calls::{CallOption, PersonCall};
 
 use super::{context_words, Through};
+use crate::desk::open_from;
 use crate::theme::{self, Tokens, SPACE_1};
 use crate::ui;
 
@@ -175,7 +176,7 @@ impl ProseStyles {
             rendered,
             through,
             None,
-            (theme::TEXT_MD, 1.5, 6.),
+            (theme::TEXT_LG, 1.4, 6.),
             (theme::TEXT_SM, 1.5, 8.),
             (theme::TEXT_SM, 1.5, 8.),
             window,
@@ -197,7 +198,7 @@ impl ProseStyles {
     ) -> Self {
         let t = Tokens::get(cx);
         let bench = through.bench.clone();
-        let place = through.target.place().clone();
+        let (place, on_work) = (through.target.place().clone(), through.on_work);
         let held = call.clone();
         let on_link: OnLink = Rc::new(move |href: &str, window: &mut Window, cx: &mut App| {
             // A link inside an option opens without also choosing it.
@@ -205,9 +206,11 @@ impl ProseStyles {
             if let Some(dismiss) = &dismiss {
                 dismiss(window, cx);
             }
-            let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
-                .unwrap_or_else(|_| held.desk().to_owned());
-            crate::chat::link::open(href, &desk, &bench, window, cx);
+            open_from(on_work, &bench, cx, |cx| {
+                let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
+                    .unwrap_or_else(|_| held.desk().to_owned());
+                crate::chat::link::open(href, &desk, &bench, window, cx);
+            });
         });
         let link_icon: LinkIcon = Rc::new(|href: &str, size, cx: &mut App| {
             let mark = crate::chat::link::service_mark(href)?;
@@ -517,12 +520,17 @@ impl AskProse {
         }
     }
 
-    /// Gives the card the keys, so its options answer to them.
+    /// Gives the ask the keys, so its choices answer to them.
     pub(crate) fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }
 
-    /// The card of call `id`, answered where it stands, with what follows a drag across its words.
+    /// Whether the ask itself has the keys.
+    pub(crate) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    /// Call `id` down the page that holds it, with what follows a drag across its words.
     pub(crate) fn draw(
         &mut self,
         id: &str,
@@ -541,6 +549,7 @@ impl AskProse {
             target: &target,
             cards: &cards,
             bench,
+            on_work: true,
         };
         let options = super::card::drawn_options(&call);
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call, options);
@@ -557,21 +566,16 @@ impl AskProse {
             headed,
             ..Prose::new(&rendered, styles, self.select.clone(), self.focus.clone())
         };
-        let stays: crate::ui::list_picker::Dismiss = Rc::new(|_, _| {});
-        let card = super::card::card(&call, stays, through, &prose, put.room, window, cx);
-        let keyed = super::popover::call_keys(
-            div()
-                .key_context(POPOVER_CONTEXT)
-                .track_focus(&self.focus)
-                .on_action(prose.copy_action()),
-            &call.id,
-            bench,
-        );
-        Some((keyed.child(card), prose.drag_overlay(put.scroll)))
+        let ask = super::in_work::ask(&call, through, &prose, put.room, window, cx);
+        let keyed = div()
+            .key_context(POPOVER_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(prose.copy_action());
+        Some((keyed.child(ask), prose.drag_overlay(put.scroll)))
     }
 }
 
-/// Where a page puts an ask's card: under `title`, `room` wide, inside `scroll`.
+/// Where a page puts an ask: under `title`, `room` wide, inside `scroll`.
 pub(crate) struct Put<'a> {
     pub title: &'a str,
     pub room: f32,

@@ -8,7 +8,7 @@
     ]
   },
   {
-    "when": "handed to @Chief by the person",
+    "when": "auto-triaged",
     "steps": [
       {
         "tool": "mcp__sikemux-tools__task",

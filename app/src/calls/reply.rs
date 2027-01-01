@@ -1,8 +1,8 @@
 //! The composers outside a chat, each the chat's own, one line tall: the one a call is answered
 //! with on its page, which sends the call's answer in place of a message, or with ⌘⏎ a note to
-//! its asker that leaves the call open; the one under a call's card on the Work page, which only
-//! writes such notes; and the one over an artifact on a desk, which writes one about the call
-//! linking it, else to the desk's agent about it.
+//! its asker that leaves the call open; the one in a Work, where Return sends a message and ⌘⏎
+//! settles the ask over it with what is written; and the one over an artifact on a desk, which
+//! writes one about the call linking it, else to the desk's agent about it.
 
 use std::rc::Rc;
 
@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
-use sikemux_view::calls::{AnswerCallParams, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, CallOption, PersonCall};
 use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_view::task_list::TaskOf;
 use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
@@ -66,6 +66,25 @@ impl<'a> About<'a> {
     }
 }
 
+/// The ask a Work's composer settles, as it stood when the Work was last drawn.
+#[derive(Clone, PartialEq)]
+pub struct Settles {
+    pub id: String,
+    pub(super) chosen: Option<String>,
+    pub(super) sending: bool,
+}
+
+impl Settles {
+    pub(crate) fn of(call: &PersonCall, bench: &Workbench, cx: &App) -> Self {
+        let cards = bench.calls.read(cx);
+        Self {
+            id: call.id.clone(),
+            chosen: cards.chosen(call).first().cloned(),
+            sending: cards.is_answered_optimistically(&call.id),
+        }
+    }
+}
+
 /// What names the composer call `id` is answered with.
 pub(crate) fn owner(id: &str) -> String {
     format!("{CALL}{id}")
@@ -106,8 +125,32 @@ pub(crate) fn composer(
     // On an ask's own page it lines up with the card over it; Work and artifacts centre theirs.
     let on_work = bench.composing(owner).is_some_and(|it| it.on_work);
     let full_width = matches!(about, About::Call(_) | About::Note(_)) && !on_work;
-    let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
+    let settled = (bench.composing(owner).and_then(|it| it.settles.as_ref()))
+        .and_then(|settles| Some((settles, bench.call_at(&settles.id)?.1)));
+    let has_chat = !matches!(about, About::Call(_));
+    let (header, summary, can_send_empty) = match settled {
+        Some((settles, call)) => settle_binding(bench, owner, settles, call, has_chat, cx),
+        None => composer_binding(bench, owner, about, cx),
+    };
     let mut composer = composer.slim().can_send_empty(can_send_empty);
+    if let Some((settles, call)) = settled {
+        let (settles, call, owner) = (settles.clone(), call.clone(), owner.to_owned());
+        let words = is_written(bench, &owner, cx);
+        let bench = cx.weak_entity();
+        let keys = ui::kbd("⌘↩", cx);
+        let t = Tokens::get(cx).clone();
+        composer = composer.hold_send(!has_chat).settle(move |roomy| {
+            super::in_work::settle_buttons(
+                &call,
+                &settles,
+                (words, roomy),
+                &owner,
+                keys,
+                &bench,
+                &t,
+            )
+        });
+    }
     if full_width {
         composer = composer.full_width();
     }
@@ -134,6 +177,41 @@ pub(crate) fn can_follow_up(call: &PersonCall) -> bool {
         && call.from_person.is_none()
         && !call.asker.agent_id.is_empty()
         && !call.asker.agent_id.starts_with("a2a-")
+}
+
+/// Whether the composer named `owner` holds words.
+fn is_written(bench: &Workbench, owner: &str, cx: &App) -> bool {
+    (bench.composing(owner))
+        .is_some_and(|composing| !composing.draft.read(cx).value().trim().is_empty())
+}
+
+/// What a Work's composer says over an ask: the choice ⌘⏎ goes with, and once something is
+/// written, what Return does with it.
+fn settle_binding(
+    bench: &Workbench,
+    owner: &str,
+    settles: &Settles,
+    call: &PersonCall,
+    has_chat: bool,
+    cx: &mut Context<Workbench>,
+) -> (Option<AnyElement>, Option<SharedString>, bool) {
+    let chosen = (settles.chosen.as_ref())
+        .filter(|_| !super::in_work::in_ways(call))
+        .and_then(|id| call.options.iter().find(|option| &option.id == id));
+    let chip = chosen.map(|option| {
+        let (bench, held, id) = (cx.weak_entity(), call.clone(), option.id.clone());
+        let clear = move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            let _ = bench.update(cx, |bench, cx| {
+                (bench.calls).update(cx, |cards, cx| cards.choose(&held, &id, cx));
+            });
+        };
+        chip_row(super::in_work::choice_chip(option, clear, Tokens::get(cx)))
+    });
+    let says = is_written(bench, owner, cx).then(|| match has_chat {
+        true => t!("Return sends a message. The ask stays open.").into(),
+        false => t!("Your note goes with your answer.").into(),
+    });
+    (chip, says, false)
 }
 
 fn on_work_chip(t: &Tokens) -> AnyElement {
@@ -242,6 +320,21 @@ fn composer_binding(
     }
 }
 
+/// What is said once a teammate's request is settled with `picked`.
+fn took(call: &PersonCall, picked: &CallOption) -> String {
+    let who = (call.from_person.as_ref())
+        .and_then(|person| person.name.split_whitespace().next())
+        .unwrap_or_default();
+    match (call.is_work_request(), picked.id.as_str()) {
+        (_, "approve") if call.is_org_project_request() => t!("Approved").to_owned(),
+        (_, "reject") if call.is_org_project_request() => t!("Rejected").to_owned(),
+        (false, _) => t!("Marked as seen").to_owned(),
+        (true, ACCEPT) => t!("Handed to @Chief").to_owned(),
+        (true, id) if turns_down(id) => t!("Declined · {who} will hear", who = who),
+        (true, _) => t!("Chose {label}", label = short_option_label(picked)),
+    }
+}
+
 /// Tells the agent a note goes to which teammates share the Work, as they only hear it from there.
 fn also_on_it(teammates: &[String]) -> String {
     match teammates.is_empty() {
@@ -287,6 +380,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
+        let composing = self.made_reply(owner, window, cx)?;
+        composing.on_work = false;
+        composing.hold_ask(None, cx);
+        composing.say(hint, cx);
+        Some(composing.view.clone())
+    }
+
+    fn made_reply(
+        &mut self,
+        owner: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&mut crate::chat::Composing> {
         if !self.chats.replies.contains_key(owner) {
             let mut made = self.new_composing(owner, window, cx);
             let page_key = match About::of(owner) {
@@ -304,23 +410,87 @@ impl Workbench {
                 self.attach_there(owner, paths, notes, window, cx);
             }
         }
-        let composing = self.chats.replies.get_mut(owner)?;
-        composing.on_work = false;
-        composing.say(hint, cx);
-        Some(composing.view.clone())
+        self.chats.replies.get_mut(owner)
     }
 
-    /// [`Self::reply_view`] as the Work page draws it.
+    /// [`Self::reply_view`] as a Work draws it, settling `ask` when one is open over it.
     pub(crate) fn work_view(
         &mut self,
         owner: &str,
         hint: SharedString,
+        ask: Option<Settles>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
-        let view = self.reply_view(owner, hint, window, cx)?;
-        self.chats.replies.get_mut(owner)?.on_work = true;
-        Some(view)
+        let composing = self.made_reply(owner, window, cx)?;
+        composing.on_work = true;
+        composing.hold_ask(ask, cx);
+        composing.say(hint, cx);
+        Some(composing.view.clone())
+    }
+
+    /// Settles the ask over the composer named `owner` with what that composer holds: what ⌘⏎
+    /// does there.
+    pub(crate) fn settle_from(&mut self, owner: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = (self.composing(owner))
+            .and_then(|composing| composing.settles.as_ref())
+            .map(|settles| settles.id.clone())
+        else {
+            return;
+        };
+        let way = (self.call_at(&id)).and_then(|(_, call)| super::in_work::first_way(call));
+        self.settle_with(&id, owner, way.as_deref(), window, cx);
+    }
+
+    /// Settles call `id` with `option`, else with the one chosen on it, and what the composer
+    /// named `owner` holds, which takes it back if the answer does not go.
+    pub(crate) fn settle_with(
+        &mut self,
+        id: &str,
+        owner: &str,
+        option: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some((_, call)), Some(composing)) = (self.call_at(id), self.composing(owner)) else {
+            return;
+        };
+        let words = composing.content(cx).text().trim().to_owned();
+        let paths = composing.outgoing(cx).0;
+        let typed = (!words.is_empty()).then_some(words);
+        let held = composing.held(cx);
+        let params = match option {
+            Some(option) => Some(AnswerCallParams {
+                id: id.to_owned(),
+                option: Some(option.to_owned()),
+                note: typed,
+                paths,
+                ..AnswerCallParams::default()
+            }),
+            None => self.calls.read(cx).answer_with(call, typed, paths),
+        };
+        let Some(params) = params else {
+            return;
+        };
+        let toast = (call.options.iter())
+            .find(|kept| Some(&kept.id) == params.option.as_ref())
+            .filter(|_| call.settles_on_a_pick())
+            .map(|picked| took(call, picked));
+        let sent = self.send_answer(params, toast, cx);
+        self.emptied(owner, window, cx);
+        let owner = owner.to_owned();
+        cx.spawn_in(window, async move |bench, cx| {
+            if sent.await {
+                return;
+            }
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                let composing = bench.composing_mut(&owner);
+                if let Some(composing) = composing.filter(|it| it.is_empty(cx)) {
+                    composing.put(held, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// The agent the composer named `owner` writes to: a chat's own, a call's asker, or the one
@@ -345,12 +515,15 @@ impl Workbench {
 
     /// Whether the person's keys are in the composer on call `id`'s page.
     pub(crate) fn typing_reply(&self, id: &str, window: &Window, cx: &App) -> bool {
-        [owner(id), note_owner(id)].iter().any(|owner| {
-            self.chats.replies.get(owner).is_some_and(|composing| {
+        let owners = [owner(id), note_owner(id)];
+        (self.chats.replies.iter())
+            .filter(|(named, composing)| {
+                owners.contains(named) || (composing.settles.as_ref()).is_some_and(|it| it.id == id)
+            })
+            .any(|(_, composing)| {
                 let draft = gpui_kit::Focusable::focus_handle(composing.draft.read(cx), cx);
                 draft.contains_focused(window, cx)
             })
-        })
     }
 
     /// Answers a call about a teammate's request with `option`, or the one Return takes, and
@@ -373,17 +546,7 @@ impl Workbench {
         let Some(picked) = picked else {
             return;
         };
-        let who = (call.from_person.as_ref())
-            .and_then(|person| person.name.split_whitespace().next())
-            .unwrap_or_default();
-        let toast = match (call.is_work_request(), picked.id.as_str()) {
-            (_, "approve") if call.is_org_project_request() => t!("Approved").to_owned(),
-            (_, "reject") if call.is_org_project_request() => t!("Rejected").to_owned(),
-            (false, _) => t!("Marked as seen").to_owned(),
-            (true, ACCEPT) => t!("Handed to @Chief").to_owned(),
-            (true, id) if turns_down(id) => t!("Declined · {who} will hear", who = who),
-            (true, _) => t!("Chose {label}", label = short_option_label(picked)),
-        };
+        let toast = took(&call, picked);
         let (note, paths) = match self.chats.replies.get(&owner(id)) {
             Some(composing) => {
                 let words = composing.content(cx).text().trim().to_owned();

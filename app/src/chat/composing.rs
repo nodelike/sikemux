@@ -97,6 +97,8 @@ pub struct Composing {
     pub hint: SharedString,
     /// Whether the Work page drew it last, where an ask's composer says whom it answers.
     pub on_work: bool,
+    /// The ask ⌘⏎ settles from here, while a Work draws it under one.
+    pub settles: Option<crate::calls::reply::Settles>,
     /// What the agent predicts the person sends next, while the empty draft offers it.
     pub suggested: Option<SharedString>,
     /// The suggestion the person turned away with Escape, which is not offered again.
@@ -190,6 +192,14 @@ impl Composing {
     pub fn say(&mut self, hint: SharedString, cx: &mut App) {
         if self.hint != hint {
             self.hint = hint;
+            cx.notify(self.view.entity_id());
+        }
+    }
+
+    /// Settles `ask` with ⌘⏎ from here on, or nothing.
+    pub(crate) fn hold_ask(&mut self, ask: Option<crate::calls::reply::Settles>, cx: &mut App) {
+        if self.settles != ask {
+            self.settles = ask;
             cx.notify(self.view.entity_id());
         }
     }
@@ -1529,6 +1539,7 @@ impl Workbench {
             mic,
             hint: SharedString::default(),
             on_work: false,
+            settles: None,
             suggested: None,
             dismissed: None,
             attachments: super::pills::Files::default(),
@@ -1797,6 +1808,15 @@ impl Workbench {
             .voice
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
+            return;
+        }
+        // Under an ask in a Work only ⌘⏎ settles it: Return sends a message, or does nothing
+        // where the ask has no chat to send one to.
+        let settles = (self.composing(agent)).is_some_and(|composing| composing.settles.is_some());
+        if settles && primary {
+            return self.settle_from(agent, window, cx);
+        }
+        if settles && matches!(About::of(agent), Some(About::Call(_))) {
             return;
         }
         match About::of(agent) {

@@ -59,6 +59,12 @@ pub type Pick = Rc<dyn Fn(&str, &str, &mut Window, &mut App)>;
 type Paste = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
 type Chip = Rc<dyn Fn(&InlineTokenContext, &mut Window, &mut App) -> AnyElement>;
 type DrawAside = Box<dyn FnOnce(bool) -> AnyElement>;
+type DrawSettle = Box<dyn FnOnce(bool) -> Vec<AnyElement>>;
+
+/// The box width under which its settling buttons drop the words that can go, and under which
+/// more than one of them takes a row of its own.
+const SETTLE_ROOMY: f32 = 560.;
+const SETTLE_BESIDE: f32 = 440.;
 
 /// Wraps a chip of the strip, such as the project's name, in the picker it opens.
 pub type ChipMenu = Box<dyn FnOnce(BaseButton) -> Popover>;
@@ -178,6 +184,9 @@ pub struct Composer {
     /// A control of the composer's owner at the end of the bar, before the mic and send, told
     /// whether it keeps its words.
     aside: Option<(AsideRoom, DrawAside)>,
+    /// The buttons that settle what the box stands under, last in the bar and told whether they
+    /// keep all their words. The send arrow is quiet beside them, and only there to send words.
+    settle: Option<DrawSettle>,
     /// Controls of the composer's owner at the start of the bar, after the attach button.
     leading: Option<AnyElement>,
     /// Optional chip row drawn at the top of the composer above the input.
@@ -239,6 +248,7 @@ impl Composer {
             inline_dictation: None,
             live_call: None,
             aside: None,
+            settle: None,
             leading: None,
             header: None,
             send_label: None,
@@ -409,6 +419,11 @@ impl Composer {
         aside: impl FnOnce(bool) -> E + 'static,
     ) -> Self {
         self.aside = Some((room, Box::new(move |roomy| aside(roomy).into_any_element())));
+        self
+    }
+
+    pub fn settle(mut self, settle: impl FnOnce(bool) -> Vec<AnyElement> + 'static) -> Self {
+        self.settle = Some(Box::new(settle));
         self
     }
 
@@ -630,11 +645,27 @@ impl RenderOnce for Composer {
             ),
             (None, _) => (None, None),
         };
+        let settle_room = |width: f32| (width >= SETTLE_ROOMY, width >= SETTLE_BESIDE);
+        let can_settle = self.settle.is_some();
+        let (roomy, beside) = settle_room(width.get());
+        let settle = (self.settle).map_or_else(Vec::new, |settle| settle(roomy));
+        let settles = !settle.is_empty();
+        let (settle, settle_row) = match beside || settle.len() < 2 {
+            true => (settle, None),
+            false => {
+                let row = (div().w_full().pt(SPACE_1H).pb(px(1.)))
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(SPACE_1H);
+                (Vec::new(), Some(row.children(settle)))
+            }
+        };
         let bar = bar
             .children(self.usage.map(|usage| {
                 context_meter(usage, self.compactions, self.expired, &self.provider, cx)
             }))
-            .children(self.leading)
+            .children(self.leading.filter(|_| roomy || !can_settle))
             .child(div().flex_1())
             .children(self.aside.map(|(_, aside)| aside(labelled)))
             .children(
@@ -654,6 +685,9 @@ impl RenderOnce for Composer {
                             .on_click(move |_, window, cx| on_send(window, cx));
                     Some(button.into_any_element())
                 }
+                (None, None) if settles => {
+                    drafted.then(|| quiet_send(self.on_send, cx).into_any_element())
+                }
                 (None, None) => Some(
                     send(
                         stopping,
@@ -666,7 +700,8 @@ impl RenderOnce for Composer {
                     )
                     .into_any_element(),
                 ),
-            });
+            })
+            .children(settle);
         let full_width = self.full_width;
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
         let strip = self.strip.filter(|strip| dictating || !strip.is_empty());
@@ -686,7 +721,14 @@ impl RenderOnce for Composer {
             .items_center()
             .on_children_prepainted(move |bounds, window, cx| {
                 let composer = bounds.first().map_or(0., |box_| box_.size.width.into());
-                let fits = |width| (shape(width, aside_room, crowd), shortens(width, fresh));
+                let fits = |width| {
+                    let settles = can_settle.then(|| settle_room(width));
+                    (
+                        shape(width, aside_room, crowd),
+                        shortens(width, fresh),
+                        settles,
+                    )
+                };
                 if fits(composer) != fits(width.replace(composer)) {
                     crate::ui::redraw_after_paint(window, cx);
                 }
@@ -767,7 +809,8 @@ impl RenderOnce for Composer {
                         .child(match controls {
                             Some(controls) => controls.into_any_element(),
                             None => bar.into_any_element(),
-                        }),
+                        })
+                        .children(settle_row.filter(|_| !dictating)),
                 )
             })
             .children(context)
@@ -1932,6 +1975,26 @@ pub(crate) fn send(
             }
         })
         .child(mark)
+}
+
+/// Send beside a button that settles something: it only sends the words written.
+fn quiet_send(on_send: Act, cx: &App) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let hover = t.surface_hover;
+    BaseButton::new("composer-send")
+        .accessibility_label(t!("Send as a message"))
+        .tooltip(ui::tooltip(t!("Send as a message")))
+        .ml(px(3.))
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::radius_2())
+        .bg(t.surface_active)
+        .hover(move |style| style.bg(hover))
+        .on_click(move |_, window, cx| on_send(window, cx))
+        .child(ui::icon(Icon::ArrowUp, 15.).text_color(t.text_primary))
 }
 
 #[cfg(test)]

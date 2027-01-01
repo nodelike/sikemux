@@ -13,6 +13,7 @@ mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
 use snooze::next_deck_until;
+pub(super) use story::{link_tile, what_runs_block};
 pub(super) use work::{turns_down, work_files, work_stands, work_tag, ACCEPT};
 
 use std::rc::Rc;
@@ -222,6 +223,11 @@ impl Page {
         if m.platform || m.control || m.alt {
             return;
         }
+        let typing = (self.bench.upgrade())
+            .is_some_and(|bench| bench.read(cx).typing_reply(&open.id, window, cx));
+        if typing && key != "escape" {
+            return;
+        }
         let composer_busy = self
             .bench
             .upgrade()
@@ -339,6 +345,7 @@ impl Render for Page {
             target: &target,
             cards: &self.cards,
             bench: &self.bench,
+            on_work: false,
         };
         let this = cx.entity().downgrade();
 

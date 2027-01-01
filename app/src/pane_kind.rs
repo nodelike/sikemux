@@ -210,6 +210,12 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
                 crate::keyboard::reclaim_native_keyboard(window);
             }
         }
+        PaneKind::Agent if bench.work_beside(target, cx) => {
+            if let Some(work) = crate::desk::work_focus(bench, target, cx) {
+                work.focus(window, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
+            }
+        }
         PaneKind::Agent => {
             if let Some(composing) =
                 (bench.chats.open.get(target)).and_then(|chat| chat.composer.as_ref())

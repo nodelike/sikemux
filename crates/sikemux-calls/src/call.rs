@@ -131,10 +131,10 @@ crate::calls! {
     "handOff" HandOff (crate::chat::HandOffParams) -> crate::chat::ChatHandedOff;
     "dropHandoff" DropHandoff (crate::chat::DropHandoffParams) -> ();
     "createBaton" CreateBaton (crate::baton::CreateBatonParams) -> crate::baton::BatonPacket;
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "listBatons" ListBatons (crate::baton::ListBatonsParams) -> Vec<crate::baton::BatonPacket>;
     "resumeBaton" ResumeBaton (crate::baton::ResumeBatonParams) -> crate::baton::BatonResumed;
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "deleteBaton" DeleteBaton (crate::baton::DeleteBatonParams) -> ();
     "keepHistory" KeepHistory (crate::chat::KeepHistoryParams) -> ();
     "rotationBrief" RotationBrief (crate::chat::RotationBriefParams) -> crate::chat::RotationBriefRead;
@@ -249,17 +249,17 @@ crate::calls! {
     "dismissModChange" DismissModChange (crate::mods::ModBatchParams) -> ();
     "allowMod" AllowMod (crate::mods::AllowParams) -> ();
     "setModBadge" SetModBadge (crate::mods::BadgeParams) -> ();
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "pinMod" PinMod (crate::mods::PinModParams) -> ();
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "turnModOff" TurnModOff (crate::mods::OffParams) -> ();
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "removeMod" RemoveMod (crate::mods::ModParams) -> ();
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "addExampleMod" AddExampleMod (crate::mods::ModParams) -> ();
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "previewRepoMod" PreviewRepoMod (crate::mods::RepoParams) -> crate::mods::RepoMod;
-    // phone-compat: 0.6.2
+    // phone-compat: 0.2.4
     "installRepoMod" InstallRepoMod (crate::mods::InstallRepoParams) -> String;
     "stashPrompt" StashPrompt (crate::stash::StashPromptParams) -> crate::stash::StashedPrompt;
     "seeStash" SeeStash (crate::stash::SeeParams) -> sikemux_accounts::protocol::StashSeen;

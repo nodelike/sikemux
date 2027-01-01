@@ -544,6 +544,9 @@ impl Workbench {
         if !empty {
             return;
         }
+        if self.work_beside(agent, cx) {
+            return self.show_tasks(agent, cx);
+        }
         let Some((core, view)) = self.home_of(agent) else {
             return;
         };
@@ -1053,14 +1056,15 @@ impl Workbench {
         self.show_desk_kind(agent, DeskKind::Tasks, cx);
     }
 
-    /// Whether the chat in front has its desk open on Work.
+    /// Whether Work is in sight: on the desk of the chat in front, or in that chat's place.
     pub(crate) fn work_in_front(&self, cx: &App) -> bool {
         self.screen().is_none()
             && self.front_agent().is_some_and(|(_, _, agent)| {
-                self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
+                let on_desk = self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
                     && (self.home_of(&agent))
                         .and_then(|(_, view)| desk_place_in(view, &agent))
-                        .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk))
+                        .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk));
+                on_desk || self.work_beside(&agent, cx)
             })
     }
 
@@ -1071,6 +1075,9 @@ impl Workbench {
         self.desks
             .update(cx, |desks, cx| desks.show_kind(agent, kind, cx));
         self.ensure_desk_open(agent, cx);
+        if kind == DeskKind::Tasks {
+            self.work_is_back(agent, cx);
+        }
     }
 
     /// What mode the desk is switched to: its simulator, calls or tasks, else pages (its tabs).
@@ -1397,6 +1404,9 @@ impl Workbench {
         };
         if self.narrow_desk(&desk, view, cx) {
             return;
+        }
+        if self.work_beside(agent, cx) {
+            return self.show_tasks(agent, cx);
         }
         match self.panes.shutting(&desk) {
             true => {

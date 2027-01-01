@@ -1,0 +1,40 @@
+[
+  {
+    "id": "approval",
+    "project": "storefront",
+    "title": "Confirm send email (orders)",
+    "asker": {
+      "agentId": "",
+      "name": "Yuno",
+      "cli": "claude"
+    },
+    "question": "Send this email?",
+    "options": [],
+    "canHandBack": false,
+    "raisedAt": 120000,
+    "state": "open",
+    "approvalPreview": {
+      "kind": "mail",
+      "account": "orders",
+      "spaceBadge": "Home",
+      "subject": "Your October refund is on its way",
+      "body": "Hi Priya,\n\nThe refund for order 4182 left us this morning. It should reach your card within three working days.\n\nThanks for your patience,\nAcme Supply Co.",
+      "recipients": [
+        {
+          "address": "priya@northwind.example",
+          "display": "Priya Nair",
+          "domain": "northwind.example",
+          "role": "to",
+          "scope": "external"
+        }
+      ],
+      "attachments": [
+        {
+          "filename": "refund-4182.pdf",
+          "contentType": "application/pdf",
+          "sizeBytes": 48213
+        }
+      ]
+    }
+  }
+]

@@ -147,6 +147,12 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
         .into_any_element()
 }
 
+/// Where the keys go in the agent's Work.
+pub(crate) fn work_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
+    let page = bench.desks.read(cx).work_pages.get(agent)?;
+    Some(crate::work::focus_of(page, cx))
+}
+
 /// Where the keys go in the agent's desk while it shows a page, a mod, or its Work.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
@@ -160,9 +166,7 @@ pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<Foc
             .map(|pane| pane.read(cx))
             .filter(|pane| pane.shows_on(agent))
             .map(crate::mod_pane::ModPane::focus_handle),
-        DeskKind::Tasks => {
-            (desks.work_pages.get(agent)).map(|page| crate::work::focus_of(page, cx))
-        }
+        DeskKind::Tasks => work_focus(bench, agent, cx),
         _ => None,
     }
 }
@@ -189,7 +193,7 @@ pub fn pane(
     let shown = match kind {
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
-        DeskKind::Tasks => tasks_desk(bench, agent, cx),
+        DeskKind::Tasks => tasks_desk(bench, agent, false, cx),
         DeskKind::Pages
         | DeskKind::Files
         | DeskKind::Terminals
@@ -1144,7 +1148,7 @@ fn pages_desk(
         .is_some_and(|(_, sender)| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
     let foot = shown
         .as_ref()
-        .filter(|_| !is_received_chat)
+        .filter(|_| !is_received_chat && !bench.work_beside(agent, cx))
         .map(|_| page_foot(bench, agent, cx));
     if foot.is_none() {
         bench.with_engine(cx, |engine| {
@@ -1446,7 +1450,8 @@ fn received_item_ribbon(
         .into_any_element()
 }
 
-/// Option A · Quiet Inline Ribbon: slim 36px handover bar directly above a projected child tab.
+/// The slim bar over another agent's live tab: who handed it over and the two ways to hand it
+/// back, or, for one only looked at, whose desk it is on and the way back there.
 fn takeover_ribbon(
     bench: &Workbench,
     projected: &ProjectedTab,
@@ -1456,10 +1461,67 @@ fn takeover_ribbon(
     let t = Tokens::get(cx).clone();
     let owner = projected.owner_agent_id.clone();
     let tab_id = projected.tab.id.clone();
+    let asked = bench.takeover_ask(&tab_id).is_some();
     let who = handover_actor(bench.agent_handle(&owner).as_deref());
     let profile = bench.non_default_profile_name(projected.tab.profile_id.as_deref());
-    let (ret_owner, ret_tab) = (owner.clone(), tab_id.clone());
-    let (done_owner, done_tab) = (owner.clone(), tab_id.clone());
+    let whose = div()
+        .flex_none()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_primary)
+        .child(who);
+    let quiet = |words: SharedString| div().flex_none().text_color(t.text_secondary).child(words);
+    let dot = || div().flex_none().text_color(t.text_disabled).child("·");
+    let words = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .text_size(crate::theme::ui_text(12.))
+        .child(desk_agent_mark(bench, &owner, 14., cx))
+        .map(|row| match asked {
+            true => row.child(whose).child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_secondary)
+                    .child(t!("is waiting for you")),
+            ),
+            false => row
+                .child(quiet(t!("Open on the desk of").into()))
+                .child(whose),
+        })
+        .when_some(profile, |row, name| {
+            row.child(dot()).child(quiet(name.into()))
+        });
+    let back = ui::Button::new(
+        SharedString::from(format!("takeover-return-{tab_id}")),
+        match asked {
+            true => t!("Return unfinished"),
+            false => t!("Return"),
+        },
+        ui::Variant::Ghost,
+    )
+    .sized(24., 8., 12.)
+    .on_click({
+        let (owner, tab_id) = (owner.clone(), tab_id.clone());
+        cx.listener(move |bench, _, _, cx| match asked {
+            true => bench.return_takeover_unfinished(&owner, &tab_id, cx),
+            false => bench.return_borrowed_tab_here(&tab_id, cx),
+        })
+    });
+    let done = asked.then(|| {
+        ui::Button::new(
+            SharedString::from(format!("takeover-done-{tab_id}")),
+            t!("Done"),
+            ui::Variant::Primary,
+        )
+        .icon(Icon::Check)
+        .sized(24., 10., 12.)
+        .on_click(cx.listener(move |bench, _, _, cx| {
+            bench.finish_takeover(None, &owner, &tab_id, cx);
+        }))
+    });
     div()
         .h(px(36.))
         .flex_none()
@@ -1473,41 +1535,7 @@ fn takeover_ribbon(
         .bg(t.surface_raised)
         .border_b(crate::theme::border())
         .border_color(t.border)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .text_size(crate::theme::ui_text(12.))
-                .child(desk_agent_mark(bench, &owner, 14., cx))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(t.text_secondary)
-                        .child(t!("Handed over by")),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(who),
-                )
-                .when_some(profile, |row, name| {
-                    row.child(div().flex_none().text_color(t.text_disabled).child("·"))
-                        .child(div().flex_none().text_color(t.text_secondary).child(name))
-                })
-                .child(div().flex_none().text_color(t.text_disabled).child("·"))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(t.text_tertiary)
-                        .child(t!("Waiting for you")),
-                ),
-        )
+        .child(words)
         .child(
             div()
                 .flex_none()
@@ -1515,29 +1543,8 @@ fn takeover_ribbon(
                 .items_center()
                 .gap(SPACE_1H)
                 .children(more_notices(more, cx))
-                .child(
-                    ui::Button::new(
-                        SharedString::from(format!("takeover-return-{tab_id}")),
-                        t!("Return without finishing"),
-                        ui::Variant::Ghost,
-                    )
-                    .sized(24., 8., 12.)
-                    .on_click(cx.listener(move |bench, _, _, cx| {
-                        bench.return_takeover_unfinished(&ret_owner, &ret_tab, cx);
-                    })),
-                )
-                .child(
-                    ui::Button::new(
-                        SharedString::from(format!("takeover-done-{tab_id}")),
-                        t!("Done"),
-                        ui::Variant::Primary,
-                    )
-                    .icon(Icon::Check)
-                    .sized(24., 10., 12.)
-                    .on_click(cx.listener(move |bench, _, _, cx| {
-                        bench.finish_takeover(None, &done_owner, &done_tab, cx);
-                    })),
-                ),
+                .child(back)
+                .children(done),
         )
         .into_any_element()
 }
@@ -1986,8 +1993,21 @@ fn work_page(
     page
 }
 
-fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
+/// The Work page under its bar, on its agent's desk or, when `beside` one, in the chat's place
+/// with a way back to the chat.
+pub(crate) fn tasks_desk(
+    bench: &Workbench,
+    agent: &str,
+    beside: bool,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
     let page = work_page(bench, agent, cx);
+    let chat = beside.then(|| {
+        let agent = agent.to_owned();
+        IconButton::new("work-show-chat", Icon::Message, t!("Back to the chat"))
+            .compact()
+            .on_click(cx.listener(move |bench, _, _, cx| bench.open_agent(&agent, cx)))
+    });
     div()
         .relative()
         .flex_1()
@@ -2008,7 +2028,8 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                         .child(crate::work::band(&page, bench, cx))
                         .child(div().flex_1())
                         .children(crate::work::search_of(&page, cx))
-                        .children(crate::work::more(&page, bench, cx)),
+                        .children(crate::work::more(&page, bench, cx))
+                        .children(chat),
                 )
                 .child(div().flex_1().min_h_0().child(page)),
         )

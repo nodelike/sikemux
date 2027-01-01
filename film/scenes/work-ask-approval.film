@@ -1,0 +1,34 @@
+# An email waiting for a yes, in its Work. The ask is real; what it would send comes from the scene,
+# because only a signed-in mailbox can raise one. Each shot in Dark and in Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask-approval.json
+project storefront shop-site
+chat Yuno
+title "Refund for order 4182"
+say "Send the refund email"
+settle 6
+calls work-ask-approval-calls.json
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Refund for order 4182"
+settle 3
+snap work-ask-approval-dark
+prefer themeId aura-day
+settle 3
+snap work-ask-approval-light
+click "Send email"
+settle 1
+snap work-ask-approval-picked-light
+prefer themeId aura-noir
+settle 3
+snap work-ask-approval-picked-dark
