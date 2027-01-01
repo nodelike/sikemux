@@ -430,24 +430,6 @@ fn counts_toward_open_cap(question: &Question) -> bool {
     question.approval.is_none() && question.dialog.is_none() && question.about.is_none()
 }
 
-fn moves_on(question: &Question) -> &'static str {
-    match question.blocked {
-        true => {
-            "Stop here and end your turn without guessing: the answer comes to you as a message."
-        }
-        false => "Carry on with your work: the answer comes to you as a message.",
-    }
-}
-
-/// What the asker is told about where its question went.
-fn sent_note(question: &Question) -> String {
-    let to = match &question.stage {
-        Stage::Lead { lead_name, .. } => format!("Sent to @{lead_name}, your lead."),
-        Stage::Person { .. } => "Sent to the person.".to_owned(),
-    };
-    format!("{to} {}", moves_on(question))
-}
-
 /// The question as the lead reads it.
 fn for_lead(question: &Question) -> (String, String) {
     let name = &question.name;
@@ -487,8 +469,11 @@ fn for_lead(question: &Question) -> (String, String) {
         None => String::new(),
     };
     let note = format!(
-        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too.{tab_hint} If your turn ends with neither, it goes to the person.",
-        question.id, question.id
+        "@{name} ({id}), an agent on your team, asks you this. Answer with {} (to {id}, setting answers to {}). If only the person can answer it, ask them yourself with {}, setting about to {}, and their answer reaches @{name} too.{tab_hint} If your turn ends with neither, it goes to the person.",
+        sikemux_base::cli::tool_hints::MESSAGE,
+        question.id,
+        sikemux_base::cli::tool_hints::ASK,
+        question.id,
     );
     (text, note)
 }
@@ -548,9 +533,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if matches!(params.get("updating"), Some(Value::Bool(true))) {
         return Err("updating requires edit with the open ask's id".into());
     }
-    let text = text_param(params, "question", MAX_QUESTION_BYTES)?
+    let raw_text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
-    check_question_budget(&text)?;
+    check_question_budget(&raw_text)?;
+    let draft = text_param(params, "draft", 16_384)?;
+    let text = match draft {
+        Some(ref body) if !body.trim().is_empty() => format!("{raw_text}\n\nDraft:\n{body}"),
+        _ => raw_text,
+    };
     let mut choices = choices(params.get("choices"))?;
     let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .or(text_param(params, "header", MAX_QUESTION_BYTES)?)
@@ -699,10 +689,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if let Some(call_tab) = &question.tab {
         let harness = cli_of(core, &question.agent_id);
         let work_id = question.task_id.or_else(|| {
-            question
-                .work_id
-                .as_deref()
-                .and_then(|raw| raw.trim_start_matches('#').parse::<u64>().ok())
+            question.work_id.as_deref().and_then(|raw| {
+                super::delivery_contract::parse_work_id_str(raw)
+                    .ok()
+                    .and_then(|w| w.board_id())
+                    .and_then(|id| u64::try_from(id).ok())
+            })
         });
         core.work_graph().note_browser_takeover_started(
             &call_tab.tab_id,
@@ -740,30 +732,25 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         )
         .await
         {
-            Ok(delivery) => {
+            Ok(_) => {
                 let summary = question
                     .header
                     .as_deref()
                     .unwrap_or(&question.text)
                     .to_owned();
                 messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
-                let note = if delivery.queued {
-                    format!(
-                        "Queued for {}'s Story Deck (will deliver when their host connects or accepts trust). Their answer will arrive as a message here.",
-                        delivery.teammate_name
+                let receipt_thread = question
+                    .task_id
+                    .map(|id| format!("work_{id}"))
+                    .or_else(|| question.work_id.clone())
+                    .unwrap_or_else(|| question.id.clone());
+                return Ok(
+                    super::delivery_contract::DeliveryReceipt::saved_and_notified(
+                        question.id,
+                        receipt_thread,
                     )
-                } else {
-                    format!(
-                        "Sent to {}'s Story Deck. Their answer will arrive as a message here.",
-                        delivery.teammate_name
-                    )
-                };
-                return Ok(json!({
-                    "questionId": question.id,
-                    "askedOf": delivery.teammate_name,
-                    "queued": delivery.queued,
-                    "note": left_off(note, None, &unknown_pages),
-                }));
+                    .into_value(),
+                );
             }
             Err(error) => {
                 let questions = &core.harness().questions;
@@ -812,61 +799,41 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             .to_owned();
         messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
     }
-    let auto_sign_in =
-        if question.asks_person() && question.blocked && question.tab.is_none() && !simulator_named
-        {
-            let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
-            if let Some(header) = question.header.as_deref() {
-                texts.push(header);
+    if question.asks_person() && question.blocked && question.tab.is_none() && !simulator_named {
+        let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
+        if let Some(header) = question.header.as_deref() {
+            texts.push(header);
+        }
+        texts.push(&question.text);
+        for choice in &question.choices {
+            texts.push(&choice.label);
+            if let Some(detail) = choice.detail.as_deref() {
+                texts.push(detail);
             }
-            texts.push(&question.text);
-            for choice in &question.choices {
-                texts.push(&choice.label);
-                if let Some(detail) = choice.detail.as_deref() {
-                    texts.push(detail);
-                }
-            }
-            let why = question
-                .header
-                .as_deref()
-                .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
-            super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why)
-        } else {
-            None
-        };
-    let mut note = left_off(
-        sent_note(&question),
-        about_wanted.filter(|_| question.about.is_none()),
-        &unknown_pages,
-    );
-    if let Some((_, names)) = &auto_sign_in {
-        note.push_str(&format!(
-            " Also sent an in-chat sign-in card for {} (call sign_in directly next time instead of asking in prose).",
-            names.join(", ")
-        ));
+        }
+        let why = question
+            .header
+            .as_deref()
+            .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
+        let _ = super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why);
     }
-    let mut answer = json!({
-        "questionId": question.id,
-        "askedOf": match &question.stage {
-            Stage::Lead { lead_name, .. } => super::names::at_name(lead_name),
-            Stage::Person { .. } => "the person".to_owned(),
-        },
-        "note": note,
-    });
-    if let (Some((card_id, names)), Some(object)) = (auto_sign_in, answer.as_object_mut()) {
-        object.insert("signInShown".into(), json!(true));
-        object.insert("signInCardId".into(), json!(card_id));
-        object.insert("signInConnectors".into(), json!(names));
-    }
-    if let (Some(call_tab), Some(object)) = (&question.tab, answer.as_object_mut()) {
-        object.insert("tabId".into(), json!(call_tab.tab_id));
-    }
-    if let (Some(linked_task), Some(object)) = (question.task_id, answer.as_object_mut()) {
-        object.insert("taskId".into(), json!(linked_task));
-    }
-    if let (Some(linked_work), Some(object)) = (&question.work_id, answer.as_object_mut()) {
-        object.insert("workId".into(), json!(linked_work));
-    }
+    let receipt_thread = question
+        .task_id
+        .map(|id| format!("work_{id}"))
+        .or_else(|| question.work_id.clone())
+        .unwrap_or_else(|| question.id.clone());
+    let next = if question.blocked {
+        super::delivery_contract::NEXT_END_TURN
+    } else {
+        super::delivery_contract::NEXT_CONTINUE
+    };
+    let answer = super::delivery_contract::DeliveryReceipt::new(
+        question.id,
+        receipt_thread,
+        super::delivery_contract::DELIVERY_SAVED_AND_NOTIFIED,
+        next,
+    )
+    .into_value();
     Ok(answer)
 }
 
@@ -1089,16 +1056,27 @@ fn resolve_work_link(
             .ok_or_else(|| format!("{key} must be a positive task number, such as 3"))
     };
 
-    let explicit_task = match params.get("task").or_else(|| params.get("taskId")) {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(parse_task_number(value, "task")?),
+    let parsed_canonical = super::delivery_contract::parse_work_id(params)?;
+    let explicit_task = match parsed_canonical
+        .as_ref()
+        .and_then(|work| work.board_id().and_then(|id| u64::try_from(id).ok()))
+    {
+        Some(id) => Some(id),
+        None => match params.get("task").or_else(|| params.get("taskId")) {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(parse_task_number(value, "work_id")?),
+        },
     };
-    let explicit_work = text_param(params, "workId", 64)?;
+    let explicit_work = parsed_canonical
+        .as_ref()
+        .map(super::delivery_contract::WorkIdRef::canonical)
+        .or(text_param(params, "workId", 64)?);
 
     let parsed_from_work = explicit_work.as_deref().and_then(|raw| {
         let trimmed = raw.trim();
         let digits = trimmed
-            .strip_prefix("work:")
+            .strip_prefix("work_")
+            .or_else(|| trimmed.strip_prefix("work:"))
             .or_else(|| trimmed.strip_prefix('#'))
             .unwrap_or(trimmed);
         digits.parse::<u64>().ok().filter(|id| *id > 0)
@@ -1203,24 +1181,6 @@ fn handed_question(core: &Core, asker: &str, id: &str) -> Option<CallAsker> {
         name: question.name,
         cli: question.cli,
     })
-}
-
-/// The note on an asked question, saying which of its hints the card leaves off.
-fn left_off(note: String, about: Option<String>, pages: &[String]) -> String {
-    let about = about.map(|about| {
-        format!(" The card names no other agent: {about} is you, or no open agent is called that.")
-    });
-    let pages = (!pages.is_empty()).then(|| {
-        format!(
-            " The card leaves off {}: no kept page from page_show has that id.",
-            pages.join(", ")
-        )
-    });
-    format!(
-        "{note}{}{}",
-        about.unwrap_or_default(),
-        pages.unwrap_or_default()
-    )
 }
 
 /// The page ids an ask names, by `page` and then `pages`, each once.

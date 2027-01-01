@@ -1,7 +1,7 @@
 use super::*;
 
 pub async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent = crate::server::caller::agent_of(request, "task_add")?;
+    let agent = crate::server::caller::agent_of(request, "work_create")?;
     let params = &request.params;
     if ["ticket", "key", "url"]
         .iter()
@@ -31,8 +31,13 @@ pub async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, St
 }
 
 pub async fn claim(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent = crate::server::caller::agent_of(request, "task_claim")?;
-    let id = card_id(request.params.get("task").unwrap_or(&Value::Null), "task")?;
+    let agent = crate::server::caller::agent_of(request, "work_claim")?;
+    let raw_id = request
+        .params
+        .get("work_id")
+        .or_else(|| request.params.get("task"))
+        .unwrap_or(&Value::Null);
+    let id = card_id(raw_id, "work_id")?;
     let (core, request) = (core.clone(), request.clone());
     blocking(move || {
         let project = crate::server::caller::project_of(&core, &request);
@@ -43,8 +48,13 @@ pub async fn claim(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
 }
 
 pub async fn update(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent = crate::server::caller::agent_of(request, "task_update")?;
-    let id = card_id(request.params.get("task").unwrap_or(&Value::Null), "task")?;
+    let agent = crate::server::caller::agent_of(request, "work_update")?;
+    let raw_id = request
+        .params
+        .get("work_id")
+        .or_else(|| request.params.get("task"))
+        .unwrap_or(&Value::Null);
+    let id = card_id(raw_id, "work_id")?;
     let changes = Changes::from_params(&request.params)?;
     let (view, notices) = {
         let (core, request) = (core.clone(), request.clone());
@@ -59,11 +69,25 @@ pub async fn update(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     Ok(view)
 }
 
+pub async fn close(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let mut closing = request.clone();
+    if let Value::Object(ref mut map) = closing.params {
+        if !map.contains_key("status") {
+            map.insert("status".to_owned(), Value::String("done".to_owned()));
+        }
+    }
+    update(core, &closing).await
+}
+
 pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let _agent = crate::server::caller::agent_of(request, "task_list")?;
-    let one = match request.params.get("task") {
+    let _agent = crate::server::caller::agent_of(request, "work_read")?;
+    let one = match request
+        .params
+        .get("work_id")
+        .or_else(|| request.params.get("task"))
+    {
         None | Some(Value::Null) => None,
-        Some(value) => Some(card_id(value, "task")?),
+        Some(value) => Some(card_id(value, "work_id")?),
     };
     let (core, request) = (core.clone(), request.clone());
     blocking(move || {
@@ -71,9 +95,9 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         let state = core.boards().state.locked();
         let Some(board) = state.of(&project) else {
             if let Some(id) = one {
-                return Err(format!("There is no card #{id} on this project's board").into());
+                return Err(format!("There is no work item work_{id} in this project").into());
             }
-            return Ok(json!({ "project": project, "tasks": [], "note": "The project has no tasks; add one with task_add." }));
+            return Ok(json!({ "project": project, "tasks": [], "note": "No open work items yet." }));
         };
         if let Some(id) = one {
             return Ok(agent_view(&core, board, board.card(id)?, true));
@@ -124,9 +148,9 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             .map(|card| agent_view(&core, board, card, false))
             .collect();
         board.forget_places();
-        let mut note = "Active person-requested tasks come first, then other active tasks, newest first, with recent completed or dropped tasks at the end. Pass task for one task in full.".to_string();
+        let mut note = "Active person-requested work comes first, then other active work, newest first, with recent closed items at the end. Pass work_id for one item in full.".to_string();
         if hidden_done > 0 {
-            note.push_str(&format!(" {hidden_done} older completed or dropped tasks are left out; pass done to list them."));
+            note.push_str(&format!(" {hidden_done} older closed items are left out; pass done to list them."));
         }
         Ok(json!({
             "project": project,

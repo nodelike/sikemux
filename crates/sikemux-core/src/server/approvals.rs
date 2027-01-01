@@ -1388,7 +1388,11 @@ pub(crate) fn propose_external_request(
         .get("ttlSeconds")
         .and_then(Value::as_i64)
         .unwrap_or(7 * 24 * 60 * 60);
-    let work_id = arguments.get("work").and_then(Value::as_u64);
+    let work_id = super::delivery_contract::parse_work_id(&arguments)
+        .ok()
+        .flatten()
+        .and_then(|w| w.board_id().and_then(|id| u64::try_from(id).ok()))
+        .or_else(|| arguments.get("work").and_then(Value::as_u64));
     let page_id = arguments
         .get("pageId")
         .and_then(Value::as_str)

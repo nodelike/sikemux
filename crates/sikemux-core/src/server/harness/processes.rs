@@ -582,7 +582,8 @@ fn needs_of(params: &Value) -> Result<Vec<String>, String> {
 async fn in_line(core: &Core, execution_id: &str) -> Option<String> {
     if let Some(wants) = core.line().wanted_by_run(core, execution_id) {
         return Some(format!(
-            "It waits to start: {wants}. It starts by itself once it may have everything it needs; park on its exit with trigger_add rather than polling."
+            "It waits to start: {wants}. It starts by itself once it may have everything it needs; park on its exit with {} rather than polling.",
+            sikemux_base::cli::tool_hints::WAIT_SCHEDULE_PROCESS,
         ));
     }
     let run = core.harness().run_of(execution_id)?;
@@ -598,8 +599,10 @@ async fn in_line(core: &Core, execution_id: &str) -> Option<String> {
                 None => String::new(),
             };
             return Some(format!(
-                "`{}` waits in line for its turn on the host: place {}{wait}. It starts by itself; park on its exit with trigger_add rather than polling.",
-                line.what, line.place
+                "`{}` waits in line for its turn on the host: place {}{wait}. It starts by itself; park on its exit with {} rather than polling.",
+                line.what,
+                line.place,
+                sikemux_base::cli::tool_hints::WAIT_SCHEDULE_PROCESS,
             ));
         }
         tokio::time::sleep(LINE_LOOK_EVERY).await;

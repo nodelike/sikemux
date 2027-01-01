@@ -873,8 +873,11 @@ fn arm_chaser_triggers_for_barrier(
                 .max(1);
             let title = format!("Chase #{work_id}: {}", barrier.label);
             let prompt = format!(
-                "Wait barrier `{}` ({}) on task #{work_id} is due for a reminder check. Call `work_wait` with op `chase`, task {work_id}, barrierId `{}` before sending any follow-up.",
-                barrier.id, barrier.label, barrier.id
+                "Wait barrier `{}` ({}) on work_{work_id} is due for a reminder check. Call `{}` with work_id `work_{work_id}`, barrierId `{}` before sending any follow-up.",
+                barrier.id,
+                barrier.label,
+                sikemux_base::cli::tool_hints::WAIT_BARRIER_CHASE,
+                barrier.id,
             );
             if let Ok(tid) = super::triggers::schedule_wait_chaser(
                 core,
@@ -910,12 +913,13 @@ fn arm_chaser_triggers_for_barrier(
                     .max(1);
                 let title = format!("Chase #{work_id}: {}", participant.display_label);
                 let prompt = format!(
-                    "Wait participant `{}` ({}) in barrier `{}` on task #{work_id} is due for a reminder check. Call `work_wait` with op `chase`, task {work_id}, barrierId `{}`, participantRef `{}` before sending any follow-up.",
+                    "Wait participant `{}` ({}) in barrier `{}` on work_{work_id} is due for a reminder check. Call `{}` with work_id `work_{work_id}`, barrierId `{}`, participantRef `{}` before sending any follow-up.",
                     participant.participant_ref,
                     participant.display_label,
                     barrier.id,
+                    sikemux_base::cli::tool_hints::WAIT_BARRIER_CHASE,
                     barrier.id,
-                    participant.participant_ref
+                    participant.participant_ref,
                 );
                 if let Ok(tid) = super::triggers::schedule_wait_chaser(
                     core,
@@ -1197,7 +1201,7 @@ pub(crate) async fn tool_task_wait(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    let agent_id = super::caller::agent_of(request, "work_wait")?;
+    let agent_id = super::caller::agent_of(request, "wait_barrier")?;
     let folder = super::caller::project_of(core, request);
     let op = request
         .params
@@ -1212,18 +1216,23 @@ pub(crate) async fn tool_task_wait(
             "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `task.wait.{op}`."
         ));
     }
-    let work_id = request
-        .params
-        .get("task")
-        .or_else(|| request.params.get("workId"))
-        .and_then(Value::as_u64)
-        .filter(|id| *id >= 1)
-        .ok_or_else(|| "`task` (positive task number) is required.".to_owned())?;
+    let work_id = super::delivery_contract::parse_work_id(&request.params)?
+        .and_then(|work| work.board_id().and_then(|id| u64::try_from(id).ok()))
+        .or_else(|| {
+            request
+                .params
+                .get("task")
+                .or_else(|| request.params.get("workId"))
+                .and_then(Value::as_u64)
+                .filter(|id| *id >= 1)
+        })
+        .ok_or_else(|| "`work_id` (e.g. 'work_42') is required.".to_owned())?;
 
     match op {
         "list" => {
             let barriers = board_barriers::list_wait_barriers(core, &folder, work_id)?;
             Ok(json!({
+                "work_id": format!("work_{work_id}"),
                 "task": work_id,
                 "barriers": barriers,
             }))
@@ -1235,7 +1244,7 @@ pub(crate) async fn tool_task_wait(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "`label` is required for `work_wait` op `add`.".to_owned())?
+                .ok_or_else(|| "`label` is required for `wait(action: \"barrier\")` op `add`.".to_owned())?
                 .to_owned();
             let kind = parse_barrier_kind(&request.params)?;
             let raw_participants = request
@@ -1243,7 +1252,7 @@ pub(crate) async fn tool_task_wait(
                 .get("participants")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    "`participants` array is required for `work_wait` op `add`.".to_owned()
+                    "`participants` array is required for `wait(action: \"barrier\")` op `add`.".to_owned()
                 })?;
             let mut participants = Vec::with_capacity(raw_participants.len());
             for item in raw_participants {
@@ -1481,7 +1490,7 @@ pub(crate) async fn tool_task_wait(
             }))
         }
         other => Err(format!(
-            "Unknown `work_wait` op `{other}`. Use one of: list, add, settle, delegate, chase."
+            "Unknown `wait(action: \"barrier\")` op `{other}`. Use one of: list, add, settle, delegate, chase."
         )),
     }
 }

@@ -506,18 +506,30 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     let max_uploads = parse_i64_range(params, "maxUploads", 0, MAX_UPLOADS, None)?;
     let max_forward_depth = parse_i64_range(params, "maxForwardDepth", 0, MAX_FORWARD_DEPTH, None)?;
 
-    let work_id = match params.get("work").or_else(|| params.get("task")) {
-        None | Some(Value::Null) => None,
-        Some(val) => {
-            let id = val
-                .as_u64()
-                .filter(|id| *id >= 1)
-                .ok_or("work must be a positive Work/task number")?;
+    let work_id = match super::delivery_contract::parse_work_id(params)? {
+        Some(work) => {
+            let id = work
+                .board_id()
+                .and_then(|id| u64::try_from(id).ok())
+                .ok_or("work_id must be a positive work item id")?;
             if !board_work::card_exists(core, &project, id) {
-                return Err(format!("Work #{id} was not found in this project"));
+                return Err(format!("Work work_{id} was not found in this project"));
             }
             Some(id)
         }
+        None => match params.get("work").or_else(|| params.get("task")) {
+            None | Some(Value::Null) => None,
+            Some(val) => {
+                let id = val
+                    .as_u64()
+                    .filter(|id| *id >= 1)
+                    .ok_or("work_id must be a positive work item id")?;
+                if !board_work::card_exists(core, &project, id) {
+                    return Err(format!("Work work_{id} was not found in this project"));
+                }
+                Some(id)
+            }
+        },
     };
 
     let mut normalized = serde_json::Map::new();
@@ -596,7 +608,11 @@ pub(crate) async fn execute_approved_create(
     let page_id_input = optional_page_id(arguments)?;
     let explicit_page_key = optional_str(arguments, "pageKey", 128)?;
     let page_revision = optional_page_revision(arguments)?;
-    let work_id = arguments.get("work").and_then(Value::as_u64);
+    let work_id = super::delivery_contract::parse_work_id(arguments)
+        .ok()
+        .flatten()
+        .and_then(|w| w.board_id().and_then(|id| u64::try_from(id).ok()))
+        .or_else(|| arguments.get("work").and_then(Value::as_u64));
 
     // 1. If a local 32-char artifact pageId was provided, share it via Sikemux's E2EE page share
     //    infrastructure so the external /r/<token>#<key> link reuses /p/<shareId>#<key>.

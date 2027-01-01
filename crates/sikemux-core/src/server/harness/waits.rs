@@ -116,9 +116,11 @@ async fn run_until(core: &Core, request: &HarnessRequest) -> Result<Value, Strin
     if !met {
         let note = match run.status {
             RunStatus::AwaitingTrust => AWAITING_TRUST_NOTE.into(),
-            status if status.is_active() => {
-                "Not yet; call events_wait with the same until again.".into()
-            }
+            status if status.is_active() => format!(
+                "Not yet; call {} with the same until again.",
+                sikemux_base::cli::tool_hints::WAIT_ON
+            )
+            .into(),
             _ => "The run ended first.".into(),
         };
         set_param(&mut fields, "note", note);

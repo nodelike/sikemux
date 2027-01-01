@@ -104,9 +104,9 @@ pub(crate) const AGENT_EVENT: &str = "agent.";
 const LAYOUT_FIELDS: [&str; 4] = ["sessionId", "active", "activeWindowId", "windows"];
 const NO_WINDOW_NOTE: &str =
     "No Sikemux window is open on this host; any tabs listed are the ones it shows when it opens.";
-const AWAITING_TRUST_NOTE: &str = "Waiting for the person to approve this command in Sikemux. Call process_start again with the same idempotencyKey, or events_wait with this executionId, to see when it starts.";
-const STARTING_NOTE: &str = "Still starting. Call process_start again with the same idempotencyKey, or events_wait with this executionId, to see when it runs.";
-const NOT_READY_NOTE: &str = "The process is running but readyWhen has not appeared yet. Wait with events_wait on this executionId and until ready.";
+const AWAITING_TRUST_NOTE: &str = "Waiting for the person to approve this command in Sikemux. Call `call(name: \"process\", arguments: { action: \"start\", idempotencyKey: \"<key>\" })` again, or `wait(action: \"on\", executionId: \"<executionId>\")`, to see when it starts.";
+const STARTING_NOTE: &str = "Still starting. Call `call(name: \"process\", arguments: { action: \"start\", idempotencyKey: \"<key>\" })` again, or `wait(action: \"on\", executionId: \"<executionId>\")`, to see when it runs.";
+const NOT_READY_NOTE: &str = "The process is running but readyWhen has not appeared yet. Call `wait(action: \"on\", executionId: \"<executionId>\", until: \"ready\")`.";
 
 #[cfg(unix)]
 const LAUNCH_CUT_SHORT: &str = "Sikemux's background process was updated while the window was starting this process; start it again";
@@ -949,18 +949,19 @@ async fn dispatch(
                     .map(|run| with_fields(core, &run, json!({})))
             }))
         }
-        "events.wait" if super::wait_for::asked(&request.params) => {
-            DispatchOutcome::Pending(Box::pin(async move {
+        "wait.on" => DispatchOutcome::Pending(Box::pin(async move {
+            if super::wait_for::asked(&request.params) {
                 super::wait_for::call(core.watch_hub(), &request).await
-            }))
-        }
-        "events.wait" => {
-            DispatchOutcome::Pending(Box::pin(async move { events_wait(core, &request).await }))
-        }
+            } else if request.params.get("agents").is_some() {
+                follow::wait(core, &request).await
+            } else {
+                events_wait(core, &request).await
+            }
+        })),
         "agent.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::roster::list(core, &request).await
         })),
-        "agent.send" => DispatchOutcome::Pending(Box::pin(async move {
+        "agent.send" | "agent.steer" => DispatchOutcome::Pending(Box::pin(async move {
             handing(core, &request, messages::send(core, &request).await)
         })),
         "agent.spawn" => DispatchOutcome::Pending(Box::pin(async move {
@@ -976,9 +977,6 @@ async fn dispatch(
         }
         "agent.read" => {
             DispatchOutcome::Pending(Box::pin(async move { follow::read(core, &request).await }))
-        }
-        "agent.wait" => {
-            DispatchOutcome::Pending(Box::pin(async move { follow::wait(core, &request).await }))
         }
         "agent.close" => DispatchOutcome::Pending(Box::pin(async move {
             let before_agents: HashSet<String> = super::roster::listed(core)
@@ -1013,9 +1011,6 @@ async fn dispatch(
                 async move { super::hire::tool(core, &request).await },
             ))
         }
-        "agent.teammate" => DispatchOutcome::Pending(Box::pin(async move {
-            super::work_ledger::agent_teammate_tool(core, &request).await
-        })),
         "agent.wrote" => DispatchOutcome::Pending(Box::pin(async move {
             super::who_wrote::tool(core, &request).await
         })),
@@ -1024,55 +1019,51 @@ async fn dispatch(
                 async move { super::why::tool(core, &request).await },
             ))
         }
-        "task.add" => DispatchOutcome::Pending(Box::pin(async move {
-            let work_request_id = request
+        "work.create" => DispatchOutcome::Pending(Box::pin(async move {
+            if request
                 .params
-                .get("workRequestId")
+                .get("to")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return super::work_ledger::agent_teammate_tool(core, &request).await;
+            }
+            let bind_work_id = super::delivery_contract::parse_work_id(&request.params)?
+                .and_then(|work| work.ledger_id().map(str::to_owned));
             let value = board::add(core, &request).await?;
             if let (Some(req_id), Some(task_id)) =
-                (work_request_id, value.get("task").and_then(Value::as_u64))
+                (bind_work_id, value.get("task").and_then(Value::as_u64))
             {
                 let project = super::caller::project_of(core, &request);
                 super::work_ledger::bind_task_to_work_request(core, &req_id, &project, task_id);
             }
             Ok(value)
         })),
-        "task.list" => DispatchOutcome::Pending(Box::pin(async move {
+        "work.read" => DispatchOutcome::Pending(Box::pin(async move {
             super::peer::with_teammates(core, &request, board::list(core, &request).await)
         })),
-        "task.claim" => {
+        "work.claim" => {
             DispatchOutcome::Pending(Box::pin(async move { board::claim(core, &request).await }))
+        }
+        "work.close" => {
+            DispatchOutcome::Pending(Box::pin(async move { board::close(core, &request).await }))
         }
         "task.wait" => DispatchOutcome::Pending(Box::pin(async move {
             super::work::tool_task_wait(core, &request).await
         })),
-        "task.update" if request.params.get("asked").is_some() => {
+        "work.update" if request.params.get("asked").is_some() => {
             DispatchOutcome::Ready(super::now::asks::done(core, &request))
         }
-        "task.update" => DispatchOutcome::Pending(Box::pin(async move {
-            let work_request_id = request
+        "work.update" => DispatchOutcome::Pending(Box::pin(async move {
+            if request
                 .params
-                .get("workRequestId")
+                .get("to")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let value = board::update(core, &request).await?;
-            if let (Some(req_id), Some(task_id)) = (
-                work_request_id,
-                value
-                    .get("task")
-                    .and_then(Value::as_u64)
-                    .or_else(|| request.params.get("task").and_then(Value::as_u64)),
-            ) {
-                let project = super::caller::project_of(core, &request);
-                super::work_ledger::bind_task_to_work_request(core, &req_id, &project, task_id);
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return super::work_ledger::agent_teammate_tool(core, &request).await;
             }
-            Ok(value)
+            board::update(core, &request).await
         })),
         "decision.keep" => {
             DispatchOutcome::Pending(Box::pin(
@@ -2340,11 +2331,22 @@ fn record_taint_with_tool(
 }
 
 fn parse_task_param(params: &Value) -> Option<u64> {
+    if let Ok(Some(work)) = super::delivery_contract::parse_work_id(params) {
+        if let Some(id) = work.board_id().and_then(|id| u64::try_from(id).ok()) {
+            return Some(id);
+        }
+    }
     params.get("task").and_then(|value| {
         value.as_u64().or_else(|| {
             value
                 .as_str()
-                .map(|text| text.trim().trim_start_matches('#'))
+                .map(|text| {
+                    let trimmed = text.trim();
+                    trimmed
+                        .strip_prefix("work_")
+                        .or_else(|| trimmed.strip_prefix('#'))
+                        .unwrap_or(trimmed)
+                })
                 .and_then(|text| text.parse::<u64>().ok())
         })
     })
@@ -2353,7 +2355,16 @@ fn parse_task_param(params: &Value) -> Option<u64> {
 fn is_reached_entry(entry: &Value) -> bool {
     !matches!(
         entry.get("delivery").and_then(Value::as_str),
-        Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
+        Some(
+            "repeat"
+                | "already_delivered"
+                | "held"
+                | "dropped"
+                | "autoAnswered"
+                | "auto_answered"
+                | "notSent"
+                | "not_sent"
+        )
     )
 }
 
@@ -2427,13 +2438,22 @@ pub(super) fn handing(
     };
     let top_task = parse_task_param(&request.params);
     let top_title = request.params.get("title").and_then(Value::as_str);
-    let top_work = request.params.get("work").and_then(Value::as_bool);
-    let spawn = request.method == "agent.spawn";
+    let top_work = request
+        .params
+        .get("handOff")
+        .or_else(|| request.params.get("work"))
+        .and_then(Value::as_bool);
+    let spawn = matches!(request.method.as_str(), "agent.spawn" | "worker.spawn");
 
     let direct_reached: Vec<String> = std::iter::once(value)
         .chain(value["sent"].as_array().into_iter().flatten())
         .filter(|entry| is_reached_entry(entry))
-        .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
+        .filter_map(|reached| {
+            reached["agentId"]
+                .as_str()
+                .or_else(|| reached["id"].as_str().filter(|id| id.starts_with("agent-")))
+                .map(str::to_owned)
+        })
         .collect();
     if !direct_reached.is_empty() {
         apply_handing(

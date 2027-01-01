@@ -33,7 +33,14 @@ pub(super) fn card_id(value: &Value, key: &str) -> Result<u64, String> {
     card_number(
         match value {
             Value::Number(number) => number.as_u64(),
-            Value::String(text) => text.trim().trim_start_matches('#').parse().ok(),
+            Value::String(text) => {
+                let trimmed = text.trim();
+                let digits = trimmed
+                    .strip_prefix("work_")
+                    .or_else(|| trimmed.strip_prefix('#'))
+                    .unwrap_or(trimmed);
+                digits.parse().ok()
+            }
             _ => None,
         },
         key,
@@ -73,6 +80,7 @@ pub(super) fn optional_id(value: Option<&Value>, key: &str) -> Result<Option<Opt
         None => Ok(None),
         Some(Value::Null) => Ok(Some(None)),
         Some(value) if value.as_u64() == Some(0) => Ok(Some(None)),
+        Some(Value::String(s)) if s.trim() == "0" => Ok(Some(None)),
         Some(value) => card_id(value, key).map(|id| Some(Some(id))),
     }
 }
@@ -929,6 +937,7 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
         }
     };
     let mut fields = serde_json::Map::new();
+    fields.insert("work_id".into(), json!(format!("work_{}", card.id)));
     fields.insert("task".into(), json!(card.id));
     fields.insert("title".into(), json!(card.title));
     fields.insert("status".into(), json!(card.status.words()));

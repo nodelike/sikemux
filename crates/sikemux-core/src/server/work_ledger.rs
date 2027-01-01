@@ -20,7 +20,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use sikemux_accounts::live::parse_rfc3339;
 use sikemux_accounts::peer::ForwardedAskAction;
 use sikemux_accounts::work_ledger::{
@@ -2082,23 +2082,8 @@ pub(crate) struct A2ATarget {
     pub(crate) server_id: Option<ServerId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum A2ADeliveryMethod {
-    Ledger,
-}
-
-impl A2ADeliveryMethod {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Ledger => "work_ledger",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct A2ASendResult {
-    pub(crate) delivery: A2ADeliveryMethod,
-    pub(crate) recipient_online: bool,
     pub(crate) work_id: String,
 }
 
@@ -2430,7 +2415,8 @@ pub(crate) async fn agent_teammate_tool(
 
     if let Some(existing_work_id) = request
         .params
-        .get("workId")
+        .get("work_id")
+        .or_else(|| request.params.get("workId"))
         .or_else(|| request.params.get("workRequestId"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2486,14 +2472,13 @@ pub(crate) async fn agent_teammate_tool(
         .await
         .map_err(|err| err.to_string())?;
         core.changed(What::Read(Topic::Boards));
-        return Ok(json!({
-            "workId": synced.work_id,
-            "scopeId": synced.scope_id,
-            "version": synced.version,
-            "delivered": true,
-            "teammate": target.person.name,
-            "status": synced.body.status.as_str(),
-        }));
+        return Ok(
+            super::delivery_contract::DeliveryReceipt::saved_and_notified(
+                synced.work_id.clone(),
+                synced.work_id,
+            )
+            .into_value(),
+        );
     }
 
     let now = epoch_ms();
@@ -2568,16 +2553,13 @@ pub(crate) async fn agent_teammate_tool(
     .await
     .map_err(|err| err.to_string())?;
     core.changed(What::Read(Topic::Boards));
-    Ok(json!({
-        "workId": synced.work_id,
-        "workRequestId": synced.work_id,
-        "scopeId": synced.scope_id,
-        "version": synced.version,
-        "delivered": true,
-        "queued": false,
-        "teammate": target.person.name,
-        "status": synced.body.status.as_str(),
-    }))
+    Ok(
+        super::delivery_contract::DeliveryReceipt::saved_and_notified(
+            synced.work_id.clone(),
+            synced.work_id,
+        )
+        .into_value(),
+    )
 }
 
 pub(crate) async fn forward_ask_for_agent(
@@ -2986,11 +2968,8 @@ pub(crate) async fn send_a2a_message(
 
     super::peer_a2a::bind_thread_session(core, &message.thread_id, Some(&work_id), None);
 
-    Ok(A2ASendResult {
-        delivery: A2ADeliveryMethod::Ledger,
-        recipient_online,
-        work_id,
-    })
+    let _ = recipient_online;
+    Ok(A2ASendResult { work_id })
 }
 
 // ---------------------------------------------------------------------------

@@ -119,7 +119,7 @@ async fn handed(
     let lead_hint = if letter.kind == MessageKind::Message
         && core.names().reports_to(&letter.from_id).as_deref() == Some(target.agent_id.as_str())
     {
-        " For a final report, end your turn with it instead of calling agent_send."
+        " For a final report, end your turn with it instead of calling message."
     } else {
         ""
     };

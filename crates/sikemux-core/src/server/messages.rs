@@ -85,8 +85,13 @@ pub(super) const CONSULT_HOP_WINDOW_MS: u64 = PAIR_WINDOW_MS;
 /// The messages held between one pair of agents.
 pub(super) const MAX_HELD: usize = 10;
 /// The tools that only talk to other agents, so calling them is no other work.
-pub(super) const MESSAGING_TOOLS: [&str; 4] =
-    ["agent_send", "agent_list", "agent_read", "agent_wait"];
+pub(super) const MESSAGING_TOOLS: [&str; 5] = [
+    "message",
+    "worker_steer",
+    "worker_list",
+    "worker_read",
+    "wait_on",
+];
 /// How long an agent rests after a turn before a message starts another, so a
 /// message the person queued in the app goes first.
 pub(super) const SETTLE_MS: u64 = 1500;
@@ -313,9 +318,11 @@ async fn send_each(core: &Arc<Core>, request: &HarnessRequest, to: Vec<(String, 
         let shown = at_name(&name);
         match answer {
             Ok(answer) => sent.push(json!({
-                "to": answer.get("to").cloned().unwrap_or_else(|| shown.into()),
-                "agentId": answer.get("agentId"),
+                "to": shown,
+                "id": answer.get("id"),
+                "thread": answer.get("thread"),
                 "delivery": answer.get("delivery"),
+                "next": answer.get("next"),
             })),
             Err(why) => failed.push(json!({ "to": shown, "error": why })),
         }
@@ -327,14 +334,55 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let from = request
         .agent_id
         .clone()
-        .ok_or("agent_send needs the calling agent's id")?;
+        .ok_or("message needs the calling agent's id")?;
+    let work_ref = super::delivery_contract::parse_work_id(&request.params)?;
+    let requested_thread = super::caller::text_param(&request.params, "thread", 128)?
+        .or(super::caller::text_param(&request.params, "threadId", 128)?)
+        .map(str::to_owned);
     let to = match request.params.get("to") {
-        Some(Value::String(to)) if !to.trim().is_empty() && to.len() <= MAX_TO_BYTES => to.clone(),
+        Some(Value::String(to)) if !to.trim().is_empty() && to.len() <= MAX_TO_BYTES => {
+            Some(to.clone())
+        }
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
         _ => {
             return Err("to must be the agent's name or id, or several separated by commas".into());
         }
     };
     let text = message_text(core, &request.params)?;
+    let Some(to) = to else {
+        let Some(work) = work_ref else {
+            return Err("Pass either `to` (agent or teammate) or `work_id` (work thread)".into());
+        };
+        let work_id_str = work.canonical();
+        let thread = requested_thread.unwrap_or_else(|| work_id_str.clone());
+        if let Some(board_id) = work.board_id().and_then(|id| u64::try_from(id).ok()) {
+            let project = super::caller::project_of(core, request);
+            if !super::board::card_exists(core, &project, board_id) {
+                return Err(format!(
+                    "There is no work item {work_id_str} in this project"
+                ));
+            }
+            let _ = super::board::update(
+                core,
+                &HarnessRequest {
+                    id: request.id.clone(),
+                    project: request.project.clone(),
+                    agent_id: request.agent_id.clone(),
+                    method: "work.update".to_owned(),
+                    params: json!({
+                        "work_id": work_id_str,
+                        "result": text,
+                    }),
+                },
+            )
+            .await?;
+        }
+        return Ok(
+            super::delivery_contract::DeliveryReceipt::saved_and_notified(work_id_str, thread)
+                .into_value(),
+        );
+    };
     let why = super::caller::text_param(&request.params, "why", MAX_WHY_BYTES)?.map(str::to_owned);
     let answers = match request.params.get("answers") {
         None | Some(Value::Null) => None,
@@ -538,8 +586,9 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Found::Open(target, letter) => (target, *letter),
         Found::Closed(name, _) | Found::ClosedElsewhere(name) if switching => {
             return Err(format!(
-                "{} had closed; agent_spawn it again with the cli and model it should run on",
-                at_name(&name)
+                "{} had closed; reopen it with {} and the cli/model it should run on",
+                at_name(&name),
+                sikemux_base::cli::tool_hints::WORKER_SPAWN,
             ));
         }
         Found::Closed(name, ran) if calls_off(&message_text(core, &request.params)?) => {
@@ -618,7 +667,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         return Ok(sent);
     }
     let mut target = target;
-    let switched = match run_on {
+    let _switched = match run_on {
         Some(run_on) => {
             let shown = target
                 .name
@@ -636,28 +685,28 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         None => None,
     };
     let answer = letter.text.clone();
-    let mut sent = deliver(core, &target, letter).await?;
-    if let (Some(switched), Some(fields)) = (switched, sent.as_object_mut()) {
-        fields.insert("runsOn".into(), switched.into());
-    }
+    let raw_sent = deliver(core, &target, letter).await?;
+    let raw_delivery = raw_sent
+        .get("delivery")
+        .and_then(Value::as_str)
+        .unwrap_or("saved_and_notified");
     core.seen().called(&target.agent_id);
     core.changed(What::Agents);
-    match answers {
-        Some(answering) => {
-            settle_answer(core, from, target.agent_id.clone(), answering, answer).await;
-        }
-        None => {
-            if let (Some(decided), Some(fields)) =
-                (decided_for(core, &target, &from), sent.as_object_mut())
-            {
-                fields.insert("decided".into(), decided.into());
-            }
-        }
+    if let Some(answering) = answers {
+        settle_answer(core, from, target.agent_id.clone(), answering, answer).await;
     }
     if let Some(ask_id) = updating_ask {
         mark_updating_for_target(core, &ask_id, &target);
     }
-    Ok(sent)
+    let receipt_id = work_ref
+        .as_ref()
+        .map(super::delivery_contract::WorkIdRef::canonical)
+        .unwrap_or_else(|| target.agent_id.clone());
+    let receipt_thread = requested_thread.unwrap_or_else(|| receipt_id.clone());
+    Ok(
+        super::delivery_contract::local_message_receipt(receipt_id, receipt_thread, raw_delivery)
+            .into_value(),
+    )
 }
 
 fn mark_updating_for_target(core: &Core, ask_id: &str, target: &Listed) {
@@ -701,7 +750,6 @@ pub(crate) struct ResolvedPeerA2A {
     bound_folder: String,
     project_binding: sikemux_accounts::peer::ProjectBinding,
     pub(crate) to_agent: String,
-    peer_handle: String,
     peer_label: String,
 }
 
@@ -834,7 +882,6 @@ pub(crate) fn resolve_peer_a2a_target(
         };
 
     let hosts = super::peer::hosts_for_member(core, &tm.org_id, &tm.person.member);
-    let peer_handle = format!("{}#@{}", tm.ask_target, to_agent);
     let peer_label = format!("@{} ({})", to_agent, tm.person.name);
     Some(Ok(ResolvedPeerA2A {
         target: super::work_ledger::A2ATarget {
@@ -848,7 +895,6 @@ pub(crate) fn resolve_peer_a2a_target(
         bound_folder: project.to_owned(),
         project_binding,
         to_agent,
-        peer_handle,
         peer_label,
     }))
 }
@@ -898,7 +944,11 @@ pub(crate) async fn try_send_peer_a2a(
     if let Err(err) = core.peer().ledger.check_agent_rate_limit(from) {
         return Some(Err(err));
     }
-    let requested_thread_id = match super::caller::text_param(&request.params, "threadId", 128) {
+    let requested_thread_id = match super::caller::text_param(&request.params, "thread", 128)
+        .and_then(|v| match v {
+            Some(found) => Ok(Some(found)),
+            None => super::caller::text_param(&request.params, "threadId", 128),
+        }) {
         Ok(id) => id.map(str::to_owned),
         Err(err) => return Some(Err(err)),
     };
@@ -988,38 +1038,15 @@ pub(crate) async fn try_send_peer_a2a(
         from_agent_name,
         outcome,
     );
-    let out = json!({
-        "to": resolved.peer_handle,
-        "delivery": res.delivery.as_str(),
-        "recipientOnline": res.recipient_online,
-        "workId": res.work_id,
-        "threadId": ctx.thread_id,
-        "messageId": message.message_id,
-        "hop": ctx.hop,
-        "turn": ctx.turn,
-    });
+    let receipt_id = if res.work_id.is_empty() {
+        message.message_id.clone()
+    } else {
+        res.work_id.clone()
+    };
+    let out =
+        super::delivery_contract::DeliveryReceipt::saved_and_notified(receipt_id, ctx.thread_id)
+            .into_value();
     Some(Ok(out))
-}
-
-/// What `author` decided in the last day by answering `target`'s questions that still stands, and how to
-/// correct it, so a message that changes course does not leave the old answer on record.
-fn decided_for(core: &Core, target: &Listed, author: &str) -> Option<String> {
-    let since = epoch_ms().saturating_sub(24 * 60 * 60_000);
-    let decided: Vec<String> =
-        super::memory::spec::standing_since(core, &target.project, since, 20)
-            .into_iter()
-            .filter(|decision| {
-                decision.holder.as_deref() == Some(target.agent_id.as_str())
-                    && decision.learned.agent.as_deref() == Some(author)
-            })
-            .map(|decision| format!("#{} \"{}\"", decision.id, decision.text))
-            .collect();
-    (!decided.is_empty()).then(|| {
-        format!(
-            "Your answers to it stand as decisions {}. If this message changes one, correct it with decide, decision: its number.",
-            decided.join("; ")
-        )
-    })
 }
 
 enum Found {
@@ -1044,12 +1071,23 @@ async fn reopen_elsewhere(
     let opened = super::hosts::reopen::reopen(core, request, None, name, text)
         .await
         .map_err(|why| format!("{shown} had closed, and reopening it failed: {why}"))?;
-    Ok(json!({
-        "to": opened.get("name").and_then(Value::as_str).map(at_name),
-        "agentId": opened.get("agentId"),
-        "delivery": "reopened",
-        "note": format!("{shown} had closed, so Sikemux reopened its session on {}; it gets this as its task once it is ready.", opened.get("host").and_then(Value::as_str).unwrap_or("its host")),
-    }))
+    let shown_open = opened
+        .get("name")
+        .and_then(Value::as_str)
+        .map(at_name)
+        .unwrap_or_else(|| shown.clone());
+    let agent_id = opened
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| shown_open.clone());
+    Ok(super::delivery_contract::DeliveryReceipt::new(
+        agent_id,
+        shown_open,
+        super::delivery_contract::DELIVERY_REOPENED,
+        super::delivery_contract::NEXT_WAIT_FOR_UPDATE,
+    )
+    .into_value())
 }
 
 /// Takes up again the session of a closed agent the sender led, with the message as its task.
@@ -1057,11 +1095,16 @@ async fn reopen_elsewhere(
 /// agent_spawn reopens with `resume`.
 fn called_off(name: &str, resume: &str) -> Value {
     let shown = at_name(name);
-    json!({
-        "to": shown,
-        "delivery": "notSent",
-        "note": format!("{shown} had closed, so its work had already stopped, and Sikemux did not reopen it for a message that calls the work off. To reopen it with this message anyway, agent_spawn with resume {resume}."),
-    })
+    super::delivery_contract::DeliveryReceipt::new(
+        shown.clone(),
+        shown,
+        super::delivery_contract::DELIVERY_NOT_SENT,
+        format!(
+            "already_closed (do_not_retry; reopen with {})",
+            sikemux_base::cli::tool_hints::worker_spawn_resume(resume)
+        ),
+    )
+    .into_value()
 }
 
 /// Whether `text` only calls work off, as a short message that opens with stop or cancel does.

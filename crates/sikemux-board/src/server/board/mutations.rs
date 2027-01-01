@@ -330,8 +330,9 @@ pub fn add_for_trigger(
                         vec![Notice {
                             to,
                             text: format!(
-                                "A follow-up event (\"{}\") arrived on the same subject, and it went to {card_label}, which already holds it, rather than a new task. task_list with task {id} shows what arrived, under arrivals.",
-                                adding.title
+                                "A follow-up event (\"{}\") arrived on the same subject, and it went to {card_label}, which already holds it, rather than new work. {} shows what arrived, under arrivals.",
+                                adding.title,
+                                sikemux_base::cli::tool_hints::work_read_id(id as i64),
                             ),
                         }],
                     );
@@ -779,11 +780,15 @@ fn change_in_with_side_effects(
                 None => shown.clone(),
             };
             return Err(format!(
-                "#{id} is {shown}'s; message {called} with agent_send to change it"
+                "#{id} is {shown}'s; message {called} with {} to change it",
+                sikemux_base::cli::tool_hints::message_to(&called),
             ));
         }
         if changes.status == Some(CardStatus::Progress) && before.status != CardStatus::Progress {
-            return Err(format!("Claim #{id} with task_claim to start on it"));
+            return Err(format!(
+                "Claim #{id} with {} to start on it",
+                sikemux_base::cli::tool_hints::work_claim_id(id as i64),
+            ));
         }
     }
     if let Some(depends_on) = &changes.depends_on {
@@ -832,7 +837,8 @@ fn change_in_with_side_effects(
         .is_some_and(|details| crate::cut::cut_of(details, &card.details))
     {
         return Err(format!(
-            "Nothing changed: those details are card #{id}'s cut short, as a list shows them. Read them whole with task_list task {id} first."
+            "Nothing changed: those details are card #{id}'s cut short, as a list shows them. Read them whole with {} first.",
+            sikemux_base::cli::tool_hints::work_read_id(id as i64),
         ));
     }
     let is_result_only_change = changes.result.is_some()
@@ -1069,8 +1075,9 @@ fn change_in_with_side_effects(
             format!("{changer} marked your card {} done.", after.label())
         } else {
             format!(
-                "{changer} changed your card {}; task_list with task {id} shows it as it is now.",
-                after.label()
+                "{changer} changed your card {}; {} shows it as it is now.",
+                after.label(),
+                sikemux_base::cli::tool_hints::work_read_id(id as i64),
             )
         };
         notices.push(Notice {
@@ -1446,8 +1453,9 @@ pub(super) fn unblocked(board: &Board, blocked_before: &[u64], by: &By) -> Vec<N
     notices.extend(claimable.into_iter().map(|(to, labels)| Notice {
         to,
         text: format!(
-            "Nothing holds up {} any more: what it waits on is done. Claim it with task_claim if it is yours to do.",
-            labels.join(", ")
+            "Nothing holds up {} any more: what it waits on is done. Claim it with {} if it is yours to do.",
+            labels.join(", "),
+            sikemux_base::cli::tool_hints::WORK_CLAIM,
         ),
     }));
     notices

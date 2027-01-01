@@ -64,6 +64,7 @@ pub(crate) use sikemux_serve::server::connection;
 pub use sikemux_workspace::server::cli_install;
 pub mod custom_command;
 mod data_format;
+pub(crate) mod delivery_contract;
 mod device_view;
 pub mod diagnosis;
 pub(crate) use sikemux_chat::server::display;

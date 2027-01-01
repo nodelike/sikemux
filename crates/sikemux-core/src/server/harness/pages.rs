@@ -502,7 +502,10 @@ async fn index_deliverable_items(
     let ask = asker
         .as_deref()
         .and_then(|agent_id| core.chats().get(agent_id)?.answering());
-    let work_id = request.params.get("workId").and_then(Value::as_i64);
+    let work_id = super::super::delivery_contract::board_task_id(&request.params)
+        .ok()
+        .flatten()
+        .or_else(|| request.params.get("workId").and_then(Value::as_i64));
     let single_title = (deliverables.items.len() == 1)
         .then_some(deliverables.title.as_deref())
         .flatten();
@@ -963,7 +966,10 @@ pub(crate) async fn show_page(
                 }
                 let title = required_text(&request.params, "title")?.to_owned();
                 let owner = asker.clone().unwrap_or_default();
-                let work_id = request.params.get("workId").and_then(Value::as_i64);
+                let work_id = super::super::delivery_contract::board_task_id(&request.params)
+                    .ok()
+                    .flatten()
+                    .or_else(|| request.params.get("workId").and_then(Value::as_i64));
                 let agent_name = (asker.as_deref())
                     .and_then(|agent_id| core.names().get(agent_id))
                     .map(|named| named.name)

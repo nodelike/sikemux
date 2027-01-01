@@ -27,7 +27,7 @@ use super::{
 const TIMES: [&str; 4] = ["in", "at", "every", "daily"];
 
 pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent_id = crate::server::caller::agent_of(request, "trigger_add")?;
+    let agent_id = crate::server::caller::agent_of(request, "wait_schedule")?;
     let params = &request.params;
     let title = text(params, "title", MAX_TITLE_CHARS)?;
     let prompt = text(params, "prompt", MAX_PROMPT_CHARS)?;
@@ -36,14 +36,21 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(true)) => Some(crate::server::caller::project_of(core, request)),
         Some(_) => return Err("board must be a boolean".into()),
     };
-    let work_id = match params.get("work").or_else(|| params.get("task")) {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .filter(|id| *id >= 1)
-                .ok_or("work must be a task number")?,
+    let work_id = match super::super::delivery_contract::parse_work_id(params)? {
+        Some(work) => Some(
+            work.board_id()
+                .and_then(|id| u64::try_from(id).ok())
+                .ok_or("work_id must refer to a work item id")?,
         ),
+        None => match params.get("work").or_else(|| params.get("task")) {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|id| *id >= 1)
+                    .ok_or("work_id must be a work item id")?,
+            ),
+        },
     };
     if board.is_some() && work_id.is_some() {
         return Err("Give either board or work, not both".into());
@@ -260,7 +267,8 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         };
         if own >= most {
             return Err(format!(
-                "{whose} already has {most} triggers; remove one with trigger_remove first"
+                "{whose} already has {most} triggers; cancel one with {} first",
+                sikemux_base::cli::tool_hints::WAIT_CANCEL,
             ));
         }
         if state.triggers.len() >= MAX_TRIGGERS {
@@ -709,7 +717,7 @@ fn own_when(on: TriggerOn, now: u64) -> Result<(TriggerWhen, u64), String> {
 }
 
 pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent_id = crate::server::caller::agent_of(request, "trigger_list")?;
+    let agent_id = crate::server::caller::agent_of(request, "wait_list")?;
     let project = crate::server::caller::project_of(core, request);
     let state = core.triggers().state.locked();
     let mut triggers: Vec<&Trigger> = state
@@ -753,20 +761,22 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
 }
 
 pub(crate) fn remove_by_agent(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
-    let agent_id = crate::server::caller::agent_of(request, "trigger_remove")?;
+    let agent_id = crate::server::caller::agent_of(request, "wait_cancel")?;
     let project = crate::server::caller::project_of(core, request);
     let id = request
         .params
         .get("trigger")
         .and_then(Value::as_u64)
-        .ok_or("trigger must be the number trigger_add or trigger_list gave")?;
+        .ok_or(
+            "trigger must be the number wait(action: \"schedule\") or wait(action: \"list\") gave",
+        )?;
     if remove_where(core, |trigger| {
         trigger.id == id && yours(trigger, &agent_id, &project)
     })
     .is_none()
     {
         return Err(format!(
-            "Neither this chat nor its project's board has trigger {id}; trigger_list shows them"
+            "Neither this chat nor its project's board has trigger {id}; wait(action: \"list\") shows them"
         ));
     }
     Ok(json!({ "removed": id }))
@@ -853,7 +863,8 @@ pub(crate) fn add_external_request_watch(
             .count();
         if own >= MAX_PER_AGENT {
             return Err(format!(
-                "This chat already has {MAX_PER_AGENT} triggers; remove one with trigger_remove first"
+                "This chat already has {MAX_PER_AGENT} triggers; cancel one with {} first",
+                sikemux_base::cli::tool_hints::WAIT_CANCEL,
             ));
         }
         if state.triggers.len() >= MAX_TRIGGERS {
