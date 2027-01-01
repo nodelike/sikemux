@@ -779,7 +779,16 @@ pub(crate) async fn send_with_reached(
 fn is_delivered_receipt(response: &Value) -> bool {
     !matches!(
         response.get("delivery").and_then(Value::as_str),
-        Some("repeat" | "held" | "not_sent" | "auto_answered")
+        Some(
+            "repeat"
+                | "already_delivered"
+                | "held"
+                | "dropped"
+                | "autoAnswered"
+                | "auto_answered"
+                | "notSent"
+                | "not_sent"
+        )
     )
 }
 

@@ -228,7 +228,7 @@ Sikemux is about to carry this chat on in a fresh session, which starts from wha
 **Fresh session carry-on header (followed by recent decisions, open work, handoff note, and latest exchanges):**
 
 ```text
-Sikemux carries this chat on in a fresh session. The person sees one conversation; what earlier sessions did is in Sikemux's record, which `{read_hint}` and `{sessions_hint}` search. Below is what you need to go on.
+Sikemux carries this chat on in a fresh session. The person sees one conversation; what earlier sessions did is in Sikemux's record, which `worker(action: "read", agent: "<agent>")` and `call(name: "worker", arguments: { action: "sessions", query: "..." })` search. Below is what you need to go on.
 ```
 
 ## Memory brief & post-compaction injection

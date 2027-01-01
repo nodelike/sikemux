@@ -259,13 +259,38 @@ async fn move_across(
     serde_json::to_value(view).map_err(|error| error.to_string())
 }
 
+fn targets_teammate_or_ledger(request: &HarnessRequest) -> bool {
+    if !matches!(
+        request.method.as_str(),
+        "work.create" | "work.claim" | "work.update" | "work.close"
+    ) {
+        return false;
+    }
+    if request
+        .params
+        .get("to")
+        .and_then(Value::as_str)
+        .is_some_and(|to| !to.trim().is_empty())
+    {
+        return true;
+    }
+    matches!(
+        crate::server::delivery_contract::parse_work_id(&request.params),
+        Ok(Some(crate::server::delivery_contract::WorkIdRef::Ledger(_)))
+    )
+}
+
+fn should_forward_tool_write(core: &Core, request: &HarnessRequest) -> bool {
+    let closes_an_ask = request.params.get("asked").is_some();
+    TOOL_WRITES.contains(&request.method.as_str())
+        && !closes_an_ask
+        && !targets_teammate_or_ledger(request)
+        && !memory::writes_personal(core, &request.method, &request.params)
+}
+
 /// Returns the remote home host id when `request` will be forwarded across a host link.
 pub(crate) fn remote_host_for(core: &Core, request: &HarnessRequest) -> Option<String> {
-    let closes_an_ask = request.params.get("asked").is_some();
-    if !TOOL_WRITES.contains(&request.method.as_str())
-        || closes_an_ask
-        || memory::writes_personal(core, &request.method, &request.params)
-    {
+    if !should_forward_tool_write(core, request) {
         return None;
     }
     let folder = crate::server::caller::project_of(core, request);
@@ -278,11 +303,7 @@ pub(crate) async fn tool_write(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Option<Result<Value, String>> {
-    let closes_an_ask = request.params.get("asked").is_some();
-    if !TOOL_WRITES.contains(&request.method.as_str())
-        || closes_an_ask
-        || memory::writes_personal(core, &request.method, &request.params)
-    {
+    if !should_forward_tool_write(core, request) {
         return None;
     }
     let folder = crate::server::caller::project_of(core, request);
@@ -884,5 +905,146 @@ fn take_in(core: &Core, identity: &str, theirs: Replaced) -> Result<(), String> 
 fn put_project(params: &mut Value, project: String) {
     if let Some(fields) = params.as_object_mut() {
         fields.insert("project".into(), project.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::hosts::copies::Held;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+    use sikemux_remote::server::remote::{AdmittedBy, StoredLink};
+
+    #[tokio::test]
+    async fn work_writes_for_teammates_and_ledger_ids_never_forward_to_remote_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proj_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&proj_dir).expect("mkdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        core.servers().primary().remote.stand_in(
+            iroh::SecretKey::generate(),
+            Some("user_record_test"),
+            Vec::new(),
+        );
+        core.servers().primary().remote.listen_on_loopback();
+        crate::server::remote::set_enabled(&core, true)
+            .await
+            .expect("enable remote");
+        let added = add_project(&core, AddProjectParams::at(proj_dir))
+            .await
+            .expect("add project");
+        let project = added.path.to_string_lossy().into_owned();
+        let identity = "github.com/nodelike/sikemux";
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == added.id {
+                        p.identity = Some(identity.into());
+                    }
+                }
+                Ok(())
+            })
+            .expect("set project identity");
+
+        let peer_id = iroh::SecretKey::generate().public().to_string();
+        core.servers()
+            .primary()
+            .remote
+            .add_link(
+                StoredLink {
+                    id: peer_id.clone(),
+                    name: "home-host".into(),
+                    platform: "macos".into(),
+                    kind: None,
+                    linked_at: 1,
+                    last_seen: Some(1),
+                    addresses: Vec::new(),
+                },
+                AdmittedBy::ThisHost,
+            )
+            .expect("add link");
+        let peer_held: Held = serde_json::from_value(json!({
+            "id": "proj-remote",
+            "name": "sikemux",
+            "path": "/remote/sikemux",
+            "identity": identity,
+            "chief": "agent-home-chief",
+            "chiefCount": 5,
+            "chiefWrote": 100,
+        }))
+        .expect("peer held");
+        core.hosts()
+            .copies
+            .set_held_for_test(&peer_id, vec![peer_held]);
+
+        let mk = |method: &str, params: Value| HarnessRequest {
+            id: "req".into(),
+            method: method.into(),
+            params,
+            project: project.clone(),
+            agent_id: Some("agent-local".into()),
+        };
+
+        // Local board writes still target the remote home host.
+        for req in [
+            mk("work.create", json!({ "title": "Board task" })),
+            mk("work.claim", json!({ "work_id": "work_42" })),
+            mk(
+                "work.update",
+                json!({ "work_id": "work_42", "details": "ok" }),
+            ),
+            mk("work.close", json!({ "work_id": "work_42" })),
+        ] {
+            assert_eq!(
+                remote_host_for(&core, &req).as_deref(),
+                Some(peer_id.as_str()),
+                "local board write {} must forward to home host",
+                req.method
+            );
+        }
+
+        // Teammate (`to`) and Work Ledger (`wrk_*` / `work_<slug>`) writes MUST stay local
+        // so work_ledger::agent_teammate_tool / update_ledger_work_tool run instead of board::*.
+        for req in [
+            mk(
+                "work.create",
+                json!({ "to": "alice", "title": "Ask Alice", "kind": "work_request" }),
+            ),
+            mk(
+                "work.update",
+                json!({ "to": "alice", "work_id": "work_42", "details": "ping" }),
+            ),
+            mk(
+                "work.update",
+                json!({ "work_id": "wrk_01abc123", "status": "in_progress" }),
+            ),
+            mk(
+                "work.close",
+                json!({ "work_id": "wrk_01abc123", "result": "done" }),
+            ),
+            mk(
+                "work.update",
+                json!({ "work_id": "work_shared_slug", "details": "note" }),
+            ),
+        ] {
+            assert_eq!(
+                remote_host_for(&core, &req),
+                None,
+                "{} {:?} must NOT forward to home host",
+                req.method,
+                req.params
+            );
+            assert!(
+                tool_write(&core, &req).await.is_none(),
+                "tool_write must return None for {} {:?}",
+                req.method,
+                req.params
+            );
+        }
     }
 }

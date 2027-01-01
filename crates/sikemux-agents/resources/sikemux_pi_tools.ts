@@ -161,40 +161,91 @@ function contentFrom(
 const TOOL_PERMISSION = "sikemux-tool-permission";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
 const SIKEMUX_TOOL_PREFIX = "mcp__sikemux-tools__";
+const MCP_TOOL_PREFIXES = [SIKEMUX_TOOL_PREFIX, "mcp_sikemux-tools_"];
+
+function normalizeToolName(name: string): string {
+  let out = name.trim();
+  for (const prefix of MCP_TOOL_PREFIXES) {
+    if (out.startsWith(prefix)) {
+      out = out.slice(prefix.length);
+      break;
+    }
+  }
+  return out.replaceAll(".", "_");
+}
+
+function parseCallArguments(
+  raw: unknown,
+): { ok: true; args: Record<string, unknown> } | { ok: false } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, args: {} };
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    return { ok: true, args: raw as Record<string, unknown> };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ok: true, args: {} };
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { ok: true, args: parsed as Record<string, unknown> };
+      }
+    } catch {
+      return { ok: false };
+    }
+  }
+  return { ok: false };
+}
+
+function processRunsCommand(args: Record<string, unknown>): boolean {
+  const hasCommand =
+    typeof args.command === "string"
+      ? args.command.trim().length > 0
+      : args.command !== undefined && args.command !== null;
+  if (hasCommand) return true;
+  const action = typeof args.action === "string" ? args.action.trim() : "";
+  // Fail closed on `process`: only explicit read/stop with no `command` skip confirmation.
+  return action !== "read" && action !== "stop";
+}
+
+function waitRunsCommand(args: Record<string, unknown>): boolean {
+  if (typeof args.check === "string") {
+    return args.check.trim().length > 0;
+  }
+  return args.check !== undefined && args.check !== null;
+}
 
 export function runsCommand(
   tool: string,
   input: Record<string, unknown>,
 ): boolean {
-  const short = tool.slice(SIKEMUX_TOOL_PREFIX.length);
+  const short = normalizeToolName(tool);
   switch (short) {
     case "process_start":
     case "process_restart":
       return true;
-    case "process": {
-      const action = typeof input.action === "string" ? input.action : "";
-      return action === "start" || action === "restart";
-    }
+    case "process":
+      return processRunsCommand(input);
     case "wait_schedule":
     case "wait":
-      return typeof input.check === "string" && input.check.trim().length > 0;
+      return waitRunsCommand(input);
     case "call": {
-      const target = typeof input.name === "string" ? input.name.trim() : "";
-      const args =
-        input.arguments &&
-        typeof input.arguments === "object" &&
-        !Array.isArray(input.arguments)
-          ? (input.arguments as Record<string, unknown>)
-          : {};
+      const target =
+        typeof input.name === "string" ? normalizeToolName(input.name) : "";
       if (target === "process_start" || target === "process_restart") {
         return true;
       }
-      if (target === "process") {
-        const action = typeof args.action === "string" ? args.action : "";
-        return action === "start" || action === "restart";
-      }
-      if (target === "wait_schedule" || target === "wait") {
-        return typeof args.check === "string" && args.check.trim().length > 0;
+      if (
+        target === "process" ||
+        target === "wait_schedule" ||
+        target === "wait"
+      ) {
+        const parsed = parseCallArguments(input.arguments);
+        if (!parsed.ok) return true;
+        return target === "process"
+          ? processRunsCommand(parsed.args)
+          : waitRunsCommand(parsed.args);
       }
       return false;
     }

@@ -202,6 +202,7 @@ const [
   antigravitySrc,
   rotationSrc,
   driverRotationSrc,
+  toolHintsSrc,
   messagesFormatSrc,
   memoryBriefSrc,
   capSrc,
@@ -229,6 +230,7 @@ const [
     resolve(root, "crates/sikemux-drivers/src/server/chat/rotation.rs"),
     "utf8",
   ),
+  readFile(resolve(root, "crates/sikemux-base/src/cli/tool_hints.rs"), "utf8"),
   readFile(
     resolve(root, "crates/sikemux-core/src/server/messages/format.rs"),
     "utf8",
@@ -326,11 +328,24 @@ const hiredSeat = extractRustString(
 )
   .replaceAll("{name}", "<name>")
   .replaceAll("{role}", "<role>");
+const workerReadHint = extractRustString(
+  toolHintsSrc,
+  "pub const WORKER_READ: &str =",
+  "tool_hints.rs WORKER_READ",
+);
+const workerSessionsHint = extractRustString(
+  toolHintsSrc,
+  "pub const WORKER_SESSIONS: &str =",
+  "tool_hints.rs WORKER_SESSIONS",
+);
 const rotationCarryOn = extractRustString(
   rotationSrc,
   "let message = format!(",
   "rotation.rs carry-on header",
-).replace(/\n\n\{\}$/, "");
+)
+  .replace(/\n\n\{\}$/, "")
+  .replaceAll("{read_hint}", workerReadHint)
+  .replaceAll("{sessions_hint}", workerSessionsHint);
 const handoffAsk = extractRustString(
   driverRotationSrc,
   "pub const HANDOFF_ASK: &str =",

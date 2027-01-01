@@ -4511,3 +4511,45 @@ async fn person_prompt_at_turn_boundary_preserves_after_turn_and_closed_channel_
         "closed channel backoff must not poison unsteered"
     );
 }
+
+#[test]
+fn is_delivered_receipt_excludes_non_reaching_statuses() {
+    for non_reaching in [
+        "repeat",
+        "already_delivered",
+        "held",
+        "dropped",
+        "autoAnswered",
+        "auto_answered",
+        "notSent",
+        "not_sent",
+    ] {
+        assert!(
+            !super::is_delivered_receipt(&json!({
+                "id": "agent-1",
+                "thread": "@Worker",
+                "delivery": non_reaching,
+                "next": "wait_for_update (do_not_retry)"
+            })),
+            "delivery '{non_reaching}' must not count as reached"
+        );
+    }
+
+    for reaching in [
+        "started_turn",
+        "steered",
+        "scheduled",
+        "saved_and_notified",
+        "reopened",
+    ] {
+        assert!(
+            super::is_delivered_receipt(&json!({
+                "id": "agent-1",
+                "thread": "@Worker",
+                "delivery": reaching,
+                "next": "wait_for_update (do_not_retry)"
+            })),
+            "delivery '{reaching}' must count as reached"
+        );
+    }
+}
