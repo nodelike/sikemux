@@ -3,7 +3,7 @@
 -- Zero plaintext titles, bodies, comments, decisions, or artifacts are stored on the server.
 
 alter table events
-  drop constraint events_type_check,
+  drop constraint if exists events_type_check,
   add constraint events_type_check check (
     type in (
       'device.added', 'device.changed', 'device.revoked', 'account.deleted',
@@ -14,7 +14,7 @@ alter table events
     )
   );
 
-create table work_items (
+create table if not exists work_items (
   work_id text primary key
     check (work_id ~ '^[A-Za-z0-9_.:-]{1,128}$'),
   scope_id text not null
@@ -25,10 +25,10 @@ create table work_items (
     check (version >= 1),
   status text not null default 'open'
     check (status in ('open', 'in_progress', 'needs_you', 'waiting', 'done', 'cancelled')),
-  creator_user_id text not null references users(id) on delete cascade,
+  creator_user_id text not null,
   owner_user_id text references users(id) on delete set null,
   requester_user_id text references users(id) on delete set null,
-  updated_by_user_id text not null references users(id) on delete cascade,
+  updated_by_user_id text not null,
   updated_by_device_id text
     check (updated_by_device_id is null or updated_by_device_id ~ '^[0-9a-f]{64}$'),
   ciphertext text not null
@@ -47,7 +47,7 @@ create table work_items (
   foreign key (scope_id, epoch) references scope_epochs(scope_id, epoch) on delete cascade
 );
 
-create table work_events (
+create table if not exists work_events (
   work_id text not null references work_items(work_id) on delete cascade,
   seq integer not null
     check (seq >= 1),
@@ -68,7 +68,7 @@ create table work_events (
       'status_changed',
       'assigned'
     )),
-  actor_user_id text not null references users(id) on delete cascade,
+  actor_user_id text not null,
   actor_device_id text
     check (actor_device_id is null or actor_device_id ~ '^[0-9a-f]{64}$'),
   ciphertext text not null
@@ -86,19 +86,19 @@ create table work_events (
   foreign key (scope_id, epoch) references scope_epochs(scope_id, epoch) on delete cascade
 );
 
-create index work_items_scope_updated_idx
+create index if not exists work_items_scope_updated_idx
   on work_items (scope_id, updated_at desc, work_id desc);
 
-create index work_items_scope_status_updated_idx
+create index if not exists work_items_scope_status_updated_idx
   on work_items (scope_id, status, updated_at desc, work_id desc);
 
-create index work_items_owner_status_idx
-  on work_items (owner_user_id, status, updated_at desc)
+create index if not exists work_items_owner_status_idx
+  on work_items (scope_id, owner_user_id, status, updated_at desc)
   where owner_user_id is not null;
 
-create index work_items_requester_status_idx
-  on work_items (requester_user_id, status, updated_at desc)
+create index if not exists work_items_requester_status_idx
+  on work_items (scope_id, requester_user_id, status, updated_at desc)
   where requester_user_id is not null;
 
-create index work_events_scope_created_idx
+create index if not exists work_events_scope_created_idx
   on work_events (scope_id, created_at desc);

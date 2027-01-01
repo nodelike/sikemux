@@ -129,9 +129,21 @@ export function parseIfMatchVersion(
   return parsed;
 }
 
+const MIN_CREATE_WORK_ID_LENGTH = 16;
+
 function assertWorkId(workId: string): string {
   if (!isWorkLedgerId(workId)) {
     throw badRequest("Invalid workId format.");
+  }
+  return workId;
+}
+
+function assertCreateWorkId(workId: string): string {
+  assertWorkId(workId);
+  if (workId.length < MIN_CREATE_WORK_ID_LENGTH) {
+    throw badRequest(
+      `workId must be at least ${MIN_CREATE_WORK_ID_LENGTH} characters (use a high-entropy ID such as UUIDv7).`,
+    );
   }
   return workId;
 }
@@ -348,21 +360,54 @@ function conflictDetailFrom(
   };
 }
 
-async function assertEpochExists(
+async function assertActiveWriteEpoch(
   db: Db,
   scopeId: string,
   epoch: number,
 ): Promise<void> {
-  const row = await db
+  const latest = await db
     .selectFrom("scope_epochs")
-    .select("epoch")
+    .select(["epoch", "rotate_required"])
     .where("scope_id", "=", scopeId)
-    .where("epoch", "=", epoch)
+    .orderBy("epoch", "desc")
+    .limit(1)
     .executeTakeFirst();
-  if (!row) {
+  if (!latest) {
     throw badRequest(
       `Scope epoch ${epoch} does not exist for scope ${scopeId}.`,
     );
+  }
+  if (latest.rotate_required) {
+    throw new ApiFailure(
+      409,
+      "conflict",
+      `Scope ${scopeId} requires epoch rotation before accepting writes.`,
+    );
+  }
+  if (epoch !== latest.epoch) {
+    throw new ApiFailure(
+      409,
+      "conflict",
+      `Scope epoch ${epoch} is not the active write epoch (${latest.epoch}) for scope ${scopeId}.`,
+    );
+  }
+}
+
+async function authorizeWorkItemAccess(
+  db: Db,
+  workId: string,
+  scopeId: string,
+  userId: string,
+  action: "read" | "write",
+  extension?: ServerExtension,
+): Promise<void> {
+  try {
+    await authorizeScopeAccess(db, scopeId, userId, action, extension);
+  } catch (error) {
+    if (error instanceof ApiFailure && error.status === 403) {
+      throw notFound(`Work item '${workId}' not found.`);
+    }
+    throw error;
   }
 }
 
@@ -399,6 +444,7 @@ async function resolveScopeMemberIds(
     .select("id")
     .where("id", "in", idList)
     .where("deleted_at", "is", null)
+    .where("frozen_at", "is", null)
     .execute();
   return liveUsers.map((row) => row.id);
 }
@@ -447,37 +493,14 @@ export async function createWorkItem(
   body: WorkLedgerItemCreateRequest,
   extension?: ServerExtension,
 ): Promise<{ item: WorkLedgerItem; initialEvent: WorkLedgerEvent | null }> {
-  const workId = assertWorkId(body.workId);
+  const workId = assertCreateWorkId(body.workId);
   const scopeId = assertScopeId(body.scopeId);
 
   return db.transaction().execute(async (trx) => {
     await holdStanding(trx, caller.userId);
     await authorizeScopeAccess(trx, scopeId, caller.userId, "write", extension);
 
-    await sql`select pg_advisory_xact_lock(hashtext(${`work_ledger:${workId}`}))`.execute(
-      trx,
-    );
-
-    const existing = await trx
-      .selectFrom("work_items")
-      .selectAll()
-      .where("work_id", "=", workId)
-      .executeTakeFirst();
-    if (existing) {
-      if (existing.scope_id === scopeId) {
-        throw new WorkLedgerConflictFailure(
-          `Work item '${workId}' already exists.`,
-          conflictDetailFrom(existing, 0),
-        );
-      }
-      throw new ApiFailure(
-        409,
-        "conflict",
-        `Work item '${workId}' already exists.`,
-      );
-    }
-
-    await assertEpochExists(trx, scopeId, body.epoch);
+    await assertActiveWriteEpoch(trx, scopeId, body.epoch);
     assertCanonicalItemAad({
       aad: body.aad,
       scopeId,
@@ -511,6 +534,27 @@ export async function createWorkItem(
     }
     const requesterUserId = body.requesterUserId ?? caller.userId;
     assertMemberUserId(requesterUserId, "requesterUserId", memberSet);
+
+    await sql`select pg_advisory_xact_lock(hashtext(${`work_ledger:${workId}`}))`.execute(
+      trx,
+    );
+
+    const existing = await trx
+      .selectFrom("work_items")
+      .selectAll()
+      .where("work_id", "=", workId)
+      .executeTakeFirst();
+    if (existing) {
+      if (existing.scope_id === scopeId) {
+        throw new WorkLedgerConflictFailure(
+          `Work item '${workId}' already exists.`,
+          conflictDetailFrom(existing, 0),
+        );
+      }
+      throw badRequest(
+        "Invalid or unavailable workId; generate a fresh high-entropy workId.",
+      );
+    }
 
     const status: WorkLedgerStatus = body.status ?? "open";
     const now = new Date();
@@ -634,6 +678,7 @@ export async function listWorkItems(
     );
   }
 
+  const serverTime = new Date().toISOString();
   const rows = await stmt
     .orderBy("updated_at", "desc")
     .orderBy("work_id", "desc")
@@ -648,7 +693,7 @@ export async function listWorkItems(
     scopeId,
     items: page.map(serializeItem),
     nextCursor: last ? encodeCursor(last) : null,
-    serverTime: new Date().toISOString(),
+    serverTime,
   };
 }
 
@@ -667,8 +712,9 @@ export async function getWorkItem(
   if (!row) {
     throw notFound(`Work item '${workId}' not found.`);
   }
-  await authorizeScopeAccess(
+  await authorizeWorkItemAccess(
     db,
+    workId,
     row.scope_id,
     caller.userId,
     "read",
@@ -698,23 +744,34 @@ export async function updateWorkItem(
 
   return db.transaction().execute(async (trx) => {
     await holdStanding(trx, caller.userId);
+    const lookup = await trx
+      .selectFrom("work_items")
+      .select("scope_id")
+      .where("work_id", "=", workId)
+      .executeTakeFirst();
+    if (!lookup) {
+      throw notFound(`Work item '${workId}' not found.`);
+    }
+
+    await authorizeWorkItemAccess(
+      trx,
+      workId,
+      lookup.scope_id,
+      caller.userId,
+      "write",
+      extension,
+    );
+
     const existing = await trx
       .selectFrom("work_items")
       .selectAll()
       .where("work_id", "=", workId)
+      .where("scope_id", "=", lookup.scope_id)
       .forUpdate()
       .executeTakeFirst();
     if (!existing) {
       throw notFound(`Work item '${workId}' not found.`);
     }
-
-    await authorizeScopeAccess(
-      trx,
-      existing.scope_id,
-      caller.userId,
-      "write",
-      extension,
-    );
 
     if (existing.version !== body.expectedVersion) {
       throw new WorkLedgerConflictFailure(
@@ -728,7 +785,7 @@ export async function updateWorkItem(
         `Cannot downgrade work item epoch from ${existing.epoch} to ${body.epoch}.`,
       );
     }
-    await assertEpochExists(trx, existing.scope_id, body.epoch);
+    await assertActiveWriteEpoch(trx, existing.scope_id, body.epoch);
 
     const nextVersion = existing.version + 1;
     assertCanonicalItemAad({
@@ -815,23 +872,34 @@ export async function appendWorkEvent(
 
   return db.transaction().execute(async (trx) => {
     await holdStanding(trx, caller.userId);
+    const lookup = await trx
+      .selectFrom("work_items")
+      .select("scope_id")
+      .where("work_id", "=", workId)
+      .executeTakeFirst();
+    if (!lookup) {
+      throw notFound(`Work item '${workId}' not found.`);
+    }
+
+    await authorizeWorkItemAccess(
+      trx,
+      workId,
+      lookup.scope_id,
+      caller.userId,
+      "write",
+      extension,
+    );
+
     const existing = await trx
       .selectFrom("work_items")
       .selectAll()
       .where("work_id", "=", workId)
+      .where("scope_id", "=", lookup.scope_id)
       .forUpdate()
       .executeTakeFirst();
     if (!existing) {
       throw notFound(`Work item '${workId}' not found.`);
     }
-
-    await authorizeScopeAccess(
-      trx,
-      existing.scope_id,
-      caller.userId,
-      "write",
-      extension,
-    );
 
     const priorEvent = await trx
       .selectFrom("work_events")
@@ -840,6 +908,27 @@ export async function appendWorkEvent(
       .where("event_id", "=", eventId)
       .executeTakeFirst();
     if (priorEvent) {
+      if (
+        priorEvent.actor_user_id !== caller.userId ||
+        priorEvent.kind !== body.kind ||
+        priorEvent.epoch !== body.epoch ||
+        priorEvent.aad !== body.aad
+      ) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          `Event '${eventId}' already exists with different actor or metadata.`,
+        );
+      }
+      if (
+        body.itemUpdate &&
+        existing.version <= body.itemUpdate.expectedVersion
+      ) {
+        throw new WorkLedgerConflictFailure(
+          `Event '${eventId}' already exists without the requested itemUpdate.`,
+          conflictDetailFrom(existing, body.itemUpdate.expectedVersion),
+        );
+      }
       return {
         event: serializeEvent(priorEvent),
         item: serializeItem(existing),
@@ -852,7 +941,7 @@ export async function appendWorkEvent(
         `Cannot append work event under epoch ${body.epoch} older than current item epoch ${existing.epoch}.`,
       );
     }
-    await assertEpochExists(trx, existing.scope_id, body.epoch);
+    await assertActiveWriteEpoch(trx, existing.scope_id, body.epoch);
     assertCanonicalEventAad({
       aad: body.aad,
       scopeId: existing.scope_id,
@@ -896,7 +985,7 @@ export async function appendWorkEvent(
         );
       }
       if (upd.epoch !== body.epoch) {
-        await assertEpochExists(trx, existing.scope_id, upd.epoch);
+        await assertActiveWriteEpoch(trx, existing.scope_id, upd.epoch);
       }
       const nextVersion = existing.version + 1;
       assertCanonicalItemAad({
@@ -992,8 +1081,9 @@ export async function listWorkEvents(
     throw notFound(`Work item '${workId}' not found.`);
   }
 
-  await authorizeScopeAccess(
+  await authorizeWorkItemAccess(
     db,
+    workId,
     item.scope_id,
     caller.userId,
     "read",

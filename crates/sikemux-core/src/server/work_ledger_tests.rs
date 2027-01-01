@@ -9,12 +9,14 @@ use sikemux_remote::server::work_ledger::MockWorkLedgerServer;
 use sikemux_view::work::{WorkLifecycle, WorkState};
 
 use super::{
-    append_canonical_event, create_canonical_work, project_single_item, sync_item_and_events,
-    sync_scope, update_canonical_work_cas, WorkActor, WorkLedger, WorkLedgerDecision,
-    WorkLedgerEventBody, WorkLedgerEventKind, WorkLedgerItemBody, WorkLedgerKeyProvider,
-    WorkLedgerStatus,
+    append_canonical_event, build_html_deliverable, build_screenshot_deliverable,
+    create_canonical_work, project_single_item, reconcile_synced_item_into_core,
+    resolve_ledger_decision_ref, sync_item_and_events, sync_scope, update_canonical_work_cas,
+    ForwardedQuestionBinding, WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerEventBody,
+    WorkLedgerEventKind, WorkLedgerItemBody, WorkLedgerKeyProvider, WorkLedgerStatus,
+    MAX_DELIVERABLE_HTML_BYTES, MAX_DELIVERABLE_SCREENSHOT_BYTES,
 };
-use crate::server::{CoreError, CoreResult};
+use crate::server::{Core, CoreError, CoreResult};
 
 struct TestScopeKeys {
     epochs: Mutex<BTreeMap<(String, u32), [u8; 32]>>,
@@ -120,11 +122,13 @@ impl WorkLedgerKeyProvider for TestScopeKeys {
 fn sample_body(scope_id: &str, title: &str) -> WorkLedgerItemBody {
     let alice = WorkActor {
         member_id: "user_alice".into(),
+        user_id: Some("user_alice".into()),
         name: "Alice".into(),
         agent: None,
     };
     let bob = WorkActor {
         member_id: "user_bob".into(),
+        user_id: Some("user_bob".into()),
         name: "Bob".into(),
         agent: None,
     };
@@ -148,6 +152,7 @@ fn sample_body(scope_id: &str, title: &str) -> WorkLedgerItemBody {
             options: vec!["Approve".into(), "Counter".into()],
             requested_by: WorkActor {
                 member_id: "user_alice".into(),
+                user_id: Some("user_alice".into()),
                 name: "Alice".into(),
                 agent: None,
             },
@@ -231,6 +236,7 @@ async fn canonical_e2ee_work_converges_between_two_teammates_with_zero_server_pl
         kind: WorkLedgerEventKind::DecisionAnswered,
         actor: WorkActor {
             member_id: "user_bob".into(),
+            user_id: Some("user_bob".into()),
             name: "Bob".into(),
             agent: None,
         },
@@ -242,7 +248,12 @@ async fn canonical_e2ee_work_converges_between_two_teammates_with_zero_server_pl
         answer_note: Some("Signed off with 10% volume discount".into()),
         deliverable: None,
         a2a_thread_id: None,
+        a2a_to_member: None,
         a2a_to_agent: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
         created_at_ms: 1_700_000_020_000,
     };
     let bob_after = append_canonical_event(
@@ -425,5 +436,680 @@ async fn scope_epoch_rotation_cryptographically_excludes_revoked_member() {
         )
         .is_err(),
         "epoch-1 key must never decrypt epoch-2 Work Ledger ciphertext"
+    );
+}
+
+#[tokio::test]
+async fn p0_1_writes_to_rotate_required_or_stale_epoch_fail_with_conflict() {
+    let scope = "project:org_acme:proj_rot";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let alice_keys = TestScopeKeys::new(scope, 1, [0x33u8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+
+    let created = create_canonical_work(
+        &alice_api,
+        &alice_keys,
+        &alice_ledger,
+        "cloud",
+        scope,
+        sample_body(scope, "Pre-rotation"),
+    )
+    .await
+    .unwrap();
+
+    // Mark epoch 1 rotate_required -> writes must fail until rotated.
+    server.set_rotate_required(scope, true);
+    let err = update_canonical_work_cas(
+        &alice_api,
+        &alice_keys,
+        &alice_ledger,
+        "cloud",
+        &created.work_id,
+        |body| body.title = "Blocked write".into(),
+    )
+    .await
+    .expect_err("rotate_required epoch must reject writes");
+    assert!(
+        err.to_string().contains("rotation"),
+        "expected rotation conflict error, got: {err}"
+    );
+
+    // Rotate to epoch 2, but keep client on stale epoch 1 -> writes must fail.
+    server.grant_scope(scope, 2, &["user_alice", "user_bob"]);
+    let err_stale = update_canonical_work_cas(
+        &alice_api,
+        &alice_keys,
+        &alice_ledger,
+        "cloud",
+        &created.work_id,
+        |body| body.title = "Stale epoch write".into(),
+    )
+    .await
+    .expect_err("stale epoch write must fail");
+    assert!(
+        err_stale.to_string().contains("active write epoch"),
+        "expected stale epoch conflict error, got: {err_stale}"
+    );
+}
+
+#[tokio::test]
+async fn p0_3_org_member_id_or_self_is_never_sent_as_user_id_on_wire() {
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let keys = TestScopeKeys::new(scope, 1, [0x44u8; 32]);
+    let ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "Org member UUID check");
+    // Simulate production org member UUIDs + `"self"` with unresolved `user_id: None`.
+    body.created_by = WorkActor {
+        member_id: "self".into(),
+        user_id: None,
+        name: "Alice".into(),
+        agent: None,
+    };
+    body.owner = Some(WorkActor {
+        member_id: "0195c8a1-0000-7000-8000-000000000002".into(),
+        user_id: None,
+        name: "Bob".into(),
+        agent: None,
+    });
+
+    let created = create_canonical_work(&alice_api, &keys, &ledger, "cloud", scope, body)
+        .await
+        .expect("create must succeed without 403 when user_id is None");
+    let raw = server
+        .raw_items_snapshot()
+        .into_iter()
+        .find(|i| i.work_id == created.work_id)
+        .unwrap();
+    // Server defaulted requester_user_id to authenticated caller; owner_user_id omitted (not OrgMemberId!).
+    assert_eq!(raw.requester_user_id.as_deref(), Some("user_alice"));
+    assert_eq!(raw.owner_user_id, None);
+}
+
+#[tokio::test]
+async fn p1_2_deduplicated_event_resyncs_snapshot_and_event_only_updates_version() {
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let keys = TestScopeKeys::new(scope, 1, [0x55u8; 32]);
+    let ledger = WorkLedger::new(None);
+
+    let created = create_canonical_work(
+        &alice_api,
+        &keys,
+        &ledger,
+        "cloud",
+        scope,
+        sample_body(scope, "Initial title"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.version, 1);
+
+    // 1) Event-only append with `mutate_body = None` updates cached version/etag without losing title.
+    let comment_ev = WorkLedgerEventBody {
+        schema_version: 1,
+        kind: WorkLedgerEventKind::Comment,
+        actor: WorkActor {
+            member_id: "user_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: None,
+        },
+        summary: "First comment".into(),
+        text: Some("First comment".into()),
+        status: None,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: None,
+        a2a_to_member: None,
+        a2a_to_agent: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
+        created_at_ms: 1_700_000_030_000,
+    };
+    let after_comment = append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
+        &alice_api,
+        &keys,
+        &ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_comment_1".into()),
+        comment_ev.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_comment.events.len(), 2);
+
+    // 2) Re-sending an event-only `event_id` with a conflicting `itemUpdate` MUST be rejected (409).
+    let conflicting_dedup = append_canonical_event(
+        &alice_api,
+        &keys,
+        &ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_comment_1".into()),
+        comment_ev.clone(),
+        Some(|body: &mut WorkLedgerItemBody| {
+            body.title = "MUTATION THAT SERVER MUST REJECT".into();
+        }),
+    )
+    .await;
+    assert!(
+        conflicting_dedup.is_err(),
+        "re-sending event-only event_id with unapplied itemUpdate must return 409 conflict"
+    );
+
+    // 3) Advance v1 -> v2 with an item update (`evt_update_2`), then simulate a stale client
+    //    retrying the exact same `evt_update_2` (`deduplicated = true`): client MUST resync
+    //    authoritative server body (`"Authoritative v2"`) instead of overwriting local cache.
+    let update_ev = WorkLedgerEventBody {
+        summary: "Updated title".into(),
+        text: Some("Updated title".into()),
+        ..comment_ev
+    };
+    let v2 = append_canonical_event(
+        &alice_api,
+        &keys,
+        &ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_update_2".into()),
+        update_ev.clone(),
+        Some(|body: &mut WorkLedgerItemBody| {
+            body.title = "Authoritative v2".into();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.body.title, "Authoritative v2");
+
+    let stale_ledger = WorkLedger::new(None);
+    stale_ledger.upsert_item(created.clone());
+    let deduped = append_canonical_event(
+        &alice_api,
+        &keys,
+        &stale_ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_update_2".into()),
+        update_ev,
+        Some(|body: &mut WorkLedgerItemBody| {
+            body.title = "STALE CLIENT MUTATION".into();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deduped.version, 2);
+    assert_eq!(
+        deduped.body.title, "Authoritative v2",
+        "deduplicated event must resync authoritative server body instead of overwriting cache"
+    );
+}
+
+#[tokio::test]
+async fn p1_4_sync_scope_paginates_over_100_items_and_holds_cursor_on_partial_failure() {
+    let scope = "org:org_big";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let bob_api = server.client_for("user_bob", None);
+
+    let alice_keys = TestScopeKeys::new(scope, 1, [0x66u8; 32]);
+    let bob_keys = TestScopeKeys::new(scope, 1, [0x66u8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+    let bob_ledger = WorkLedger::new(None);
+
+    // Create 125 items (> 100 default page size).
+    for idx in 0..125 {
+        create_canonical_work(
+            &alice_api,
+            &alice_keys,
+            &alice_ledger,
+            "cloud",
+            scope,
+            sample_body(scope, &format!("Item #{idx}")),
+        )
+        .await
+        .unwrap();
+    }
+
+    let synced = sync_scope(&bob_api, &bob_keys, &bob_ledger, "cloud", scope)
+        .await
+        .unwrap();
+    assert_eq!(synced.len(), 125, "sync_scope must paginate past 100 items");
+    assert!(
+        bob_ledger.scope_cursor_for_test(scope).is_some(),
+        "cursor must advance when all pages and items succeed"
+    );
+
+    // Now rotate epoch 1 -> 2, create 1 unreadable item (Bob lacks epoch-2 key), and re-sync.
+    let prior_cursor = bob_ledger.scope_cursor_for_test(scope);
+    server.grant_scope(scope, 2, &["user_alice", "user_bob"]);
+    alice_keys.rotate(scope, 2, [0x88u8; 32], true);
+    bob_keys.rotate(scope, 2, [0x88u8; 32], false);
+    create_canonical_work(
+        &alice_api,
+        &alice_keys,
+        &alice_ledger,
+        "cloud",
+        scope,
+        sample_body(scope, "Unreadable epoch-2 item"),
+    )
+    .await
+    .unwrap();
+
+    let partial_ledger = WorkLedger::new(None);
+    let partial = sync_scope(&bob_api, &bob_keys, &partial_ledger, "cloud", scope)
+        .await
+        .unwrap();
+    assert_eq!(partial.len(), 125);
+    assert_eq!(
+        partial_ledger.scope_cursor_for_test(scope),
+        None,
+        "cursor MUST NOT advance when any item fails decryption"
+    );
+    assert!(prior_cursor.is_some());
+}
+
+#[tokio::test]
+async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_calls::peer_a2a::{
+        A2AThreadFeedParams, A2AThreadsParams, SetTeammateA2ATrustParams,
+    };
+    use sikemux_view::peer_a2a::{A2AThreadState, A2ATrustLevel, A2ATrustPosture};
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: None,
+                },
+                ShareMember {
+                    id: "mem_alice".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: None,
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let bob_api = server.client_for("user_bob", None);
+    let keys = TestScopeKeys::new(scope, 1, [0x99u8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "A2A Design Sync");
+    body.created_by = WorkActor {
+        member_id: "mem_alice".into(),
+        user_id: Some("user_alice".into()),
+        name: "Alice".into(),
+        agent: Some("Chief".into()),
+    };
+    body.owner = Some(WorkActor {
+        member_id: "mem_bob".into(),
+        user_id: Some("user_bob".into()),
+        name: "Bob".into(),
+        agent: None,
+    });
+    body.decisions.clear();
+
+    let created = create_canonical_work(&alice_api, &keys, &alice_ledger, "cloud", scope, body)
+        .await
+        .unwrap();
+
+    let a2a_event = WorkLedgerEventBody {
+        schema_version: 1,
+        kind: WorkLedgerEventKind::A2aMessage,
+        actor: WorkActor {
+            member_id: "mem_alice".into(),
+            user_id: Some("user_alice".into()),
+            name: "Alice".into(),
+            agent: Some("Chief".into()),
+        },
+        summary: "Can we align on Q3 API contract?".into(),
+        text: Some("Can we align on Q3 API contract?".into()),
+        status: None,
+        decision_id: None,
+        answer_label: None,
+        answer_note: None,
+        deliverable: None,
+        a2a_thread_id: Some("a2a-thread-1".into()),
+        a2a_to_member: Some("mem_bob".into()),
+        a2a_to_agent: Some("Chief".into()),
+        a2a_hop: Some(1),
+        a2a_turn: Some(1),
+        a2a_max_hops: Some(3),
+        a2a_max_turns: Some(4),
+        created_at_ms: 1_700_000_050_000,
+    };
+    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
+        &alice_api,
+        &keys,
+        &alice_ledger,
+        "cloud",
+        &created.work_id,
+        Some("evt_a2a_1".into()),
+        a2a_event,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let bob_synced = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+
+    // 1) Before Alice is trusted, inbound A2A event MUST be blocked (no thread created).
+    reconcile_synced_item_into_core(&core, &bob_synced).await;
+    assert!(
+        crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default()).is_empty(),
+        "untrusted peer A2A message must not create a thread or deliver"
+    );
+
+    // 2) Grant Alice `Allowed { DirectChief }` posture and re-reconcile.
+    crate::server::teammate_asks::set_a2a_trust_rpc(
+        &core,
+        SetTeammateA2ATrustParams {
+            org_id: "org_acme".into(),
+            member: "mem_alice".into(),
+            posture: A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief,
+            },
+            name: Some("Alice".into()),
+        },
+    )
+    .await
+    .unwrap();
+    reconcile_synced_item_into_core(&core, &bob_synced).await;
+
+    let threads = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default());
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0].thread_id, "a2a-thread-1");
+    assert_eq!(threads[0].state, A2AThreadState::Active);
+    assert_eq!(threads[0].turns_seen, 1);
+
+    // 3) `peer_a2a::thread_feed` MUST project the synced `A2aMessage` into `rows`.
+    let feed = crate::server::peer_a2a::thread_feed(
+        &core,
+        A2AThreadFeedParams {
+            thread_id: "a2a-thread-1".into(),
+            before: None,
+            turns: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(feed.rows.len(), 1);
+    assert_eq!(feed.rows[0].id, "evt_a2a_1");
+    assert!(!feed.running);
+}
+
+#[tokio::test]
+async fn p1_5_decision_options_send_back_and_reclaim_reconcile_cleanly() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::ServerCore;
+    use sikemux_repo::server::person_calls::{self, Raise};
+    use sikemux_view::calls::{CallAsker, CallForwarded, CallOption, CallState};
+    use sikemux_view::teammates::Teammate;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: vec![
+                ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: None,
+                },
+                ShareMember {
+                    id: "mem_alice".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: None,
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    let scope = "org:org_acme";
+    let server = MockWorkLedgerServer::new();
+    server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
+    let alice_api = server.client_for("user_alice", None);
+    let bob_api = server.client_for("user_bob", None);
+    let keys = TestScopeKeys::new(scope, 1, [0xAAu8; 32]);
+    let alice_ledger = WorkLedger::new(None);
+
+    let mut body = sample_body(scope, "Pricing sign-off");
+    body.decisions[0].assigned_to_member = "mem_bob".into();
+    body.decisions[0].options = vec!["Approve $42k".into(), "Counter $38k".into()];
+
+    let created = create_canonical_work(&alice_api, &keys, &alice_ledger, "cloud", scope, body)
+        .await
+        .unwrap();
+    let bob_synced = sync_item_and_events(
+        &bob_api,
+        &keys,
+        &core.peer().ledger,
+        "cloud",
+        &created.work_id,
+    )
+    .await
+    .unwrap();
+
+    // 1) Receiver Story Deck call preserves `decision.options` AND resolves via `resolve_ledger_decision_ref`.
+    reconcile_synced_item_into_core(&core, &bob_synced).await;
+    let calls = person_calls::open_keyed_all(&core, person_calls::TEAMMATE_WORK_REQUEST);
+    assert_eq!(calls.len(), 1);
+    let recv_call_id = &calls[0].0;
+    let recv_call = person_calls::open_call(&core, recv_call_id).expect("open received call");
+    let labels: Vec<&str> = recv_call.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, vec!["Approve $42k", "Counter $38k"]);
+
+    let resolved = resolve_ledger_decision_ref(&core, &recv_call.id)
+        .expect("call id must resolve to (work_id, decision_id)");
+    assert_eq!(resolved.0, created.work_id);
+    assert_eq!(resolved.1.as_deref(), Some("dec_1"));
+
+    // 2) Reclaiming on the ledger settles the receiver's Story Deck call as Withdrawn.
+    let mut reclaimed_item = bob_synced.clone();
+    reclaimed_item.body.decisions[0].state = "reclaimed".into();
+    reconcile_synced_item_into_core(&core, &reclaimed_item).await;
+    assert!(
+        person_calls::open_call(&core, &recv_call.id).is_none(),
+        "reclaimed decision must settle receiver's open Story Deck call"
+    );
+
+    // 3) Sender-side human `forward_ask` (no agent question_id, keyed by `call:<id>`) handles `sent_back`.
+    let sender_call_id = person_calls::raise(
+        &core,
+        Raise {
+            project: String::new(),
+            asker: CallAsker {
+                agent_id: "agent-1".into(),
+                name: "Chief".into(),
+                cli: "claude".into(),
+                chief: true,
+            },
+            question: "Ship Friday?".into(),
+            context: None,
+            options: vec![CallOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                detail: None,
+                picture: None,
+            }],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            key: None,
+            yes: None,
+        },
+    )
+    .expect("raise sender call");
+    person_calls::mark_forwarded(
+        &core,
+        &sender_call_id,
+        CallForwarded {
+            to: Teammate {
+                member: "mem_alice".into(),
+                name: "Alice".into(),
+                picture: None,
+                you: false,
+            },
+            org: "org_acme".into(),
+            note: None,
+            at: 1_700_000_060_000,
+            queued: false,
+        },
+    )
+    .unwrap();
+    {
+        let mut state = core.peer().ledger.state.lock().unwrap();
+        state.question_bindings.insert(
+            format!("call:{sender_call_id}"),
+            ForwardedQuestionBinding {
+                work_id: created.work_id.clone(),
+                decision_id: "dec_1".into(),
+                call_id: sender_call_id.clone(),
+                question_id: None,
+                org_id: "org_acme".into(),
+                member_id: "mem_alice".into(),
+                teammate_name: "Alice".into(),
+            },
+        );
+    }
+    let mut sent_back_item = bob_synced;
+    sent_back_item.body.decisions[0].state = "sent_back".into();
+    reconcile_synced_item_into_core(&core, &sent_back_item).await;
+    let returned = person_calls::open_call(&core, &sender_call_id).expect("call still open");
+    assert_eq!(returned.state, CallState::Open);
+    assert!(
+        !returned.is_forwarded(),
+        "sent_back decision must return forwarded call to sender's deck"
+    );
+}
+
+#[tokio::test]
+async fn p1_6_html_and_screenshot_deliverables_seal_payload_and_enforce_caps() {
+    use base64::Engine as _;
+
+    // 1) HTML payload preserved inside deliverable; empty or oversized rejected.
+    let html_ok = build_html_deliverable(
+        "Report".into(),
+        "<h1>Encrypted Q3 Report</h1>".into(),
+        Some("For review".into()),
+    )
+    .expect("valid HTML deliverable");
+    assert_eq!(
+        html_ok.html.as_deref(),
+        Some("<h1>Encrypted Q3 Report</h1>")
+    );
+    assert_eq!(html_ok.mime_type.as_deref(), Some("text/html"));
+    assert!(build_html_deliverable("Empty".into(), "   ".into(), None).is_err());
+    assert!(build_html_deliverable(
+        "Too big".into(),
+        "x".repeat(MAX_DELIVERABLE_HTML_BYTES + 1),
+        None,
+    )
+    .is_err());
+
+    // 2) Screenshot base64 payload preserved; over-cap or missing rejected.
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    let shot_ok = build_screenshot_deliverable(
+        "capture.png".into(),
+        None,
+        Some(encoded.clone()),
+        Some("Dashboard".into()),
+    )
+    .await
+    .expect("valid base64 screenshot");
+    assert_eq!(shot_ok.image_base64.as_deref(), Some(encoded.as_str()));
+    assert_eq!(shot_ok.mime_type.as_deref(), Some("image/png"));
+
+    // Screenshot from file path also preserved.
+    let tmp = tempfile::tempdir().unwrap();
+    let img_path = tmp.path().join("shot.webp");
+    tokio::fs::write(&img_path, &png_bytes).await.unwrap();
+    let shot_file = build_screenshot_deliverable(
+        "shot.webp".into(),
+        Some(img_path.to_string_lossy().into_owned()),
+        None,
+        None,
+    )
+    .await
+    .expect("valid file screenshot");
+    assert_eq!(shot_file.image_base64.as_deref(), Some(encoded.as_str()));
+    assert_eq!(shot_file.mime_type.as_deref(), Some("image/webp"));
+
+    // Missing payload or over-cap payload fails explicitly.
+    assert!(
+        build_screenshot_deliverable("none.png".into(), None, None, None)
+            .await
+            .is_err()
+    );
+    let oversized_b64 =
+        base64::engine::general_purpose::STANDARD
+            .encode(vec![0u8; MAX_DELIVERABLE_SCREENSHOT_BYTES + 1]);
+    assert!(
+        build_screenshot_deliverable("huge.png".into(), None, Some(oversized_b64), None)
+            .await
+            .is_err()
     );
 }

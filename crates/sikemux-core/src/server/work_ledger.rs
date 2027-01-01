@@ -15,7 +15,10 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_accounts::live::parse_rfc3339;
@@ -55,6 +58,7 @@ use crate::server::parts::Parts;
 use crate::server::peer::{self, TeammateStatus};
 use crate::server::person_calls::{self, TeammateWorkRequest};
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::shares;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
@@ -63,9 +67,15 @@ use crate::sessions::asked::may_hold_secret;
 const FILE: &str = "work-ledger.json";
 const BODY_SCHEMA_VERSION: u32 = 1;
 const MAX_CAS_ATTEMPTS: usize = 4;
+const CAS_BASE_BACKOFF_MS: u64 = 25;
+const CAS_MAX_BACKOFF_MS: u64 = 400;
+const CAS_JITTER_MS: u64 = 25;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_DETAILS_BYTES: usize = 16 * 1024;
+const MAX_DELIVERABLE_HTML_BYTES: usize = 128 * 1024;
+const MAX_DELIVERABLE_SCREENSHOT_BYTES: usize = 96 * 1024;
 const MAX_FILES: usize = 16;
+const MAX_SEEN_A2A_EVENTS: usize = 4096;
 const AGENT_RATE_WINDOW_MS: u64 = 60 * 1000;
 const AGENT_RATE_MAX_PER_MIN: usize = 20;
 
@@ -122,9 +132,23 @@ impl WorkLedgerStatus {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkActor {
     pub(crate) member_id: String,
+    /// Canonical account `users.id` when resolved; omitted on the wire when unknown so we never
+    /// send an `OrgMemberId` or `"self"` to server `*_user_id` fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_id: Option<String>,
     pub(crate) name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) agent: Option<String>,
+}
+
+impl WorkActor {
+    pub(crate) fn canonical_user_id(&self) -> Option<String> {
+        self.user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("self"))
+            .map(str::to_owned)
+    }
 }
 
 /// Decision card tracked directly inside a canonical Work item (replaces split forwarded asks).
@@ -151,7 +175,7 @@ pub(crate) struct WorkLedgerDecision {
     pub(crate) answered_at_ms: Option<u64>,
 }
 
-/// Deliverable reference attached to a canonical Work item.
+/// Deliverable reference attached to a canonical Work item (sealed strictly inside E2EE payload).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkLedgerDeliverable {
@@ -162,6 +186,12 @@ pub(crate) struct WorkLedgerDeliverable {
     pub(crate) summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) image_base64: Option<String>,
     pub(crate) attached_at_ms: u64,
 }
 
@@ -257,6 +287,16 @@ pub(crate) struct WorkLedgerEventBody {
     pub(crate) a2a_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) a2a_to_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) a2a_to_member: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) a2a_hop: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) a2a_turn: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) a2a_max_hops: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) a2a_max_turns: Option<u8>,
     pub(crate) created_at_ms: u64,
 }
 
@@ -299,6 +339,8 @@ struct ForwardedQuestionBinding {
     work_id: String,
     decision_id: String,
     call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question_id: Option<String>,
     org_id: String,
     member_id: String,
     teammate_name: String,
@@ -315,6 +357,8 @@ struct StoredLedger {
     question_bindings: BTreeMap<String, ForwardedQuestionBinding>,
     #[serde(default)]
     scope_cursors: BTreeMap<String, String>,
+    #[serde(default)]
+    seen_a2a_events: VecDeque<String>,
 }
 
 /// Persisted canonical E2EE Work Ledger mirror owned by `Peer`.
@@ -374,6 +418,73 @@ impl WorkLedger {
             .filter(|item| item.scope_id == scope_id)
             .cloned()
             .collect()
+    }
+
+    /// Returns all synced `A2aMessage` events for `thread_id` (ordered by `seq`) so
+    /// `peer_a2a::thread_feed` can render the canonical encrypted conversation history.
+    pub(crate) fn a2a_events_for_thread(
+        &self,
+        scope_id: &str,
+        work_id: Option<&str>,
+        thread_id: &str,
+    ) -> Vec<SyncedWorkEvent> {
+        let state = self.state.locked();
+        let mut events: Vec<SyncedWorkEvent> = Vec::new();
+        if let Some(wid) = work_id {
+            if let Some(item) = state.items.get(wid) {
+                for ev in &item.events {
+                    if ev.body.kind == WorkLedgerEventKind::A2aMessage
+                        && ev
+                            .body
+                            .a2a_thread_id
+                            .as_deref()
+                            .unwrap_or(item.work_id.as_str())
+                            == thread_id
+                    {
+                        events.push(ev.clone());
+                    }
+                }
+            }
+        }
+        if events.is_empty() {
+            for item in state.items.values() {
+                if !scope_id.is_empty() && item.scope_id != scope_id {
+                    continue;
+                }
+                for ev in &item.events {
+                    if ev.body.kind == WorkLedgerEventKind::A2aMessage
+                        && ev
+                            .body
+                            .a2a_thread_id
+                            .as_deref()
+                            .unwrap_or(item.work_id.as_str())
+                            == thread_id
+                    {
+                        events.push(ev.clone());
+                    }
+                }
+            }
+        }
+        events.sort_by_key(|ev| ev.seq);
+        events
+    }
+
+    fn claim_unseen_a2a_event(&self, event_id: &str) -> bool {
+        let mut state = self.state.locked();
+        if state.seen_a2a_events.iter().any(|seen| seen == event_id) {
+            return false;
+        }
+        state.seen_a2a_events.push_back(event_id.to_owned());
+        while state.seen_a2a_events.len() > MAX_SEEN_A2A_EVENTS {
+            state.seen_a2a_events.pop_front();
+        }
+        self.kept.save_soon(&*state);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope_cursor_for_test(&self, scope_id: &str) -> Option<String> {
+        self.state.locked().scope_cursors.get(scope_id).cloned()
     }
 
     pub(crate) fn bind_local_task(&self, work_id: &str, project: &str, task_id: u64) {
@@ -470,6 +581,20 @@ pub(crate) trait WorkLedgerKeyProvider: Send + Sync {
 struct LiveScopeKeyProvider {
     cloud_api: Arc<dyn CloudStateApi>,
     scopes: Arc<tokio::sync::Mutex<sikemux_remote::server::cloud_state::ScopeKeyManager>>,
+    read_cache: Mutex<HashMap<(String, u32), WorkLedgerKey>>,
+}
+
+impl LiveScopeKeyProvider {
+    fn new(
+        cloud_api: Arc<dyn CloudStateApi>,
+        scopes: Arc<tokio::sync::Mutex<sikemux_remote::server::cloud_state::ScopeKeyManager>>,
+    ) -> Self {
+        Self {
+            cloud_api,
+            scopes,
+            read_cache: Mutex::default(),
+        }
+    }
 }
 
 impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
@@ -478,20 +603,32 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
         scope_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = CoreResult<(u32, WorkLedgerKey)>> + Send + 'a>> {
         Box::pin(async move {
-            let mut mgr = self.scopes.lock().await;
-            let (epoch, seal_key) = if scope_id.starts_with("project:") {
+            let (epoch, seal_key) = if scope_id.starts_with("personal:") {
+                let fast = {
+                    let mgr = self.scopes.lock().await;
+                    mgr.cached_personal_write_key(scope_id)
+                };
+                if let Some(hit) = fast {
+                    hit
+                } else {
+                    let mut mgr = self.scopes.lock().await;
+                    mgr.active_write_key(self.cloud_api.as_ref(), scope_id)
+                        .await?
+                }
+            } else {
+                let mut mgr = self.scopes.lock().await;
                 let (epoch, epoch_key) = mgr
-                    .ensure_org_project_epoch(self.cloud_api.as_ref(), scope_id)
+                    .ensure_shared_scope_epoch(self.cloud_api.as_ref(), scope_id)
                     .await?;
                 (
                     epoch,
                     sikemux_remote::server::cloud_state::ScopeSealKey::Shared(epoch_key),
                 )
-            } else {
-                mgr.active_write_key(self.cloud_api.as_ref(), scope_id)
-                    .await?
             };
             let derived = seal_key.derive_work_ledger_key(scope_id, epoch)?;
+            self.read_cache
+                .locked()
+                .insert((scope_id.to_owned(), epoch), derived.clone());
             Ok((epoch, derived))
         })
     }
@@ -502,13 +639,42 @@ impl WorkLedgerKeyProvider for LiveScopeKeyProvider {
         epoch: u32,
     ) -> Pin<Box<dyn Future<Output = CoreResult<WorkLedgerKey>> + Send + 'a>> {
         Box::pin(async move {
-            let mut mgr = self.scopes.lock().await;
-            let seal_key = mgr
-                .read_key_for_epoch(self.cloud_api.as_ref(), scope_id, epoch)
-                .await?;
-            seal_key.derive_work_ledger_key(scope_id, epoch)
+            if let Some(cached) = self
+                .read_cache
+                .locked()
+                .get(&(scope_id.to_owned(), epoch))
+                .cloned()
+            {
+                return Ok(cached);
+            }
+            let fast = {
+                let mgr = self.scopes.lock().await;
+                mgr.cached_read_key(scope_id, epoch)
+            };
+            let seal_key = if let Some(hit) = fast {
+                hit
+            } else {
+                let mut mgr = self.scopes.lock().await;
+                mgr.read_key_for_epoch(self.cloud_api.as_ref(), scope_id, epoch)
+                    .await?
+            };
+            let derived = seal_key.derive_work_ledger_key(scope_id, epoch)?;
+            self.read_cache
+                .locked()
+                .insert((scope_id.to_owned(), epoch), derived.clone());
+            Ok(derived)
         })
     }
+}
+
+fn cas_retry_delay(attempt: usize) -> Duration {
+    let shift = u32::try_from(attempt).unwrap_or(4).min(4);
+    let base = CAS_BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(CAS_MAX_BACKOFF_MS);
+    let entropy_byte = u64::from(uuid::Uuid::now_v7().as_bytes()[15]);
+    let jitter = entropy_byte % CAS_JITTER_MS;
+    Duration::from_millis(base.saturating_add(jitter))
 }
 
 /// Creates ONE canonical E2EE Work item on `api` with its initial encrypted `created` event,
@@ -542,6 +708,11 @@ pub(crate) async fn create_canonical_work(
         deliverable: None,
         a2a_thread_id: None,
         a2a_to_agent: None,
+        a2a_to_member: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
         created_at_ms: body.created_at_ms,
     };
     let event_plain = serde_json::to_vec(&initial_event_body)
@@ -562,8 +733,8 @@ pub(crate) async fn create_canonical_work(
             scope_id: scope_id.to_owned(),
             epoch,
             status: Some(body.status.to_wire()),
-            owner_user_id: body.owner.as_ref().map(|o| o.member_id.clone()),
-            requester_user_id: Some(body.created_by.member_id.clone()),
+            owner_user_id: body.owner.as_ref().and_then(WorkActor::canonical_user_id),
+            requester_user_id: None,
             ciphertext: sealed_item.ciphertext,
             nonce: sealed_item.nonce,
             aad: sealed_item.aad,
@@ -603,7 +774,8 @@ pub(crate) async fn create_canonical_work(
 }
 
 /// Updates a canonical E2EE Work item using optimistic CAS (`expectedVersion` + `If-Match`),
-/// fetching, decrypting, re-applying `mutate`, and retrying up to 4 times on 409 Conflict.
+/// fetching, decrypting, re-applying `mutate`, and retrying up to 4 times with bounded jittered
+/// backoff on 409 Conflict.
 pub(crate) async fn update_canonical_work_cas<F>(
     api: &dyn WorkLedgerApi,
     keys: &dyn WorkLedgerKeyProvider,
@@ -651,7 +823,10 @@ where
                     expected_version: current.version,
                     epoch,
                     status: Some(next_body.status.to_wire()),
-                    owner_user_id: next_body.owner.as_ref().map(|o| o.member_id.clone()),
+                    owner_user_id: next_body
+                        .owner
+                        .as_ref()
+                        .and_then(WorkActor::canonical_user_id),
                     clear_owner: None,
                     requester_user_id: None,
                     ciphertext: sealed.ciphertext,
@@ -673,6 +848,7 @@ where
                 return Ok(merged);
             }
             Err(WorkLedgerClientError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => {
+                tokio::time::sleep(cas_retry_delay(attempt)).await;
                 continue;
             }
             Err(err) => return Err(CoreError::from(err.to_string())),
@@ -745,7 +921,10 @@ where
                     expected_version: current.version,
                     epoch,
                     status: Some(next_body.status.to_wire()),
-                    owner_user_id: next_body.owner.as_ref().map(|o| o.member_id.clone()),
+                    owner_user_id: next_body
+                        .owner
+                        .as_ref()
+                        .and_then(WorkActor::canonical_user_id),
                     clear_owner: None,
                     requester_user_id: None,
                     ciphertext: sealed_item.ciphertext,
@@ -774,13 +953,16 @@ where
             .await
         {
             Ok(resp) => {
+                if resp.deduplicated {
+                    return sync_item_and_events(api, keys, ledger, server_id, work_id).await;
+                }
                 let mut merged = current;
+                merged.epoch = resp.item.epoch;
+                merged.version = resp.item.version;
+                merged.etag = format_work_item_etag(&resp.item.work_id, resp.item.version);
+                merged.updated_at_ms =
+                    parse_rfc3339(&resp.item.updated_at).unwrap_or(merged.updated_at_ms);
                 if let Some(next_body) = updated_body {
-                    merged.epoch = resp.item.epoch;
-                    merged.version = resp.item.version;
-                    merged.etag = format_work_item_etag(&resp.item.work_id, resp.item.version);
-                    merged.updated_at_ms =
-                        parse_rfc3339(&resp.item.updated_at).unwrap_or(next_body.updated_at_ms);
                     merged.body = next_body;
                 }
                 if !merged
@@ -804,6 +986,7 @@ where
                 return Ok(merged);
             }
             Err(WorkLedgerClientError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => {
+                tokio::time::sleep(cas_retry_delay(attempt)).await;
                 continue;
             }
             Err(err) => return Err(CoreError::from(err.to_string())),
@@ -912,7 +1095,8 @@ pub(crate) async fn sync_item_and_events(
     Ok(synced)
 }
 
-/// Syncs all changed items in `scope_id` since the stored cursor.
+/// Syncs all changed items in `scope_id` since the stored cursor, paginating through every page
+/// and advancing the cursor to page 1's `server_time` ONLY when all pages succeed with zero errors.
 pub(crate) async fn sync_scope(
     api: &dyn WorkLedgerApi,
     keys: &dyn WorkLedgerKeyProvider,
@@ -921,35 +1105,60 @@ pub(crate) async fn sync_scope(
     scope_id: &str,
 ) -> CoreResult<Vec<SyncedWorkItem>> {
     let since = ledger.state.locked().scope_cursors.get(scope_id).cloned();
-    let list = api
-        .list_items(
-            scope_id,
-            &WorkLedgerListQuery {
-                since,
-                limit: Some(100),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|err| CoreError::from(err.to_string()))?;
-    let mut synced = Vec::with_capacity(list.items.len());
-    for item in list.items {
-        match sync_item_and_events(api, keys, ledger, server_id, &item.work_id).await {
-            Ok(one) => synced.push(one),
-            Err(err) => {
-                eprintln!(
-                    "sikemux core: work ledger skipped unreadable item {} in {scope_id}: {err}",
-                    item.work_id
-                );
+    let mut cursor: Option<String> = None;
+    let mut first_page_server_time: Option<String> = None;
+    let mut had_failure = false;
+    let mut synced = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    loop {
+        let list = api
+            .list_items(
+                scope_id,
+                &WorkLedgerListQuery {
+                    since: since.clone(),
+                    cursor: cursor.clone(),
+                    limit: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| CoreError::from(err.to_string()))?;
+
+        if first_page_server_time.is_none() && !list.server_time.is_empty() {
+            first_page_server_time = Some(list.server_time.clone());
+        }
+
+        for item in list.items {
+            if !seen_ids.insert(item.work_id.clone()) {
+                continue;
+            }
+            match sync_item_and_events(api, keys, ledger, server_id, &item.work_id).await {
+                Ok(one) => synced.push(one),
+                Err(err) => {
+                    had_failure = true;
+                    eprintln!(
+                        "sikemux core: work ledger skipped unreadable item {} in {scope_id}: {err}",
+                        item.work_id
+                    );
+                }
             }
         }
+
+        match list.next_cursor.filter(|next| !next.is_empty()) {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next);
+            }
+            _ => break,
+        }
     }
-    if !list.server_time.is_empty() {
-        let mut state = ledger.state.locked();
-        state
-            .scope_cursors
-            .insert(scope_id.to_owned(), list.server_time);
-        ledger.kept.save_soon(&*state);
+
+    if !had_failure {
+        if let Some(anchor_time) = first_page_server_time {
+            let mut state = ledger.state.locked();
+            state.scope_cursors.insert(scope_id.to_owned(), anchor_time);
+            ledger.kept.save_soon(&*state);
+        }
     }
     Ok(synced)
 }
@@ -968,7 +1177,7 @@ pub(crate) fn on_live_receipts(
             return;
         };
         let api = HttpWorkLedgerClient::new(server.clone());
-        let keys = LiveScopeKeyProvider { cloud_api, scopes };
+        let keys = LiveScopeKeyProvider::new(cloud_api, scopes);
         let server_str = server_id.as_str();
 
         if receipts.is_empty() {
@@ -1034,19 +1243,116 @@ fn active_scopes_for_server(core: &Core, server_id: &ServerId) -> Vec<String> {
     scopes
 }
 
-async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem) {
+fn clamp_a2a_trust_level(
+    level: sikemux_view::peer_a2a::A2ATrustLevel,
+    ceiling: sikemux_drivers::policy::A2ATrustCeiling,
+) -> sikemux_view::peer_a2a::A2ATrustLevel {
+    use sikemux_drivers::policy::A2ATrustCeiling;
+    use sikemux_view::peer_a2a::A2ATrustLevel;
+    let max_level = match ceiling {
+        A2ATrustCeiling::PullOnly => A2ATrustLevel::PullOnly,
+        A2ATrustCeiling::DirectChief => A2ATrustLevel::DirectChief,
+        A2ATrustCeiling::DirectWorker => A2ATrustLevel::DirectWorker,
+    };
+    level.min(max_level)
+}
+
+fn call_option_id(label: &str, idx: usize) -> String {
+    let mut slug = String::with_capacity(label.len());
+    let mut prev_sep = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !slug.is_empty() {
+            slug.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        format!("option_{}", idx + 1)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn map_decision_options(options: &[String]) -> Vec<sikemux_view::calls::CallOption> {
+    options
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| !label.trim().is_empty())
+        .map(|(idx, label)| sikemux_view::calls::CallOption {
+            id: call_option_id(label, idx),
+            label: label.clone(),
+            detail: None,
+            picture: None,
+        })
+        .collect()
+}
+
+fn match_call_option_id(call: &PersonCall, label: &str) -> Option<String> {
+    call.options
+        .iter()
+        .find(|o| o.id.eq_ignore_ascii_case(label) || o.label.eq_ignore_ascii_case(label))
+        .map(|o| o.id.clone())
+}
+
+fn resolve_a2a_target_agent(
+    core: &Core,
+    folder: &str,
+    effective_level: sikemux_view::peer_a2a::A2ATrustLevel,
+    requested_agent: Option<&str>,
+) -> Option<super::roster::Listed> {
+    use sikemux_view::peer_a2a::A2ATrustLevel;
+    let listed = super::roster::listed(core);
+    let norm_folder = normalize_folder_key(folder);
+    let in_folder = |agent: &super::roster::Listed| {
+        norm_folder.is_empty() || normalize_folder_key(&agent.project) == norm_folder
+    };
+
+    if effective_level == A2ATrustLevel::DirectWorker {
+        if let Some(target_name) = requested_agent
+            .map(|s| s.trim().trim_start_matches('@'))
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("chief"))
+        {
+            if let Some(found) = listed.iter().find(|agent| {
+                in_folder(agent)
+                    && (agent.agent_id == target_name
+                        || agent
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(target_name)))
+            }) {
+                return Some(found.clone());
+            }
+        }
+    }
+
+    if !norm_folder.is_empty() {
+        if let Some(chief_id) = super::chief::chief_at(core, folder) {
+            if let Some(found) = listed.into_iter().find(|a| a.agent_id == chief_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem) {
     let my_member = my_member_id_for_org(core, &item.body.org_id);
-    // 1) Deliver any newly answered decisions back to our local waiting agent question.
+    // 1) Reconcile sender-side forwarded decisions (answered / sent_back / reclaimed) back to local
+    //    Story Deck calls and waiting agent questions.
     let matching_bindings: Vec<(String, ForwardedQuestionBinding)> = {
         let state = core.peer().ledger.state.locked();
         state
             .question_bindings
             .iter()
             .filter(|(_, b)| b.work_id == item.work_id)
-            .map(|(qid, b)| (qid.clone(), b.clone()))
+            .map(|(key, b)| (key.clone(), b.clone()))
             .collect()
     };
-    for (question_id, binding) in matching_bindings {
+    for (binding_key, binding) in matching_bindings {
         let Some(decision) = item
             .body
             .decisions
@@ -1055,66 +1361,360 @@ async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &SyncedWorkItem
         else {
             continue;
         };
-        if decision.state == "answered" {
-            let answer_text = decision
-                .answer_label
-                .clone()
-                .or_else(|| decision.answer_note.clone())
-                .unwrap_or_else(|| "Answered".to_owned());
-            let _ = super::questions::answer(
-                core,
-                sikemux_calls::questions::AnswerParams {
-                    id: question_id.clone(),
-                    answer: Some(answer_text),
-                    answered_by: Some(binding.teammate_name.clone()),
-                    ..Default::default()
-                },
-            )
-            .await;
-            person_calls::set_outcome(
-                core,
-                &binding.call_id,
-                CallOutcome {
-                    result: CallResult::Heard,
-                    healthy: None,
-                    roll_back: false,
-                    why: None,
-                    at: epoch_ms(),
-                },
-            );
-            let mut state = core.peer().ledger.state.locked();
-            state.question_bindings.remove(&question_id);
-            core.peer().ledger.kept.save_soon(&*state);
+        match decision.state.as_str() {
+            "answered" => {
+                let open_call = person_calls::open_call(core, &binding.call_id);
+                let matched_option = open_call.as_ref().and_then(|call| {
+                    decision
+                        .answer_label
+                        .as_deref()
+                        .and_then(|label| match_call_option_id(call, label))
+                });
+                let words = if matched_option.is_some() {
+                    None
+                } else {
+                    decision.answer_label.clone()
+                };
+                let delivered = person_calls::answer_from_teammate(
+                    core,
+                    &binding.org_id,
+                    &binding.member_id,
+                    &binding.teammate_name,
+                    &binding.call_id,
+                    matched_option,
+                    Vec::new(),
+                    decision.answer_note.clone(),
+                    words,
+                )
+                .await
+                .is_ok();
+                if !delivered {
+                    if let Some(question_id) = binding.question_id.as_ref() {
+                        let answer_text = decision
+                            .answer_label
+                            .clone()
+                            .or_else(|| decision.answer_note.clone())
+                            .unwrap_or_else(|| "Answered".to_owned());
+                        let _ = super::questions::answer(
+                            core,
+                            sikemux_calls::questions::AnswerParams {
+                                id: question_id.clone(),
+                                answer: Some(answer_text),
+                                answered_by: Some(binding.teammate_name.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    }
+                    person_calls::set_outcome(
+                        core,
+                        &binding.call_id,
+                        CallOutcome {
+                            result: CallResult::Heard,
+                            healthy: None,
+                            roll_back: false,
+                            why: None,
+                            at: epoch_ms(),
+                        },
+                    );
+                }
+                let mut state = core.peer().ledger.state.locked();
+                state.question_bindings.remove(&binding_key);
+                core.peer().ledger.kept.save_soon(&*state);
+            }
+            "sent_back" => {
+                let by = peer::member_teammate(core, &binding.org_id, &binding.member_id)
+                    .unwrap_or_else(|| Teammate {
+                        member: binding.member_id.clone(),
+                        name: binding.teammate_name.clone(),
+                        picture: None,
+                        you: false,
+                    });
+                let marked =
+                    person_calls::mark_returned(core, &binding.call_id, &binding.org_id, by)
+                        .unwrap_or(false);
+                if !marked {
+                    let _ = person_calls::reclaim_forwarded(core, &binding.call_id);
+                }
+                let mut state = core.peer().ledger.state.locked();
+                state.question_bindings.remove(&binding_key);
+                core.peer().ledger.kept.save_soon(&*state);
+            }
+            "reclaimed" => {
+                let _ = person_calls::reclaim_forwarded(core, &binding.call_id);
+                let mut state = core.peer().ledger.state.locked();
+                state.question_bindings.remove(&binding_key);
+                core.peer().ledger.kept.save_soon(&*state);
+            }
+            _ => {}
         }
     }
 
-    // 2) Surface any open decision addressed to us in our Story Deck (linked to the canonical work_id).
+    let folder = local_folder_for_item(core, item).unwrap_or_default();
+
+    // 2) Surface or settle receiver-side decisions addressed to us in our Story Deck.
     if let Some(me) = my_member.as_deref() {
-        let folder = local_folder_for_item(core, item).unwrap_or_default();
         for decision in &item.body.decisions {
-            if decision.state == "open" && decision.assigned_to_member == me {
-                let request_id = format!("ledger:{}:{}", item.work_id, decision.decision_id);
-                let _ = person_calls::raise_teammate_work_request(
-                    core,
-                    TeammateWorkRequest {
-                        project: folder.clone(),
-                        request_id,
-                        title: decision
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| item.body.title.clone()),
-                        question: decision.question.clone(),
-                        details: (!item.body.summary.is_empty()).then(|| item.body.summary.clone()),
-                        from_person: Teammate {
-                            member: decision.requested_by.member_id.clone(),
-                            name: decision.requested_by.name.clone(),
-                            picture: None,
-                            you: false,
+            if decision.assigned_to_member != me {
+                continue;
+            }
+            let request_id = format!("ledger:{}:{}", item.work_id, decision.decision_id);
+            match decision.state.as_str() {
+                "open" => {
+                    let _ = person_calls::raise_teammate_work_request(
+                        core,
+                        TeammateWorkRequest {
+                            project: folder.clone(),
+                            request_id,
+                            title: decision
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| item.body.title.clone()),
+                            question: decision.question.clone(),
+                            details: (!item.body.summary.is_empty())
+                                .then(|| item.body.summary.clone()),
+                            from_person: Teammate {
+                                member: decision.requested_by.member_id.clone(),
+                                name: decision.requested_by.name.clone(),
+                                picture: None,
+                                you: false,
+                            },
+                            from_note: None,
+                            from_agent: decision.requested_by.agent.clone(),
+                            pages: Vec::new(),
+                            files: item.body.files.clone(),
+                            options: map_decision_options(&decision.options),
                         },
-                        from_note: None,
-                        from_agent: decision.requested_by.agent.clone(),
-                        pages: Vec::new(),
-                        files: item.body.files.clone(),
+                    );
+                }
+                "reclaimed" => {
+                    person_calls::settle_teammate_work_request(
+                        core,
+                        &request_id,
+                        CallResult::Withdrawn,
+                    );
+                }
+                "sent_back" => {
+                    person_calls::settle_teammate_work_request(
+                        core,
+                        &request_id,
+                        CallResult::HandedBack,
+                    );
+                }
+                "answered" => {
+                    person_calls::settle_teammate_work_request(
+                        core,
+                        &request_id,
+                        CallResult::Heard,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3) Process unseen inbound same-org `A2aMessage` events addressed to us, enforcing
+    //    swarm safety, org policy, per-teammate trust posture, loop-breaker, and ExternalChatTaint.
+    if let Some(me) = my_member.as_deref() {
+        use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
+        if super::swarm_safety::is_a2a_blocked(core) {
+            return;
+        }
+        if !folder.is_empty() && super::teammate_asks::is_project_paused(core, &folder) {
+            return;
+        }
+        let org_policy = super::exec_policy::resolve_org_policy(core, &item.body.org_id);
+        if org_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.effective_a2a_enabled())
+        {
+            return;
+        }
+        let org_ceiling = org_policy
+            .as_ref()
+            .map(sikemux_drivers::policy::OrgAutonomyPolicy::effective_a2a_max_trust)
+            .unwrap_or_default();
+        let org_max_hops = org_policy.as_ref().and_then(|p| p.a2a_max_hops);
+        let org_max_turns = org_policy.as_ref().and_then(|p| p.a2a_max_turns);
+
+        for ev in &item.events {
+            if ev.body.kind != WorkLedgerEventKind::A2aMessage {
+                continue;
+            }
+            if ev.body.actor.member_id == me {
+                continue;
+            }
+            let addressed_to_me = match ev.body.a2a_to_member.as_deref() {
+                Some(target_member) => target_member == me,
+                None => item
+                    .body
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.member_id == me),
+            };
+            if !addressed_to_me {
+                continue;
+            }
+            let posture = core
+                .harness()
+                .mailbox
+                .asks
+                .teammates
+                .posture_for(&item.body.org_id, &ev.body.actor.member_id);
+            let Some(A2ATrustPosture::Allowed { level }) = posture else {
+                continue;
+            };
+            let effective_level = clamp_a2a_trust_level(level, org_ceiling);
+            if !core.peer().ledger.claim_unseen_a2a_event(&ev.event_id) {
+                continue;
+            }
+            let thread_id = ev
+                .body
+                .a2a_thread_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&item.work_id);
+            let body_text = ev
+                .body
+                .text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ev.body.summary);
+            let effective_max_hops = match (ev.body.a2a_max_hops, org_max_hops) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let effective_max_turns = match (ev.body.a2a_max_turns, org_max_turns) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let pull_only = effective_level == A2ATrustLevel::PullOnly;
+            let Ok(update) = super::peer_a2a::record_inbound_received(
+                core,
+                thread_id,
+                &item.scope_id,
+                &item.body.org_id,
+                &item.work_id,
+                &ev.body.actor.member_id,
+                Some(ev.body.actor.name.clone()),
+                &folder,
+                body_text,
+                ev.body.a2a_hop.unwrap_or(1),
+                ev.body.a2a_turn.unwrap_or(1),
+                effective_max_hops,
+                effective_max_turns,
+                pull_only,
+            ) else {
+                continue;
+            };
+
+            let now = epoch_ms();
+            if pull_only {
+                if !folder.is_empty() {
+                    core.harness().mailbox.log.append(
+                        &folder,
+                        now,
+                        &super::messages::log::MessageEntry {
+                            at: now,
+                            from: Some(format!(
+                                "a2a:{}:{}",
+                                item.scope_id, ev.body.actor.member_id
+                            )),
+                            from_name: Some(ev.body.actor.name.clone()),
+                            kind: Some(sikemux_calls::messages::MessageKind::Message),
+                            to: "pull_only".to_owned(),
+                            to_name: Some("Pull-only queue".to_owned()),
+                            outcome: super::messages::log::MessageOutcome::Waiting,
+                        },
+                    );
+                }
+                continue;
+            }
+
+            if let Some(target) = resolve_a2a_target_agent(
+                core,
+                &folder,
+                effective_level,
+                ev.body.a2a_to_agent.as_deref(),
+            ) {
+                core.space().taint().mark_external_chat(
+                    &target.agent_id,
+                    super::space::taint::ExternalChatTaint {
+                        scope: super::space::taint::ExternalTaintScope::SameOrg,
+                        org_id: item.body.org_id.clone(),
+                        project_scope: item.scope_id.clone(),
+                        bound_folder: folder.clone(),
+                        thread_id: thread_id.to_owned(),
+                        peer_member: ev.body.actor.member_id.clone(),
+                        marked_at: now,
+                        permanent: false,
+                        trust_level: Some(effective_level),
+                    },
+                );
+                let frame = super::messages::ExternalMessageFrame {
+                    scope: "same-org",
+                    org: &item.body.org_id,
+                    org_slug: None,
+                    person: &ev.body.actor.name,
+                    agent: ev.body.actor.agent.as_deref().unwrap_or("teammate"),
+                    project: item.body.project_name.as_deref().unwrap_or(&folder),
+                    thread_id,
+                    turn: update.turn,
+                    max_turns: update.max_turns,
+                    hop: update.hop,
+                    max_hops: update.max_hops,
+                    body: body_text,
+                };
+                if let Ok(wrapped_xml) = super::messages::wrap_external_agent_message(&frame) {
+                    let delivered =
+                        super::messages::deliver_external_a2a(core, &target, wrapped_xml)
+                            .await
+                            .is_ok();
+                    super::peer_a2a::bind_thread_session(
+                        core,
+                        thread_id,
+                        Some(&item.work_id),
+                        Some(&target.agent_id),
+                    );
+                    if !folder.is_empty() {
+                        core.harness().mailbox.log.append(
+                            &folder,
+                            now,
+                            &super::messages::log::MessageEntry {
+                                at: now,
+                                from: Some(format!(
+                                    "a2a:{}:{}",
+                                    item.scope_id, ev.body.actor.member_id
+                                )),
+                                from_name: Some(ev.body.actor.name.clone()),
+                                kind: Some(sikemux_calls::messages::MessageKind::Message),
+                                to: target.agent_id.clone(),
+                                to_name: target.name.clone(),
+                                outcome: if delivered {
+                                    super::messages::log::MessageOutcome::NewTurn
+                                } else {
+                                    super::messages::log::MessageOutcome::Waiting
+                                },
+                            },
+                        );
+                    }
+                }
+            } else if !folder.is_empty() {
+                core.harness().mailbox.log.append(
+                    &folder,
+                    now,
+                    &super::messages::log::MessageEntry {
+                        at: now,
+                        from: Some(format!("a2a:{}:{}", item.scope_id, ev.body.actor.member_id)),
+                        from_name: Some(ev.body.actor.name.clone()),
+                        kind: Some(sikemux_calls::messages::MessageKind::Message),
+                        to: ev
+                            .body
+                            .a2a_to_agent
+                            .clone()
+                            .unwrap_or_else(|| "chief".to_owned()),
+                        to_name: ev.body.a2a_to_agent.clone(),
+                        outcome: super::messages::log::MessageOutcome::Waiting,
                     },
                 );
             }
@@ -1397,7 +1997,12 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
             answer_note: None,
             deliverable: None,
             a2a_thread_id: None,
+            a2a_to_member: None,
             a2a_to_agent: None,
+            a2a_hop: None,
+            a2a_turn: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
             created_at_ms: epoch_ms(),
         };
         let _ = append_canonical_event(
@@ -1478,7 +2083,12 @@ pub(crate) async fn work_request_call_answered(
         answer_note: answer_note.clone(),
         deliverable: None,
         a2a_thread_id: None,
+        a2a_to_member: None,
         a2a_to_agent: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
         created_at_ms: epoch_ms(),
     };
     let _ = append_canonical_event(
@@ -1615,7 +2225,12 @@ pub(crate) async fn agent_teammate_tool(
             answer_note: None,
             deliverable: None,
             a2a_thread_id: None,
+            a2a_to_member: None,
             a2a_to_agent: None,
+            a2a_hop: None,
+            a2a_turn: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
             created_at_ms: epoch_ms(),
         };
         let synced = append_canonical_event(
@@ -1651,11 +2266,13 @@ pub(crate) async fn agent_teammate_tool(
     } else {
         title_raw.chars().take(MAX_TITLE_CHARS).collect()
     };
-    let owner = WorkActor {
-        member_id: target.person.member.clone(),
-        name: target.person.name.clone(),
-        agent: None,
-    };
+    let owner = actor_for_org_member(
+        core,
+        &target.org,
+        &target.person.member,
+        &target.person.name,
+        None,
+    );
     let decision = (kind == "work_request").then(|| WorkLedgerDecision {
         decision_id: format!("dec_{}", uuid::Uuid::now_v7().simple()),
         question: if details_raw.is_empty() {
@@ -1764,11 +2381,7 @@ pub(crate) async fn forward_ask_for_agent(
         opened_at_ms: now,
         answered_at_ms: None,
     };
-    let owner = WorkActor {
-        member_id: member.clone(),
-        name: teammate.name.clone(),
-        agent: None,
-    };
+    let owner = actor_for_org_member(core, &org, &member, &teammate.name, None);
     let body = WorkLedgerItemBody {
         schema_version: BODY_SCHEMA_VERSION,
         title: call
@@ -1808,14 +2421,18 @@ pub(crate) async fn forward_ask_for_agent(
     )
     .await?;
 
-    if let Some(question_id) = question_id {
+    let binding_key = question_id
+        .clone()
+        .unwrap_or_else(|| format!("call:{}", call.id));
+    {
         let mut state = core.peer().ledger.state.locked();
         state.question_bindings.insert(
-            question_id,
+            binding_key,
             ForwardedQuestionBinding {
                 work_id: synced.work_id.clone(),
                 decision_id,
                 call_id: call.id.clone(),
+                question_id,
                 org_id: org,
                 member_id: member,
                 teammate_name: teammate.name.clone(),
@@ -1835,54 +2452,147 @@ pub(crate) async fn forward_ask_for_agent(
 pub(crate) fn reply_forwarded_ask<'a>(
     core: &'a Arc<Core>,
     org: String,
-    _member: String,
+    member: String,
     work_id: String,
     action: ForwardedAskAction,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-    Box::pin(async move {
-        let Some((api, keys, server_id)) = live_client_for_org(core, &org).await else {
-            return Err("Cloud State E2EE session is not unlocked for this org".into());
-        };
-        let actor = local_actor(core, &org, None);
-        let (kind, summary, label, note) = match action {
-            ForwardedAskAction::Answer {
-                option,
-                options,
+    Box::pin(
+        async move { reply_forwarded_ask_decision(core, org, member, work_id, None, action).await },
+    )
+}
+
+async fn reply_forwarded_ask_decision(
+    core: &Arc<Core>,
+    org: String,
+    _member: String,
+    work_id: String,
+    target_decision_id: Option<String>,
+    action: ForwardedAskAction,
+) -> Result<(), String> {
+    let Some((api, keys, server_id)) = live_client_for_org(core, &org).await else {
+        return Err("Cloud State E2EE session is not unlocked for this org".into());
+    };
+    let actor = local_actor(core, &org, None);
+    let (kind, summary, label, note) = match action {
+        ForwardedAskAction::Answer {
+            option,
+            options,
+            note,
+            words,
+        } => {
+            let primary = option.or_else(|| options.into_iter().next()).or(words);
+            let desc = primary.as_deref().or(note.as_deref()).unwrap_or("replied");
+            (
+                WorkLedgerEventKind::DecisionAnswered,
+                format!("Answered: {desc}"),
+                primary,
                 note,
-                words,
-            } => {
-                let primary = option.or_else(|| options.into_iter().next()).or(words);
-                let desc = primary.as_deref().or(note.as_deref()).unwrap_or("replied");
-                (
-                    WorkLedgerEventKind::DecisionAnswered,
-                    format!("Answered: {desc}"),
-                    primary,
-                    note,
-                )
+            )
+        }
+        ForwardedAskAction::SendBack { note } => (
+            WorkLedgerEventKind::DecisionSentBack,
+            "Sent decision back to requester".to_owned(),
+            None,
+            note,
+        ),
+    };
+    let label_clone = label.clone();
+    let note_clone = note.clone();
+    let actor_clone = actor.clone();
+    let decision_id_for_mutate = target_decision_id.clone();
+    let event = WorkLedgerEventBody {
+        schema_version: BODY_SCHEMA_VERSION,
+        kind,
+        actor,
+        summary,
+        text: note.clone(),
+        status: Some(WorkLedgerStatus::InProgress),
+        decision_id: target_decision_id,
+        answer_label: label,
+        answer_note: note,
+        deliverable: None,
+        a2a_thread_id: None,
+        a2a_to_member: None,
+        a2a_to_agent: None,
+        a2a_hop: None,
+        a2a_turn: None,
+        a2a_max_hops: None,
+        a2a_max_turns: None,
+        created_at_ms: epoch_ms(),
+    };
+    let _ = append_canonical_event(
+        api.as_ref(),
+        keys.as_ref(),
+        &core.peer().ledger,
+        &server_id,
+        &work_id,
+        None,
+        event,
+        Some(move |body: &mut WorkLedgerItemBody| {
+            let found = match decision_id_for_mutate.as_deref() {
+                Some(did) => body.decisions.iter_mut().find(|d| d.decision_id == did),
+                None => body.decisions.iter_mut().find(|d| d.state == "open"),
+            };
+            if let Some(d) = found {
+                d.state = if kind == WorkLedgerEventKind::DecisionSentBack {
+                    "sent_back".to_owned()
+                } else {
+                    "answered".to_owned()
+                };
+                d.answer_label = label_clone.clone();
+                d.answer_note = note_clone.clone();
+                d.answered_by = Some(actor_clone.clone());
+                d.answered_at_ms = Some(epoch_ms());
             }
-            ForwardedAskAction::SendBack { note } => (
-                WorkLedgerEventKind::DecisionSentBack,
-                "Sent decision back to requester".to_owned(),
-                None,
-                note,
-            ),
+            body.status = WorkLedgerStatus::InProgress;
+        }),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn cancel_forwarded_ask_async(
+    core: &Arc<Core>,
+    org: String,
+    member: String,
+    work_id: String,
+) {
+    cancel_forwarded_ask_decision_async(core, org, member, work_id, None);
+}
+
+fn cancel_forwarded_ask_decision_async(
+    core: &Arc<Core>,
+    org: String,
+    _member: String,
+    work_id: String,
+    target_decision_id: Option<String>,
+) {
+    let core = core.clone();
+    sikemux_base::runtime::spawn_task(async move {
+        let Some((api, keys, server_id)) = live_client_for_org(&core, &org).await else {
+            return;
         };
-        let label_clone = label.clone();
-        let note_clone = note.clone();
-        let actor_clone = actor.clone();
+        let actor = local_actor(&core, &org, None);
+        let target_id_for_mutate = target_decision_id.clone();
         let event = WorkLedgerEventBody {
             schema_version: BODY_SCHEMA_VERSION,
-            kind,
+            kind: WorkLedgerEventKind::DecisionReclaimed,
             actor,
-            summary,
-            text: note.clone(),
-            status: Some(WorkLedgerStatus::InProgress),
-            decision_id: None,
-            answer_label: label,
-            answer_note: note,
+            summary: "Reclaimed decision".to_owned(),
+            text: None,
+            status: Some(WorkLedgerStatus::Open),
+            decision_id: target_decision_id,
+            answer_label: None,
+            answer_note: None,
             deliverable: None,
             a2a_thread_id: None,
+            a2a_to_member: None,
             a2a_to_agent: None,
+            a2a_hop: None,
+            a2a_turn: None,
+            a2a_max_hops: None,
+            a2a_max_turns: None,
             created_at_ms: epoch_ms(),
         };
         let _ = append_canonical_event(
@@ -1894,64 +2604,11 @@ pub(crate) fn reply_forwarded_ask<'a>(
             None,
             event,
             Some(move |body: &mut WorkLedgerItemBody| {
-                if let Some(d) = body.decisions.iter_mut().find(|d| d.state == "open") {
-                    d.state = if kind == WorkLedgerEventKind::DecisionSentBack {
-                        "sent_back".to_owned()
-                    } else {
-                        "answered".to_owned()
-                    };
-                    d.answer_label = label_clone.clone();
-                    d.answer_note = note_clone.clone();
-                    d.answered_by = Some(actor_clone.clone());
-                    d.answered_at_ms = Some(epoch_ms());
-                }
-                body.status = WorkLedgerStatus::InProgress;
-            }),
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-        Ok(())
-    })
-}
-
-pub(crate) fn cancel_forwarded_ask_async(
-    core: &Arc<Core>,
-    org: String,
-    _member: String,
-    work_id: String,
-) {
-    let core = core.clone();
-    sikemux_base::runtime::spawn_task(async move {
-        let Some((api, keys, server_id)) = live_client_for_org(&core, &org).await else {
-            return;
-        };
-        let actor = local_actor(&core, &org, None);
-        let event = WorkLedgerEventBody {
-            schema_version: BODY_SCHEMA_VERSION,
-            kind: WorkLedgerEventKind::DecisionReclaimed,
-            actor,
-            summary: "Reclaimed decision".to_owned(),
-            text: None,
-            status: Some(WorkLedgerStatus::Open),
-            decision_id: None,
-            answer_label: None,
-            answer_note: None,
-            deliverable: None,
-            a2a_thread_id: None,
-            a2a_to_agent: None,
-            created_at_ms: epoch_ms(),
-        };
-        let _ = append_canonical_event(
-            api.as_ref(),
-            keys.as_ref(),
-            &core.peer().ledger,
-            &server_id,
-            &work_id,
-            None,
-            event,
-            Some(|body: &mut WorkLedgerItemBody| {
                 for d in &mut body.decisions {
-                    if d.state == "open" {
+                    let matches = target_id_for_mutate
+                        .as_deref()
+                        .is_none_or(|did| d.decision_id == did);
+                    if matches && d.state == "open" {
                         d.state = "reclaimed".to_owned();
                     }
                 }
@@ -2007,7 +2664,12 @@ pub(crate) async fn send_a2a_message(
         answer_note: None,
         deliverable: None,
         a2a_thread_id: Some(message.thread_id.clone()),
+        a2a_to_member: Some(target.member.clone()),
         a2a_to_agent: message.to_agent.clone(),
+        a2a_hop: Some(message.hop),
+        a2a_turn: Some(message.turn),
+        a2a_max_hops: message.max_hops,
+        a2a_max_turns: message.max_turns,
         created_at_ms: message.created_at_ms,
     };
 
@@ -2033,11 +2695,13 @@ pub(crate) async fn send_a2a_message(
                 picture: None,
                 you: false,
             });
-        let owner = WorkActor {
-            member_id: target.member.clone(),
-            name: teammate.name,
-            agent: message.to_agent.clone(),
-        };
+        let owner = actor_for_org_member(
+            core,
+            &target.org,
+            &target.member,
+            &teammate.name,
+            message.to_agent.clone(),
+        );
         let body = WorkLedgerItemBody {
             schema_version: BODY_SCHEMA_VERSION,
             title: format!("Thread with {}", owner.name),
@@ -2083,6 +2747,8 @@ pub(crate) async fn send_a2a_message(
         .map_err(|err| err.to_string())?;
         created.work_id
     };
+
+    super::peer_a2a::bind_thread_session(core, &message.thread_id, Some(&work_id), None);
 
     Ok(A2ASendResult {
         delivery: A2ADeliveryMethod::Ledger,
@@ -2139,34 +2805,65 @@ pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTe
 
 pub(crate) async fn forward_ask(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: ForwardAskParams,
 ) -> CoreResult<SendDeliveryResult> {
-    let call = person_calls::open_call(core, &params.id)
-        .ok_or_else(|| CoreError::from("call is not open"))?;
-    forward_ask_for_agent(
+    let call = person_calls::check_forwardable(core, peer, &params.id)?;
+    let question_id = core
+        .person_calls()
+        .questions_of(&call.id)
+        .into_iter()
+        .next();
+    let result = forward_ask_for_agent(
         core,
-        call,
-        params.org,
-        params.member,
-        params.note,
+        call.clone(),
+        params.org.clone(),
+        params.member.clone(),
+        params.note.clone(),
         None,
-        None,
+        question_id,
     )
-    .await
+    .await?;
+    let teammate =
+        peer::member_teammate(core, &params.org, &params.member).unwrap_or_else(|| Teammate {
+            member: params.member.clone(),
+            name: result.teammate_name.clone(),
+            picture: None,
+            you: false,
+        });
+    let _ = person_calls::mark_forwarded(
+        core,
+        &call.id,
+        sikemux_view::calls::CallForwarded {
+            to: teammate,
+            org: params.org,
+            note: params.note,
+            at: epoch_ms(),
+            queued: false,
+        },
+    );
+    Ok(result)
 }
 
 pub(crate) async fn reclaim_ask(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: ReclaimAskParams,
 ) -> CoreResult<()> {
+    person_calls::check_reclaim_client(peer)?;
+    let _ = person_calls::reclaim_forwarded(core, &params.id);
+    let call_key = format!("call:{}", params.id);
     let binding = {
         let mut state = core.peer().ledger.state.locked();
         let found = state
             .question_bindings
             .iter()
-            .find(|(_, b)| b.call_id == params.id || b.work_id == params.id)
+            .find(|(k, b)| {
+                b.call_id == params.id
+                    || b.work_id == params.id
+                    || k.as_str() == params.id
+                    || k.as_str() == call_key
+            })
             .map(|(qid, b)| (qid.clone(), b.clone()));
         if let Some((qid, _)) = &found {
             state.question_bindings.remove(qid);
@@ -2175,28 +2872,162 @@ pub(crate) async fn reclaim_ask(
         found
     };
     if let Some((_, b)) = binding {
-        cancel_forwarded_ask_async(core, b.org_id, b.member_id, b.work_id);
+        cancel_forwarded_ask_decision_async(
+            core,
+            b.org_id,
+            b.member_id,
+            b.work_id,
+            Some(b.decision_id),
+        );
     }
     Ok(())
 }
 
+pub(crate) fn resolve_ledger_decision_ref(
+    core: &Core,
+    raw_id: &str,
+) -> Option<(String, Option<String>)> {
+    let parse_ledger_key = |candidate: &str| -> Option<(String, Option<String>)> {
+        let rest = candidate.strip_prefix("ledger:")?;
+        if let Some((work_id, decision_id)) = rest.split_once(':') {
+            if !work_id.is_empty() && !decision_id.is_empty() {
+                return Some((work_id.to_owned(), Some(decision_id.to_owned())));
+            }
+        }
+        (!rest.is_empty()).then(|| (rest.to_owned(), None))
+    };
+
+    if let Some(key) = person_calls::key_of(core, raw_id) {
+        let trimmed = key
+            .strip_prefix(person_calls::TEAMMATE_WORK_REQUEST)
+            .unwrap_or(&key);
+        if let Some(parsed) = parse_ledger_key(trimmed) {
+            return Some(parsed);
+        }
+    }
+    if let Some(parsed) = parse_ledger_key(raw_id) {
+        return Some(parsed);
+    }
+    if core.peer().ledger.get_item(raw_id).is_some() {
+        return Some((raw_id.to_owned(), None));
+    }
+    None
+}
+
 pub(crate) async fn send_back_ask(
     core: &Arc<Core>,
-    _peer: &ClientPeer,
+    peer: &ClientPeer,
     params: SendBackAskParams,
 ) -> CoreResult<()> {
-    let Some(item) = core.peer().ledger.get_item(&params.id) else {
-        return Ok(());
-    };
-    reply_forwarded_ask(
+    person_calls::check_reclaim_client(peer)?;
+    let (work_id, decision_id) = resolve_ledger_decision_ref(core, &params.id)
+        .ok_or_else(|| CoreError::from("forwarded work item not found for ask"))?;
+    let item = core
+        .peer()
+        .ledger
+        .get_item(&work_id)
+        .ok_or_else(|| CoreError::from("forwarded work item is not synced locally"))?;
+    reply_forwarded_ask_decision(
         core,
         item.body.org_id,
         item.body.created_by.member_id,
         item.work_id,
+        decision_id,
         ForwardedAskAction::SendBack { note: params.note },
     )
     .await
-    .map_err(CoreError::from)
+    .map_err(CoreError::from)?;
+    person_calls::settle_sent_back(core, &params.id);
+    Ok(())
+}
+
+pub(crate) fn build_html_deliverable(
+    title: String,
+    html: String,
+    note: Option<String>,
+) -> CoreResult<WorkLedgerDeliverable> {
+    if html.trim().is_empty() {
+        return Err(CoreError::from("HTML payload cannot be empty"));
+    }
+    if html.len() > MAX_DELIVERABLE_HTML_BYTES {
+        return Err(CoreError::from(format!(
+            "HTML deliverable ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_HTML_BYTES} bytes)",
+            html.len()
+        )));
+    }
+    let byte_len = html.len();
+    Ok(WorkLedgerDeliverable {
+        id: format!("html_{}", uuid::Uuid::now_v7().simple()),
+        kind: "html".into(),
+        title,
+        summary: Some(format!("{byte_len} bytes HTML deliverable")),
+        note,
+        mime_type: Some("text/html".into()),
+        html: Some(html),
+        image_base64: None,
+        attached_at_ms: epoch_ms(),
+    })
+}
+
+fn infer_image_mime_type(path: Option<&str>, name: &str) -> &'static str {
+    let ext = path
+        .and_then(|p| Path::new(p).extension())
+        .or_else(|| Path::new(name).extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    }
+}
+
+pub(crate) async fn build_screenshot_deliverable(
+    name: String,
+    path: Option<String>,
+    base64: Option<String>,
+    note: Option<String>,
+) -> CoreResult<WorkLedgerDeliverable> {
+    let raw_bytes: Vec<u8> =
+        if let Some(b64) = base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            BASE64_STANDARD.decode(b64).map_err(|err| {
+                CoreError::from(format!("invalid screenshot base64 payload: {err}"))
+            })?
+        } else if let Some(file_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            tokio::fs::read(file_path).await.map_err(|err| {
+                CoreError::from(format!("failed to read screenshot `{file_path}`: {err}"))
+            })?
+        } else {
+            return Err(CoreError::from(
+            "screenshot deliverable requires either non-empty base64 data or a readable file path",
+        ));
+        };
+
+    if raw_bytes.is_empty() {
+        return Err(CoreError::from("screenshot payload is empty"));
+    }
+    if raw_bytes.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES {
+        return Err(CoreError::from(format!(
+            "screenshot payload ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
+            raw_bytes.len()
+        )));
+    }
+    let mime = infer_image_mime_type(path.as_deref(), &name);
+    let encoded = BASE64_STANDARD.encode(&raw_bytes);
+    Ok(WorkLedgerDeliverable {
+        id: format!("shot_{}", uuid::Uuid::now_v7().simple()),
+        kind: "screenshot".into(),
+        title: name,
+        summary: note
+            .clone()
+            .or_else(|| Some(format!("{} bytes {mime} screenshot", raw_bytes.len()))),
+        note,
+        mime_type: Some(mime.to_owned()),
+        html: None,
+        image_base64: Some(encoded),
+        attached_at_ms: epoch_ms(),
+    })
 }
 
 pub(crate) async fn send_artifact(
@@ -2219,6 +3050,9 @@ pub(crate) async fn send_artifact(
                 .unwrap_or_else(|| "Artifact".into()),
             summary: params.note.clone(),
             note: params.note,
+            mime_type: None,
+            html: None,
+            image_base64: None,
             attached_at_ms: epoch_ms(),
         },
     )
@@ -2230,19 +3064,13 @@ pub(crate) async fn send_html(
     _peer: &ClientPeer,
     params: SendHtmlParams,
 ) -> CoreResult<SendDeliveryResult> {
+    let deliverable = build_html_deliverable(params.title, params.html, params.note)?;
     share_deliverable_to_ledger(
         core,
         &params.org,
         &params.member,
         params.project.as_deref(),
-        WorkLedgerDeliverable {
-            id: format!("html_{}", uuid::Uuid::now_v7().simple()),
-            kind: "html".into(),
-            title: params.title,
-            summary: Some(format!("{} bytes HTML deliverable", params.html.len())),
-            note: params.note,
-            attached_at_ms: epoch_ms(),
-        },
+        deliverable,
     )
     .await
 }
@@ -2267,6 +3095,9 @@ pub(crate) async fn send_chat(
             title,
             summary: params.note.clone(),
             note: params.note,
+            mime_type: None,
+            html: None,
+            image_base64: None,
             attached_at_ms: epoch_ms(),
         },
     )
@@ -2278,19 +3109,14 @@ pub(crate) async fn send_screenshot(
     _peer: &ClientPeer,
     params: SendScreenshotParams,
 ) -> CoreResult<SendDeliveryResult> {
+    let deliverable =
+        build_screenshot_deliverable(params.name, params.path, params.base64, params.note).await?;
     share_deliverable_to_ledger(
         core,
         &params.org,
         &params.member,
         params.project.as_deref(),
-        WorkLedgerDeliverable {
-            id: format!("shot_{}", uuid::Uuid::now_v7().simple()),
-            kind: "screenshot".into(),
-            title: params.name,
-            summary: params.note.clone(),
-            note: params.note,
-            attached_at_ms: epoch_ms(),
-        },
+        deliverable,
     )
     .await
 }
@@ -2349,11 +3175,7 @@ async fn share_deliverable_to_ledger(
         you: false,
     });
     let actor = local_actor(core, org, None);
-    let owner = WorkActor {
-        member_id: member.to_owned(),
-        name: teammate.name.clone(),
-        agent: None,
-    };
+    let owner = actor_for_org_member(core, org, member, &teammate.name, None);
     let now = epoch_ms();
     let title = deliverable.title.clone();
     let summary = deliverable
@@ -2420,7 +3242,8 @@ async fn live_client_for_org(
     let (cloud_api, _raw_org, scopes) = org_cloud_state::session_for_org(core, &parsed).await?;
     let (server, _) = core.servers().for_org(&parsed)?;
     let api: Arc<dyn WorkLedgerApi> = Arc::new(HttpWorkLedgerClient::new(server.clone()));
-    let keys: Arc<dyn WorkLedgerKeyProvider> = Arc::new(LiveScopeKeyProvider { cloud_api, scopes });
+    let keys: Arc<dyn WorkLedgerKeyProvider> =
+        Arc::new(LiveScopeKeyProvider::new(cloud_api, scopes));
     Some((api, keys, server.server_id.as_str().to_owned()))
 }
 
@@ -2502,8 +3325,37 @@ fn my_member_id_for_org(core: &Core, org_id: &str) -> Option<String> {
         .map(|m| m.id.clone())
 }
 
+fn my_user_id_for_org(core: &Core, org_id: &str) -> Option<String> {
+    core.servers()
+        .for_org_str(org_id)
+        .and_then(|(s, _)| s.remote.owner())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn actor_for_org_member(
+    core: &Core,
+    org_id: &str,
+    member_id: &str,
+    name: &str,
+    agent: Option<String>,
+) -> WorkActor {
+    let user_id = if my_member_id_for_org(core, org_id).as_deref() == Some(member_id) {
+        my_user_id_for_org(core, org_id)
+    } else {
+        None
+    };
+    WorkActor {
+        member_id: member_id.to_owned(),
+        user_id,
+        name: name.to_owned(),
+        agent,
+    }
+}
+
 fn local_actor(core: &Core, org_id: &str, agent: Option<String>) -> WorkActor {
     let member_id = my_member_id_for_org(core, org_id).unwrap_or_else(|| "self".to_owned());
+    let user_id = my_user_id_for_org(core, org_id);
     let name = core
         .servers()
         .for_org_str(org_id)
@@ -2512,6 +3364,7 @@ fn local_actor(core: &Core, org_id: &str, agent: Option<String>) -> WorkActor {
         .unwrap_or_else(|| "You".to_owned());
     WorkActor {
         member_id,
+        user_id,
         name,
         agent,
     }

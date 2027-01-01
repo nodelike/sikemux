@@ -5248,6 +5248,7 @@ mod tests {
                     project_name: Some("Revoked".into()),
                     created_by: crate::server::work_ledger::WorkActor {
                         member_id: "member-alex".into(),
+                        user_id: None,
                         name: "Alex".into(),
                         agent: None,
                     },

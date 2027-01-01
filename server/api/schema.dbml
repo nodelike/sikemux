@@ -1586,8 +1586,8 @@ Table work_items {
   updated_at timestamptz [not null, default: `now()`]
 
   indexes {
-    (owner_user_id, status, updated_at) [name: 'work_items_owner_status_idx', note: 'updated_at desc; where (owner_user_id IS NOT NULL)']
-    (requester_user_id, status, updated_at) [name: 'work_items_requester_status_idx', note: 'updated_at desc; where (requester_user_id IS NOT NULL)']
+    (scope_id, owner_user_id, status, updated_at) [name: 'work_items_owner_status_idx', note: 'updated_at desc; where (owner_user_id IS NOT NULL)']
+    (scope_id, requester_user_id, status, updated_at) [name: 'work_items_requester_status_idx', note: 'updated_at desc; where (requester_user_id IS NOT NULL)']
     (scope_id, status, updated_at, work_id) [name: 'work_items_scope_status_updated_idx', note: 'updated_at desc; work_id desc']
     (scope_id, updated_at, work_id) [name: 'work_items_scope_updated_idx', note: 'updated_at desc; work_id desc']
   }
@@ -1719,11 +1719,8 @@ Ref: push_reminders.host_id > devices.key [delete: cascade]
 Ref: push_reminders.user_id > users.id [delete: cascade]
 Ref: ask_inbox.user_id > users.id [delete: cascade]
 Ref: ask_inbox_keys.(user_id, ask_id) > ask_inbox.(user_id, ask_id) [delete: cascade]
-Ref: work_items.creator_user_id > users.id [delete: cascade]
 Ref: work_items.owner_user_id > users.id [delete: set null]
 Ref: work_items.requester_user_id > users.id [delete: set null]
 Ref: work_items.(scope_id, epoch) > scope_epochs.(scope_id, epoch) [delete: cascade]
-Ref: work_items.updated_by_user_id > users.id [delete: cascade]
-Ref: work_events.actor_user_id > users.id [delete: cascade]
 Ref: work_events.(scope_id, epoch) > scope_epochs.(scope_id, epoch) [delete: cascade]
 Ref: work_events.work_id > work_items.work_id [delete: cascade]

@@ -45,7 +45,10 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use format::with_brief_and_tail;
-pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
+pub(crate) use format::{
+    task, task_with_tail, wrap_external_agent_message, Answered, Answering, Carried,
+    ExternalMessageFrame, Sender,
+};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,

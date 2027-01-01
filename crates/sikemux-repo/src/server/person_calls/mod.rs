@@ -2423,6 +2423,39 @@ pub struct TeammateWorkRequest {
     pub from_agent: Option<String>,
     pub pages: Vec<CallPage>,
     pub files: Vec<String>,
+    pub options: Vec<CallOption>,
+}
+
+/// Settles any open teammate work-request ask for `request_id` with `result`.
+pub fn settle_teammate_work_request(core: &Core, request_id: &str, result: CallResult) -> bool {
+    let key = format!("{TEAMMATE_WORK_REQUEST}{request_id}");
+    let calls = core.person_calls();
+    let targets: Vec<String> = {
+        let book = calls.book.locked();
+        book.iter()
+            .filter(|kept| {
+                kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    {
+        let mut book = calls.book.locked();
+        for id in targets {
+            calls.write(
+                &mut book,
+                Entry::Came {
+                    id,
+                    outcome: outcome(result),
+                },
+            );
+        }
+    }
+    calls.changed(core);
+    true
 }
 
 /// Raises a teammate work-request triage ask, deduplicated by `request_id`.
@@ -2467,22 +2500,26 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             headline: String::new(),
             context: req.details,
             assumption: None,
-            options: vec![
-                CallOption {
-                    id: "accept".to_owned(),
-                    label: "Hand to @Chief".to_owned(),
-                    detail: Some(
-                        "Send this request to @Chief to inspect, route, or triage".to_owned(),
-                    ),
-                    picture: None,
-                },
-                CallOption {
-                    id: "decline".to_owned(),
-                    label: "Decline".to_owned(),
-                    detail: Some("Decline and notify the sender".to_owned()),
-                    picture: None,
-                },
-            ],
+            options: if req.options.is_empty() {
+                vec![
+                    CallOption {
+                        id: "accept".to_owned(),
+                        label: "Hand to @Chief".to_owned(),
+                        detail: Some(
+                            "Send this request to @Chief to inspect, route, or triage".to_owned(),
+                        ),
+                        picture: None,
+                    },
+                    CallOption {
+                        id: "decline".to_owned(),
+                        label: "Decline".to_owned(),
+                        detail: Some("Decline and notify the sender".to_owned()),
+                        picture: None,
+                    },
+                ]
+            } else {
+                req.options
+            },
             pick: None,
             against: None,
             evidence: Vec::new(),

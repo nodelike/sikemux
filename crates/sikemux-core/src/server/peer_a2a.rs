@@ -16,10 +16,12 @@ use sikemux_calls::peer_a2a::{
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::chat::{ChatMessage, ChatPart, ChatRole, NamedAgent};
 use sikemux_view::peer_a2a::{
     A2AThreadAction, A2AThreadFeed, A2AThreadState, A2AThreadSummary, A2ATrustLevel,
     A2ATrustPosture,
 };
+use sikemux_wire::protocol::AgentStatus;
 
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::exec_policy;
@@ -61,6 +63,12 @@ pub(crate) struct PeerThreadRecord {
     pub(crate) updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) queued_pull_count: usize,
 }
 
 fn default_max_hops() -> u8 {
@@ -269,6 +277,9 @@ pub(crate) fn record_outbound_sent(
                 state: A2AThreadState::Active,
                 updated_at: now,
                 last_message: None,
+                work_id: None,
+                session_agent_id: None,
+                queued_pull_count: 0,
             });
         entry.turns_seen = entry.turns_seen.max(message.turn);
         entry.last_hop = message.hop;
@@ -292,6 +303,114 @@ pub(crate) fn record_outbound_sent(
     core.changed(What::View);
 }
 
+pub(crate) struct InboundThreadUpdate {
+    pub(crate) turn: u8,
+    pub(crate) max_turns: u8,
+    pub(crate) hop: u8,
+    pub(crate) max_hops: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_inbound_received(
+    core: &Core,
+    thread_id: &str,
+    scope_id: &str,
+    org_id: &str,
+    work_id: &str,
+    peer_member: &str,
+    peer_name: Option<String>,
+    bound_folder: &str,
+    body_text: &str,
+    incoming_hop: u8,
+    incoming_turn: u8,
+    incoming_max_hops: Option<u8>,
+    incoming_max_turns: Option<u8>,
+    pull_only: bool,
+) -> Result<InboundThreadUpdate, String> {
+    let now = epoch_ms();
+    let mut stored = core.peer().a2a.stored.locked();
+    let entry = stored
+        .threads
+        .entry(thread_id.to_owned())
+        .or_insert_with(|| PeerThreadRecord {
+            thread_id: thread_id.to_owned(),
+            scope_id: scope_id.to_owned(),
+            org_id: org_id.to_owned(),
+            peer_member: peer_member.to_owned(),
+            peer_name: peer_name.clone(),
+            bound_folder: bound_folder.to_owned(),
+            turns_seen: 0,
+            last_hop: 0,
+            max_hops: incoming_max_hops
+                .unwrap_or(DEFAULT_MAX_HOPS)
+                .clamp(1, HARD_MAX_HOPS),
+            max_turns: incoming_max_turns
+                .unwrap_or(DEFAULT_MAX_TURNS)
+                .clamp(1, HARD_MAX_TURNS),
+            state: A2AThreadState::Active,
+            updated_at: now,
+            last_message: None,
+            work_id: Some(work_id.to_owned()),
+            session_agent_id: None,
+            queued_pull_count: 0,
+        });
+    if entry.state != A2AThreadState::Active {
+        return Err(format!("A2A thread `{thread_id}` is {:?}.", entry.state));
+    }
+    let next_turn = entry.turns_seen.saturating_add(1).max(incoming_turn);
+    let next_hop = incoming_hop.max(entry.last_hop.saturating_add(1));
+    let max_turns = entry.max_turns;
+    let max_hops = entry.max_hops;
+    if next_turn > max_turns || next_hop > max_hops {
+        entry.state = A2AThreadState::Paused;
+        entry.updated_at = now;
+        core.peer().a2a.kept.save_soon(&*stored);
+        return Err(format!(
+            "A2A loop-breaker tripped on `{thread_id}` (turn {next_turn}/{max_turns}, hop {next_hop}/{max_hops})."
+        ));
+    }
+    entry.turns_seen = next_turn;
+    entry.last_hop = next_hop;
+    entry.updated_at = now;
+    entry.last_message = Some(body_text.chars().take(160).collect());
+    entry.work_id = Some(work_id.to_owned());
+    if entry.peer_name.is_none() {
+        entry.peer_name = peer_name;
+    }
+    if entry.bound_folder.is_empty() && !bound_folder.is_empty() {
+        entry.bound_folder = bound_folder.to_owned();
+    }
+    if pull_only {
+        entry.queued_pull_count = entry.queued_pull_count.saturating_add(1);
+    }
+    let update = InboundThreadUpdate {
+        turn: entry.turns_seen,
+        max_turns: entry.max_turns,
+        hop: entry.last_hop,
+        max_hops: entry.max_hops,
+    };
+    core.peer().a2a.kept.save_soon(&*stored);
+    Ok(update)
+}
+
+pub(crate) fn bind_thread_session(
+    core: &Core,
+    thread_id: &str,
+    work_id: Option<&str>,
+    agent_id: Option<&str>,
+) {
+    let mut stored = core.peer().a2a.stored.locked();
+    if let Some(record) = stored.threads.get_mut(thread_id) {
+        if let Some(wid) = work_id {
+            record.work_id = Some(wid.to_owned());
+        }
+        if let Some(aid) = agent_id {
+            record.session_agent_id = Some(aid.to_owned());
+        }
+        core.peer().a2a.kept.save_soon(&*stored);
+    }
+}
+
 pub(crate) fn arm_pull_drain(_core: &Core, _agent_id: &str) {}
 
 pub(crate) fn on_agent_turn_ended(_core: &Core, _agent_id: &str, _ending: &Ending) {}
@@ -302,7 +421,17 @@ pub(crate) fn session_name(_core: &Core, _agent_id: &str) -> Option<String> {
     None
 }
 
-fn summarize_thread(record: &PeerThreadRecord) -> A2AThreadSummary {
+fn agent_running(core: &Core, agent_id: Option<&str>) -> bool {
+    let Some(id) = agent_id else {
+        return false;
+    };
+    crate::server::roster::listed(core).into_iter().any(|a| {
+        a.agent_id == id && matches!(a.status, AgentStatus::Working | AgentStatus::Starting)
+    })
+}
+
+fn summarize_thread(core: &Core, record: &PeerThreadRecord) -> A2AThreadSummary {
+    let running = agent_running(core, record.session_agent_id.as_deref());
     A2AThreadSummary {
         thread_id: record.thread_id.clone(),
         org_id: record.org_id.clone(),
@@ -319,12 +448,12 @@ fn summarize_thread(record: &PeerThreadRecord) -> A2AThreadSummary {
         max_turns: record.max_turns,
         max_hops: record.max_hops,
         state: record.state,
-        queued_pull_count: 0,
+        queued_pull_count: record.queued_pull_count,
         updated_at: record.updated_at,
-        session_agent_id: None,
+        session_agent_id: record.session_agent_id.clone(),
         session_face: None,
         session_provider: None,
-        running: false,
+        running,
         session_evicted: false,
         spend_usd_cents: 0,
         blocked: None,
@@ -343,15 +472,21 @@ pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThre
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let stored = core.peer().a2a.stored.locked();
-    let mut out: Vec<A2AThreadSummary> = stored
-        .threads
-        .values()
-        .filter(|record| {
-            project_filter.is_none_or(|p| normalize_folder_key(&record.bound_folder) == p)
-                && org_filter.is_none_or(|o| orgs_match(core, &record.org_id, o))
-        })
-        .map(summarize_thread)
+    let records: Vec<PeerThreadRecord> = {
+        let stored = core.peer().a2a.stored.locked();
+        stored
+            .threads
+            .values()
+            .filter(|record| {
+                project_filter.is_none_or(|p| normalize_folder_key(&record.bound_folder) == p)
+                    && org_filter.is_none_or(|o| orgs_match(core, &record.org_id, o))
+            })
+            .cloned()
+            .collect()
+    };
+    let mut out: Vec<A2AThreadSummary> = records
+        .iter()
+        .map(|record| summarize_thread(core, record))
         .collect();
     out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     out
@@ -365,7 +500,7 @@ pub(crate) fn control_thread(
     if thread_id.is_empty() {
         return Err("threadId is required".into());
     }
-    let summary = {
+    let updated_record = {
         let mut stored = core.peer().a2a.stored.locked();
         let Some(record) = stored.threads.get_mut(thread_id) else {
             return Err(format!("Unknown thread `{thread_id}`"));
@@ -377,10 +512,11 @@ pub(crate) fn control_thread(
             A2AThreadAction::Escalate => A2AThreadState::Escalated,
         };
         record.updated_at = epoch_ms();
-        let summary = summarize_thread(record);
+        let cloned = record.clone();
         core.peer().a2a.kept.save_soon(&*stored);
-        summary
+        cloned
     };
+    let summary = summarize_thread(core, &updated_record);
     core.changed(What::Read(Topic::Boards));
     Ok(summary)
 }
@@ -393,16 +529,81 @@ pub(crate) fn thread_feed(
     if thread_id.is_empty() {
         return Err("threadId is required".into());
     }
-    let stored = core.peer().a2a.stored.locked();
-    let Some(record) = stored.threads.get(thread_id) else {
-        return Err(format!("Unknown thread `{thread_id}`"));
+    let record = {
+        let stored = core.peer().a2a.stored.locked();
+        let Some(record) = stored.threads.get(thread_id) else {
+            return Err(format!("Unknown thread `{thread_id}`"));
+        };
+        record.clone()
     };
+    let events = core.peer().ledger.a2a_events_for_thread(
+        &record.scope_id,
+        record.work_id.as_deref(),
+        &record.thread_id,
+    );
+    let rows: Vec<ChatMessage> = events
+        .into_iter()
+        .map(|ev| {
+            let from_peer = ev.body.actor.member_id == record.peer_member;
+            let text = ev.body.text.unwrap_or_else(|| ev.body.summary.clone());
+            let named = ev
+                .body
+                .actor
+                .agent
+                .as_deref()
+                .filter(|a| !a.trim().is_empty())
+                .map(|agent_name| NamedAgent {
+                    agent_id: ev.body.actor.member_id.clone(),
+                    name: agent_name.to_owned(),
+                    cli: None,
+                    face: None,
+                })
+                .into_iter()
+                .collect();
+            ChatMessage {
+                id: ev.event_id.clone(),
+                role: if from_peer {
+                    ChatRole::User
+                } else {
+                    ChatRole::Assistant
+                },
+                prompt_id: None,
+                parts: vec![ChatPart::Text {
+                    id: format!("{}:text", ev.event_id),
+                    text,
+                    md: None,
+                    cut_bytes: None,
+                }],
+                attachments: Vec::new(),
+                context: Vec::new(),
+                spans: Vec::new(),
+                letters: Vec::new(),
+                sent_at: Some(ev.created_at_ms),
+                ended_at: Some(ev.created_at_ms),
+                opens_turn: None,
+                meta: None,
+                fold: None,
+                team: None,
+                chips: Vec::new(),
+                named,
+                left_out: Vec::new(),
+                from_event: Some(ev.seq),
+                ask: None,
+            }
+        })
+        .collect();
+    let agent_id = record.session_agent_id.clone();
+    let running = agent_running(core, agent_id.as_deref());
+    let tainted = agent_id
+        .as_deref()
+        .is_some_and(|id| core.space().taint().external_chat(id).is_some());
+    let thread = summarize_thread(core, &record);
     Ok(A2AThreadFeed {
-        thread: summarize_thread(record),
-        agent_id: None,
-        running: false,
-        tainted: false,
-        rows: Vec::new(),
+        thread,
+        agent_id,
+        running,
+        tainted,
+        rows,
         subagents: BTreeMap::new(),
         older_before: None,
         spend_usd: 0.0,
@@ -462,7 +663,7 @@ pub(crate) async fn thread_reply(
         max_turns: Some(record.max_turns),
         created_at_ms: epoch_ms(),
     };
-    let _ = super::work_ledger::send_a2a_message(
+    let sent = super::work_ledger::send_a2a_message(
         core,
         &target,
         message,
@@ -470,8 +671,9 @@ pub(crate) async fn thread_reply(
         None,
     )
     .await?;
+    bind_thread_session(core, &record.thread_id, Some(&sent.work_id), None);
     core.changed(What::Read(Topic::Boards));
-    Ok(summarize_thread(&record))
+    Ok(summarize_thread(core, &record))
 }
 
 pub(crate) fn thread_stop(

@@ -439,7 +439,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
     await seedScopeEpoch(database, scopeId, ALICE, [BOB], 2);
     const scopeKey = randomBytes(32);
 
-    const workId = "wk_01RBAC001";
+    const workId = "wk_01RBAC00000001";
     const badAad = buildWorkItemAad({
       scopeId,
       epoch: 2,
@@ -511,14 +511,15 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
     });
     expect(createRes.status).toBe(201);
 
-    // Outsider Carol cannot read item, list scope, or read events.
+    // Outsider Carol gets uniform 404 on workId-addressed endpoints (no cross-tenant existence oracle)
+    // and 403 on scope-addressed listing.
     expect(
       (
         await app.request(`/v1/work-ledger/items/${workId}`, {
           headers: { authorization: `Bearer ${carolToken}` },
         })
       ).status,
-    ).toBe(403);
+    ).toBe(404);
     expect(
       (
         await app.request(
@@ -533,7 +534,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
           headers: { authorization: `Bearer ${carolToken}` },
         })
       ).status,
-    ).toBe(403);
+    ).toBe(404);
 
     // Epoch downgrade (epoch 2 -> epoch 1) is rejected.
     const downgradeAad = buildWorkItemAad({
@@ -561,7 +562,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
     });
     expect(downgradeRes.status).toBe(400);
 
-    // Revoking Bob immediately denies Bob read/write access.
+    // Revoking Bob immediately denies Bob read/write access (uniform 404 on workId endpoints).
     await database.db
       .updateTable("scope_members")
       .set({ revoked_at: new Date(), revoked_by: ALICE })
@@ -574,7 +575,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
           headers: { authorization: `Bearer ${bobToken}` },
         })
       ).status,
-    ).toBe(403);
+    ).toBe(404);
 
     // ServerExtension cloudStateScope.authorize overrides scope_members cleanly.
     const extension: ServerExtension = {
@@ -598,7 +599,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
     const extApp = testApp(database, undefined, { extension });
     await seedScopeEpoch(database, "project:acme:launch", ALICE, [], 1);
 
-    const extWorkId = "wk_01EXT001";
+    const extWorkId = "wk_01EXT000000001";
     const extAad = buildWorkItemAad({
       scopeId: "project:acme:launch",
       epoch: 1,
@@ -673,7 +674,7 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
       carolHostPeer.until("ready"),
     ]);
 
-    const workId = "wk_01LIVE001";
+    const workId = "wk_01LIVE00000001";
     const aad = buildWorkItemAad({
       scopeId,
       epoch: 1,
@@ -741,5 +742,487 @@ describe("Canonical E2EE Work Ledger (/v1/work-ledger)", () => {
         : [],
     );
     expect(carolWorkEvents).toHaveLength(0);
+  });
+
+  it("rejects writes to revoked epochs and rotate_required epochs with 409 (P0-1)", async () => {
+    const scopeId = "org:epoch-guard";
+    await seedScopeEpoch(database, scopeId, ALICE, [BOB], 1);
+    const scopeKey = randomBytes(32);
+
+    const workId = "wk_01EPOCHGUARD01";
+    const aad1 = buildWorkItemAad({ scopeId, epoch: 1, workId, version: 1 });
+    const sealed1 = await sealJson(scopeKey, aad1, { title: "Epoch 1 item" });
+    const create1 = await app.request("/v1/work-ledger/items", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        workId,
+        scopeId,
+        epoch: 1,
+        ciphertext: sealed1.ciphertext,
+        nonce: sealed1.nonce,
+        aad: aad1,
+      }),
+    });
+    expect(create1.status).toBe(201);
+
+    // Mark epoch 1 rotate_required = true -> create, update, and event append must fail with 409.
+    await database.db
+      .updateTable("scope_epochs")
+      .set({ rotate_required: true })
+      .where("scope_id", "=", scopeId)
+      .where("epoch", "=", 1)
+      .execute();
+
+    const blockedWorkId = "wk_01EPOCHBLOCKED";
+    const blockedAad = buildWorkItemAad({
+      scopeId,
+      epoch: 1,
+      workId: blockedWorkId,
+      version: 1,
+    });
+    const blockedSealed = await sealJson(scopeKey, blockedAad, {
+      title: "Blocked",
+    });
+    expect(
+      (
+        await app.request("/v1/work-ledger/items", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            workId: blockedWorkId,
+            scopeId,
+            epoch: 1,
+            ciphertext: blockedSealed.ciphertext,
+            nonce: blockedSealed.nonce,
+            aad: blockedAad,
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    const patchV2Aad = buildWorkItemAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      version: 2,
+    });
+    const patchV2Sealed = await sealJson(scopeKey, patchV2Aad, {
+      title: "Blocked patch",
+    });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}`, {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            expectedVersion: 1,
+            epoch: 1,
+            ciphertext: patchV2Sealed.ciphertext,
+            nonce: patchV2Sealed.nonce,
+            aad: patchV2Aad,
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    // Rotate to epoch 2 -> writes citing superseded epoch 1 still fail with 409.
+    await database.db
+      .updateTable("scope_epochs")
+      .set({ rotate_required: false })
+      .where("scope_id", "=", scopeId)
+      .where("epoch", "=", 1)
+      .execute();
+    await seedScopeEpoch(database, scopeId, ALICE, [BOB], 2);
+
+    const evAad = buildWorkEventAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      eventId: "ev_stale_epoch_1",
+    });
+    const evSealed = await sealJson(scopeKey, evAad, { text: "Stale epoch" });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: "ev_stale_epoch_1",
+            epoch: 1,
+            kind: "comment",
+            ciphertext: evSealed.ciphertext,
+            nonce: evSealed.nonce,
+            aad: evAad,
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    // Writing with the active epoch 2 succeeds.
+    const patchEpoch2Aad = buildWorkItemAad({
+      scopeId,
+      epoch: 2,
+      workId,
+      version: 2,
+    });
+    const patchEpoch2Sealed = await sealJson(scopeKey, patchEpoch2Aad, {
+      title: "Rotated",
+    });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}`, {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            expectedVersion: 1,
+            epoch: 2,
+            ciphertext: patchEpoch2Sealed.ciphertext,
+            nonce: patchEpoch2Sealed.nonce,
+            aad: patchEpoch2Aad,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it("preserves shared org work_items and work_events when a former user is purged (P0-2)", async () => {
+    const scopeId = "org:survives-purge";
+    await seedScopeEpoch(database, scopeId, ALICE, [BOB], 1);
+    const scopeKey = randomBytes(32);
+
+    const workId = "wk_01SURVIVESPURGE";
+    const itemAad = buildWorkItemAad({ scopeId, epoch: 1, workId, version: 1 });
+    const sealedItem = await sealJson(scopeKey, itemAad, {
+      title: "Org roadmap",
+    });
+    const evId = "ev_purge_001";
+    const evAad = buildWorkEventAad({
+      scopeId,
+      epoch: 1,
+      workId,
+      eventId: evId,
+    });
+    const sealedEv = await sealJson(scopeKey, evAad, { body: "Initial" });
+
+    const createRes = await app.request("/v1/work-ledger/items", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        workId,
+        scopeId,
+        epoch: 1,
+        ownerUserId: BOB,
+        ciphertext: sealedItem.ciphertext,
+        nonce: sealedItem.nonce,
+        aad: itemAad,
+        initialEvent: {
+          eventId: evId,
+          kind: "created",
+          ciphertext: sealedEv.ciphertext,
+          nonce: sealedEv.nonce,
+          aad: evAad,
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+
+    // Purge Bob's user account -> org work_items and work_events must survive intact!
+    await database.db.deleteFrom("users").where("id", "=", BOB).execute();
+
+    const aliceGet = await app.request(`/v1/work-ledger/items/${workId}`, {
+      headers: { authorization: `Bearer ${aliceToken}` },
+    });
+    expect(aliceGet.status).toBe(200);
+    const survived = await body(aliceGet, "WorkLedgerItem");
+    expect(survived.creatorUserId).toBe(BOB);
+    expect(survived.ownerUserId).toBeNull();
+    expect(survived.requesterUserId).toBeNull();
+
+    const aliceEvents = await app.request(
+      `/v1/work-ledger/items/${workId}/events`,
+      { headers: { authorization: `Bearer ${aliceToken}` } },
+    );
+    expect(aliceEvents.status).toBe(200);
+    const evList = await body(aliceEvents, "WorkLedgerEventListResponse");
+    expect(evList.events).toHaveLength(1);
+    expect(evList.events[0]?.actorUserId).toBe(BOB);
+  });
+
+  it("masks cross-tenant workId existence and rejects unsafe event deduplication (P1-1, P1-2, P1-3)", async () => {
+    const aliceScope = "org:tenant-alpha";
+    const carolScope = "org:tenant-gamma";
+    await seedScopeEpoch(database, aliceScope, ALICE, [BOB], 1);
+    await seedScopeEpoch(database, carolScope, CAROL, [], 1);
+    const scopeKey = randomBytes(32);
+
+    const workId = "wk_01CROSSORACLES1";
+    const aad = buildWorkItemAad({
+      scopeId: aliceScope,
+      epoch: 1,
+      workId,
+      version: 1,
+    });
+    const sealed = await sealJson(scopeKey, aad, { title: "Private item" });
+    expect(
+      (
+        await app.request("/v1/work-ledger/items", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            workId,
+            scopeId: aliceScope,
+            epoch: 1,
+            ciphertext: sealed.ciphertext,
+            nonce: sealed.nonce,
+            aad,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // P1-1: Carol probing Alice's workId vs a nonexistent workId gets identical 404 shape.
+    const existingProbe = await app.request(`/v1/work-ledger/items/${workId}`, {
+      headers: { authorization: `Bearer ${carolToken}` },
+    });
+    const missingProbe = await app.request(
+      `/v1/work-ledger/items/wk_01NONEXISTENT99`,
+      { headers: { authorization: `Bearer ${carolToken}` } },
+    );
+    expect(existingProbe.status).toBe(404);
+    expect(missingProbe.status).toBe(404);
+
+    // P1-1: Carol attempting PATCH / POST events on Alice's workId gets 404 (never acquires FOR UPDATE).
+    const carolPatchAad = buildWorkItemAad({
+      scopeId: aliceScope,
+      epoch: 1,
+      workId,
+      version: 2,
+    });
+    const carolPatchSealed = await sealJson(scopeKey, carolPatchAad, {
+      title: "Nope",
+    });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}`, {
+          method: "PATCH",
+          headers: {
+            authorization: `Bearer ${carolToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            expectedVersion: 1,
+            epoch: 1,
+            ciphertext: carolPatchSealed.ciphertext,
+            nonce: carolPatchSealed.nonce,
+            aad: carolPatchAad,
+          }),
+        })
+      ).status,
+    ).toBe(404);
+
+    // P1-1: Cross-tenant create collision masks existence with 400 (not 409).
+    const carolCreateAad = buildWorkItemAad({
+      scopeId: carolScope,
+      epoch: 1,
+      workId,
+      version: 1,
+    });
+    const carolCreateSealed = await sealJson(scopeKey, carolCreateAad, {
+      title: "Collision probe",
+    });
+    expect(
+      (
+        await app.request("/v1/work-ledger/items", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${carolToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            workId,
+            scopeId: carolScope,
+            epoch: 1,
+            ciphertext: carolCreateSealed.ciphertext,
+            nonce: carolCreateSealed.nonce,
+            aad: carolCreateAad,
+          }),
+        })
+      ).status,
+    ).toBe(400);
+
+    // P1-2: Event deduplication rejects mismatched actor, kind, or conflicting itemUpdate with 409.
+    const evId = "ev_dedup_strict_1";
+    const evAad = buildWorkEventAad({
+      scopeId: aliceScope,
+      epoch: 1,
+      workId,
+      eventId: evId,
+    });
+    const evSealed = await sealJson(scopeKey, evAad, { body: "Comment 1" });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: evId,
+            epoch: 1,
+            kind: "comment",
+            ciphertext: evSealed.ciphertext,
+            nonce: evSealed.nonce,
+            aad: evAad,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // Different actor (Bob) reusing Alice's eventId -> 409.
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${bobToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: evId,
+            epoch: 1,
+            kind: "comment",
+            ciphertext: evSealed.ciphertext,
+            nonce: evSealed.nonce,
+            aad: evAad,
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    // Same actor (Alice) reusing eventId with different kind -> 409.
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: evId,
+            epoch: 1,
+            kind: "status_changed",
+            ciphertext: evSealed.ciphertext,
+            nonce: evSealed.nonce,
+            aad: evAad,
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    // Same actor reusing eventId while attaching an unapplied itemUpdate -> 409.
+    const updAad = buildWorkItemAad({
+      scopeId: aliceScope,
+      epoch: 1,
+      workId,
+      version: 2,
+    });
+    const updSealed = await sealJson(scopeKey, updAad, { title: "Updated" });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: evId,
+            epoch: 1,
+            kind: "comment",
+            ciphertext: evSealed.ciphertext,
+            nonce: evSealed.nonce,
+            aad: evAad,
+            itemUpdate: {
+              expectedVersion: 1,
+              epoch: 1,
+              status: "done",
+              ciphertext: updSealed.ciphertext,
+              nonce: updSealed.nonce,
+              aad: updAad,
+            },
+          }),
+        })
+      ).status,
+    ).toBe(409);
+
+    // P1-3: Freeze Bob -> Bob receives zero work_ledger.changed events in DB events table.
+    await database.db
+      .updateTable("users")
+      .set({ frozen_at: new Date() })
+      .where("id", "=", BOB)
+      .execute();
+    await database.db.deleteFrom("events").where("user_id", "=", BOB).execute();
+
+    const evId2 = "ev_frozen_check_2";
+    const evAad2 = buildWorkEventAad({
+      scopeId: aliceScope,
+      epoch: 1,
+      workId,
+      eventId: evId2,
+    });
+    const evSealed2 = await sealJson(scopeKey, evAad2, {
+      body: "After freeze",
+    });
+    expect(
+      (
+        await app.request(`/v1/work-ledger/items/${workId}/events`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${aliceToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            eventId: evId2,
+            epoch: 1,
+            kind: "comment",
+            ciphertext: evSealed2.ciphertext,
+            nonce: evSealed2.nonce,
+            aad: evAad2,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    const bobEvents = await database.db
+      .selectFrom("events")
+      .selectAll()
+      .where("user_id", "=", BOB)
+      .where("type", "=", WORK_LEDGER_EVENT_TYPE)
+      .execute();
+    expect(bobEvents).toHaveLength(0);
   });
 });

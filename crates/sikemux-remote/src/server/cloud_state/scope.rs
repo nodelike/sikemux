@@ -112,14 +112,14 @@ impl ScopeKeyManager {
             .ok_or_else(|| CoreError::from("KT state missing after verification"))
     }
 
-    /// Ensures an org-project (or any shared) scope has an active, up-to-date epoch synced with
-    /// the server's authorized member list (`GET /v1/cloud-state/scopes/:scopeId/members`):
+    /// Ensures any shared scope (`project:*`, `org:*`, `space:*`) has an active, up-to-date epoch
+    /// synced with the server's authorized member list (`GET /v1/cloud-state/scopes/:scopeId/members`):
     /// - Bootstraps epoch 1 if no epoch exists yet, wrapping all KT-verified authorized members.
     /// - Rotates `epoch -> epoch + 1` (`share_history = false`) if `rotate_required` is set,
     ///   wrapping strictly the remaining KT-verified authorized members.
     /// - Adds missing epoch wraps (`PUT .../wraps`) for any newly authorized KT-verified member
     ///   (e.g. a newly granted teammate or guest) so they can decrypt without forcing rotation.
-    pub async fn ensure_org_project_epoch(
+    pub async fn ensure_shared_scope_epoch(
         &mut self,
         api: &dyn CloudStateApi,
         scope_id: &str,
@@ -224,6 +224,38 @@ impl ScopeKeyManager {
         }
 
         Ok((latest.epoch, key))
+    }
+
+    /// Alias preserved for org-project callers; delegates to `ensure_shared_scope_epoch`.
+    pub async fn ensure_org_project_epoch(
+        &mut self,
+        api: &dyn CloudStateApi,
+        scope_id: &str,
+    ) -> CoreResult<(u32, EpochKey)> {
+        self.ensure_shared_scope_epoch(api, scope_id).await
+    }
+
+    /// Fast synchronous personal-scope write key lookup (zero network I/O).
+    pub fn cached_personal_write_key(&self, scope_id: &str) -> Option<(u32, ScopeSealKey)> {
+        if scope_id == self.session.personal_scope_id() {
+            Some((
+                self.session.generation,
+                ScopeSealKey::Personal(self.session.personal_kek.clone()),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Fast synchronous cached read key lookup for `(scope_id, epoch)` (zero network I/O).
+    pub fn cached_read_key(&self, scope_id: &str, epoch: u32) -> Option<ScopeSealKey> {
+        if scope_id == self.session.personal_scope_id() {
+            return Some(ScopeSealKey::Personal(self.session.personal_kek.clone()));
+        }
+        self.epoch_keys
+            .get(&(scope_id.to_owned(), epoch))
+            .cloned()
+            .map(ScopeSealKey::Shared)
     }
 
     /// Returns the active `(epoch, ScopeSealKey)` for writing new objects in `scope_id`.

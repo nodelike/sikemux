@@ -2,7 +2,7 @@
 //! multi-teammate integration tests (CAS conflicts, ScopeEpoch RBAC, zero-plaintext,
 //! and `/v1/live` sync receipts).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use sikemux_accounts::protocol::{ErrorCode, ErrorDetail};
@@ -23,6 +23,8 @@ struct Inner {
     members: HashMap<String, BTreeSet<String>>,
     /// Existing epochs per `scope_id`.
     epochs: HashMap<String, BTreeSet<u32>>,
+    /// Scopes whose latest epoch has `rotate_required = true`.
+    rotate_required: HashSet<String>,
     /// Canonical items indexed by `work_id`.
     items: BTreeMap<String, WorkLedgerItem>,
     /// Append-only events indexed by `work_id`.
@@ -52,10 +54,29 @@ impl Inner {
             .is_some_and(|set| set.contains(user_id))
     }
 
-    fn has_epoch(&self, scope_id: &str, epoch: u32) -> bool {
-        self.epochs
+    fn active_write_epoch(&self, scope_id: &str, epoch: u32) -> Result<(), WorkLedgerClientError> {
+        let Some(latest) = self
+            .epochs
             .get(scope_id)
-            .is_some_and(|set| set.contains(&epoch))
+            .and_then(|set| set.iter().next_back().copied())
+        else {
+            return Err(WorkLedgerClientError::InvalidInput(
+                "scope epoch does not exist".into(),
+            ));
+        };
+        if self.rotate_required.contains(scope_id) {
+            return Err(WorkLedgerClientError::Http {
+                status: 409,
+                message: "scope requires epoch rotation before accepting writes".into(),
+            });
+        }
+        if epoch != latest {
+            return Err(WorkLedgerClientError::Http {
+                status: 409,
+                message: format!("epoch {epoch} is not the active write epoch ({latest})"),
+            });
+        }
+        Ok(())
     }
 
     fn recipients(&self, scope_id: &str) -> Vec<String> {
@@ -104,9 +125,20 @@ impl MockWorkLedgerServer {
                 .entry(scope_id.to_owned())
                 .or_default()
                 .insert(epoch);
+            guard.rotate_required.remove(scope_id);
             let set = guard.members.entry(scope_id.to_owned()).or_default();
             for member in members {
                 set.insert((*member).to_owned());
+            }
+        }
+    }
+
+    pub fn set_rotate_required(&self, scope_id: &str, required: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if required {
+                guard.rotate_required.insert(scope_id.to_owned());
+            } else {
+                guard.rotate_required.remove(scope_id);
             }
         }
     }
@@ -213,19 +245,14 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                     "not an active scope member".into(),
                 ));
             }
-            if !guard.has_epoch(&request.scope_id, request.epoch) {
-                return Err(WorkLedgerClientError::InvalidInput(
-                    "scope epoch does not exist".into(),
-                ));
-            }
+            guard.active_write_epoch(&request.scope_id, request.epoch)?;
             if let Some(existing) = guard.items.get(&request.work_id) {
                 if existing.scope_id == request.scope_id {
                     return Err(conflict_err(existing, 0));
                 }
-                return Err(WorkLedgerClientError::Http {
-                    status: 409,
-                    message: "workId already exists".into(),
-                });
+                return Err(WorkLedgerClientError::InvalidInput(
+                    "invalid or unavailable workId".into(),
+                ));
             }
             let expected_aad =
                 build_work_item_aad(&request.scope_id, request.epoch, &request.work_id, 1)
@@ -330,10 +357,22 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                     "not an active scope member".into(),
                 ));
             }
+            let server_time = format!(
+                "2027-01-01T00:00:{:02}.{:03}Z",
+                (guard.clock_seq / 1000) % 60,
+                guard.clock_seq % 1000
+            );
             let mut items: Vec<WorkLedgerItem> = guard
                 .items
                 .values()
                 .filter(|item| item.scope_id == scope_id)
+                .filter(|item| {
+                    query
+                        .since
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|since| item.updated_at.as_str() >= since)
+                })
                 .filter(|item| {
                     query
                         .owner_user_id
@@ -361,14 +400,32 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                     .cmp(&a.updated_at)
                     .then_with(|| b.work_id.cmp(&a.work_id))
             });
-            if let Some(limit) = query.limit {
-                items.truncate(limit.clamp(1, 100) as usize);
+            if let Some(cursor) = query.cursor.as_deref().filter(|c| !c.is_empty()) {
+                if let Some((cursor_ts, cursor_id)) = cursor.split_once('|') {
+                    items.retain(|it| {
+                        it.updated_at.as_str() < cursor_ts
+                            || (it.updated_at.as_str() == cursor_ts
+                                && it.work_id.as_str() < cursor_id)
+                    });
+                }
             }
+            let limit = query.limit.unwrap_or(50).clamp(1, 100) as usize;
+            let has_more = items.len() > limit;
+            if has_more {
+                items.truncate(limit);
+            }
+            let next_cursor = if has_more {
+                items
+                    .last()
+                    .map(|last| format!("{}|{}", last.updated_at, last.work_id))
+            } else {
+                None
+            };
             Ok(WorkLedgerItemListResponse {
                 scope_id: scope_id.to_owned(),
                 items,
-                next_cursor: None,
-                server_time: "2027-01-01T00:00:00.000Z".into(),
+                next_cursor,
+                server_time,
             })
         })
     }
@@ -385,9 +442,7 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 .get(work_id)
                 .ok_or_else(|| WorkLedgerClientError::NotFound(work_id.to_owned()))?;
             if !guard.is_member(&item.scope_id, &self.user_id) {
-                return Err(WorkLedgerClientError::Forbidden(
-                    "not an active scope member".into(),
-                ));
+                return Err(WorkLedgerClientError::NotFound(work_id.to_owned()));
             }
             Ok(item.clone())
         })
@@ -411,19 +466,17 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 .cloned()
                 .ok_or_else(|| WorkLedgerClientError::NotFound(work_id.to_owned()))?;
             if !guard.is_member(&existing.scope_id, &self.user_id) {
-                return Err(WorkLedgerClientError::Forbidden(
-                    "not an active scope member".into(),
-                ));
+                return Err(WorkLedgerClientError::NotFound(work_id.to_owned()));
             }
             if existing.version != request.expected_version {
                 return Err(conflict_err(&existing, request.expected_version));
             }
-            if request.epoch < existing.epoch || !guard.has_epoch(&existing.scope_id, request.epoch)
-            {
+            if request.epoch < existing.epoch {
                 return Err(WorkLedgerClientError::InvalidInput(
                     "invalid or downgraded scope epoch".into(),
                 ));
             }
+            guard.active_write_epoch(&existing.scope_id, request.epoch)?;
             let next_version = existing.version.saturating_add(1);
             let expected_aad =
                 build_work_item_aad(&existing.scope_id, request.epoch, work_id, next_version)
@@ -494,9 +547,7 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 .cloned()
                 .ok_or_else(|| WorkLedgerClientError::NotFound(work_id.to_owned()))?;
             if !guard.is_member(&existing.scope_id, &self.user_id) {
-                return Err(WorkLedgerClientError::Forbidden(
-                    "not an active scope member".into(),
-                ));
+                return Err(WorkLedgerClientError::NotFound(work_id.to_owned()));
             }
             if let Some(prior) = guard
                 .events
@@ -504,18 +555,33 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 .and_then(|list| list.iter().find(|ev| ev.event_id == request.event_id))
                 .cloned()
             {
+                if prior.actor_user_id != self.user_id
+                    || prior.kind != request.kind
+                    || prior.epoch != request.epoch
+                    || prior.aad != request.aad
+                {
+                    return Err(WorkLedgerClientError::Http {
+                        status: 409,
+                        message: "event already exists with different actor or metadata".into(),
+                    });
+                }
+                if let Some(upd) = &request.item_update {
+                    if existing.version <= upd.expected_version {
+                        return Err(conflict_err(&existing, upd.expected_version));
+                    }
+                }
                 return Ok(WorkLedgerEventAppendResponse {
                     event: prior,
                     item: existing,
                     deduplicated: true,
                 });
             }
-            if request.epoch < existing.epoch || !guard.has_epoch(&existing.scope_id, request.epoch)
-            {
+            if request.epoch < existing.epoch {
                 return Err(WorkLedgerClientError::InvalidInput(
                     "invalid or downgraded scope epoch".into(),
                 ));
             }
+            guard.active_write_epoch(&existing.scope_id, request.epoch)?;
             let expected_ev_aad = build_work_event_aad(
                 &existing.scope_id,
                 request.epoch,
@@ -533,11 +599,12 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 if existing.version != upd.expected_version {
                     return Err(conflict_err(&existing, upd.expected_version));
                 }
-                if upd.epoch < existing.epoch || !guard.has_epoch(&existing.scope_id, upd.epoch) {
+                if upd.epoch < existing.epoch {
                     return Err(WorkLedgerClientError::InvalidInput(
                         "invalid itemUpdate epoch".into(),
                     ));
                 }
+                guard.active_write_epoch(&existing.scope_id, upd.epoch)?;
                 let next_version = existing.version.saturating_add(1);
                 let expected_item_aad =
                     build_work_item_aad(&existing.scope_id, upd.epoch, work_id, next_version)
@@ -624,9 +691,7 @@ impl WorkLedgerApi for MockWorkLedgerClient {
                 .get(work_id)
                 .ok_or_else(|| WorkLedgerClientError::NotFound(work_id.to_owned()))?;
             if !guard.is_member(&item.scope_id, &self.user_id) {
-                return Err(WorkLedgerClientError::Forbidden(
-                    "not an active scope member".into(),
-                ));
+                return Err(WorkLedgerClientError::NotFound(work_id.to_owned()));
             }
             let min_seq = after_seq.unwrap_or(0);
             let max_items = limit.unwrap_or(50).clamp(1, 100) as usize;
