@@ -1,1 +1,199 @@
-Written by scripts/stamp-nightly.sh for nightlies and scripts/promote.sh for stable releases.
+# Sikemux v0.6.11
+
+Promoted from `v0.6.11-nightly.294`.
+
+## What's New
+
+- macOS: keep mod and native view arrow keys out of chat composer
+- Make Safe `<->` YOLO permission mode switching instant end-to-end
+- Permissions: clear superseded multi-window modes, worker drop pending, and secondary RPC barriers
+- Accounts: resolve and persist Keychain-backed Antigravity names
+- Chat: wake one-shot triggers promptly and service steers during compaction
+- Guard edit compaction wait, steered slash commands, and after-turn FIFO
+- Core: roll back hung updates and cap/abort deadlocked watchdog
+- Harden hung-update rollback locking, PID guards, and watchdog sleep resilience
+- Core: avoid unit-value let binding on non-macOS handover path
+- Fix sandboxed process_start breaking scripts/bin/cargo on macOS
+- Default folderless projects to repo-free and scrub git bias from prompts
+- Timed reminders now push to your paired phone via APNs/FCM when your host is asleep or offline, without double-notifying when awake
+- Harden push reminders across PII scrubbing, routing, and dispatch
+- Core: prevent Gmail history overflow drops and HubSpot/Stripe starvation
+- Fix runaway macOS WebKit WebContent memory and CPU leaks on teardown
+- Gate reused Preview navigations and release PicturerSlot on cancellation
+- Arm Preview LoadGate after navigate_after and double-check CardPool reap
+- The line under the composer stays on one row at any width, and a chat's watchers and scheduled runs show as one count
+- Shorten the branch before the account under the composer
+- Leave out what a narrow composer's line can do without
+- Broadcast permission policy lock state and close policy bypass gaps
+- Harden permission policy clamps, live-session fail-closed rebind, and view cache
+- Fix session clamp sync, Ed25519 cache TOCTOU, and set_config re-check
+- In Quiet, a working turn shows its thinking and tool calls streaming in a small window under `Working`; press the line to open all of it
+- Show live lines at once behind other apps and fade every cut line
+- Let an invite name groups and projects in the protocol
+- On self-hosted servers, shared page links open full window, without the Sikemux bar
+- Plan limits shows a meter for every limit and how many resets an account has left
+- Show that a Plan limits account opens
+- Tighten the Plan limits row chevron
+- The right rail shows plan limits at its foot again; press an account for every limit it has
+- Keep the account name whole in a tight limits row
+- Plan limits rows are one line an account in the rail; a signed-out account still shows whose it was
+- Give the account page's limits longer meters
+- Drop the tooltip from the Plan limits rail rows
+- Start the popover's limits under the agent's icon
+- The plan limits popover and account picker show first names
+- Line the USED heading up with its percents
+- Cut long model names in their middle on Plan limits
+- Drop the red dot from the Limits rows in the rail
+- Core: track live updating lifecycle on open asks
+- The first run installs and signs an agent in inside its tile
+- The first run goes on once one agent is ready, even while another installs
+- Keep Escape in an open popover, not the chat under it
+- Allow workspace loopback IPC in sandboxed processes and explain EPERM
+- Tighten loopback EPERM heuristic, hint copy, and own_ports fail-closed
+- Sim: show a resized Android emulator without its black bars
+- Asks show when their agent is updating them, and Answer anyway answers without waiting for the new version
+- Translate the words on asks being updated
+- Quiet only what an updating ask makes stale
+- Sim: harden Android emulator crop bounds, cleanup, and buffering
+- Validate share app_origin, preserve synced server metadata, align bundles
+- Fix core async stall, disconnect backlog, and stale composer error
+- Fix audit races in worktree cuts, root_commit cache, and WatchView
+- Detect Turbopack loopback IPC blocks and 127.0.0.0/8 aliases
+- Auto-send in-chat connector sign-in cards on auth expiry and asks
+- Fix cross-worktree edit attribution bleed and post-/compact tool hiding
+- Acp,collisions: harden compact cancel/adoption and collision filters
+- Core: preserve original account profile when reopening closed agents
+- Fix resumed account restoration edge cases and refusal handling
+- Reduce cold serde_json and Tokio task monomorphization in macOS release
+- process_start now supports `loopbackPorts` (one-tap per-project localhost port approval inside the sandbox) and `uncontained: true` (one-time unsandboxed launch…
+- Harden server remove lifecycle, slug rebind guards, and ETag sync
+- Await agent OS exit and Windows job drain on chat stops
+- Process: harden cgroup leaf, Windows job pruning, and Unix unrelease
+- Dragging or picking files from macOS privacy-protected folders such as Desktop, Documents, or Downloads now stages a readable copy for local chats…
+- Chat,opencode: harden attachment staging and error probe
+- Keep workspace menu rows inside the switcher card
+- Hide online counts for workspaces out of reach
+- Leave online counts out of a narrow workspace menu
+- Pdf: open Desk PDFs at top of page 1
+- Space the tab rail's folded headings evenly
+- Supervise macOS sikemux-notch helper with auto-restart and exit logging
+- Use Notch::new() to avoid unit-struct Default lint on Linux
+- Format spawn_blocking_detached call in notch.rs
+- Harden notch stop PID guard, freeze/thaw recovery, and leave flush
+- Fix notch executable path match and preserve DeferredExit on thaw
+- Chat,fold: keep large trigger turns folded across reload and paging
+- Fix mid-turn page_of live/failed settling, forward guard, and awaiting
+- Allow Vault payment cards across sites with per-site approval
+- Harden Vault Payments target validation and prompt sanitization
+- Tighten Vault Payments host parser against slashes, wildcards, and schemes
+- Antigravity: suppress unknown model key burst on offline retries
+- Repo: surface land-check failure lines and report post-rebase SHAs
+- Fold: resolve tool arg aliases and safe fallback subjects
+- Harden tool-row fallback redaction, parse caps, and precedence
+- Close remaining tool-row redaction, namespaced input, and parser edge cases
+- Browser: skip selectContents on focused cross-origin frames
+- Fold: treat bare tab routing args as noise in fallback subjects
+- Whats-new: bundle range history, contributors, and host sync
+- Whats-new: address Tier 2 audit P1 and P2 hardening findings
+- A hidden rail that is sliding away comes back only when the pointer reaches the window's edge
+- Core: enforce symmetric Home/Work Space guard and one-way Rule #83
+- Core: harden cross-Space remote, memory, and taint boundaries
+- Core: enforce memory write boundaries on bring_back, labelled, and cross-store supersedes
+- Sandbox: prevent bogus loopbackPorts prompts for server listen ports
+- The Swarm page and ⌘⇧M are gone
+- Fold,chat: keep cut-off thinking folds shut with a chevron
+- Incoming worker reports, triggers, agent messages…
+- Preserve person prompt_until across turn boundaries and back off closed chat
+- Agent spawn now supports batch `tasks` with auto-grouping, non-blocking spawn queueing, read-only lane separation…
+- Preserve closed/disconnected worker lineage in git_commit and target multi-repo paths
+- Harden lead_lineage validation, multi-repo worktree boundaries, and sibling push guards
+- Fix host CPU spin in warm-fold sweep and git subprocess storm
+- `sikemux.json` `landChecks` entries now accept an optional `timeoutSecs` (1–600, default 120) to give slower checks like cold Swift builds headroom
+- Core: preserve FirstFail barrier state across pending batch spawns
+- Core: consume batch slots on register, isolate retries by generation, skip pending_spawns persistence
+- Exclude placeholder ws: identities from git repo maps
+- Core: scope bare agent handle resolution to visible Spaces
+- Fix swarm safety unfreeze breaker, spend display, and remote spend freezes
+- Sandbox: allow scoped PTYs and self-loopback ports in managed processes
+- Sandbox: harden scoped PTY rules and mutex-guard self-loopback cursor
+- An ask's `Against it:` line now sits inside the recommended option, under its reason
+- Calls: keep an ask's row as it is while it is updated
+- Calls: fit an updating ask's row to the room it has
+- Calls: show `updating` in narrower ask rows
+- Calls: let `updating` leave when the bell's dots stand alone
+- Calls: keep the bell and put the dots where the time was
+- Notch: stop the open list hanging with many agents
+- Pass Sikemux session env and auth token in ACP mcp_servers[].env
+- Harden ACP tools token lifecycle and session env handling
+- Notch: keep the working grid's shape on 1x displays
+- Fix agent-tools:check multiline dispatch match and regenerate tool tables
+- Enforce viewer read-only checks on `git_commit` and write-mode Git/PR connector actions…
+- Rbac: use raw agent_id on post-queue checks and discard refused bundles
+- App: draw the working mark crisply on displays that are not Retina
+- In Quiet, thinking-only turns now fold shut behind `Worked for Ns` with a disclosure chevron just like turns with tool calls…
+- Show Space `@Chief` teammates in the tab rail
+- Approval links open a page where someone outside can read the files, reply, approve, ask for changes or forward the link
+- On an approval link, phones show the outcome under the files and keep Sign in, and a link that was cut short says so
+- Remove the `loopbackPorts` parameter from `process_start` and the "Allow localhost" approval modal
+- Trim release binary bloat for 40 MiB updater budget
+- Hosts: preserve YOLO on remote read-only spawns and transfers
+- Updater: add zstd --long=27 macOS updates with dual-publish
+- Updater: remove verify-release SIGPIPE and loopback HTTP in fetch
+- Trim Cargo dependency and feature leaks across host, app, and mobile
+- Fix raster dimension bounds and JPEG RGB decoding in sikemux-host
+- Policy: atomic corrupt flag, remaining refresh hooks, backoff clamp
+- Policy: snapshot corrupt flag inside policy mutex and guard cold load
+- Fix self-hosted A2A v2 key trust, routing, and dead-drop delivery
+- A2A,policy,live: address Tier 2 audit P0/P1/P2 findings for Wave 1B
+- Fix composer clipboard image paste stall and connection HoL blocking
+- Fix Tier 2 audit P0/P1/P2 findings for request dispatch and teardown
+- Fix request dispatch teardown, cancel lane deadlock, and control starvation
+- Split control/data request queues and guard FIFO cancellation
+- Fix: Wave 1 Batch C multi-server pairing, leak fixes, QUIC & sandbox
+- Core,remote,sandbox: address Tier 2 re-audit P0/P1/P2 findings
+- Core,remote: gate Cloud vault/SSH setup RPCs and EE device wake
+- Core: close remaining cross-server Owner RPC, stash, and share leaks
+- Fix AttachFile error precedence in sikemux-core requests
+- Add shared cross-repo golden vectors and TS/Rust parity CI gates
+- Appearance has a "See-through chat boxes" slider under Backdrop strength
+- Add server-backed E2EE person-scoped asks inbox (Wave 2 Track 1A)
+- Fix macOS composer typing lockup from parked WKWebView responder leak
+- Serialize per-agent chat config RPCs on LaneKey::ChatConfig
+- Fix stale webview renders when overwriting artifacts in place
+- Fix per-key Ask thumbnail generations and tab reload ordering
+- Gate local model discovery off in throwaway cores and via env
+- Keep a chat's header the same in Focus mode
+- Add multi-server guardrails and unified EffectiveExecutionPolicy
+- Close remaining Tier 2 re-audit P1 and P2 findings
+- Core: merge env_policy_override monotonically in yolo_policy
+- A2A: recover live UnknownKey inline with no-cache and sender retry
+- Add Rust E2EE person-scoped asks client and ghost-host sweeper
+- Harden ask-inbox crypto, isolation, CAS sync, and ghost sweeper
+- Implement Rust Cloud State CAS client, safe hydration, and EE project scopes
+- Fix Tier 2 audit P0/P1/P2 findings in Cloud State CAS and hydration
+- Fix re-audit P1/P2 bugs in cloud state hydration and CAS remap
+- who_wrote: resolve catalog-attached sibling repos
+- who_wrote: harden URL host/port checks, PR guards, and marker order
+- Keep permission and filed-bug cards inside narrow panes
+- Permission cards scroll together in a short pane, and a long command can be read with the keyboard
+- In a chat, Home and End also scroll a long command in a permission card
+- Keep a permission card in sight in the shortest pane
+- Permission requests in a chat are part of the message box, answers on the right
+- Keep short words and cut titles clear in permissions
+- Stand the permission scrollbar clear of the answers
+- Exec-policy: enforce device block A2A projection and egress sandbox
+- Linux: probe display server reachability before GPUI startup
+- Fix A2A work_request delivery status and double-@ prefixes
+- Fix Cmd+Enter in Ask reply composers without a local chat
+- Surface Antigravity backgrounded run_command calls as async tasks
+- The composer's account button shows the account's name
+- desktop_drive now defaults to auto delivery with compact e1..eN snapshots, unified target auto-wait, clipboard/image paste, and 1-shot verbs (open…
+- Fix final Tier 2 re-audit P1 and P2 findings
+- Fix checkDesktopAction phone-compat version tag for store CI
+- desktop_drive adds `win.ocr()`, automatic Vision OCR fallback in `win.clickText()`/`win.find()`…
+- Desktop: accept string sessionId in win.park and fail closed on park bounds
+- Desktop Drive `win.ocr()` now defaults to `accurate: true`, `desktop.open()` supports `{ activate: false, isolatedDesktop: true }` without stealing focus…
+- Desktop: fix off-Space lookup, macOS 14+ activate, and isolatedDesktop park
+- Desktop: harden off-Space park abort, fail-closed & restore guards
+- Desktop: use live AX frontmost PID and verify AXValue fill read-back
+- Fix Catalyst text input, foreground activation, and isolatedDesktop cleanup
