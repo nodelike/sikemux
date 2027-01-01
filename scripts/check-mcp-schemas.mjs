@@ -19,46 +19,49 @@ function familyAction(family, toolName) {
 
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 const families = Array.isArray(manifest.families) ? manifest.families : [];
-const tools = (manifest.tools ?? []).filter((tool) => isOffered(tool.offered));
+const allOffered = (manifest.tools ?? []).filter((tool) =>
+  isOffered(tool.offered),
+);
+const eagerTools = allOffered.filter((tool) => !tool.gatewayOnly);
 
-const declarations = [];
-const merged = new Set();
-
-for (const tool of tools) {
-  const family = families.find((f) => familyAction(f, tool.name) !== null);
-  if (family) {
-    if (merged.has(family.name)) continue;
-    merged.add(family.name);
-    const lines = [family.description ?? ""];
-    for (const candidate of tools) {
-      const action = familyAction(family, candidate.name);
-      if (action !== null) {
-        lines.push(`${action}: ${candidate.description ?? ""}`);
+function buildDeclarations(tools) {
+  const declarations = [];
+  const merged = new Set();
+  for (const tool of tools) {
+    const family = families.find((f) => familyAction(f, tool.name) !== null);
+    if (family) {
+      if (merged.has(family.name)) continue;
+      merged.add(family.name);
+      const lines = [family.description ?? ""];
+      for (const candidate of tools) {
+        const action = familyAction(family, candidate.name);
+        if (action !== null) {
+          lines.push(`${action}: ${candidate.description ?? ""}`);
+        }
       }
+      declarations.push({
+        name: family.name,
+        description: lines.join("\n"),
+      });
+    } else {
+      declarations.push({
+        name: tool.name,
+        description: tool.description ?? "",
+      });
     }
+  }
+  if (manifest.guide) {
     declarations.push({
-      name: family.name,
-      description: lines.join("\n"),
-    });
-  } else {
-    declarations.push({
-      name: tool.name,
-      description: tool.description ?? "",
+      name: manifest.guide.name,
+      description: manifest.guide.description ?? "",
     });
   }
-}
-
-if (manifest.guide) {
-  declarations.push({
-    name: manifest.guide.name,
-    description: manifest.guide.description ?? "",
-  });
+  return declarations;
 }
 
 const errors = [];
-let prose = 0;
 
-for (const decl of declarations) {
+for (const decl of buildDeclarations(allOffered)) {
   const lines = decl.description.replace(/\r\n/g, "\n").split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
@@ -78,7 +81,26 @@ for (const decl of declarations) {
         `${decl.name} description belongs in the guide (${bytes} > ${MAX_LINE_BYTES} bytes): ${said}`,
       );
     }
-    prose += bytes;
+  }
+}
+
+const declarations = buildDeclarations(eagerTools);
+let prose = 0;
+for (const decl of declarations) {
+  const lines = decl.description.replace(/\r\n/g, "\n").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    let said = line;
+    if (index > 0) {
+      const sep = line.indexOf(": ");
+      if (sep !== -1) {
+        said = line.slice(sep + 2);
+      }
+    }
+    prose += Buffer.byteLength(said, "utf8");
   }
 }
 

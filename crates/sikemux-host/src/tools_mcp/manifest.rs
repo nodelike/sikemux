@@ -181,7 +181,7 @@ impl Manifest {
                 }
             }
             for family in &mut self.families {
-                if family.name == "trigger" {
+                if family.name == "wait" {
                     family.description = family.description.replace("CI, ", "");
                 }
             }
@@ -970,7 +970,7 @@ impl Tool {
         } else {
             format!("; {}", hints.join(", "))
         };
-        let has_batch_tasks = self.name == "agent_spawn"
+        let has_batch_tasks = self.name == "worker_spawn"
             && object
                 .get("tasks")
                 .and_then(Value::as_array)
@@ -1049,6 +1049,13 @@ impl Tool {
                 settle_value(value, schema);
             }
         }
+        if self.properties.contains_key("work_id") {
+            if let Some(value) = object.get("work_id").cloned() {
+                if let Some(normalized) = normalize_work_id_value(&value) {
+                    object.insert("work_id".into(), Value::String(normalized));
+                }
+            }
+        }
         Value::Object(object)
     }
 
@@ -1071,7 +1078,7 @@ impl Tool {
                     }
                 }
             }
-            "trigger_add" => {
+            "wait_schedule" => {
                 for field in ["in", "every"] {
                     if let Some(Value::String(text)) = object.get(field) {
                         if let Some(secs) = parse_compact_duration_secs(text) {
@@ -1104,7 +1111,7 @@ impl Tool {
                     &["executionId", "execution_id", "id", "url"],
                 );
             }
-            "agent_list" => match object.get("models") {
+            "worker_list" => match object.get("models") {
                 Some(Value::Bool(true)) => {
                     object.insert("models".to_owned(), json!("all"));
                 }
@@ -1136,7 +1143,7 @@ impl Tool {
                     }
                 }
             }
-            "agent_read" => {
+            "worker_read" => {
                 for extra in ["limit", "last", "tail"] {
                     if !self.properties.contains_key(extra) {
                         object.remove(extra);
@@ -1148,7 +1155,7 @@ impl Tool {
                     }
                 }
             }
-            "agent_spawn" => {
+            "worker_spawn" => {
                 if !object.contains_key("role") {
                     for alias in ["capability", "focus"] {
                         if let Some(value) = object.remove(alias) {
@@ -1183,10 +1190,21 @@ impl Tool {
                     }
                 }
             }
-            "task_update" | "task_claim" | "task_list" if !object.contains_key("task") => {
-                for alias in ["id", "taskId", "task_id"] {
+            "work_update" | "work_claim" | "work_read" | "work_close"
+                if !object.contains_key("work_id") =>
+            {
+                for alias in [
+                    "id",
+                    "task",
+                    "taskId",
+                    "task_id",
+                    "workId",
+                    "workRequestId",
+                    "requestId",
+                    "work",
+                ] {
                     if let Some(value) = object.remove(alias) {
-                        object.insert("task".into(), value);
+                        object.insert("work_id".into(), value);
                         break;
                     }
                 }
@@ -1213,6 +1231,21 @@ impl Tool {
     /// A name agents use for one of this tool's properties, from habits other tools taught them.
     fn alias(&self, name: &str) -> Option<&'static str> {
         const SAME_MEANING: &[(&str, &[&str])] = &[
+            (
+                "work_id",
+                &[
+                    "task",
+                    "taskid",
+                    "task_id",
+                    "workid",
+                    "workrequestid",
+                    "work_request_id",
+                    "requestid",
+                    "request_id",
+                    "work",
+                ],
+            ),
+            ("thread", &["threadid", "thread_id"]),
             (
                 "script",
                 &["expression", "code", "js", "javascript", "function"],
@@ -1305,25 +1338,22 @@ fn numeric_f64(value: &Value) -> Option<f64> {
 
 /// Whether a timeout given under another name counts seconds. A bare `timeout` under 1000
 /// does too: nobody waits less than a second on purpose, and shells and Python taught seconds.
-/// Eager Hybrid Gateway core tools/families plus `call` and `guide` stamped with
-/// `antigravity/alwaysLoad` so Antigravity gets native typed schemas while plugins stay lazy.
+/// Eager 6-verb core tools/families plus `git_commit`, `call`, and `guide` stamped with
+/// `antigravity/alwaysLoad` so Antigravity gets native typed schemas while admin/specialist tools stay lazy.
 pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
-    "browser",
-    "agent",
-    "page",
-    "trigger",
-    "git_commit",
-    "task",
-    "decide",
+    "work",
     "ask",
-    "events_wait",
+    "message",
+    "worker",
+    "wait",
+    "page",
+    "git_commit",
     "call",
     "guide",
 ];
 
-/// Scoped Space/Org `@Chief`-only families stamped with `antigravity/alwaysLoad` when offered,
-/// so Antigravity loads their native schemas directly (0 B for non-Chief agents).
-pub const ANTIGRAVITY_SCOPED_ALWAYS_LOAD: &[&str] = &["project", "org"];
+/// Scoped Space/Org `@Chief`-only families are now lazy (`gatewayOnly: true`), so 0 upfront bytes.
+pub const ANTIGRAVITY_SCOPED_ALWAYS_LOAD: &[&str] = &[];
 
 pub fn strip_mcp_prefix(name: &str) -> &str {
     name.strip_prefix("mcp__sikemux-tools__")
@@ -1389,6 +1419,32 @@ fn parse_compact_duration_secs(text: &str) -> Option<i64> {
         parts += 1;
     }
     (parts > 0).then_some(total)
+}
+
+fn normalize_work_id_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => n
+            .as_i64()
+            .filter(|id| *id > 0)
+            .map(|id| format!("work_{id}")),
+        Value::Array(items) if items.len() == 1 => items.first().and_then(normalize_work_id_value),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if let Some(digits) = trimmed
+                .strip_prefix('#')
+                .filter(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .or_else(|| {
+                    (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+                        .then_some(trimmed)
+                })
+            {
+                let id = digits.parse::<i64>().ok().filter(|id| *id > 0)?;
+                return Some(format!("work_{id}"));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn coerce_id_field(object: &mut Map<String, Value>, field: &str, keys: &[&str]) {

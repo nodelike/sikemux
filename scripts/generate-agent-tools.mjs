@@ -10,6 +10,10 @@ import { emit } from "./lib/generated.mjs";
 const root = resolve(import.meta.dirname, "..");
 const manifestPath = resolve(root, "tools/tools.json");
 const rustOutputPath = resolve(root, "crates/sikemux-base/src/cli/methods.rs");
+const hintsOutputPath = resolve(
+  root,
+  "crates/sikemux-base/src/cli/tool_hints.rs",
+);
 const browserHandlersPath = resolve(
   root,
   "crates/sikemux-browser/src/tools.rs",
@@ -457,6 +461,332 @@ await emit(
   }),
 );
 
+// Generate manifest-verified runtime tool hints so core hints can never drift from tools/tools.json.
+const toolsByName = new Map(manifest.tools.map((tool) => [tool.name, tool]));
+const builtInFamilies = new Set((manifest.families ?? []).map((f) => f.name));
+
+function resolveInvocation(toolName, paramNames = []) {
+  const tool = toolsByName.get(toolName);
+  if (!tool) {
+    throw new Error(
+      `tool_hints: '${toolName}' does not exist in tools/tools.json`,
+    );
+  }
+  const props = tool.properties ?? {};
+  for (const param of paramNames) {
+    if (!Object.hasOwn(props, param)) {
+      throw new Error(
+        `tool_hints: parameter '${param}' does not exist on '${toolName}' in tools/tools.json`,
+      );
+    }
+  }
+  for (const fam of builtInFamilies) {
+    if (toolName.startsWith(`${fam}_`)) {
+      const action = toolName.slice(fam.length + 1);
+      return {
+        family: fam,
+        action,
+        gatewayOnly: Boolean(tool.gatewayOnly),
+        name: toolName,
+      };
+    }
+  }
+  return {
+    family: null,
+    action: null,
+    gatewayOnly: Boolean(tool.gatewayOnly),
+    name: toolName,
+  };
+}
+
+function formatCallHint(toolName, argSpecs = []) {
+  const info = resolveInvocation(
+    toolName,
+    argSpecs.map(([k]) => k),
+  );
+  const pairs = [];
+  if (info.action !== null) {
+    pairs.push(`action: "${info.action}"`);
+  }
+  for (const [k, v] of argSpecs) {
+    pairs.push(`${k}: ${v}`);
+  }
+  const joined = pairs.join(", ");
+  if (info.gatewayOnly) {
+    const target = info.family ?? info.name;
+    return joined.length > 0
+      ? `call(name: "${target}", arguments: { ${joined} })`
+      : `call(name: "${target}")`;
+  }
+  const callName = info.family ?? info.name;
+  return `${callName}(${joined})`;
+}
+
+const hintDefs = [
+  ["WORK_CREATE", formatCallHint("work_create", [["title", '"..."']])],
+  [
+    "WORK_CREATE_TEAMMATE",
+    formatCallHint("work_create", [
+      ["to", '"<teammate>"'],
+      ["kind", '"work_request"'],
+      ["title", '"..."'],
+    ]),
+  ],
+  ["WORK_READ", formatCallHint("work_read", [["work_id", '"<work_id>"']])],
+  ["WORK_CLAIM", formatCallHint("work_claim", [["work_id", '"<work_id>"']])],
+  ["WORK_UPDATE", formatCallHint("work_update", [["work_id", '"<work_id>"']])],
+  ["WORK_UPDATE_ASKED", formatCallHint("work_update", [["asked", "<n>"]])],
+  ["WORK_CLOSE", formatCallHint("work_close", [["work_id", '"<work_id>"']])],
+  ["ASK", formatCallHint("ask", [["question", '"..."']])],
+  [
+    "ASK_TEAMMATE",
+    formatCallHint("ask", [
+      ["to", '"<teammate>"'],
+      ["question", '"..."'],
+    ]),
+  ],
+  [
+    "MESSAGE",
+    formatCallHint("message", [
+      ["to", '"<target>"'],
+      ["text", '"..."'],
+    ]),
+  ],
+  [
+    "MESSAGE_TEAMMATE",
+    formatCallHint("message", [
+      ["to", '"<teammate>#@Chief"'],
+      ["text", '"..."'],
+    ]),
+  ],
+  ["WORKER_LIST", formatCallHint("worker_list", [])],
+  ["WORKER_LIST_ALL", formatCallHint("worker_list", [["allProjects", "true"]])],
+  [
+    "WORKER_SPAWN",
+    formatCallHint("worker_spawn", [
+      ["title", '"..."'],
+      ["prompt", '"..."'],
+    ]),
+  ],
+  [
+    "WORKER_SPAWN_RESUME",
+    formatCallHint("worker_spawn", [["resume", '"<session_id>"']]),
+  ],
+  ["WORKER_READ", formatCallHint("worker_read", [["agent", '"<agent>"']])],
+  [
+    "WORKER_READ_ASIDE",
+    formatCallHint("worker_read", [
+      ["agent", '"<agent>"'],
+      ["question", '"..."'],
+    ]),
+  ],
+  [
+    "WORKER_STEER",
+    formatCallHint("worker_steer", [
+      ["to", '"<worker>"'],
+      ["text", '"..."'],
+    ]),
+  ],
+  ["WORKER_STOP", formatCallHint("worker_stop", [["agents", '["<worker>"]']])],
+  [
+    "WORKER_CLOSE",
+    formatCallHint("worker_close", [["agents", '["<worker>"]']]),
+  ],
+  [
+    "WORKER_LIST_MODELS",
+    formatCallHint("worker_list", [["models", '"<provider>"']]),
+  ],
+  ["WORKER_ACCOUNT", formatCallHint("worker_account", [])],
+  ["WORKER_SESSIONS", formatCallHint("worker_sessions", [["query", '"..."']])],
+  ["WAIT_ON", formatCallHint("wait_on", [["executionId", '"<executionId>"']])],
+  [
+    "WAIT_ON_READY",
+    formatCallHint("wait_on", [
+      ["executionId", '"<executionId>"'],
+      ["until", '"ready"'],
+    ]),
+  ],
+  ["WAIT_ON_WORKERS", formatCallHint("wait_on", [["agents", '["<worker>"]']])],
+  [
+    "WAIT_SCHEDULE_CI",
+    formatCallHint("wait_schedule", [
+      ["title", '"..."'],
+      ["prompt", '"..."'],
+      ["ci", '"<ref>"'],
+    ]),
+  ],
+  [
+    "WAIT_SCHEDULE_PROCESS",
+    formatCallHint("wait_schedule", [
+      ["title", '"..."'],
+      ["prompt", '"..."'],
+      ["process", '"<executionId>"'],
+    ]),
+  ],
+  ["WAIT_CANCEL", formatCallHint("wait_cancel", [["trigger", "<id>"]])],
+  [
+    "WAIT_BARRIER_CHASE",
+    formatCallHint("wait_barrier", [
+      ["work_id", '"<work_id>"'],
+      ["op", '"chase"'],
+      ["barrierId", '"<barrierId>"'],
+    ]),
+  ],
+  [
+    "PAGE_SHOW",
+    formatCallHint("page_show", [
+      ["path", '"<path>"'],
+      ["title", '"..."'],
+    ]),
+  ],
+  [
+    "PROCESS_START",
+    formatCallHint("process_start", [["idempotencyKey", '"<key>"']]),
+  ],
+  [
+    "PROCESS_READ",
+    formatCallHint("process_read", [["executionId", '"<executionId>"']]),
+  ],
+  [
+    "GIT_COMMIT_PUSH",
+    formatCallHint("git_commit", [
+      ["push", "true"],
+      ["paths", '["<path>"]'],
+    ]),
+  ],
+  ["DECIDE", formatCallHint("decide", [["decision", "<id>"]])],
+  ["SIM_ATTACH", formatCallHint("sim_attach", [])],
+];
+
+const hintConsts = hintDefs
+  .map(([k, v]) => `pub const ${k}: &str = ${JSON.stringify(v)};`)
+  .join("\n");
+
+const verifiedEntries = hintDefs
+  .map(([k]) => `(${JSON.stringify(k)}, ${k}),`)
+  .join("\n");
+
+const hintsSource = `// Generated by scripts/generate-agent-tools.mjs from tools/tools.json. Do not edit by hand.
+//! Manifest-generated runtime tool hints. Every constant is verified against \`tools/tools.json\`
+//! during codegen and CI so runtime hints cannot drift from the live tool schema.
+
+${hintConsts}
+
+pub const ALL_HINTS: &[(&str, &str)] = &[
+${verifiedEntries}
+];
+
+pub fn message_to(target: &str) -> String {
+    format!("message(to: {target:?}, text: \\"...\\")")
+}
+
+pub fn worker_read_target(target: &str) -> String {
+    format!("worker(action: \\"read\\", agent: {target:?})")
+}
+
+pub fn worker_read_aside(target: &str) -> String {
+    format!("worker(action: \\"read\\", agent: {target:?}, question: \\"...\\")")
+}
+
+pub fn worker_spawn_resume(session_id: &str) -> String {
+    format!("worker(action: \\"spawn\\", resume: {session_id:?})")
+}
+
+pub fn worker_list_models(provider: &str) -> String {
+    format!("worker(action: \\"list\\", models: {provider:?})")
+}
+
+pub fn work_create_for(teammate: &str) -> String {
+    format!("work(action: \\"create\\", to: {teammate:?}, kind: \\"work_request\\", title: \\"...\\")")
+}
+
+pub fn work_read_id(id: i64) -> String {
+    format!("work(action: \\"read\\", work_id: \\"work_{id}\\")")
+}
+
+pub fn work_claim_id(id: i64) -> String {
+    format!("work(action: \\"claim\\", work_id: \\"work_{id}\\")")
+}
+
+pub fn ask_teammate(teammate: &str) -> String {
+    format!("ask(to: {teammate:?}, question: \\"...\\")")
+}
+
+pub fn wait_cancel_id(id: i64) -> String {
+    format!("wait(action: \\"cancel\\", trigger: {id})")
+}
+
+pub fn wait_schedule_ci(target: &str) -> String {
+    format!("wait(action: \\"schedule\\", ci: {target:?}, title: \\"...\\", prompt: \\"...\\")")
+}
+`;
+
+await emit(
+  hintsOutputPath,
+  execFileSync("rustfmt", ["--edition", "2021"], {
+    input: hintsSource,
+    encoding: "utf8",
+  }),
+);
+
+// CI drift guard: fail if any non-test runtime Rust string literal contains retired tool names
+// or schema-invalid hints (like `agent(action: "teammate")`).
+const staleHintPattern =
+  /agent\(action:\s*\\?"teammate|\b(?:agent_teammate|agent_send|agent_spawn|agent_read|agent_list|agent_wait|agent_close|agent_stop|agent_account|agent_sessions|task_add|task_list|task_claim|task_update|trigger_add|trigger_list|trigger_remove|events_wait|work_wait)\b/u;
+const hintScanRoots = [
+  "crates/sikemux-core/src",
+  "crates/sikemux-board/src",
+  "crates/sikemux-repo/src",
+  "crates/sikemux-corekit/src",
+  "crates/sikemux-agents/src",
+];
+const staleHintHits = [];
+for (const relRoot of hintScanRoots) {
+  const absRoot = resolve(root, relRoot);
+  const files = await readdir(absRoot, { recursive: true });
+  for (const relFile of files) {
+    if (
+      !relFile.endsWith(".rs") ||
+      relFile.endsWith("_tests.rs") ||
+      relFile === "tests.rs" ||
+      relFile.endsWith("/tests.rs") ||
+      relFile.includes("/tests/") ||
+      relFile.startsWith("tests/") ||
+      relFile.includes("_tests/")
+    ) {
+      continue;
+    }
+    const content = await readFile(resolve(absRoot, relFile), "utf8");
+    const testStart = content.indexOf("#[cfg(test)]");
+    const runtimePart =
+      testStart === -1 ? content : content.slice(0, testStart);
+    const lines = runtimePart.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (
+        trimmed.startsWith("//") ||
+        trimmed.startsWith("/*") ||
+        trimmed.startsWith("*")
+      ) {
+        continue;
+      }
+      // Match only inside string literals so Rust identifiers (like module/var names) never false-positive.
+      const strings = lines[i].match(/"(?:\\.|[^"\\])*"/gu);
+      if (!strings) continue;
+      for (const literal of strings) {
+        if (staleHintPattern.test(literal)) {
+          staleHintHits.push(`${relRoot}/${relFile}:${i + 1}: ${literal}`);
+        }
+      }
+    }
+  }
+}
+if (staleHintHits.length > 0) {
+  throw new Error(
+    `stale runtime tool hints found (use sikemux_base::cli::tool_hints::* instead):\n${staleHintHits.join("\n")}`,
+  );
+}
+
 console.log(
-  `✓ ${methods.length} agent tools: ${browserMethods.length} browser, ${simulatorMethods.length} simulator, ${harnessMethods.length} harness; ${Object.keys(rows).length} chat rows`,
+  `✓ ${methods.length} agent tools: ${browserMethods.length} browser, ${simulatorMethods.length} simulator, ${harnessMethods.length} harness; ${Object.keys(rows).length} chat rows; ${hintDefs.length} manifest-verified hints (0 stale hints)`,
 );

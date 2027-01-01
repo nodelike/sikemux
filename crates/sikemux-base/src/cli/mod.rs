@@ -3,3 +3,4 @@
 
 pub mod methods;
 pub mod protocol;
+pub mod tool_hints;

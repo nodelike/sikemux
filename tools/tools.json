@@ -8,16 +8,16 @@
     "comment": "The tools MCP server answers it from the guide the core serves with this manifest, so it has no harness method."
   },
   "families": [
+    {"name": "work", "description": "Work items by work_id (create, read, update, claim, close)."},
+    {"name": "worker", "description": "Child workers bound to work_id (spawn, list, read, steer, stop, close)."},
+    {"name": "wait", "description": "Pause on a worker, process, schedule, CI, or decision."},
     {"name": "browser", "description": "Signed-in WebKit desk tabs (browser_drive JS, handoff)."},
     {"name": "sim", "description": "The simulator or Android device you attach, live on your desk."},
     {"name": "process", "description": "Managed servers, builds, tests (ports, readyWhen, wake)."},
-    {"name": "agent", "description": "Agents, spawn, read, teammates (work_request via call agent_teammate)."},
-    {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
+    {"name": "page", "description": "Preview or publish proof artifacts on a work_id."},
     {"name": "doc", "description": "Read/write Office (.xlsx, .docx) and extract PDF text/metadata."},
-    {"name": "task", "description": "Shared task board (add, claim, update, close)."},
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
     {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
-    {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
     {"name": "mail", "description": "Gmail/Outlook/IMAP mail: read, attachments, draft, approval-gated send."},
     {"name": "microsoft", "description": "Microsoft 365 Calendar and OneDrive/SharePoint files via Graph API."},
     {"name": "web", "description": "SSRF-guarded, untrusted-tainted web search and web fetch for any harness."},
@@ -57,7 +57,8 @@
         },
         "report": {"enum": ["outcome", "changes", "full"]}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_state",
@@ -72,7 +73,8 @@
         "chars": {"type": "integer", "minimum": 1, "maximum": 40000},
         "tail": {"type": "integer", "minimum": 1, "maximum": 40000}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_find",
@@ -89,13 +91,7 @@
     },
     {
       "name": "browser_click",
-      "row": {
-        "verb": "click",
-        "kind": "edit",
-        "icon": "click",
-        "target": ["“{text}”", "{selector}", "element {index}", "{x}, {y}"],
-        "detail": ["{role}"]
-      },
+      "row": {"verb": "click", "kind": "edit", "icon": "click", "target": ["“{text}”", "{selector}", "element {index}", "{x}, {y}"], "detail": ["{role}"]},
       "method": "browser.click",
       "description": "Click element, text, or point.",
       "properties": {
@@ -111,16 +107,12 @@
         "hover": {"type": "boolean"},
         "report": {"enum": ["outcome", "changes", "full"]}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_type",
-      "row": {
-        "verb": "type",
-        "kind": "edit",
-        "icon": "text",
-        "target": ["into {field}", "into {selector}", "into element {index}", "into the focused field"]
-      },
+      "row": {"verb": "type", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "into the focused field"]},
       "method": "browser.type",
       "description": "Type into a field or pick an option.",
       "properties": {
@@ -133,7 +125,8 @@
         "submit": {"type": "boolean"},
         "report": {"enum": ["outcome", "changes", "full"]}
       },
-      "required": ["text"]
+      "required": ["text"],
+      "gatewayOnly": true
     },
     {
       "name": "browser_press",
@@ -159,16 +152,12 @@
         "timeoutMs": {"description": "Default 45000", "type": "integer", "minimum": 100, "maximum": 115000},
         "background": {"type": "boolean"}
       },
-      "required": ["script"]
+      "required": ["script"],
+      "gatewayOnly": true
     },
     {
       "name": "browser_drag",
-      "row": {
-        "verb": "drag",
-        "kind": "edit",
-        "icon": "pointer",
-        "target": ["element {fromIndex} → element {toIndex}", "{fromX}, {fromY} → {toX}, {toY}"]
-      },
+      "row": {"verb": "drag", "kind": "edit", "icon": "pointer", "target": ["element {fromIndex} → element {toIndex}", "{fromX}, {fromY} → {toX}, {toY}"]},
       "method": "browser.drag",
       "description": "Drag between elements or points.",
       "properties": {
@@ -186,13 +175,7 @@
     },
     {
       "name": "browser_upload",
-      "row": {
-        "verb": "upload",
-        "kind": "edit",
-        "icon": "upload",
-        "target": ["{paths}"],
-        "detail": ["into element {index}", "into {selector}"]
-      },
+      "row": {"verb": "upload", "kind": "edit", "icon": "upload", "target": ["{paths}"], "detail": ["into element {index}", "into {selector}"]},
       "method": "browser.upload",
       "description": "Give files to a file input.",
       "properties": {
@@ -245,12 +228,7 @@
     },
     {
       "name": "browser_scroll",
-      "row": {
-        "verb": "scroll",
-        "kind": "read",
-        "icon": "mouse",
-        "target": ["to “{text}”", "to {selector}", "to element {index}", "to the {to}", "{deltaY}px"]
-      },
+      "row": {"verb": "scroll", "kind": "read", "icon": "mouse", "target": ["to “{text}”", "to {selector}", "to element {index}", "to the {to}", "{deltaY}px"]},
       "method": "browser.scroll",
       "description": "Scroll to an element, deltaY or end.",
       "properties": {
@@ -272,25 +250,15 @@
       "description": "Eval DOM (browser_drive for flows).",
       "properties": {
         "tabId": {"type": "string", "maxLength": 128},
-        "script": {
-          "description": "JS expr or body with return; may await",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 20000
-        },
+        "script": {"description": "JS expr or body with return; may await", "type": "string", "minLength": 1, "maxLength": 20000},
         "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 60000}
       },
-      "required": ["script"]
+      "required": ["script"],
+      "gatewayOnly": true
     },
     {
       "name": "browser_network",
-      "row": {
-        "verb": "network",
-        "kind": "read",
-        "icon": "network",
-        "target": ["“{filter}”", "request {id}", "recent requests"],
-        "detail": ["{method}"]
-      },
+      "row": {"verb": "network", "kind": "read", "icon": "network", "target": ["“{filter}”", "request {id}", "recent requests"], "detail": ["{method}"]},
       "method": "browser.network",
       "description": "Page requests with status and body.",
       "properties": {
@@ -320,12 +288,7 @@
     },
     {
       "name": "browser_screenshot",
-      "row": {
-        "verb": "shot",
-        "kind": "read",
-        "icon": "camera",
-        "target": ["{selector}", "“{text}”", "element {index}", "{path}"]
-      },
+      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{selector}", "“{text}”", "element {index}", "{path}"]},
       "method": "browser.screenshot",
       "answer": "screenshot",
       "description": "Capture the tab or the whole page.",
@@ -339,17 +302,12 @@
         "selector": {"type": "string", "minLength": 1, "maxLength": 512},
         "path": {"description": "Save PNG path", "type": "string", "minLength": 1, "maxLength": 4096}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_annotate",
-      "row": {
-        "verb": "mark",
-        "kind": "edit",
-        "icon": "highlighter",
-        "target": ["element {index}", "{x}, {y}", "clear"],
-        "detail": ["{text}"]
-      },
+      "row": {"verb": "mark", "kind": "edit", "icon": "highlighter", "target": ["element {index}", "{x}, {y}", "clear"], "detail": ["{text}"]},
       "method": "browser.annotate",
       "description": "Box an element or caption the page.",
       "properties": {
@@ -413,7 +371,8 @@
         "ms": {"type": "integer", "minimum": 0, "maximum": 30000},
         "report": {"enum": ["outcome", "changes", "full"]}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_close_tab",
@@ -423,16 +382,12 @@
       "properties": {
         "tabId": {"type": "string", "maxLength": 128}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "browser_handoff",
-      "row": {
-        "verb": "hand off",
-        "kind": "move",
-        "icon": "tabs",
-        "target": ["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"]
-      },
+      "row": {"verb": "hand off", "kind": "move", "icon": "tabs", "target": ["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"]},
       "method": "browser.handoff",
       "description": "Hand off or claim a live tab.",
       "properties": {
@@ -467,7 +422,8 @@
         "device": {"type": "string", "minLength": 1, "maxLength": 200},
         "fresh": {"type": "boolean"}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "sim_state",
@@ -476,7 +432,8 @@
       "offered": "simulator",
       "description": "Read the attached simulator's screen: the frontmost app and numbered elements with their centre points.",
       "properties": {},
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "sim_tap",
@@ -492,7 +449,8 @@
         "duration": {"type": "number", "minimum": 0, "maximum": 10},
         "report": {"enum": ["changes", "outcome", "full"]}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "sim_swipe",
@@ -508,7 +466,8 @@
         "duration": {"type": "number", "minimum": 0.05, "maximum": 5},
         "report": {"enum": ["changes", "outcome", "full"]}
       },
-      "required": ["fromX", "fromY", "toX", "toY"]
+      "required": ["fromX", "fromY", "toX", "toY"],
+      "gatewayOnly": true
     },
     {
       "name": "sim_type",
@@ -521,7 +480,8 @@
         "submit": {"type": "boolean"},
         "report": {"enum": ["changes", "outcome", "full"]}
       },
-      "required": ["text"]
+      "required": ["text"],
+      "gatewayOnly": true
     },
     {
       "name": "sim_button",
@@ -559,7 +519,8 @@
         "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         "fullResolution": {"type": "boolean"}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "sim_launch",
@@ -739,13 +700,7 @@
     },
     {
       "name": "process_start",
-      "row": {
-        "verb": "start",
-        "kind": "execute",
-        "icon": "run",
-        "target": ["{processId}", "{label}", "{command}"],
-        "detail": ["{command}"]
-      },
+      "row": {"verb": "start", "kind": "execute", "icon": "run", "target": ["{processId}", "{label}", "{command}"], "detail": ["{command}"]},
       "method": "process.start",
       "description": "Start a sikemux.json process or a command.",
       "properties": {
@@ -754,26 +709,13 @@
         "cwd": {"description": "Directory inside the project", "type": "string", "minLength": 1, "maxLength": 4096},
         "label": {"type": "string", "minLength": 1, "maxLength": 80},
         "idempotencyKey": {"description": "Yours, one per attempt; reuse it to retry", "type": "string", "maxLength": 128},
-        "readyWhen": {
-          "description": "Output text meaning ready, e.g. Ready in",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "wake": {
-          "description": "Prompt for you once it exits; end your turn",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
+        "readyWhen": {"description": "Output text meaning ready, e.g. Ready in", "type": "string", "minLength": 1, "maxLength": 4096},
+        "wake": {"description": "Prompt for you once it exits; end your turn", "type": "string", "minLength": 1, "maxLength": 4096},
         "needs": {
           "type": "array",
           "items": {"type": "string"}
         },
-        "uncontained": {
-          "description": "Ask the person for a one-time unsandboxed launch (never saved)",
-          "type": "boolean"
-        }
+        "uncontained": {"description": "Ask the person for a one-time unsandboxed launch (never saved)", "type": "boolean"}
       },
       "required": [],
       "gatewayOnly": true
@@ -791,13 +733,7 @@
     },
     {
       "name": "process_read",
-      "row": {
-        "verb": "tail",
-        "kind": "read",
-        "icon": "log-lines",
-        "target": ["{processId}", "{executionId}", "terminal {terminalId}"],
-        "detail": ["“{search}”", "last {tail} lines"]
-      },
+      "row": {"verb": "tail", "kind": "read", "icon": "log-lines", "target": ["{processId}", "{executionId}", "terminal {terminalId}"], "detail": ["“{search}”", "last {tail} lines"]},
       "method": "process.read",
       "description": "Read output by cursor, tail, or search.",
       "properties": {
@@ -856,12 +792,7 @@
     },
     {
       "name": "mod_read",
-      "row": {
-        "verb": "read",
-        "kind": "read",
-        "icon": "puzzle",
-        "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}", "{collection}/{id}", "{collection}"]
-      },
+      "row": {"verb": "read", "kind": "read", "icon": "puzzle", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}", "{collection}/{id}", "{collection}"]},
       "method": "mod.read",
       "description": "Read mod collections or documents.",
       "properties": {
@@ -935,18 +866,14 @@
           "type": "array",
           "maxItems": 32,
           "items": {}
-        }
+        },
+        "work_id": {"description": "Work id to attach proof to", "type": "string", "minLength": 1, "maxLength": 128}
       },
       "required": []
     },
     {
       "name": "page_list",
-      "row": {
-        "verb": "list",
-        "kind": "read",
-        "icon": "presentation",
-        "target": ["page {id}", "pages with {words}", "pages"]
-      },
+      "row": {"verb": "list", "kind": "read", "icon": "presentation", "target": ["page {id}", "pages with {words}", "pages"]},
       "method": "page.list",
       "description": "List shown artifacts or inspect one by id.",
       "properties": {
@@ -977,11 +904,7 @@
         },
         "shareId": {"type": "string", "minLength": 22, "maxLength": 22},
         "title": {"type": "string", "minLength": 1, "maxLength": 120},
-        "access": {
-          "description": "Who may view the link: 'org' (default on org projects and self-hosted servers) or 'public' (anyone with the link).",
-          "type": "string",
-          "enum": ["org", "public"]
-        },
+        "access": {"description": "Who may view the link: 'org' (default on org projects and self-hosted servers) or 'public' (anyone with the link).", "type": "string", "enum": ["org", "public"]},
         "stop": {"type": "boolean"}
       },
       "required": [],
@@ -1032,86 +955,143 @@
         "subtitle": {"type": "string", "maxLength": 400},
         "author": {"type": "string", "maxLength": 120},
         "markdown": {"description": "DOCX markdown content", "type": "string", "maxLength": 200000},
-        "sections": {"description": "Structured DOCX sections ({type: heading|paragraph|list|table|quote|pageBreak, level, text, bold, italic, ordered, items, headers, rows})", "type": "array", "maxItems": 2000, "items": {"type": "object"}},
-        "sheets": {"description": "XLSX sheets ({name, headers, rows, columnWidths, freezeHeader})", "type": "array", "maxItems": 64, "items": {"type": "object"}}
+        "sections": {
+          "description": "Structured DOCX sections ({type: heading|paragraph|list|table|quote|pageBreak, level, text, bold, italic, ordered, items, headers, rows})",
+          "type": "array",
+          "maxItems": 2000,
+          "items": {"type": "object"}
+        },
+        "sheets": {
+          "description": "XLSX sheets ({name, headers, rows, columnWidths, freezeHeader})",
+          "type": "array",
+          "maxItems": 64,
+          "items": {"type": "object"}
+        }
       },
       "required": ["path"],
       "gatewayOnly": true
     },
     {
-      "name": "events_wait",
-      "row": {
-        "verb": "wait",
-        "kind": "think",
-        "icon": "hourglass",
-        "target": ["for {executionId}", "for {file}", "for pid {pid}", "for process or page events"],
-        "detail": ["until {until}"]
-      },
-      "method": "events.wait",
-      "description": "Wait for process, UI, file, pid.",
+      "name": "work_create",
+      "row": {"verb": "create", "kind": "edit", "icon": "board", "target": ["{title}"]},
+      "method": "work.create",
+      "description": "Create work or send an E2EE teammate work request.",
       "properties": {
-        "cursor": {"description": "Cursor from last wait", "type": "string"},
-        "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 50000},
-        "executionId": {"description": "Filter to one run", "type": "string"},
-        "until": {"description": "exit, ready, or output text", "type": "string", "minLength": 1, "maxLength": 4096},
-        "file": {"description": "Abs path to watch", "type": "string", "minLength": 1, "maxLength": 4096},
-        "text": {"description": "Match text in file", "type": "string", "minLength": 1, "maxLength": 500},
-        "pid": {"description": "Wait for pid exit", "type": "integer", "minimum": 1}
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "details": {"type": "string", "maxLength": 16384},
+        "to": {"description": "Org teammate (creates E2EE shared work)", "type": "string", "minLength": 1, "maxLength": 120},
+        "kind": {"type": "string", "enum": ["work_request", "artifact", "status"]},
+        "parent": {"description": "Parent work_id", "type": "string", "minLength": 1, "maxLength": 128},
+        "dependsOn": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {"type": "string", "minLength": 1, "maxLength": 128}
+        },
+        "claim": {"type": "boolean"},
+        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
+        "pages": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {"type": "string", "minLength": 32, "maxLength": 32}
+        },
+        "files": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "minLength": 1, "maxLength": 240}
+        },
+        "work_id": {"description": "Existing work_id to bind", "type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["title"]
+    },
+    {
+      "name": "work_read",
+      "row": {"verb": "read", "kind": "read", "icon": "board", "target": ["{work_id}", "work items"]},
+      "method": "work.read",
+      "description": "Read one work item by work_id or list open work.",
+      "properties": {
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "done": {"type": "boolean"}
       },
       "required": []
     },
     {
-      "name": "agent_list",
-      "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
-      "method": "agent.list",
-      "description": "List agents, hosts, teammates.",
+      "name": "work_update",
+      "row": {"verb": "update", "kind": "edit", "icon": "board", "target": ["{work_id}", "asked #{asked}"], "detail": ["to {status}", "{result}", "{commit}"]},
+      "method": "work.update",
+      "description": "Update a work item by work_id.",
       "properties": {
-        "allProjects": {"type": "boolean"},
-        "full": {"description": "true: every field, e.g. model", "type": "boolean"},
-        "models": {"description": "\"all\" or a cli: models and plan room", "type": "string"}
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "details": {"type": "string", "maxLength": 16384},
+        "status": {"type": "string", "enum": ["open", "done", "dropped", "accepted", "declined"]},
+        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
+        "result": {"description": "Brief outcome or reason", "type": "string", "maxLength": 16384},
+        "replacedBy": {"description": "Replacement work_id", "type": "string", "minLength": 1, "maxLength": 128},
+        "dependsOn": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {"type": "string", "minLength": 1, "maxLength": 128}
+        },
+        "parent": {"description": "Parent work_id (0: none)", "type": "string", "minLength": 1, "maxLength": 128},
+        "asked": {"description": "Close ask # instead of work", "type": "integer", "minimum": 1},
+        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64},
+        "to": {"description": "Org teammate (updates E2EE shared work)", "type": "string", "minLength": 1, "maxLength": 120}
       },
       "required": []
     },
     {
-      "name": "agent_send",
-      "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
+      "name": "work_claim",
+      "row": {"verb": "claim", "kind": "edit", "icon": "board", "target": ["{work_id}"]},
+      "method": "work.claim",
+      "description": "Claim a work item by work_id.",
+      "properties": {
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["work_id"]
+    },
+    {
+      "name": "work_close",
+      "row": {"verb": "close", "kind": "edit", "icon": "board", "target": ["{work_id}"], "detail": ["{status}", "{result}"]},
+      "method": "work.close",
+      "description": "Close a work item as done or dropped.",
+      "properties": {
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "status": {"type": "string", "enum": ["done", "dropped"]},
+        "result": {"description": "Outcome or reason", "type": "string", "maxLength": 16384},
+        "replacedBy": {"description": "Replacement work_id", "type": "string", "minLength": 1, "maxLength": 128},
+        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64}
+      },
+      "required": ["work_id"]
+    },
+    {
+      "name": "message",
+      "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}", "{work_id}"], "detail": ["{text}"]},
       "method": "agent.send",
-      "description": "Message an agent.",
+      "description": "Post a team note or reply on a work_id thread or to a teammate/agent.",
       "properties": {
-        "task": {"description": "Task #", "type": "integer", "minimum": 1},
-        "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "to": {"description": "Name/id (comma-sep), team, or teammate#@Chief (A2A)", "type": "string", "minLength": 1, "maxLength": 2000},
+        "to": {"description": "Name/id (comma-sep), team, or teammate#@Chief", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "thread": {"description": "Thread id", "type": "string", "minLength": 1, "maxLength": 128},
         "answers": {"description": "Question id from agent", "type": "string", "minLength": 1, "maxLength": 200},
         "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
         "runOn": {"type": "string", "minLength": 1, "maxLength": 200},
-        "threadId": {"description": "A2A thread id", "type": "string", "minLength": 1, "maxLength": 128}
+        "handOff": {"description": "true: hand off work asked this turn", "type": "boolean"}
       },
-      "required": ["to", "text"]
+      "required": ["text"]
     },
     {
-      "name": "agent_spawn",
-      "row": {
-        "verb": "start",
-        "kind": "execute",
-        "icon": "square-plus",
-        "target": ["session {resume}", "{cli} agent", "a helper"],
-        "detail": ["{title}"]
-      },
+      "name": "worker_spawn",
+      "row": {"verb": "start", "kind": "execute", "icon": "square-plus", "target": ["session {resume}", "{cli} worker", "a worker"], "detail": ["{title}"]},
       "method": "agent.spawn",
-      "description": "Start an agent.",
+      "description": "Spawn child worker(s) bound to a work_id.",
       "properties": {
-        "task": {"description": "Task #", "type": "integer", "minimum": 1},
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
         "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
-        "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "cli": {"description": "claude, codex", "type": "string", "minLength": 1, "maxLength": 64},
-        "role": {
-          "description": "deep, visual, verify, fast, leaf, or focus",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64
-        },
+        "handOff": {"description": "true: hand off work asked this turn", "type": "boolean"},
+        "cli": {"description": "claude, antigravity", "type": "string", "minLength": 1, "maxLength": 64},
+        "role": {"description": "deep, visual, verify, fast, leaf, or focus", "type": "string", "minLength": 1, "maxLength": 64},
         "title": {"description": "Short title", "type": "string", "minLength": 1, "maxLength": 80},
         "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
         "tasks": {
@@ -1134,66 +1114,84 @@
         "resume": {"description": "Session id", "type": "string", "minLength": 1, "maxLength": 4096},
         "host": {"description": "Host, auto, or os/arch", "type": "string", "minLength": 1, "maxLength": 200},
         "uncommitted": {"description": "Carry dirty files", "type": "boolean"},
-        "group": {
-          "description": "Barrier group id",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "groupPolicy": {
-          "description": "default: best_effort",
-          "type": "string",
-          "enum": ["best_effort", "first_fail"]
-        },
-        "groupTimeoutMs": {
-          "description": "Timeout ms",
-          "type": "integer",
-          "minimum": 1000,
-          "maximum": 3600000
-        }
+        "group": {"description": "Barrier group id", "type": "string", "minLength": 1, "maxLength": 128},
+        "groupPolicy": {"description": "default: best_effort", "type": "string", "enum": ["best_effort", "first_fail"]},
+        "groupTimeoutMs": {"description": "Timeout ms", "type": "integer", "minimum": 1000, "maximum": 3600000}
       },
       "required": ["title", "prompt"]
     },
     {
-      "name": "who_wrote",
-      "row": {"verb": "who wrote", "kind": "search", "icon": "user", "target": ["{target}"]},
-      "method": "agent.wrote",
-      "description": "Who wrote or broke CI, a test, commit, or line (before git log/gh).",
+      "name": "worker_list",
+      "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "workers"]},
+      "method": "agent.list",
+      "description": "List workers, hosts, teammates.",
       "properties": {
-        "target": {
-          "description": "Commit, path[:line], test, CI URL/id, or ci",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
+        "allProjects": {"type": "boolean"},
+        "full": {"description": "true: every field, e.g. model", "type": "boolean"},
+        "models": {"description": "\"all\" or a cli: models and plan room", "type": "string"}
+      },
+      "required": []
+    },
+    {
+      "name": "worker_read",
+      "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
+      "method": "agent.read",
+      "description": "Read a worker, ask a local worker aside, or ask a teammate.",
+      "properties": {
+        "agent": {"description": "Worker name/id, or teammate / teammate#@Chief with question", "type": "string", "minLength": 1, "maxLength": 200},
+        "cursor": {"type": "string", "minLength": 1, "maxLength": 200},
+        "question": {"type": "string", "minLength": 1, "maxLength": 1000}
+      },
+      "required": ["agent"]
+    },
+    {
+      "name": "worker_steer",
+      "row": {"verb": "steer", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
+      "method": "agent.steer",
+      "description": "Steer a running worker or wake an idle one.",
+      "properties": {
+        "to": {"description": "Worker name or id", "type": "string", "minLength": 1, "maxLength": 2000},
+        "text": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "runOn": {"type": "string", "minLength": 1, "maxLength": 200}
+      },
+      "required": ["to", "text"]
+    },
+    {
+      "name": "worker_stop",
+      "row": {"verb": "stop", "kind": "edit", "icon": "stop", "target": ["{agents}"]},
+      "method": "agent.stop",
+      "description": "Stop workers' turns now.",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {"type": "string", "minLength": 1, "maxLength": 200}
         }
       },
-      "required": ["target"],
-      "offered": "git",
-      "gatewayOnly": true
+      "required": ["agents"]
     },
     {
-      "name": "why",
-      "row": {"verb": "asked why", "kind": "search", "icon": "search", "target": ["{about}", "“{words}”"]},
-      "method": "agent.why",
-      "description": "Why code, a commit, or rule exists from decisions/chat (before asking).",
+      "name": "worker_close",
+      "row": {"verb": "close", "kind": "edit", "icon": "close", "target": ["{agents}"]},
+      "method": "agent.close",
+      "description": "Close workers.",
       "properties": {
-        "about": {
-          "description": "Path, path:line, commit, call id or rule N",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "words": {"description": "Words the person used about it", "type": "string", "minLength": 1, "maxLength": 300}
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {"type": "string", "minLength": 1, "maxLength": 200}
+        }
       },
-      "required": [],
-      "offered": "git",
-      "gatewayOnly": true
+      "required": ["agents"]
     },
     {
-      "name": "agent_sessions",
+      "name": "worker_sessions",
       "row": {"verb": "find", "kind": "search", "icon": "search", "target": ["sessions “{query}”"]},
       "method": "agent.sessions",
-      "description": "Search past agent sessions.",
+      "description": "Search past worker sessions.",
       "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": 500},
         "project": {"type": "string", "minLength": 1, "maxLength": 4096},
@@ -1204,75 +1202,10 @@
       "gatewayOnly": true
     },
     {
-      "name": "agent_read",
-      "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
-      "method": "agent.read",
-      "description": "Read an agent, ask a local agent aside, or ask a teammate via active A2A.",
-      "properties": {
-        "agent": {
-          "description": "Agent name/id, or teammate / teammate#<agent|task> with question",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 200
-        },
-        "cursor": {"type": "string", "minLength": 1, "maxLength": 200},
-        "question": {"type": "string", "minLength": 1, "maxLength": 1000}
-      },
-      "required": ["agent"]
-    },
-    {
-      "name": "agent_wait",
-      "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {agents}"], "detail": ["{until}"]},
-      "method": "agent.wait",
-      "description": "Wait until agents stop.",
-      "properties": {
-        "agents": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 100,
-          "items": {"type": "string", "minLength": 1, "maxLength": 200}
-        },
-        "until": {"type": "string", "enum": ["idle", "done", "needs_you", "any"]},
-        "cursor": {"type": "string", "minLength": 1, "maxLength": 200},
-        "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 30000}
-      },
-      "required": ["agents"]
-    },
-    {
-      "name": "agent_close",
-      "row": {"verb": "close", "kind": "edit", "icon": "close", "target": ["{agents}"]},
-      "method": "agent.close",
-      "description": "Close agents.",
-      "properties": {
-        "agents": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 100,
-          "items": {"type": "string", "minLength": 1, "maxLength": 200}
-        }
-      },
-      "required": ["agents"]
-    },
-    {
-      "name": "agent_stop",
-      "row": {"verb": "stop", "kind": "edit", "icon": "stop", "target": ["{agents}"]},
-      "method": "agent.stop",
-      "description": "Stop your agents' turns now.",
-      "properties": {
-        "agents": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 100,
-          "items": {"type": "string", "minLength": 1, "maxLength": 200}
-        }
-      },
-      "required": ["agents"]
-    },
-    {
-      "name": "agent_account",
+      "name": "worker_account",
       "row": {"verb": "move", "kind": "edit", "icon": "user", "target": ["{agents}"], "detail": ["to {account}"]},
       "method": "agent.account",
-      "description": "Move agents' chats to another account.",
+      "description": "Move workers' chats to another account.",
       "properties": {
         "agents": {
           "type": "array",
@@ -1286,14 +1219,8 @@
       "gatewayOnly": true
     },
     {
-      "name": "agent_hire",
-      "row": {
-        "verb": "hire",
-        "kind": "edit",
-        "icon": "briefcase",
-        "target": ["{agent}", "as @{name}"],
-        "detail": ["{role}"]
-      },
+      "name": "worker_hire",
+      "row": {"verb": "hire", "kind": "edit", "icon": "briefcase", "target": ["{agent}", "as @{name}"], "detail": ["{role}"]},
       "method": "agent.hire",
       "description": "@Chief: create a standing-work owner.",
       "properties": {
@@ -1305,31 +1232,162 @@
       "gatewayOnly": true
     },
     {
-      "name": "agent_teammate",
-      "row": {"verb": "send", "kind": "edit", "icon": "share", "target": ["to {to}"], "detail": ["{kind}", "{title}"]},
-      "method": "agent.teammate",
-      "description": "Send typed Story Deck work_request (with pages/files), artifact, or status to teammate.",
+      "name": "wait_on",
+      "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {agents}", "for {executionId}", "for {file}", "for pid {pid}", "for events"], "detail": ["{until}"]},
+      "method": "wait.on",
+      "description": "Short wait (<=50s) for a worker, process, file, pid, or events.",
       "properties": {
-        "to": {"type": "string", "minLength": 1, "maxLength": 120},
-        "kind": {"type": "string", "enum": ["work_request", "artifact", "status"]},
-        "title": {"type": "string", "minLength": 1, "maxLength": 140},
-        "text": {"type": "string", "maxLength": 12288},
-        "page": {"type": "string", "minLength": 32, "maxLength": 32},
-        "pages": {
+        "agents": {
+          "description": "Workers to wait on",
           "type": "array",
-          "maxItems": 4,
-          "items": {"type": "string", "minLength": 32, "maxLength": 32}
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {"type": "string", "minLength": 1, "maxLength": 200}
         },
-        "files": {
-          "type": "array",
-          "maxItems": 16,
-          "items": {"type": "string", "minLength": 1, "maxLength": 240}
-        },
-        "requestId": {"type": "string", "minLength": 32, "maxLength": 32},
-        "status": {"type": "string", "enum": ["accepted", "declined", "done"]},
-        "taskId": {"type": "integer", "minimum": 1}
+        "executionId": {"description": "Process run id", "type": "string"},
+        "until": {"description": "idle/done/needs_you/any or exit/ready/text", "type": "string", "minLength": 1, "maxLength": 4096},
+        "file": {"description": "Abs path to watch", "type": "string", "minLength": 1, "maxLength": 4096},
+        "text": {"description": "Match text in file", "type": "string", "minLength": 1, "maxLength": 500},
+        "pid": {"description": "Wait for pid exit", "type": "integer", "minimum": 1},
+        "cursor": {"description": "Cursor from last wait", "type": "string", "minLength": 1, "maxLength": 200},
+        "timeoutMs": {"type": "integer", "minimum": 0, "maximum": 50000}
       },
-      "required": ["to"],
+      "required": []
+    },
+    {
+      "name": "wait_schedule",
+      "row": {
+        "verb": "schedule",
+        "kind": "edit",
+        "icon": "bolt",
+        "target": [
+          "{title}",
+          "after CI on {ci}",
+          "after Rundeck run {rundeck}",
+          "for {process}",
+          "for {agent}",
+          "daily at {daily}",
+          "{prompt}"
+        ],
+        "detail": ["after CI on {ci}", "after Rundeck run {rundeck}", "for {process}", "for {agent}", "daily at {daily}"]
+      },
+      "method": "trigger.add",
+      "description": "Wake chat later on timer, check, CI, process, worker, mail, webhook, or work_id.",
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 8192},
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "in": {"description": "Seconds from now", "type": "integer", "minimum": 60},
+        "at": {"description": "ISO time with offset", "type": "string", "maxLength": 64},
+        "every": {"description": "Repeat interval (s)", "type": "integer", "minimum": 60},
+        "daily": {"description": "HH:MM local", "type": "string", "maxLength": 5},
+        "board": {"description": "File a work item", "type": "boolean"},
+        "webhook": {"description": "Create webhook URL", "type": "boolean"},
+        "check": {"description": "Fire on output diff", "type": "string", "minLength": 1, "maxLength": 4096},
+        "ci": {"description": "Commit, branch or run", "type": "string", "minLength": 1, "maxLength": 4096},
+        "rundeck": {"description": "Execution id or URL", "type": "string"},
+        "process": {"description": "executionId", "type": "string"},
+        "agent": {"description": "Target worker", "type": "string"},
+        "mod": {"description": "mod/collection", "type": "string"},
+        "where": {"description": "mod/webhook filter", "type": "object"},
+        "mail": {"description": "mail watch filter", "type": "object"},
+        "until": {"description": "ready/done/needs_you/idle/any", "type": "string"},
+        "timeout": {"description": "Max wait (s)", "type": "integer", "minimum": 60, "maximum": 86400},
+        "weekdays": {
+          "description": "With daily",
+          "type": "array",
+          "maxItems": 7,
+          "items": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}
+        }
+      },
+      "required": ["title", "prompt"]
+    },
+    {
+      "name": "wait_list",
+      "row": {"verb": "list", "kind": "read", "icon": "bolt", "target": ["waits"]},
+      "method": "trigger.list",
+      "description": "List active waits and schedules.",
+      "properties": {},
+      "required": []
+    },
+    {
+      "name": "wait_cancel",
+      "row": {"verb": "cancel", "kind": "edit", "icon": "bolt", "target": ["wait #{trigger}"]},
+      "method": "trigger.remove",
+      "description": "Cancel a scheduled wait.",
+      "properties": {
+        "trigger": {"type": "integer", "minimum": 1}
+      },
+      "required": ["trigger"]
+    },
+    {
+      "name": "wait_barrier",
+      "row": {"verb": "wait", "kind": "edit", "icon": "clock", "target": ["{op}", "{work_id}"]},
+      "method": "task.wait",
+      "gatewayOnly": true,
+      "description": "Multi-party wait barrier (all_of, any_of, quorum) on a work_id with delegation and chasers.",
+      "properties": {
+        "op": {"type": "string", "enum": ["list", "add", "settle", "delegate", "chase"]},
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "barrierId": {"type": "string", "maxLength": 64},
+        "label": {"type": "string", "maxLength": 140},
+        "mode": {"type": "string", "enum": ["all_of", "any_of", "quorum"]},
+        "required": {"type": "integer", "minimum": 1, "maximum": 32},
+        "participants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "participantRef": {"type": "string", "maxLength": 160},
+              "displayLabel": {"type": "string", "maxLength": 120},
+              "external": {"type": "boolean"},
+              "sourceHint": {"type": "string", "maxLength": 40},
+              "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+              "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+            },
+            "required": ["participantRef"]
+          }
+        },
+        "participantRef": {"type": "string", "maxLength": 160},
+        "status": {"type": "string", "enum": ["settled", "declined", "cancelled"]},
+        "note": {"type": "string", "maxLength": 240},
+        "actor": {"type": "string", "maxLength": 120},
+        "fromRef": {"type": "string", "maxLength": 160},
+        "toRef": {"type": "string", "maxLength": 160},
+        "toLabel": {"type": "string", "maxLength": 120},
+        "toExternal": {"type": "boolean"},
+        "delegatedBy": {"type": "string", "maxLength": 120},
+        "reason": {"type": "string", "maxLength": 240},
+        "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+        "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+      },
+      "required": ["op", "work_id"]
+    },
+    {
+      "name": "who_wrote",
+      "row": {"verb": "who wrote", "kind": "search", "icon": "user", "target": ["{target}"]},
+      "method": "agent.wrote",
+      "description": "Who wrote or broke CI, a test, commit, or line (before git log/gh).",
+      "properties": {
+        "target": {"description": "Commit, path[:line], test, CI URL/id, or ci", "type": "string", "minLength": 1, "maxLength": 4096}
+      },
+      "required": ["target"],
+      "offered": "git",
+      "gatewayOnly": true
+    },
+    {
+      "name": "why",
+      "row": {"verb": "asked why", "kind": "search", "icon": "search", "target": ["{about}", "“{words}”"]},
+      "method": "agent.why",
+      "description": "Why code, a commit, or rule exists from decisions/chat (before asking).",
+      "properties": {
+        "about": {"description": "Path, path:line, commit, call id or rule N", "type": "string", "minLength": 1, "maxLength": 4096},
+        "words": {"description": "Words the person used about it", "type": "string", "minLength": 1, "maxLength": 300}
+      },
+      "required": [],
+      "offered": "git",
       "gatewayOnly": true
     },
     {
@@ -1362,15 +1420,10 @@
       "name": "ask",
       "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}", "{title}", "{edit}"]},
       "method": "agent.ask",
-      "description": "Ask lead/person/teammate.",
+      "description": "Raise a Decision card to a person, teammate, contact, or group.",
       "properties": {
-        "question": {
-          "description": "Short card (<=80 words; detail in page)",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 8192
-        },
-        "to": {"description": "Org teammate", "type": "string", "minLength": 1, "maxLength": 120},
+        "question": {"description": "Short card (<=80 words; detail in page)", "type": "string", "minLength": 1, "maxLength": 8192},
+        "to": {"description": "Person, teammate, contact, or group", "type": "string", "minLength": 1, "maxLength": 120},
         "choices": {
           "type": "array",
           "maxItems": 9,
@@ -1409,80 +1462,8 @@
         "edit": {"description": "Open questionId to edit", "type": "string", "minLength": 1, "maxLength": 64},
         "updating": {"description": "With edit: hold open ask while revising it yourself", "type": "boolean"},
         "withdraw": {"description": "With edit: cancel call", "type": "boolean"},
-        "task": {"description": "Task # to attach (required for @Chief / multi-task asks)", "type": "integer", "minimum": 1},
-        "workId": {"description": "Work id (e.g. #7) to attach", "type": "string", "minLength": 1, "maxLength": 64}
-      },
-      "required": []
-    },
-    {
-      "name": "task_add",
-      "row": {"verb": "add", "kind": "edit", "icon": "board", "target": ["task {title}"]},
-      "method": "task.add",
-      "description": "Add a task.",
-      "properties": {
-        "title": {"type": "string", "minLength": 1, "maxLength": 200},
-        "details": {"type": "string", "maxLength": 16384},
-        "parent": {"description": "Task it goes under", "type": "integer", "minimum": 1},
-        "dependsOn": {
-          "type": "array",
-          "maxItems": 20,
-          "items": {"type": "integer", "minimum": 1}
-        },
-        "claim": {"type": "boolean"},
-        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
-        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
-      },
-      "required": ["title"]
-    },
-    {
-      "name": "task_list",
-      "row": {"verb": "list", "kind": "read", "icon": "board", "target": ["task #{task}", "tasks"]},
-      "method": "task.list",
-      "description": "List tasks.",
-      "properties": {
-        "task": {"type": "integer", "minimum": 1},
-        "done": {"type": "boolean"}
-      },
-      "required": []
-    },
-    {
-      "name": "task_claim",
-      "row": {"verb": "claim", "kind": "edit", "icon": "board", "target": ["task #{task}"]},
-      "method": "task.claim",
-      "description": "Claim a task.",
-      "properties": {
-        "task": {"type": "integer", "minimum": 1}
-      },
-      "required": ["task"]
-    },
-    {
-      "name": "task_update",
-      "row": {
-        "verb": "update",
-        "kind": "edit",
-        "icon": "board",
-        "target": ["task #{task}", "asked #{asked}"],
-        "detail": ["to {status}", "{result}", "{commit}"]
-      },
-      "method": "task.update",
-      "description": "Change a task.",
-      "properties": {
-        "task": {"type": "integer", "minimum": 1},
-        "title": {"type": "string", "minLength": 1, "maxLength": 200},
-        "details": {"type": "string", "maxLength": 16384},
-        "status": {"type": "string", "enum": ["open", "done", "dropped"]},
-        "lifecycle": {"type": "string", "enum": ["finite", "standing"]},
-        "result": {"description": "With dropped: brief reason", "type": "string", "maxLength": 16384},
-        "replacedBy": {"description": "With dropped: replacement task", "type": "integer", "minimum": 1},
-        "dependsOn": {
-          "type": "array",
-          "maxItems": 20,
-          "items": {"type": "integer", "minimum": 1}
-        },
-        "parent": {"description": "0: none", "type": "integer", "minimum": 0},
-        "asked": {"description": "Close ask # instead of task", "type": "integer", "minimum": 1},
-        "commit": {"description": "Commit that closed it", "type": "string", "minLength": 4, "maxLength": 64},
-        "workRequestId": {"description": "Teammate work request id to bind for status pings", "type": "string", "minLength": 32, "maxLength": 32}
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128},
+        "draft": {"description": "Editable external draft for review", "type": "string", "minLength": 1, "maxLength": 16384}
       },
       "required": []
     },
@@ -1501,7 +1482,8 @@
         "supersedes": {"type": "integer", "minimum": 1},
         "goal": {"description": "Scope to active goal", "type": "boolean"}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "memory_add",
@@ -1531,11 +1513,7 @@
           },
           "required": ["kind"]
         },
-        "scope": {
-          "description": "org: a note every member's agents read, never secrets or personal details",
-          "type": "string",
-          "enum": ["project", "space", "personal", "org"]
-        },
+        "scope": {"description": "org: a note every member's agents read, never secrets or personal details", "type": "string", "enum": ["project", "space", "personal", "org"]},
         "pinned": {"type": "boolean"},
         "supersedes": {"type": "integer", "minimum": 1}
       },
@@ -1544,13 +1522,7 @@
     },
     {
       "name": "memory_update",
-      "row": {
-        "verb": "update",
-        "kind": "edit",
-        "icon": "book",
-        "target": ["memory #{id}"],
-        "detail": ["{text}", "{wrong}"]
-      },
+      "row": {"verb": "update", "kind": "edit", "icon": "book", "target": ["memory #{id}"], "detail": ["{text}", "{wrong}"]},
       "method": "memory.update",
       "description": "Mend what is kept.",
       "properties": {
@@ -1642,11 +1614,31 @@
         "topicKey": {"type": "string", "maxLength": 120},
         "title": {"type": "string", "maxLength": 160},
         "scope": {"type": "string", "enum": ["project", "space", "personal", "org"]},
-        "triggers": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
-        "addClaims": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 500}},
-        "addConstraints": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 240}},
-        "addDeadEnds": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 500}},
-        "sources": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 200}},
+        "triggers": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 120}
+        },
+        "addClaims": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 500}
+        },
+        "addConstraints": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 240}
+        },
+        "addDeadEnds": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "maxLength": 500}
+        },
+        "sources": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 200}
+        },
         "markdown": {"type": "string", "maxLength": 65536},
         "fromFile": {"type": "string", "maxLength": 1024},
         "baseVersion": {"type": "integer", "minimum": 0},
@@ -1657,90 +1649,13 @@
       "gatewayOnly": true
     },
     {
-      "name": "trigger_add",
-      "row": {
-        "verb": "trigger",
-        "kind": "edit",
-        "icon": "bolt",
-        "target": [
-          "{title}",
-          "after CI on {ci}",
-          "after Rundeck run {rundeck}",
-          "for {process}",
-          "for {agent}",
-          "daily at {daily}",
-          "{prompt}"
-        ],
-        "detail": [
-          "after CI on {ci}",
-          "after Rundeck run {rundeck}",
-          "for {process}",
-          "for {agent}",
-          "daily at {daily}"
-        ]
-      },
-      "method": "trigger.add",
-      "description": "Prompt this chat later.",
-      "properties": {
-        "title": {"type": "string", "minLength": 1, "maxLength": 120},
-        "prompt": {"type": "string", "minLength": 1, "maxLength": 8192},
-        "in": {"description": "Seconds from now", "type": "integer", "minimum": 60},
-        "at": {"description": "ISO time with offset", "type": "string", "maxLength": 64},
-        "every": {"description": "Repeat interval (s)", "type": "integer", "minimum": 60},
-        "daily": {"description": "HH:MM local", "type": "string", "maxLength": 5},
-        "board": {"description": "File a board card", "type": "boolean"},
-        "work": {"description": "Work #", "type": "integer", "minimum": 1},
-        "webhook": {"description": "Create webhook URL", "type": "boolean"},
-        "check": {"description": "Fire on output diff", "type": "string", "minLength": 1, "maxLength": 4096},
-        "ci": {"description": "Commit, branch or run", "type": "string", "minLength": 1, "maxLength": 4096},
-        "rundeck": {"description": "Execution id or URL", "type": "string"},
-        "process": {"description": "executionId", "type": "string"},
-        "agent": {"description": "Target agent", "type": "string"},
-        "mod": {"description": "mod/collection", "type": "string"},
-        "where": {"description": "mod/webhook filter", "type": "object"},
-        "mail": {"description": "mail watch filter", "type": "object"},
-        "until": {"description": "ready/done/needs_you/idle/any", "type": "string"},
-        "timeout": {"description": "Max wait (s)", "type": "integer", "minimum": 60, "maximum": 86400},
-        "weekdays": {
-          "description": "With daily",
-          "type": "array",
-          "maxItems": 7,
-          "items": {"type": "string", "enum": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]}
-        }
-      },
-      "required": ["title", "prompt"]
-    },
-    {
-      "name": "trigger_list",
-      "row": {"verb": "list", "kind": "read", "icon": "bolt", "target": ["triggers"]},
-      "method": "trigger.list",
-      "description": "List your triggers.",
-      "properties": {},
-      "required": []
-    },
-    {
-      "name": "trigger_remove",
-      "row": {"verb": "trigger", "kind": "edit", "icon": "bolt", "target": ["remove #{trigger}"]},
-      "method": "trigger.remove",
-      "description": "Stop a trigger.",
-      "properties": {
-        "trigger": {"type": "integer", "minimum": 1}
-      },
-      "required": ["trigger"]
-    },
-    {
       "name": "git_commit",
       "alwaysLoad": true,
       "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}", "{paths}"]},
       "method": "git.commit",
       "description": "Commit only the lines you wrote.",
       "properties": {
-        "message": {
-          "description": "Commit msg (omit to sync/land/push only)",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 65536
-        },
+        "message": {"description": "Commit msg (omit to sync/land/push only)", "type": "string", "minLength": 1, "maxLength": 65536},
         "paths": {
           "description": "Files/dirs (default: your lines)",
           "type": "array",
@@ -1757,12 +1672,7 @@
     },
     {
       "name": "skills",
-      "row": {
-        "verb": "skills",
-        "kind": "edit",
-        "icon": "book",
-        "target": ["{action} {name}", "{action} from {source}", "{action}"]
-      },
+      "row": {"verb": "skills", "kind": "edit", "icon": "book", "target": ["{action} {name}", "{action} from {source}", "{action}"]},
       "method": "skills.manage",
       "description": "Manage the skills every agent gets.",
       "properties": {
@@ -1778,35 +1688,13 @@
     },
     {
       "name": "space",
-      "row": {
-        "verb": "space",
-        "kind": "edit",
-        "icon": "board",
-        "target": ["{action} {collection}", "{action} {resource}", "{action}"]
-      },
+      "row": {"verb": "space", "kind": "edit", "icon": "board", "target": ["{action} {collection}", "{action} {resource}", "{action}"]},
       "method": "space.call",
       "description": "Shared Space KV, blobs, and fencing leases across agents/projects/orgs.",
       "properties": {
-        "action": {
-          "type": "string",
-          "enum": [
-            "read",
-            "list",
-            "write",
-            "delete",
-            "blob_put",
-            "blob_get",
-            "lease_acquire",
-            "lease_renew",
-            "lease_release"
-          ]
-        },
+        "action": {"type": "string", "enum": ["read", "list", "write", "delete", "blob_put", "blob_get", "lease_acquire", "lease_renew", "lease_release"]},
         "scope": {"type": "string", "enum": ["personal", "space", "project", "org"]},
-        "spaceId": {
-          "description": "Space id or name (defaults to caller's Space; read-only for opt-in overlap)",
-          "type": "string",
-          "maxLength": 128
-        },
+        "spaceId": {"description": "Space id or name (defaults to caller's Space; read-only for opt-in overlap)", "type": "string", "maxLength": 128},
         "orgId": {"description": "Org id (defaults to shared org)", "type": "string", "maxLength": 128},
         "projectScoped": {"type": "boolean"},
         "collection": {"type": "string", "minLength": 1, "maxLength": 64},
@@ -1914,12 +1802,7 @@
     },
     {
       "name": "vault_fill",
-      "row": {
-        "verb": "fill",
-        "kind": "edit",
-        "icon": "text",
-        "target": ["into {field}", "into {selector}", "into element {index}", "{ref}"]
-      },
+      "row": {"verb": "fill", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "{ref}"]},
       "method": "vault.fill",
       "description": "Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:<id>).",
       "properties": {
@@ -1981,12 +1864,7 @@
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
         "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
-        "idempotencyKey": {
-          "description": "Optional per-attempt key; reuse to replay settled result safely",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        }
+        "idempotencyKey": {"description": "Optional per-attempt key; reuse to replay settled result safely", "type": "string", "minLength": 1, "maxLength": 128}
       },
       "required": ["script"],
       "gatewayOnly": true
@@ -2175,7 +2053,7 @@
         "maxUploadBytes": {"type": "integer", "minimum": 1024, "maximum": 10485760},
         "maxUploads": {"type": "integer", "minimum": 0, "maximum": 20},
         "maxForwardDepth": {"type": "integer", "minimum": 0, "maximum": 5},
-        "work": {"description": "Optional Work/task # to bind this external wait to", "type": "integer", "minimum": 1}
+        "work_id": {"description": "Canonical work id (e.g. work_42)", "type": "string", "minLength": 1, "maxLength": 128}
       },
       "required": ["title"],
       "gatewayOnly": true
@@ -2249,7 +2127,7 @@
       "name": "external_request_read",
       "row": {"verb": "read", "kind": "read", "icon": "share", "target": ["request {id}", "external thread"]},
       "method": "request.read",
-      "description": "Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present.",
+      "description": "Read and decrypt an external approval thread and optional attachment; marks session untrusted.",
       "properties": {
         "id": {"type": "string", "maxLength": 128},
         "triggerId": {"type": "integer", "minimum": 1},
@@ -2423,7 +2301,8 @@
         },
         "mode": {"type": "string", "enum": ["unblock", "plan_check", "second_opinion"]}
       },
-      "required": ["question"]
+      "required": ["question"],
+      "gatewayOnly": true
     },
     {
       "name": "project_list",
@@ -2437,7 +2316,8 @@
         "includeGroupingHints": {"type": "boolean"},
         "orgId": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "project_plan",
@@ -2496,10 +2376,7 @@
               "repoPath": {"type": "string", "maxLength": 4096},
               "repoId": {"type": "string", "maxLength": 128},
               "alias": {"type": "string", "maxLength": 120},
-              "provider": {
-                "type": "string",
-                "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
-              },
+              "provider": {"type": "string", "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]},
               "remoteUrl": {"type": "string", "maxLength": 2048},
               "repoSlug": {"type": "string", "maxLength": 256},
               "defaultBranch": {"type": "string", "maxLength": 128},
@@ -2510,10 +2387,7 @@
                 "items": {
                   "type": "object",
                   "properties": {
-                    "provider": {
-                      "type": "string",
-                      "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]
-                    },
+                    "provider": {"type": "string", "enum": ["github", "bitbucket_cloud", "bitbucket_dc", "gitlab", "generic"]},
                     "remoteUrl": {"type": "string", "maxLength": 2048},
                     "repoSlug": {"type": "string", "maxLength": 256},
                     "alias": {"type": "string", "maxLength": 120},
@@ -2530,7 +2404,8 @@
           }
         }
       },
-      "required": ["operations"]
+      "required": ["operations"],
+      "gatewayOnly": true
     },
     {
       "name": "project_apply",
@@ -2542,7 +2417,8 @@
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
         "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": ["planId"]
+      "required": ["planId"],
+      "gatewayOnly": true
     },
     {
       "name": "project_undo",
@@ -2553,7 +2429,8 @@
       "properties": {
         "batchUndoToken": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": ["batchUndoToken"]
+      "required": ["batchUndoToken"],
+      "gatewayOnly": true
     },
     {
       "name": "org_roster",
@@ -2562,7 +2439,8 @@
       "offered": "org_space_chief",
       "description": "Org summary, role, seats, counts, capabilities.",
       "properties": {},
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_groups",
@@ -2573,7 +2451,8 @@
       "properties": {
         "groupId": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_members",
@@ -2584,7 +2463,8 @@
       "properties": {
         "includeInvites": {"type": "boolean"}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_grants",
@@ -2597,7 +2477,8 @@
         "groupId": {"type": "string", "minLength": 1, "maxLength": 128},
         "memberId": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_requests",
@@ -2610,7 +2491,8 @@
         "kind": {"type": "string", "enum": ["all", "project", "repo", "create_project", "attach_repo", "access_project"]},
         "mine": {"type": "boolean"}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_audit",
@@ -2622,7 +2504,8 @@
         "cursor": {"type": "string", "maxLength": 128},
         "limit": {"type": "integer", "minimum": 1, "maximum": 50}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_fleet",
@@ -2634,7 +2517,8 @@
         "section": {"type": "string", "enum": ["all", "sheds", "leases", "devices"]},
         "projectId": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_policies",
@@ -2645,7 +2529,8 @@
       "properties": {
         "section": {"type": "string", "enum": ["all", "policy", "rbac", "autonomy", "oidc", "repos", "git", "federations"]}
       },
-      "required": []
+      "required": [],
+      "gatewayOnly": true
     },
     {
       "name": "org_plan",
@@ -2663,7 +2548,8 @@
           "items": {"type": "object"}
         }
       },
-      "required": ["ops"]
+      "required": ["ops"],
+      "gatewayOnly": true
     },
     {
       "name": "org_apply",
@@ -2675,7 +2561,8 @@
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
         "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
       },
-      "required": ["planId", "stateRevision"]
+      "required": ["planId", "stateRevision"],
+      "gatewayOnly": true
     },
     {
       "name": "org_project_access",
@@ -2683,12 +2570,9 @@
       "method": "org.project.access",
       "offered": "org_project_chief",
       "gatewayOnly": true,
-      "description": "Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply.",
+      "description": "Org project access & stakeholder directory: lookup, contacts, metadata, requests, grants.",
       "properties": {
-        "op": {
-          "type": "string",
-          "enum": ["roster", "directory", "contacts", "set_metadata", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
-        },
+        "op": {"type": "string", "enum": ["roster", "directory", "contacts", "set_metadata", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]},
         "query": {"type": "string", "maxLength": 120},
         "kind": {"type": "string", "enum": ["groups", "members", "both", "all", "project", "repo", "create_project", "attach_repo", "access_project"]},
         "status": {"type": "string", "enum": ["pending", "approved", "rejected", "denied", "cancelled", "all"]},
@@ -2707,7 +2591,11 @@
         "groupId": {"type": "string", "maxLength": 128},
         "memberId": {"type": "string", "maxLength": 128},
         "focus": {"type": "string", "maxLength": 200},
-        "owns": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "owns": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 120}
+        },
         "delegateTo": {"type": "string", "maxLength": 160},
         "contactOp": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
         "contactId": {"type": "string", "maxLength": 128},
@@ -2728,7 +2616,7 @@
       "row": {"verb": "manage", "kind": "edit", "icon": "user", "target": ["{op}", "external contacts"]},
       "method": "stakeholder.contacts",
       "gatewayOnly": true,
-      "description": "Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:<id> records with freeform organization/role/focus/owns/notes.",
+      "description": "Zero-PII external contacts store: list, get, upsert, delete, or resolve contact:<id> records.",
       "properties": {
         "op": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
         "contactId": {"type": "string", "maxLength": 128},
@@ -2741,57 +2629,16 @@
         "notes": {"type": "string", "maxLength": 1000},
         "preferredChannel": {"type": "string", "maxLength": 64},
         "focus": {"type": "string", "maxLength": 200},
-        "owns": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "owns": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {"type": "string", "maxLength": 120}
+        },
         "delegateTo": {"type": "string", "maxLength": 160},
         "email": {"type": "string", "maxLength": 320},
         "channelHandle": {"type": "string", "maxLength": 120}
       },
       "required": ["op"]
-    },
-    {
-      "name": "work_wait",
-      "row": {"verb": "wait", "kind": "edit", "icon": "clock", "target": ["{op}", "wait barrier"]},
-      "method": "task.wait",
-      "gatewayOnly": true,
-      "description": "Multi-party WorkWait barriers (all_of, any_of, quorum) across member:<id>, contact:<id>, ask:<id>, request:<token>, trigger:<id> with atomic delegation and bounded auto-chaser reminders.",
-      "properties": {
-        "op": {"type": "string", "enum": ["list", "add", "settle", "delegate", "chase"]},
-        "task": {"type": "integer", "minimum": 1, "description": "Work/task #"},
-        "barrierId": {"type": "string", "maxLength": 64},
-        "label": {"type": "string", "maxLength": 140},
-        "mode": {"type": "string", "enum": ["all_of", "any_of", "quorum"]},
-        "required": {"type": "integer", "minimum": 1, "maximum": 32},
-        "participants": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 32,
-          "items": {
-            "type": "object",
-            "properties": {
-              "participantRef": {"type": "string", "maxLength": 160},
-              "displayLabel": {"type": "string", "maxLength": 120},
-              "external": {"type": "boolean"},
-              "sourceHint": {"type": "string", "maxLength": 40},
-              "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
-              "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
-            },
-            "required": ["participantRef"]
-          }
-        },
-        "participantRef": {"type": "string", "maxLength": 160},
-        "status": {"type": "string", "enum": ["settled", "declined", "cancelled"]},
-        "note": {"type": "string", "maxLength": 240},
-        "actor": {"type": "string", "maxLength": 120},
-        "fromRef": {"type": "string", "maxLength": 160},
-        "toRef": {"type": "string", "maxLength": 160},
-        "toLabel": {"type": "string", "maxLength": 120},
-        "toExternal": {"type": "boolean"},
-        "delegatedBy": {"type": "string", "maxLength": 120},
-        "reason": {"type": "string", "maxLength": 240},
-        "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
-        "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
-      },
-      "required": ["op", "task"]
     }
   ]
 }
