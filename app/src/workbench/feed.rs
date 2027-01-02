@@ -65,6 +65,24 @@ fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::i
         })
 }
 
+/// What the dock over `lead`'s composer draws of the agents it spawned.
+fn teammates_shown<'a>(
+    view: &'a DeviceView,
+    lead: &'a str,
+) -> impl Iterator<Item = impl PartialEq + 'a> {
+    let remote = (view.inbox.remote_agents.iter()).map(|remote| (&remote.shown, remote.reachable));
+    (crate::agents::rows::rows_of(view).map(|shown| (shown, true)))
+        .chain(remote)
+        .filter(move |(shown, _)| shown.lead.as_deref() == Some(lead))
+        .map(|(shown, reachable)| {
+            (
+                (&shown.agent_id, &shown.name, &shown.title, shown.titled),
+                (&shown.cli, &shown.face, shown.group, &shown.turn),
+                (shown.snoozed_until, shown.settled_at, reachable),
+            )
+        })
+}
+
 /// What the watches that follow the front were last made for.
 #[derive(Default)]
 pub(crate) struct Watched {
@@ -418,7 +436,8 @@ impl Workbench {
         };
         crate::panes::views(&tab.pane).any(|view| {
             view.kind == PaneKind::Agent
-                && shown_agent(prev, view.target) != shown_agent(next, view.target)
+                && (shown_agent(prev, view.target) != shown_agent(next, view.target)
+                    || teammates_shown(prev, view.target).ne(teammates_shown(next, view.target)))
         })
     }
 

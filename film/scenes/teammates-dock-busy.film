@@ -1,0 +1,78 @@
+# A composer's dock with everything in it: a command to allow, a queued message, the plan,
+# teammates and a running task. All folded to one line, then the plan open, then the lists, which
+# take turns. By night and by day.
+stage 1440 900
+window 1440 900
+replies teammates-dock.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Move checkout onto payment intents"
+say "Read how the shop takes payments."
+settle 4
+click 410,811
+settle 1
+key down
+key enter
+settle 1
+say "Move checkout and refunds onto payment intents. Old receipts must still print."
+settle 4
+click 700,800
+type "Then update the refund email too." 400
+key cmd-enter
+settle 2
+chat Wren
+title "Retry failed webhooks"
+lead Mira
+say "Retry Stripe webhooks that fail."
+chat Flint
+title "Checks before a push"
+lead Mira
+say "Test the pre-push hook."
+chat Otter
+title "Check the refund totals"
+lead Mira
+say "Check the refund totals."
+settle 2
+front Mira
+settle 3
+snap teammates-busy
+prefer themeId aura-day
+settle 1.5
+snap teammates-busy-light
+prefer themeId aura-noir
+click 560,497
+move 600,200 0.2
+settle 1.5
+snap teammates-busy-plan
+prefer themeId aura-day
+settle 1.5
+snap teammates-busy-plan-light
+prefer themeId aura-noir
+click 560,488
+settle 1
+click 560,432
+settle 1
+click 560,533
+settle 1
+click 560,658
+move 600,200 0.2
+settle 1.5
+snap teammates-busy-folded
+prefer themeId aura-day
+settle 1.5
+snap teammates-busy-folded-light
+prefer themeId aura-noir
+click 560,688
+move 600,200 0.2
+settle 30
+move 600,200 0.2
+settle 1.5
+snap teammates-busy-request
+prefer themeId aura-day
+settle 1.5
+snap teammates-busy-request-light
+prefer themeId aura-noir

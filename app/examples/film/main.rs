@@ -161,9 +161,9 @@ use anyhow::{anyhow, bail, Context as _};
 use film_frame::{Compositor, Picture, Pointer, Setup, Shape, View};
 use gpui::{
     point, px, size, AnyWindowHandle, AppContext, Bounds, ElementId, ExternalPaths, FileDropEvent,
-    HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PinchEvent, PlatformInput, Role, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, Styled as _, TouchPhase,
+    HeadlessAppContext, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, PlatformInput, Role, ScrollDelta, ScrollEvent,
+    ScrollSource, SharedString, Styled as _, TouchPhase,
 };
 use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;

@@ -219,7 +219,8 @@ pub fn pane(
     }
     drop(seen);
     let asks: Vec<AnyElement> = asking.into_iter().chain(sending).collect();
-    let dock = live::dock(bench, agent, chat, permissions, asks, cx);
+    let question_open = chat.question_open(&open);
+    let dock = live::dock(bench, agent, chat, permissions, asks, question_open, cx);
     let notice = composing::notice(bench, &agent.id, cx).map(|notice| {
         div()
             .w_full()
@@ -232,7 +233,7 @@ pub fn pane(
         .composer
         .as_ref()
         .is_some_and(|composing| composing.draft.read(cx).value().is_empty());
-    let asking = empty && chat.current(&open).is_some() && !chat.is_folded(&open);
+    let asking = empty && question_open;
     let id = &agent.id;
     let composing = chat.composer.is_some();
     let pane = div()

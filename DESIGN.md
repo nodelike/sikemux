@@ -437,9 +437,17 @@ made for other apps.
   files or a folder. The sheets `/` and `@` open
   are as wide as the box and run behind its top corners, so the chat never shows between them.
 - Everything that sits on the composer shares its one sheet, the dock, a hairline between parts:
-  asks, queued messages, the agent's plan, then what is running. Each part has the same 30 tall
-  header with its chevron at the right edge. The plan starts folded to `Plan 3 of 6`, and open
-  its steps scroll past 264, fading at whichever edge has more beyond it.
+  asks, queued messages, the agent's plan, its teammates, then what is running. Each part has the
+  same 30 tall header with its chevron at the right edge. The plan starts folded to
+  `Plan 3 of 6`. A long list scrolls past 264, fading at whichever edge has more beyond it.
+- Tall parts of the dock take turns so the chat stays in view: an open question folds the plan
+  and the lists, an open plan folds the teammates and the running work, and a press on a folded
+  header opens it in place of the other. All folded, the dock is one line, teammates first; in
+  a composer under 420 wide it keeps only icons and counts.
+- Teammates in the dock are the agents this chat started: those that need you, then at work,
+  waiting, and failed or finished unseen, four before `{count} more`. Each is a 30 tall row: face,
+  `@Name`, what it does or asks, time, state mark, chevron. A press opens its chat. With none
+  left the part is gone.
 - What a project can run is a Command, never a task or process: the desk's `+` lists them by name
   under Commands, one that runs with the live dot, whose click shows its terminal. The Playbook's
   Settings adds, changes and stops them.

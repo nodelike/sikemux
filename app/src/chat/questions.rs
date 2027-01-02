@@ -673,8 +673,16 @@ impl Chat {
             .is_some_and(|first| self.folded.as_ref() == Some(&first.id))
     }
 
+    pub(super) fn question_open(&self, open: &[&Question]) -> bool {
+        self.current(open).is_some() && !self.is_folded(open)
+    }
+
+    /// Folds the question away or opens it. Folding it leaves the lists on show, not the plan.
     pub fn fold(&mut self, open: &[&Question], fold: bool) {
         self.folded = open.first().filter(|_| fold).map(|first| first.id.clone());
+        if fold {
+            self.groups_folded.insert(super::live::PLAN.to_owned());
+        }
     }
 
     pub fn toggle_group(&mut self, key: &str) {

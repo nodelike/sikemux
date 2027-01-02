@@ -1,6 +1,6 @@
 //! What is still going on under a chat's rows, stacked on its composer: the
-//! permissions and questions the agent waits on, its plan, its subagents at work, its
-//! background tasks, the messages waiting their turn, and those share viewers wrote.
+//! permissions and questions the agent waits on, its plan, its teammates, its subagents at
+//! work, its background tasks, the messages waiting their turn, and those share viewers wrote.
 
 use std::rc::Rc;
 
@@ -9,7 +9,7 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, px, AnyElement, App, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle, SharedString,
+    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::call;
@@ -22,8 +22,9 @@ use sikemux_view::chat::{
 use super::asked::{CardRoom, PEEK};
 use super::mention::FILE;
 use super::pills::IMAGE;
+use super::teammates;
 use super::tools::word;
-use super::Chat;
+use super::{Chat, Question};
 use crate::agents::rows::AgentRow;
 use crate::core::ChatAsk;
 use crate::icons::Icon;
@@ -216,55 +217,151 @@ fn elapsed(task: &AsyncTask) -> Option<String> {
 }
 
 pub(super) const PLAN: &str = "plan";
+pub(super) const TEAMMATES: &str = "teammates";
 const RUNNING: &str = "dock";
 const QUEUED: &str = "queued";
 const HANDOFF: &str = "handoff";
 
-/// How tall the plan's steps stand before they scroll.
-const PLAN_MOST: Pixels = px(264.);
+/// How tall a long list in the dock stands before it scrolls.
+const LIST_MOST: Pixels = px(264.);
+/// Room every scrolling list pads itself with, for the ring around a focused row.
+pub(super) const RING: Pixels = px(3.);
 
 /// A group of the dock: what its header says, on its own or within the line the folded dock
 /// draws, the button it offers, and its rows.
-struct Group {
-    key: &'static str,
-    words: Vec<AnyElement>,
-    action: Option<AnyElement>,
-    rows: Vec<AnyElement>,
+pub(super) struct Group {
+    pub key: &'static str,
+    pub words: Vec<AnyElement>,
+    pub action: Option<AnyElement>,
+    pub rows: Vec<AnyElement>,
+}
+
+/// How a group says what it holds.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Says {
+    /// Over its open rows.
+    Open,
+    /// Alone, its rows folded away.
+    Folded,
+    /// On the one line several folded groups share, by its icon and count alone when `narrow`.
+    Shared { narrow: bool },
+}
+
+impl Says {
+    pub fn narrow(self) -> bool {
+        self == Says::Shared { narrow: true }
+    }
+}
+
+impl Chat {
+    fn has_plan(&self) -> bool {
+        (self.state.as_ref())
+            .and_then(|head| head.plan.as_ref())
+            .is_some_and(|plan| !plan.is_empty())
+    }
+
+    fn has_running(&self) -> bool {
+        (self.state.as_ref())
+            .is_some_and(|head| !head.running_subagents.is_empty() || !head.tasks.is_empty())
+    }
+
+    /// Whether the group `key` is drawn folded. The open question, the plan's steps and the two
+    /// lists take turns, so what stands on the composer never crowds out the chat.
+    fn shows_folded(&self, key: &str, question_open: bool) -> bool {
+        let folded = |key: &str| self.groups_folded.contains(key);
+        match key {
+            PLAN => question_open || folded(PLAN),
+            TEAMMATES | RUNNING => {
+                question_open || (self.has_plan() && !folded(PLAN)) || folded(key)
+            }
+            _ => folded(key),
+        }
+    }
+
+    /// Takes a press on a header of the dock.
+    fn press_header(&mut self, fold: &Fold, open: &[&Question]) {
+        let question_open = self.question_open(open);
+        match fold {
+            Fold::One(key @ (PLAN | TEAMMATES | RUNNING)) => {
+                let opens = self.shows_folded(key, question_open);
+                if question_open || (opens && *key != PLAN) {
+                    self.fold(open, true);
+                }
+                match opens {
+                    true => self.groups_folded.remove(*key),
+                    false => self.groups_folded.insert((*key).to_owned()),
+                };
+            }
+            Fold::One(key) => self.toggle_group(key),
+            Fold::Open(keys) => {
+                let lists = keys.iter().any(|key| matches!(*key, TEAMMATES | RUNNING));
+                self.fold(open, true);
+                for key in keys.iter().filter(|key| !(lists && **key == PLAN)) {
+                    self.groups_folded.remove(*key);
+                }
+            }
+        }
+    }
 }
 
 /// The sheet standing on the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
-/// turn, its plan, and what is running for it. Each group folds on its own; once all are folded
-/// they share one line. The permission `requests` are a half of their own, which alone gives way
-/// and scrolls in a short pane.
+/// turn, its plan, its teammates, and what is running for it. Each group folds on its own; once
+/// all are folded they share one line. The permission `requests` are a half of their own, which
+/// alone gives way and scrolls in a short pane.
 pub fn dock(
     bench: &Workbench,
     agent: &AgentRow,
     chat: &Chat,
     requests: Vec<AnyElement>,
     asks: Vec<AnyElement>,
+    question_open: bool,
     cx: &mut Context<Workbench>,
 ) -> Vec<Div> {
-    let handoff = handoff(bench, agent, chat, cx);
-    let queued = queued(bench, &agent.id, chat, cx);
-    let plan = plan(&agent.id, chat, cx);
-    let running = running(agent, chat, cx);
-    let groups: Vec<Group> = [handoff, queued, plan, running]
-        .into_iter()
-        .flatten()
+    let waiting: Vec<Group> = [
+        handoff(bench, agent, chat, cx),
+        queued(bench, &agent.id, chat, cx),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let team = bench.teammates_of(&agent.id);
+    let works = [
+        (PLAN, chat.has_plan()),
+        (TEAMMATES, !team.is_empty()),
+        (RUNNING, chat.has_running()),
+    ];
+    let folded = |key: &str| chat.shows_folded(key, question_open);
+    let all_folded = waiting.iter().all(|group| folded(group.key))
+        && works.iter().all(|(key, held)| !held || folded(key));
+    let parts = waiting.len() + works.iter().filter(|(_, held)| *held).count();
+    let narrow = chat.card_room.narrow();
+    let says = |key: &str| match (all_folded && parts > 1, folded(key)) {
+        (true, _) => Says::Shared { narrow },
+        (_, true) => Says::Folded,
+        (_, false) => Says::Open,
+    };
+    let plan = plan(&agent.id, chat, says(PLAN), cx);
+    let teammates = teammates::group(&agent.id, team, chat, says(TEAMMATES), cx);
+    let running = running(agent, chat, says(RUNNING), cx);
+    let groups: Vec<Group> = (waiting.into_iter())
+        .chain([plan, teammates, running].into_iter().flatten())
         .collect();
+    let all_folded = all_folded && !groups.is_empty();
     let t = Tokens::get(cx).clone();
-    let folded = |group: &Group| chat.groups_folded.contains(group.key);
-    let all_folded = !groups.is_empty() && groups.iter().all(folded);
     let mut parts: Vec<AnyElement> = asks;
     if all_folded {
         let keys: Vec<&'static str> = groups.iter().map(|group| group.key).collect();
         let mut words: Vec<AnyElement> = Vec::new();
         let mut action = None;
         let mut groups = groups;
-        sikemux_base::sort::by_key(&mut groups, |group| group.key != RUNNING);
+        sikemux_base::sort::by_key(&mut groups, |group| match group.key {
+            TEAMMATES => 0,
+            RUNNING => 1,
+            _ => 2,
+        });
         for (at, group) in groups.into_iter().enumerate() {
-            if at > 0 {
+            if at > 0 && !narrow {
                 words.push(
                     div()
                         .text_color(t.text_disabled)
@@ -291,9 +388,9 @@ pub fn dock(
     } else {
         let mut groups = groups.into_iter().peekable();
         if let Some(group) = groups.next_if(|group| group.key == QUEUED) {
-            parts.push(draw_group(&agent.id, group, chat, &t, cx));
+            parts.push(draw_group(&agent.id, group, &folded, &t, cx));
         }
-        parts.extend(groups.map(|group| draw_group(&agent.id, group, chat, &t, cx)));
+        parts.extend(groups.map(|group| draw_group(&agent.id, group, &folded, &t, cx)));
     }
     let (asking, more) = (!requests.is_empty(), !parts.is_empty());
     let requests = asking.then(|| {
@@ -367,11 +464,11 @@ fn half(parts: Div, first: bool, last: bool, room: &Rc<CardRoom>, cx: &App) -> D
 fn draw_group(
     agent: &str,
     group: Group,
-    chat: &Chat,
+    folded: &dyn Fn(&str) -> bool,
     t: &Tokens,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let folded = chat.groups_folded.contains(group.key);
+    let folded = folded(group.key);
     let id = format!("dock-{}", group.key);
     let head = header(
         agent,
@@ -428,14 +525,15 @@ fn header(
         .text_size(theme::ui_text(TEXT_XS))
         .text_color(t.text_tertiary)
         .clicks(cx.listener(move |bench, _, _, cx| {
-            if let Some(chat) = bench.chats.open.get_mut(&agent) {
-                match &fold {
-                    Fold::One(key) => chat.toggle_group(key),
-                    Fold::Open(keys) => keys.iter().for_each(|key| {
-                        chat.groups_folded.remove(*key);
-                    }),
-                }
-            }
+            bench.answer(
+                &agent,
+                |chat, open| {
+                    chat.press_header(&fold, open);
+                    None
+                },
+                cx,
+            );
+            bench.redraw_composer(&agent, cx);
             bench.parts.redraw(&bench.parts.stage, cx);
         }))
         .children(words)
@@ -453,7 +551,7 @@ fn header(
 }
 
 /// A group's count beside its icon, as its header says it.
-fn counted(icon: AnyElement, words: String, t: &Tokens) -> AnyElement {
+pub(super) fn counted(icon: AnyElement, words: String, t: &Tokens) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -464,7 +562,7 @@ fn counted(icon: AnyElement, words: String, t: &Tokens) -> AnyElement {
 }
 
 /// The plan the agent keeps for the turn, whatever agent it is, folded until the reader opens it.
-fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
+fn plan(agent: &str, chat: &Chat, says: Says, cx: &App) -> Option<Group> {
     let plan = chat.state.as_ref()?.plan.as_ref()?;
     if plan.is_empty() {
         return None;
@@ -481,14 +579,11 @@ fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
     let icon = ui::icon(Icon::ListTodo, 12.)
         .text_color(t.text_tertiary)
         .into_any_element();
-    let scroll = chat.plan_scroll.clone();
     let steps = div()
         .id("chat-plan-steps")
-        .max_h(PLAN_MOST)
-        .overflow_y_scroll()
-        .track_scroll(&scroll)
-        .px(SPACE_2)
-        .pb(SPACE_1)
+        .px(SPACE_2 + RING)
+        .pt(RING)
+        .pb(SPACE_1 + RING)
         .flex()
         .flex_col()
         .gap(SPACE_1H)
@@ -497,30 +592,55 @@ fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
                 .enumerate()
                 .map(|(index, entry)| plan_step(agent, index, entry, cx)),
         );
-    let (above, below) = plan_fades(&scroll);
-    let steps = div()
-        .when(above + below > px(0.), |steps| {
-            steps.fade_edges(above, below)
-        })
-        .on_children_prepainted(move |_, window, cx| {
-            if plan_fades(&scroll) != (above, below) {
-                ui::redraw_after_paint(window, cx);
-            }
-        })
-        .child(steps);
-    Some(Group {
-        key: PLAN,
-        words: vec![
+    let words = match says.narrow() {
+        true => vec![icon, count.into_any_element()],
+        false => vec![
             counted(icon, t!("Plan").into(), t),
             count.into_any_element(),
         ],
+    };
+    Some(Group {
+        key: PLAN,
+        words,
         action: None,
-        rows: vec![steps.into_any_element()],
+        rows: vec![scrolls(steps, &chat.plan_scroll)],
     })
 }
 
-/// How far the plan's steps fade at the top and the foot: only over steps out of sight there.
-fn plan_fades(scroll: &ScrollHandle) -> (Pixels, Pixels) {
+/// A list that scrolls past its height, fading at the top and the foot over what is out of sight.
+pub(super) fn scrolls(list: Stateful<Div>, scroll: &ScrollHandle) -> AnyElement {
+    let list = list
+        .max_h(LIST_MOST + RING * 2.)
+        .overflow_y_scroll()
+        .track_scroll(scroll);
+    let (above, below) = fades(scroll);
+    let scroll = scroll.clone();
+    div()
+        .m(-RING)
+        .when(above + below > px(0.), |list| list.fade_edges(above, below))
+        .on_children_prepainted(move |_, window, cx| {
+            if fades(&scroll) != (above, below) {
+                ui::redraw_after_paint(window, cx);
+            }
+        })
+        .child(list)
+        .into_any_element()
+}
+
+/// Scrolls a list until its row at `index` is in sight, clear of the fades.
+pub(super) fn reveal(scroll: &ScrollHandle, index: usize) {
+    let Some(row) = scroll.bounds_for_item(index) else {
+        return;
+    };
+    let (view, mut offset) = (scroll.bounds(), scroll.offset());
+    let highest = view.top() + SPACE_6 - row.top();
+    let lowest = view.bottom() - SPACE_6 - row.bottom();
+    offset.y = (offset.y.min(lowest).max(highest)).clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(offset);
+}
+
+/// How far a list fades at the top and the foot: only over rows out of sight there.
+fn fades(scroll: &ScrollHandle) -> (Pixels, Pixels) {
     let above = -scroll.offset().y;
     let below = scroll.max_offset().y - above;
     let fade = |hidden: Pixels| hidden.clamp(px(0.), SPACE_6);
@@ -569,7 +689,12 @@ fn plan_step(agent: &str, index: usize, entry: &PlanEntry, cx: &App) -> AnyEleme
 
 /// The subagents and background tasks running for the chat, which fold down to a count of
 /// each kind.
-fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
+fn running(
+    agent: &AgentRow,
+    chat: &Chat,
+    says: Says,
+    cx: &mut Context<Workbench>,
+) -> Option<Group> {
     let head = chat.state.as_ref()?;
     let subagents: &[SubagentCard] = &head.running_subagents;
     let tasks: &[AsyncTask] = &head.tasks;
@@ -590,10 +715,13 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
     let live = div().size(px(6.)).flex_none().rounded_full().bg(t.live);
     let mut words = vec![counted(
         live.into_any_element(),
-        t!("{count} running", count = count),
+        match says.narrow() {
+            true => count.to_string(),
+            false => t!("{count} running", count = count),
+        },
         &t,
     )];
-    if chat.groups_folded.contains(RUNNING) {
+    if says != Says::Open {
         let subagent = (!subagents.is_empty())
             .then(|| kind_count(ui::mark(&agent.provider, 13., cx), subagents.len(), &t));
         let tasks = kinds.iter().map(|(kind, group)| {
@@ -604,10 +732,12 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
         });
         words.push(
             div()
-                .ml(SPACE_1)
                 .flex()
                 .items_center()
-                .gap(SPACE_3)
+                .map(|kinds| match says.narrow() {
+                    true => kinds.gap(SPACE_2),
+                    false => kinds.ml(SPACE_1).gap(SPACE_3),
+                })
                 .children(subagent.into_iter().chain(tasks))
                 .into_any_element(),
         );
@@ -641,7 +771,7 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
 }
 
 /// A kind of running work in the folded header: its mark and how many.
-fn kind_count(mark: AnyElement, count: usize, t: &Tokens) -> AnyElement {
+pub(super) fn kind_count(mark: AnyElement, count: usize, t: &Tokens) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -714,7 +844,7 @@ fn work_row(
         .gap(SPACE_2H)
         .rounded(theme::radius_2())
         .hover(|row| row.bg(t.surface_hover))
-        .child(div().flex_none().flex().child(mark))
+        .child(ui::mark_box(16., mark))
         .child(
             div()
                 .text_size(theme::ui_text(TEXT_XS_H))
@@ -983,7 +1113,7 @@ fn workflow_agent(
         cost([tokens(worker.tokens), calls]),
         end,
     )
-    .pl(px(33.))
+    .pl(px(36.))
     .into_any_element()
 }
 
@@ -1386,7 +1516,7 @@ pub(crate) fn fires(trigger: &ChatTrigger) -> String {
                 "on mail in {account} ({summary})",
                 account = account,
                 summary = summary
-            )
+            );
         }
         _ => {}
     }

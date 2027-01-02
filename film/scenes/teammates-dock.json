@@ -1,0 +1,277 @@
+[
+  {
+    "when": "Read how the shop",
+    "steps": [
+      {
+        "say": "Checkout, refunds and receipts all still use the old charges API."
+      }
+    ]
+  },
+  {
+    "when": "payment intents",
+    "steps": [
+      {
+        "tool": "TodoWrite",
+        "input": {
+          "todos": [
+            {
+              "content": "Find every call to the old charges API",
+              "activeForm": "Finding the old calls",
+              "status": "completed"
+            },
+            {
+              "content": "Move checkout onto payment intents",
+              "activeForm": "Moving checkout",
+              "status": "completed"
+            },
+            {
+              "content": "Move refunds onto payment intents",
+              "activeForm": "Moving refunds",
+              "status": "completed"
+            },
+            {
+              "content": "Keep old receipts printing",
+              "activeForm": "Keeping old receipts",
+              "status": "in_progress"
+            },
+            {
+              "content": "Run the checkout, refund and receipt tests",
+              "activeForm": "Running the tests",
+              "status": "pending"
+            },
+            {
+              "content": "Write up what changed for the release notes",
+              "activeForm": "Writing it up",
+              "status": "pending"
+            }
+          ]
+        },
+        "result": "",
+        "ms": 200
+      },
+      {
+        "send": {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "bash-receipts",
+          "description": "Reprint last month's receipts",
+          "task_type": "local_bash",
+          "is_backgrounded": true
+        },
+        "ms": 100
+      },
+      {
+        "tool": "Read",
+        "input": {
+          "file_path": "src/receipts.ts"
+        },
+        "result": "",
+        "ms": 40000
+      },
+      {
+        "send": {
+          "type": "control_request",
+          "request_id": "receipt-tests",
+          "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {
+              "command": "pnpm test receipts --run",
+              "description": "Run the receipt tests"
+            },
+            "tool_use_id": "toolu-receipt-tests",
+            "permission_suggestions": []
+          }
+        },
+        "ms": 600000
+      }
+    ]
+  },
+  {
+    "when": "second approval",
+    "steps": [
+      {
+        "say": "That one is yours to decide, so I left it open for you.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "Retry Stripe",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test webhooks"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "Check the refund totals",
+    "steps": [
+      {
+        "say": "Refunds add up, apart from the largest ones.",
+        "perSecond": 60
+      },
+      {
+        "ask": {
+          "questions": [
+            {
+              "question": "Should refunds over $500 need a second approval?",
+              "header": "Refunds",
+              "multiSelect": false,
+              "options": [
+                {
+                  "label": "Yes, over $500",
+                  "description": "A second person approves it."
+                },
+                {
+                  "label": "No, keep one",
+                  "description": "As it is today."
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "when": "pre-push hook",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test hooks"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "refund flow",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__trigger_add",
+        "call": "trigger.add",
+        "input": {
+          "title": "The nightly refund run",
+          "prompt": "Read the nightly refund run",
+          "every": 1200,
+          "check": "echo same"
+        },
+        "ms": 400
+      },
+      {
+        "say": "Waiting for the nightly refund run.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "Move the checkout",
+    "steps": [
+      {
+        "say": "Checkout now reads its steps from one list.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "product search",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test search"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "tax rules",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test tax"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "order emails",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test emails"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "product photos",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm build photos"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  },
+  {
+    "when": "gift cards",
+    "steps": [
+      {
+        "say": "On it.",
+        "perSecond": 60
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test gift-cards"
+        },
+        "ms": 600000,
+        "result": ""
+      }
+    ]
+  }
+]

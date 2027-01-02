@@ -1,0 +1,41 @@
+# The dock of a chat in a narrow window, its parts open and folded. By night and by day.
+stage 1010 900
+window 1010 900
+replies teammates-dock.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Move checkout onto payment intents"
+say "Move checkout and refunds onto payment intents. Old receipts must still print."
+settle 4
+chat Wren
+title "Retry failed webhooks"
+lead Mira
+say "Retry Stripe webhooks that fail."
+chat Flint
+title "Checks before a push"
+lead Mira
+say "Test the pre-push hook."
+settle 2
+front Mira
+settle 3
+move 600,200 0.2
+settle 1.5
+snap teammates-narrow
+prefer themeId aura-day
+settle 1.5
+snap teammates-narrow-light
+prefer themeId aura-noir
+click 480,563
+settle 1
+click 480,658
+move 600,200 0.2
+settle 1.5
+snap teammates-narrow-folded
+prefer themeId aura-day
+settle 1.5
+snap teammates-narrow-folded-light
+prefer themeId aura-noir

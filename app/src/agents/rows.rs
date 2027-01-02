@@ -8,6 +8,7 @@ use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
 use sikemux_view::layout::{PaneKind, Tab as LayoutTab};
+use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -329,6 +330,43 @@ impl Workbench {
                 }
             }
         }
+        rows
+    }
+
+    /// The agents `lead` spawned with something going on: the ones that need the person, then
+    /// those at work, those waiting and the rest, the newest first in each.
+    pub fn teammates_of(&self, lead: &str) -> Vec<AgentRow> {
+        let mut seen = HashSet::new();
+        let mut rows: Vec<AgentRow> = Vec::new();
+        for (place, view) in self.views() {
+            let reachable = self.feeds.reaches(&place);
+            for shown in rows_of(view).filter(|shown| shown.lead.as_deref() == Some(lead)) {
+                if let Some(mut row) = agent_row(shown, &place) {
+                    row.reachable = reachable;
+                    if seen.insert(row.id.clone()) {
+                        rows.push(row);
+                    }
+                }
+            }
+        }
+        let remote = (self.views())
+            .flat_map(|(_, view)| &view.inbox.remote_agents)
+            .filter(|remote| remote.shown.lead.as_deref() == Some(lead))
+            .filter_map(|remote| self.remote_worker_row(remote));
+        for row in remote {
+            if seen.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        rows.retain(AgentRow::going_on);
+        sikemux_base::sort::by(&mut rows, |a, b| {
+            let waits = |row: &AgentRow| {
+                (row.turn.as_ref()).is_some_and(|turn| turn.state == TurnPhase::Waiting)
+            };
+            let newest = |row: &AgentRow| std::cmp::Reverse(row.started_at.unwrap_or(0));
+            let place = |row: &AgentRow| (row.urgency, waits(row), newest(row));
+            (place(a), a.id.as_str()).cmp(&(place(b), b.id.as_str()))
+        });
         rows
     }
 
@@ -705,6 +743,23 @@ fn remote_workers_in_project(
 }
 
 impl AgentRow {
+    /// Whether its turn has something the person may still act on or wait for: not one they have
+    /// seen done, stopped on purpose or put away.
+    fn going_on(&self) -> bool {
+        let Some(turn) = &self.turn else {
+            return false;
+        };
+        let over = match turn.state {
+            TurnPhase::Done => turn.seen,
+            TurnPhase::Stopped => {
+                (turn.stopped.as_ref()).is_some_and(|stopped| stopped.by.is_some())
+            }
+            TurnPhase::Unknown => true,
+            _ => false,
+        };
+        self.reachable && !over && self.snoozed_until.is_none() && self.settled_at.is_none()
+    }
+
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| self.titled)

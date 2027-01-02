@@ -110,6 +110,7 @@ pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
+mod teammates;
 pub(crate) mod terminal_card;
 mod tools;
 pub(crate) mod vault_cards;
@@ -319,6 +320,9 @@ pub struct Chat {
     waiting_seen: RefCell<motion::ListMemory<Waiting>>,
     card_room: Rc<asked::CardRoom>,
     plan_scroll: ScrollHandle,
+    /// Whether the dock lists every teammate, past the first few.
+    all_teammates: bool,
+    teammates_scroll: ScrollHandle,
     cursor: Option<(String, usize)>,
     recalled: Option<(usize, String)>,
     replying: Option<String>,
@@ -528,6 +532,8 @@ impl Chat {
             waiting_seen: RefCell::default(),
             card_room: Rc::default(),
             plan_scroll: ScrollHandle::new(),
+            all_teammates: false,
+            teammates_scroll: ScrollHandle::new(),
             cursor: None,
             recalled: None,
             replying: None,

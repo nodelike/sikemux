@@ -1,0 +1,133 @@
+# The agents a chat started, on its composer: none, one, six with their headers open and folded,
+# then ten, which scroll. By night and by day.
+stage 1440 900
+window 1440 900
+replies teammates-dock.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Move checkout onto payment intents"
+say "Read how the shop takes payments."
+settle 4
+snap teammates-none
+prefer themeId aura-day
+settle 1.5
+snap teammates-none-light
+prefer themeId aura-noir
+chat Wren
+title "Retry failed webhooks"
+lead Mira
+say "Retry Stripe webhooks that fail."
+settle 2
+front Mira
+settle 3
+snap teammates-one
+prefer themeId aura-day
+settle 1.5
+snap teammates-one-light
+prefer themeId aura-noir
+chat Maple
+title "One list of checkout steps"
+lead Mira
+say "Move the checkout steps into one list."
+chat Otter
+title "Check the refund totals"
+lead Mira
+say "Check the refund totals."
+chat Flint
+title "Checks before a push"
+lead Mira
+say "Test the pre-push hook."
+chat Juniper
+title "Nightly refund run"
+lead Mira
+say "Read the refund flow once the nightly run is in."
+chat Hazel
+title "Hide sold-out search results"
+lead Mira
+say "limit search results to items in stock"
+settle 3
+front Mira
+settle 4
+snap teammates-many
+prefer themeId aura-day
+settle 1.5
+snap teammates-many-light
+prefer themeId aura-noir
+move 560,628 0.2
+settle 1
+snap teammates-hover
+prefer themeId aura-day
+settle 1.5
+snap teammates-hover-light
+prefer themeId aura-noir
+move 600,200 0.2
+key shift-tab
+key shift-tab
+settle 1
+snap teammates-focus
+prefer themeId aura-day
+settle 1.5
+snap teammates-focus-light
+prefer themeId aura-noir
+click 560,537
+move 600,200 0.2
+settle 1.5
+snap teammates-folded
+prefer themeId aura-day
+settle 1.5
+snap teammates-folded-light
+prefer themeId aura-noir
+click 560,688
+chat Rowan
+title "Tax rates by country"
+lead Mira
+say "Check the tax rules."
+chat Cedar
+title "Order email wording"
+lead Mira
+say "Rewrite the order emails."
+chat Birch
+title "Smaller product photos"
+lead Mira
+say "Shrink the product photos."
+chat Sage
+title "Gift card balances"
+lead Mira
+say "Check the gift cards."
+settle 2
+front Mira
+settle 3
+click 420,688
+move 560,560 0.2
+settle 2
+snap teammates-long
+prefer themeId aura-day
+settle 1.5
+snap teammates-long-light
+prefer themeId aura-noir
+scroll -60
+settle 1.5
+snap teammates-long-scrolled
+prefer themeId aura-day
+settle 1.5
+snap teammates-long-scrolled-light
+prefer themeId aura-noir
+move 560,560 0.2
+scroll 400
+settle 1
+move 600,200 0.2
+key shift-tab
+key shift-tab
+settle 1
+snap teammates-long-focus
+prefer themeId aura-day
+settle 1.5
+snap teammates-long-focus-light
+prefer themeId aura-noir
+click 560,628
+settle 3
+snap teammates-opened

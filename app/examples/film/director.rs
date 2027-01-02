@@ -1215,7 +1215,8 @@ impl Director {
                 self.cx
                     .update_window(self.window, |_, window, cx| -> anyhow::Result<()> {
                         let keystroke = Keystroke::parse_with_os(&name, cx.platform_info().os)?;
-                        window.dispatch_keystroke(keystroke, cx);
+                        window.dispatch_keystroke(keystroke.clone(), cx);
+                        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
                         Ok(())
                     })
                     .map_err(|error| anyhow!("{error}"))??;

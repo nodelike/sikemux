@@ -20,6 +20,9 @@ pub(super) const PEEK: Pixels = px(48.);
 /// A sheet narrower than this gives its words some of the space around them.
 const TIGHT: Pixels = px(160.);
 
+/// A sheet narrower than this folds its one line down to icons and counts.
+const NARROW: Pixels = px(420.);
+
 const CONTEXT: &str = "PermissionAsked";
 
 /// The mono face with no joined characters, so a command reads as typed. A line that wraps inside
@@ -65,6 +68,7 @@ pub(super) struct CardRoom {
     /// Part of a request is out of sight, so the scrollbar stays.
     hides: Cell<bool>,
     tight: Cell<bool>,
+    narrow: Cell<bool>,
     /// How much of each showed in this drawing, and how tall it is whole.
     drawn: RefCell<Vec<(Pixels, Pixels)>>,
 }
@@ -76,6 +80,7 @@ impl Default for CardRoom {
             each: Cell::new(MOST),
             hides: Cell::default(),
             tight: Cell::default(),
+            narrow: Cell::default(),
             drawn: RefCell::default(),
         }
     }
@@ -115,10 +120,14 @@ impl CardRoom {
         self.tight.get()
     }
 
+    pub fn narrow(&self) -> bool {
+        self.narrow.get()
+    }
+
     /// Takes in how wide the sheet's column is.
     pub fn fits(&self, width: Pixels, window: &Window, cx: &mut App) {
-        let tight = width < TIGHT;
-        if self.tight.replace(tight) != tight {
+        let (tight, narrow) = (width < TIGHT, width < NARROW);
+        if self.tight.replace(tight) != tight || self.narrow.replace(narrow) != narrow {
             ui::redraw_after_paint(window, cx);
         }
     }
