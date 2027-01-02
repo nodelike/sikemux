@@ -20,7 +20,7 @@ click "Plan limits"
 move 500,300
 settle 2
 snap limits-hide-rest
-move "Edon · edo…a@acme.dev"
+move 1290,250
 settle 1
 snap limits-hide-hover
 move "Hide Edon · edo…a@acme.dev"
@@ -30,15 +30,21 @@ click "Hide stu…e@gmail.com"
 settle 1
 click "Hide Edon · edo…a@gmail.com"
 settle 1
-click "Hide Edon Berisha · edo…a@acme.dev"
+click 1405,795
 move 500,300
 settle 2
 snap limits-hide-folded
+key escape
+settle 1
+snap limits-hide-rail-after
+click "Plan limits"
+move 500,300
+settle 1
 click "3 hidden"
 move 500,300
 settle 1
 snap limits-hide-fold
-move "stu…e@gmail.com"
+move 1290,618
 settle 1
 snap limits-hide-fold-hover
 click "Hide Edon · edo…a@acme.dev"

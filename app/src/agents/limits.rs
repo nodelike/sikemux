@@ -1217,6 +1217,7 @@ fn corner(
             .glyph(12.)
             .quiet(false)
             .tip(tip)
+            .tip_beside()
             .on_click(view.on(move |bench, window, cx| hide_or_show(bench, &key, window, cx))),
     }
 }
