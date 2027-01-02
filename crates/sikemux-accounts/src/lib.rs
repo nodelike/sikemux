@@ -535,7 +535,6 @@ mod tests {
                 let path = example?.path();
                 let json = std::fs::read_to_string(&path)?;
                 let written = super::protocol::round_trip(&name, &json)
-                    .or_else(|| super::share::round_trip(&name, &json))
                     .or_else(|| super::host::round_trip(&name, &json))
                     .or_else(|| super::hooks::round_trip(&name, &json))
                     .or_else(|| super::triggers::round_trip(&name, &json))
