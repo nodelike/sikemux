@@ -1,13 +1,5 @@
 {
   "reviewBy": "2027-03-06",
-  "patchedRustAdvisories": {
-    "RUSTSEC-2026-0724": {
-      "package": "zbus",
-      "minVersion": "5.19.1",
-      "expires": "2027-01-31",
-      "reason": "zbus 5.19.1 (2026-12-28, z-galaxy/zbus#2264) backports the RUSTSEC-2026-0724 fix (ignoring unknown D-Bus header fields and flags) to the 5.x line, while RustSec advisory-db currently only lists >=6.9.0. zbus 5 is pulled in only on Linux (accesskit_unix, atspi, oo7, gpui-pre-linux, sikemux-desktop-helper, sikemux-gpui); macOS and Windows builds neither compile nor link zbus."
-    }
-  },
   "allowedRustWarnings": {
     "RUSTSEC-2024-0370": "proc-macro-error, a build-time macro dependency of glib-macros, reached only through the GTK3 graph of the Linux build (sikemux-browser and the GPUI app's WebKitGTK browser); neither the macOS nor the Windows build compiles it.",
     "RUSTSEC-2024-0384": "instant, behind GPUI Kit (gpui-base, gpui-component); no release replaces it with web-time yet, so it goes when GPUI Kit moves.",
