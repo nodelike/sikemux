@@ -216,24 +216,24 @@ opt-level = "s"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.
 [patch.crates-io]
-gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
+gpui-pre = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-apple = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-collections = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-derive-refineable = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-http-client = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-linux = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-macos = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-macros = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-platform = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-refineable = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-scheduler = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-shared-string = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-sum-tree = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-util = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
+gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "11e7f6d7d7b101d87284023b4504c0cd70ab4834" }
 # GPUI Kit with section-scoped small menu icons, menu rows that shorten with an ellipsis, the pointing hand on every
 # click, a find field that keeps the first typed character, and toasts above dialogs; all its crates come from the one
 # commit, so they share types.
