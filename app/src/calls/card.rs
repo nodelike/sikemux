@@ -398,9 +398,8 @@ pub(super) fn linked_page(
                         dismiss(window, cx);
                     }
                     open_from(on_work, &bench, cx, |cx| {
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.open_call_page_with_window(&call, &page, window, cx)
-                        });
+                        let _ =
+                            bench.update(cx, |bench, cx| bench.open_call_page(&call, &page, cx));
                     });
                 })
             };

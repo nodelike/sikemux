@@ -283,15 +283,6 @@ impl Workbench {
                 })
                 .detach();
             }
-            "mod" => {
-                let Some(agent) = request.agent_id else {
-                    return answer(Err("only an agent opens a mod on its desk".into()));
-                };
-                let id = params["mod"].as_str().unwrap_or_default().to_owned();
-                let front = !background && (focus || !self.desk_in_front(&agent));
-                self.open_mod_on(&agent, &id, front, cx);
-                answer(Ok(json!({ "kind": kind, "agentId": agent, "mod": id })));
-            }
             "preview" => {
                 let (Some(agent), Some(url)) =
                     (request.agent_id.as_deref(), params["url"].as_str())

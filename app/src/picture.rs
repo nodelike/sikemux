@@ -5,7 +5,6 @@ use crate::ui::Clicks;
 use sikemux_calls::account::AccountPictureParams;
 use sikemux_calls::remote_image::ImageParams;
 use sikemux_calls::remote_image::PictureData;
-use sikemux_calls::stash::StashItemParams;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -51,11 +50,10 @@ pub enum Picture {
 }
 
 /// A picture the core fetches: one on the web, since only it knows which addresses are safe
-/// to reach, or one in the account's Stash.
+/// to reach.
 #[derive(Clone)]
 pub struct Remote {
     url: SharedString,
-    stashed: bool,
     asks: Asks,
 }
 
@@ -63,16 +61,6 @@ impl Remote {
     pub fn new(url: impl Into<SharedString>, asks: Asks) -> Self {
         Remote {
             url: url.into(),
-            stashed: false,
-            asks,
-        }
-    }
-
-    /// The picture stash item `id` holds.
-    pub fn stashed(id: impl Into<SharedString>, asks: Asks) -> Self {
-        Remote {
-            url: id.into(),
-            stashed: true,
             asks,
         }
     }
@@ -81,14 +69,9 @@ impl Remote {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<PictureData, String>> + Send>> {
         let here = Target::here(&self.asks);
-        match self.stashed {
-            true => Box::pin(here.request_typed::<call::StashPicture>(StashItemParams {
-                id: self.url.to_string(),
-            })),
-            false => Box::pin(here.request_typed::<call::RemoteImage>(ImageParams {
-                url: self.url.to_string(),
-            })),
-        }
+        Box::pin(here.request_typed::<call::RemoteImage>(ImageParams {
+            url: self.url.to_string(),
+        }))
     }
 
     fn image(&self) -> impl std::future::Future<Output = Result<Arc<Image>, ImageCacheError>> {
@@ -106,7 +89,6 @@ impl Remote {
 impl Hash for Remote {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.url.hash(state);
-        self.stashed.hash(state);
     }
 }
 
@@ -1246,32 +1228,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
-        let project = self
-            .project()
-            .map(|p| p.path.to_string_lossy().into_owned());
         window.open_dialog(cx, move |dialog, window, cx| {
             let room = window.viewport_size();
-            let send = {
-                let (this, picture, name, project) =
-                    (this.clone(), picture.clone(), name.clone(), project.clone());
-                Button::new("picture-send", t!("Send"), Variant::Outline)
-                    .icon(Icon::Send)
-                    .on_click(move |_, window, cx| {
-                        window.close_dialog(cx);
-                        this.update(cx, |bench, cx| {
-                            bench.open_send_to_teammate(
-                                crate::send_to::SendSubject::Screenshot {
-                                    picture: picture.clone(),
-                                    name: name.to_string(),
-                                    project: project.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        })
-                        .ok();
-                    })
-            };
             let save = {
                 let (this, picture) = (this.clone(), picture.clone());
                 Button::new("picture-save", t!("Save to Downloads"), Variant::Outline)
@@ -1325,154 +1283,7 @@ impl Workbench {
                                 .items_center()
                                 .justify_end()
                                 .gap(SPACE_2)
-                                .child(send)
                                 .child(save),
-                        ),
-                )
-        });
-    }
-
-    /// Shows a screenshot received from a teammate with sender attribution, optional note,
-    /// Save to Downloads, and 1-click Add to chat.
-    pub(crate) fn show_received_picture(
-        &self,
-        picture: Picture,
-        name: SharedString,
-        sender: sikemux_calls::harness::PageSender,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let this = cx.weak_entity();
-        let image_path = sender.image_path.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let t = crate::theme::Tokens::get(cx).clone();
-            let room = window.viewport_size();
-            let save = {
-                let (this, picture) = (this.clone(), picture.clone());
-                Button::new("picture-save", t!("Save to Downloads"), Variant::Outline)
-                    .icon(Icon::Download)
-                    .on_click(move |_, window, cx| {
-                        this.update(cx, |bench, cx| bench.keep_picture(&picture, window, cx))
-                            .ok();
-                    })
-            };
-            let add_to_chat = image_path.clone().map(|path| {
-                let this = this.clone();
-                Button::new("picture-add-chat", t!("Add to chat"), Variant::Primary)
-                    .icon(Icon::Message)
-                    .on_click(move |_, window, cx| {
-                        window.close_dialog(cx);
-                        this.update(cx, |bench, cx| {
-                            bench.add_file_to_chat(
-                                PathBuf::from(&path),
-                                t!("Added screenshot to chat").into(),
-                                window,
-                                cx,
-                            );
-                        })
-                        .ok();
-                    })
-            });
-            let banner = {
-                let face = this
-                    .upgrade()
-                    .map(|b| crate::task_list::face(&sender.person, 18., &b.read(cx).asks, cx))
-                    .unwrap_or_else(|| {
-                        ui::initials(&sender.person.name, &sender.person.member, 18., cx)
-                            .into_any_element()
-                    });
-                let heading = match sender.project_name.as_deref().filter(|p| !p.is_empty()) {
-                    Some(project) => t!(
-                        "{who} sent this · {project}",
-                        who = sender.person.name,
-                        project = project
-                    ),
-                    None => t!("{who} sent this", who = sender.person.name),
-                };
-                div()
-                    .w_full()
-                    .px(SPACE_3)
-                    .py(SPACE_2)
-                    .rounded(theme::radius_2())
-                    .bg(t.surface_raised)
-                    .border(theme::border())
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(SPACE_2)
-                            .child(
-                                div()
-                                    .size(px(18.))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .flex_none()
-                                    .child(face),
-                            )
-                            .child(
-                                ui::text(heading, TEXT_XS, FontWeight::MEDIUM)
-                                    .text_color(t.text_primary),
-                            ),
-                    )
-                    .children(sender.note.as_deref().map(|note| {
-                        div()
-                            .pl(px(26.))
-                            .text_size(theme::ui_text(TEXT_XS))
-                            .text_color(t.text_secondary)
-                            .child(note.to_owned())
-                    }))
-            };
-            let most = size(
-                room.width * 0.9 - VIEWER_SIDES * 2.,
-                room.height * 0.85 - VIEWER_CHROME - px(52.),
-            );
-            let shown = picture.size(window, cx).map_or(most, |natural| {
-                let scale = (most.width / natural.width)
-                    .min(most.height / natural.height)
-                    .min(1.);
-                size(natural.width * scale, natural.height * scale)
-            });
-            let height = shown.height + VIEWER_CHROME + px(52.);
-            dialog
-                .w((shown.width + VIEWER_SIDES * 2.).max(px(420.)))
-                .pt(SPACE_2)
-                .pb(SPACE_4)
-                .margin_top(((room.height - height) / 2.).max(px(0.)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(SPACE_3)
-                        .child(
-                            div()
-                                .h(px(24.))
-                                .pr(SPACE_6)
-                                .flex()
-                                .items_center()
-                                .child(ui::text(name.clone(), TEXT_SM, FontWeight::SEMIBOLD)),
-                        )
-                        .child(banner)
-                        .child(
-                            div().flex().justify_center().child(
-                                img(picture.source())
-                                    .w(shown.width)
-                                    .h(shown.height)
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .h(px(32.))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(SPACE_2)
-                                .child(save)
-                                .children(add_to_chat),
                         ),
                 )
         });

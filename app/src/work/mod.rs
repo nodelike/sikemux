@@ -90,7 +90,6 @@ pub struct Page {
     checking: HashSet<String>,
     snoozed_open: bool,
     dropped_open: bool,
-    saved_open: bool,
     /// The memo's Activity shows only changes of hands.
     activity_handoffs: bool,
     activity_all: bool,
@@ -144,7 +143,6 @@ impl Page {
                 checking: HashSet::new(),
                 snoozed_open: false,
                 dropped_open: false,
-                saved_open: false,
                 activity_handoffs: false,
                 activity_all: false,
                 files_all: false,

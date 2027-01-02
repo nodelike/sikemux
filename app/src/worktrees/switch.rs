@@ -20,8 +20,6 @@ use crate::ui;
 pub enum Switch {
     /// It has not started, in a repository: the first message starts it in a worktree when `on`.
     Choosing { on: bool },
-    /// The work always takes a checkout of its own, so there is nothing to choose.
-    Always,
     /// The worktree is being made, at `step`.
     Preparing { step: String },
     /// It works in the worktree on `branch` at `path`.
@@ -57,7 +55,6 @@ impl Switch {
         match self {
             Switch::Choosing { on: true } => t!("The first message starts this chat in a new git worktree on its own branch. Click to stay in the project folder.").into(),
             Switch::Choosing { on: false } => t!("Click to start this chat in a new git worktree on its own branch.").into(),
-            Switch::Always => t!("Hand off always works in a git worktree of its own.").into(),
             Switch::Preparing { step } => format!("{step}…"),
             Switch::In { branch, path } => {
                 t!("Working in worktree {branch} at {path}", branch = branch, path = path)
@@ -84,11 +81,7 @@ pub fn toggle(id: impl Into<SharedString>, switch: &Switch, flip: Flip, cx: &App
         .items_center()
         .gap(px(5.))
         .text_size(crate::theme::ui_text(TEXT_XS))
-        .text_color(match switch {
-            Switch::Always => t.accent,
-            _ if on => t.text_primary,
-            _ => t.text_tertiary,
-        })
+        .text_color(if on { t.text_primary } else { t.text_tertiary })
         .when(settable, |toggle| {
             toggle.hover(move |style| style.text_color(t.text_primary))
         })

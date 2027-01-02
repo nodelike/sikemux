@@ -81,40 +81,6 @@ pub(super) fn detail_header(
 
     let right: AnyElement = match nav {
         Some((pos, total, _, _)) => {
-            let send_btn = call.can_forward().then(|| {
-                let bench_send = bench.clone();
-                let call_id = call.id.clone();
-                let call_project = (!call.project.is_empty()).then(|| call.project.clone());
-                let asker_name = call.asker.name.clone();
-                BaseButton::new("calls-detail-send-teammate")
-                    .h(px(24.))
-                    .px(px(8.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded(radius_2())
-                    .text_size(theme::ui_text(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .hover(move |s| s.bg(hover).text_color(ink))
-                    .tooltip(ui::tooltip(t!("Send to teammate")))
-                    .on_click(move |_, window, cx| {
-                        let _ = bench_send.update(cx, |bench, cx| {
-                            bench.open_send_to_teammate(
-                                crate::send_to::SendSubject::Ask {
-                                    id: call_id.clone(),
-                                    project: call_project.clone(),
-                                    asker_name: asker_name.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .child(ui::icon(Icon::Send, 12.5).text_color(t.text_tertiary))
-                    .child(t!("Send"))
-            });
             let page_snz = page.clone();
             let snz_btn = BaseButton::new("calls-detail-snooze-trigger")
                 .h(px(24.))
@@ -153,7 +119,6 @@ pub(super) fn detail_header(
                             .child(t!("{pos} / {total}", pos = pos, total = total)),
                     )
                 })
-                .children(send_btn)
                 .child(snz_btn)
                 .into_any_element()
         }

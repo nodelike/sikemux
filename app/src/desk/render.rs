@@ -153,19 +153,13 @@ pub(crate) fn work_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<Foc
     Some(crate::work::focus_of(page, cx))
 }
 
-/// Where the keys go in the agent's desk while it shows a page, a mod, or its Work.
+/// Where the keys go in the agent's desk while it shows a page or its Work.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
     match bench.desk_kind(agent, cx) {
         DeskKind::Pages => desks
             .page(bench.window_id, agent)
             .map(|page| page.focus.clone()),
-        DeskKind::Mods => desks
-            .mod_shown(agent)
-            .and_then(|id| bench.mod_panes.get(id))
-            .map(|pane| pane.read(cx))
-            .filter(|pane| pane.shows_on(agent))
-            .map(crate::mod_pane::ModPane::focus_handle),
         DeskKind::Tasks => work_focus(bench, agent, cx),
         _ => None,
     }
@@ -180,10 +174,7 @@ pub fn pane(
 ) -> AnyElement {
     if let crate::hosts::Place::Account(host) = drawn.place {
         let desks = bench.desks.read(cx);
-        if desks.mods_on(agent).next().is_none()
-            && desks.terminals_on(agent).next().is_none()
-            && !desks.has_tabs(agent)
-        {
+        if desks.terminals_on(agent).next().is_none() && !desks.has_tabs(agent) {
             return elsewhere(bench, host, cx);
         }
     }
@@ -194,11 +185,9 @@ pub fn pane(
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
         DeskKind::Tasks => tasks_desk(bench, agent, false, cx),
-        DeskKind::Pages
-        | DeskKind::Files
-        | DeskKind::Terminals
-        | DeskKind::Mods
-        | DeskKind::Team => pages_desk(bench, drawn, agent, window, cx),
+        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals => {
+            pages_desk(bench, drawn, agent, window, cx)
+        }
     };
     let drop_group = SharedString::from(format!("desk-drop-{agent}"));
     let content = div()
@@ -301,7 +290,7 @@ fn head(
     let front_item = front_item.as_ref();
     let lit = matches!(
         kind,
-        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods | DeskKind::Team
+        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals
     );
     let root = bench.agent_by_id(agent).and_then(|row| {
         bench
@@ -557,15 +546,6 @@ fn head(
                 };
                 (ui::picture(icon, 13., tint), label)
             }
-            DeskItem::Mod(id) => {
-                let info = bench.mod_info(id);
-                let icon = crate::mods::icon_named(info.and_then(|info| info.icon.as_deref()));
-                (
-                    ui::picture(icon, 13., Tokens::get(cx).text_secondary),
-                    info.map_or_else(|| id.clone(), |info| info.name.clone()),
-                )
-            }
-            DeskItem::TeamThread(id) => crate::chat::team_thread::tab(bench, id, cx),
         };
         let (pick_agent, pick_item) = (agent.to_owned(), item.clone());
         let (close_agent, close_item) = (agent.to_owned(), item.clone());
@@ -1087,8 +1067,6 @@ fn pages_desk(
                 &session.to_string(),
                 cx,
             ),
-            DeskItem::Mod(id) => mod_pane(bench, agent, &id, cx),
-            DeskItem::TeamThread(id) => crate::chat::team_thread::pane(bench, agent, &id, cx),
         };
         return div().flex_1().min_h_0().child(shown).into_any_element();
     }
@@ -1138,14 +1116,10 @@ fn pages_desk(
     let received_sender = shown
         .as_deref()
         .and_then(|page_id| bench.pages.page(page_id))
-        .and_then(|page| page.from_teammate.clone())
-        .map(|sender| (shown.clone().unwrap_or_default(), sender));
-    let is_received_chat = received_sender
-        .as_ref()
-        .is_some_and(|(_, sender)| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
+        .and_then(|page| page.from_teammate.clone());
     let foot = shown
         .as_ref()
-        .filter(|_| !is_received_chat && !bench.work_beside(agent, cx))
+        .filter(|_| !bench.work_beside(agent, cx))
         .map(|_| page_foot(bench, agent, cx));
     if foot.is_none() {
         bench.with_engine(cx, |engine| {
@@ -1225,7 +1199,7 @@ fn pages_desk(
     } else if let Some((shown, standing, narrow)) = older {
         Some(versions::banner(shown, &standing, narrow, more, cx))
     } else {
-        received.map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
+        received.map(|sender| received_item_ribbon(bench, sender, cx))
     };
     let borrowed_view = match (
         opening.is_none() && !no_pages,
@@ -1352,10 +1326,9 @@ pub(super) fn more_notices(more: usize, cx: &App) -> Option<impl IntoElement> {
     Some(ui::meta(label, cx).flex_none())
 }
 
-/// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
+/// Quiet inline attribution ribbon above an artifact sent by a teammate.
 fn received_item_ribbon(
     bench: &Workbench,
-    page_id: &str,
     sender: &sikemux_calls::harness::PageSender,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
@@ -1369,34 +1342,6 @@ fn received_item_ribbon(
         ),
         None => t!("{who} sent this", who = sender.person.name),
     };
-    let is_chat = sender.kind == sikemux_calls::harness::ReceivedKind::Chat;
-    let continue_btn = is_chat.then(|| {
-        let id = page_id.to_owned();
-        ui::Button::new(
-            "received-chat-continue",
-            t!("Continue here"),
-            ui::Variant::Primary,
-        )
-        .sized(24., 10., 11.5)
-        .on_click(cx.listener(move |bench, _, _, cx| {
-            bench.continue_received_chat(&id, cx);
-        }))
-    });
-    let read_only = is_chat.then(|| {
-        div()
-            .flex_none()
-            .h(px(20.))
-            .px(px(6.))
-            .rounded(crate::theme::radius_1())
-            .border(crate::theme::border())
-            .border_color(t.border_strong)
-            .flex()
-            .items_center()
-            .text_size(crate::theme::ui_text(11.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_secondary)
-            .child(t!("Read only"))
-    });
     div()
         .flex_none()
         .w_full()
@@ -1429,10 +1374,7 @@ fn received_item_ribbon(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(heading),
-                )
-                .children(read_only)
-                .child(div().flex_1())
-                .children(continue_btn),
+                ),
         )
         .children(sender.note.as_deref().map(|note| {
             div()
@@ -1816,43 +1758,6 @@ fn page_foot(
         desks.page_feet.insert(agent.to_owned(), foot.clone());
     });
     foot
-}
-
-/// A mod on the agent's desk. Its one page shows in one desk at a time, so another desk in sight
-/// with the same mod offers to take it.
-fn mod_pane(bench: &Workbench, agent: &str, id: &str, cx: &mut Context<Workbench>) -> AnyElement {
-    let Some(pane) = bench.mod_panes.get(id) else {
-        return div().into_any_element();
-    };
-    if pane.read(cx).shows_on(agent) {
-        return div()
-            .size_full()
-            .mx(px(1.))
-            .mb(px(1.))
-            .child(pane.clone())
-            .into_any_element();
-    }
-    let (pane, agent) = (pane.clone(), agent.to_owned());
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(SPACE_2)
-        .child(ui::meta(t!("Open on the desk beside this one"), cx))
-        .child(
-            ui::Button::new(
-                SharedString::from(format!("mod-here-{id}")),
-                t!("Show it here"),
-                ui::Variant::Outline,
-            )
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                pane.update(cx, |pane, _| pane.move_to(&agent));
-                bench.parts.redraw_stage(cx);
-            })),
-        )
-        .into_any_element()
 }
 
 /// What an empty desk shows: the same choices as its +.

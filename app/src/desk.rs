@@ -89,7 +89,6 @@ pub struct Desks {
     /// The files and task terminals on each agent's desk, beside its pages, in the order they came.
     pub(crate) items: HashMap<String, Vec<DeskItem>>,
     /// The mod to show once its core lists it on the agent's desk.
-    mod_wanted: Option<WantedMod>,
     /// What a picture is called on the desk, when its file's own name is only a code.
     titles: HashMap<PathBuf, String>,
     /// The item each desk shows in front of its pages, while it shows one.
@@ -217,29 +216,16 @@ pub enum DeskItem {
         session: u64,
         title: String,
     },
-    /// A mod, by its id, which its core keeps on the desk.
-    Mod(String),
-    /// A team thread, by its id: a teammate's agent working with the person's.
-    TeamThread(String),
 }
 
 /// An agent and the tab holding it: its strip, the tab and its view there.
 type PlacedAgent = (String, (Strip, String, String));
-
-/// A mod on its way onto an agent's desk, in front of what is there or behind it.
-struct WantedMod {
-    agent: String,
-    id: String,
-    front: bool,
-}
 
 impl DeskItem {
     fn kind(&self) -> DeskKind {
         match self {
             DeskItem::File(_) => DeskKind::Files,
             DeskItem::Terminal { .. } => DeskKind::Terminals,
-            DeskItem::Mod(_) => DeskKind::Mods,
-            DeskItem::TeamThread(_) => DeskKind::Team,
         }
     }
 
@@ -250,8 +236,6 @@ impl DeskItem {
                 crate::hosts::Place::This => format!("{TERMINAL_TAB}{session}"),
                 crate::hosts::Place::Account(host) => format!("{TERMINAL_TAB}{host}:{session}"),
             },
-            DeskItem::Mod(id) => format!("{MOD_TAB}{id}"),
-            DeskItem::TeamThread(id) => format!("{TEAM_TAB}{id}"),
         }
     }
 
@@ -270,8 +254,6 @@ impl DeskItem {
                     ..
                 },
             ) => one_place == other_place && one == other,
-            (DeskItem::Mod(one), DeskItem::Mod(other)) => one == other,
-            (DeskItem::TeamThread(one), DeskItem::TeamThread(other)) => one == other,
             _ => false,
         }
     }
@@ -320,12 +302,10 @@ impl Desks {
 }
 
 /// How a desk's tabs are keyed in the order they came: a page by its id, a file by its path,
-/// a terminal by its session, a mod by its id.
+/// a terminal by its session.
 const PAGE_TAB: &str = "page:";
 const FILE_TAB: &str = "file:";
 const TERMINAL_TAB: &str = "terminal:";
-const MOD_TAB: &str = "mod:";
-const TEAM_TAB: &str = "team:";
 const SIM_TAB: &str = sikemux_view::goals::SIMULATOR_TAB;
 
 /// How many site icons the desks keep decoded.
@@ -341,19 +321,17 @@ const PAGE_WANTED_FOR: Duration = Duration::from_secs(3);
 const DESK_WANTED_FOR: Duration = Duration::from_secs(5);
 
 /// What a desk shows, as its switch names it: its pages, its files, its task terminals, its
-/// mods, its simulator, or the calls of its project. Only the pages, the simulator and the calls
-/// are kept; files, terminals and mods are shown by bringing one to the front.
+/// simulator, or the calls of its project. Only the pages, the simulator and the calls are kept;
+/// files and terminals are shown by bringing one to the front.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DeskKind {
     #[default]
     Pages,
     Files,
     Terminals,
-    Mods,
     Simulator,
     Calls,
     Tasks,
-    Team,
 }
 
 pub(crate) enum DisplayedPage<'a> {
@@ -519,7 +497,6 @@ impl Desks {
             finished_runs: HashSet::new(),
             page_files,
             items: HashMap::new(),
-            mod_wanted: None,
             front: HashMap::new(),
             order: HashMap::new(),
             sim_tabs: HashSet::new(),
@@ -646,12 +623,6 @@ impl Desks {
                 finding.clear_marks(self.engine.clone());
             }
         }
-    }
-
-    /// Whether any agent's desk holds team thread `id`.
-    pub(crate) fn holds_team_thread(&self, id: &str) -> bool {
-        (self.items.values().flatten())
-            .any(|item| matches!(item, DeskItem::TeamThread(held) if held == id))
     }
 
     fn forget(&mut self, agent: &str) {
@@ -905,30 +876,15 @@ impl Desks {
             .map_or(DeskKind::Pages, DeskItem::kind)
     }
 
-    /// The item in front of the agent's pages; a desk with nothing but mods shows its last one.
+    /// The item in front of the agent's pages.
     fn front_item(&self, agent: &str) -> Option<&DeskItem> {
-        let items = || self.items.get(agent).into_iter().flatten().rev();
-        let no_pages = || !self.has_tabs(agent);
-        (self.front.get(agent)).or_else(|| {
-            items()
-                .find(|item| matches!(item, DeskItem::Mod(_)))
-                .filter(|_| no_pages())
-        })
+        self.front.get(agent)
     }
 
     /// Whether the agent's desk holds a browser tab (own or projected).
     fn has_tabs(&self, agent: &str) -> bool {
         (self.strips.get(agent)).is_some_and(|strip| !strip.tabs.is_empty())
             || (self.projected.get(agent)).is_some_and(|tabs| !tabs.is_empty())
-    }
-
-    /// The mods on the agent's desk.
-    fn mods_on<'a>(&'a self, agent: &str) -> impl Iterator<Item = &'a str> {
-        let items = self.items.get(agent).into_iter().flatten();
-        items.filter_map(|item| match item {
-            DeskItem::Mod(id) => Some(id.as_str()),
-            _ => None,
-        })
     }
 
     /// The terminals on the agent's desk.
@@ -941,14 +897,6 @@ impl Desks {
             DeskItem::Terminal { place, session, .. } => Some((place, *session)),
             _ => None,
         })
-    }
-
-    /// The mod the agent's desk shows now.
-    pub(crate) fn mod_shown(&self, agent: &str) -> Option<&str> {
-        match self.front_item(agent)? {
-            DeskItem::Mod(id) if self.kind_of(agent) == DeskKind::Mods => Some(id),
-            _ => None,
-        }
     }
 
     /// Asks for the agent's page to take the keys once its desk is in the tab in front.
@@ -1103,7 +1051,6 @@ impl Desks {
                             running: false,
                         })
                     }
-                    DeskItem::Mod(_) | DeskItem::TeamThread(_) => {}
                 }
             }
         }
@@ -1133,7 +1080,7 @@ impl Desks {
     fn files(&self) -> impl Iterator<Item = &PathBuf> {
         self.items.values().flatten().filter_map(|item| match item {
             DeskItem::File(path) => Some(path),
-            DeskItem::Terminal { .. } | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
+            DeskItem::Terminal { .. } => None,
         })
     }
 }

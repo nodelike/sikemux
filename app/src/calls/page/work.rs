@@ -18,7 +18,7 @@ const ROOMY: f32 = 460.;
 /// The same for a project request, whose ways are wordier.
 const ORG_ROOMY: f32 = 510.;
 
-pub(super) fn first_name(name: &str) -> &str {
+pub(in crate::calls) fn first_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 

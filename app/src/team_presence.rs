@@ -18,7 +18,7 @@ use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
 use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1H};
 use crate::ui::{self, Clicks};
-use crate::workbench::{Strip, Workbench};
+use crate::workbench::Workbench;
 
 const POPOVER_WIDTH: f32 = 292.;
 const PILE_FACE: f32 = 22.;
@@ -208,17 +208,11 @@ fn popover_of(team: &Entity<Team>, bench: &WeakEntity<Workbench>) -> Popover {
         .content(move |_, window, cx| {
             let (team, bench) = content;
             crate::keyboard::keep_in_popover(&bench, window, cx);
-            let dismiss = ui::list_picker::dismiss(cx.entity());
-            list(&team, &bench, dismiss, cx)
+            list(&team, &bench, cx)
         })
 }
 
-fn list(
-    team: &Entity<Team>,
-    bench: &WeakEntity<Workbench>,
-    dismiss: ui::list_picker::Dismiss,
-    cx: &mut App,
-) -> AnyElement {
+fn list(team: &Entity<Team>, bench: &WeakEntity<Workbench>, cx: &mut App) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let Some(bench_entity) = bench.upgrade() else {
         return div().into_any_element();
@@ -244,7 +238,7 @@ fn list(
         Some(teammate) => work_of(teammate, team, &t, bench_entity.read(cx), cx),
         None => {
             let rows: Vec<AnyElement> = (shown.people.iter())
-                .map(|teammate| row(teammate, team, bench, &dismiss, bench_entity.read(cx), cx))
+                .map(|teammate| row(teammate, team, bench_entity.read(cx), cx))
                 .collect();
             div()
                 .flex()
@@ -327,56 +321,15 @@ fn head(shown: &TeamPresence, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn row(
-    teammate: &TeammatePresence,
-    team: &Entity<Team>,
-    bench: &WeakEntity<Workbench>,
-    dismiss: &ui::list_picker::Dismiss,
-    read: &Workbench,
-    cx: &App,
-) -> AnyElement {
+fn row(teammate: &TeammatePresence, team: &Entity<Team>, read: &Workbench, cx: &App) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let hover = t.surface_hover;
     let ring = t.surface_overlay;
     let member = teammate.person.member.clone();
-    let group: SharedString = format!("team-row-{member}").into();
     let opening = team.clone();
     let opened_member = member.clone();
-    let hover_strong = t.surface_active;
-    let send = front_chat(read).map(|(agent_id, project)| {
-        let (bench, dismiss, member) = (bench.clone(), dismiss.clone(), member.clone());
-        let words = t!("Send this chat to {name}", name = teammate.person.name);
-        BaseButton::new(SharedString::from(format!("team-send-{member}")))
-            .accessibility_label(words.clone())
-            .size(px(24.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .rounded(radius_2())
-            .invisible()
-            .group_hover(group.clone(), |style| style.visible())
-            .hover(move |style| style.bg(hover_strong))
-            .tooltip(ui::tooltip(words))
-            .child(ui::icon(Icon::Send, 12.5).text_color(t.text_secondary))
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                dismiss(window, cx);
-                let subject = crate::send_to::SendSubject::Chat {
-                    agent_id: agent_id.clone(),
-                    project: project.clone(),
-                };
-                let member = member.clone();
-                bench
-                    .update(cx, |bench, cx| {
-                        bench.open_send_to_member(subject, member, window, cx)
-                    })
-                    .ok();
-            })
-    });
     div()
         .id(SharedString::from(format!("team-row-{member}")))
-        .group(group)
         .h(px(38.))
         .pl(px(8.))
         .pr(px(5.))
@@ -393,7 +346,6 @@ fn row(
             });
         })
         .children(who(teammate, ring, read, cx))
-        .children(send)
         .child(
             ui::icon(Icon::Chevron, 10.)
                 .text_color(t.icon_quiet)
@@ -738,15 +690,4 @@ fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement 
         .font_weight(FontWeight::SEMIBOLD)
         .child(ui::letters_of(&person.name))
         .into_any_element()
-}
-
-/// The chat in front, which a row's Send hands to that teammate.
-fn front_chat(read: &Workbench) -> Option<(String, Option<String>)> {
-    let project = read.project()?;
-    let strip = Strip::Project(project.id.clone());
-    let agent = read.chat_in(read.front_tab(&strip)?)?;
-    Some((
-        agent.clone(),
-        Some(project.path.to_string_lossy().into_owned()),
-    ))
 }

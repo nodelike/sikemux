@@ -89,12 +89,10 @@ mod rotation;
 mod row_state;
 pub(crate) mod sync;
 pub(crate) use attach::{
-    agent_pill, agent_pill_of, artifact_pill, named, named_agents, pill, site_icon,
-    unknown_agent_pill, with_agent_chips, Made, Mention, PillFace, SNIP_NAME,
+    agent_pill, agent_pill_of, artifact_pill, site_icon, unknown_agent_pill, with_agent_chips,
+    Made, Mention, PillFace, SNIP_NAME,
 };
-pub(crate) use composing::{append, StashState};
 pub(crate) use mention::find_mention_ranges;
-pub use mention::Tray;
 mod meta;
 pub mod model_picker;
 pub(crate) mod narrowed;
@@ -112,7 +110,6 @@ pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
-pub(crate) mod team_thread;
 pub(crate) mod terminal_card;
 mod tools;
 pub(crate) mod vault_cards;
@@ -127,7 +124,6 @@ pub(crate) use attach::{drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
 pub(crate) use composing::{drafting, mounted};
 use live_window::LiveWindow;
-pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use pane::pane;
 pub(crate) use questions::radio;
@@ -157,8 +153,7 @@ actions!(
         NewerPrompt,
         StopTurn,
         TakeSuggestion,
-        CancelEdit,
-        StashPrompt
+        CancelEdit
     ]
 );
 
@@ -181,15 +176,6 @@ pub fn install(cx: &mut App) {
         KeyBinding::new("down", NewerPrompt, Some("ChatComposer > Input")),
         KeyBinding::new("escape", StopTurn, Some("ChatComposer > Input")),
         KeyBinding::new("tab", TakeSuggestion, Some("ChatComposer > Input")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-s"
-            } else {
-                "ctrl-s"
-            },
-            StashPrompt,
-            Some("ChatComposer"),
-        ),
     ];
     for context in ["QuestionDock > Input", "QuestionDock"] {
         bindings.extend(
@@ -258,17 +244,10 @@ pub struct Chats {
     /// Recently visited chats ordered oldest-to-newest; the newest `WARM_CHAT_LIMIT` stay
     /// attached across project switches instead of detaching after `CHAT_RESTS_AFTER`.
     pub(crate) warm_lru: Vec<String>,
-    /// Team threads open on a desk, by thread id.
-    pub(crate) team: HashMap<String, team_thread::Open>,
     pub(crate) optimistic_modes: HashMap<String, OptimisticMode>,
 }
 
 impl Chats {
-    /// Whether an open team thread holds session chat `agent`.
-    pub(crate) fn held_by_team(&self, agent: &str) -> bool {
-        (self.team.values()).any(|open| open.session() == Some(agent))
-    }
-
     /// Whether what `agent`'s chat streams belongs in this window.
     pub(crate) fn hears(&self, agent: &str) -> bool {
         (self.open.get(agent)).is_some_and(|chat| !chat.resting)

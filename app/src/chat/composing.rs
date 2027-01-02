@@ -127,9 +127,6 @@ pub struct Composing {
     pub refusal: Option<SharedString>,
     /// Whether `refusal` came from a transport disconnect and should clear on reconnect.
     pub refusal_transient: bool,
-    /// Where a stash operation on this composer stands: idle, saving in flight, or just stashed
-    /// with its snapshot so Undo can put it back immediately.
-    pub stash: StashState,
     pub stage: ComposeStage,
     /// The draft as the core last kept it.
     pub synced: super::draft::Kept,
@@ -166,18 +163,6 @@ impl ComposeStage {
     }
 }
 
-/// Where stashing this composer's prompt stands.
-#[derive(Default)]
-pub enum StashState {
-    #[default]
-    Idle,
-    Stashing,
-    Stashed {
-        id: String,
-        snapshot: Sent,
-    },
-}
-
 /// A message as the composer held it when it was sent.
 #[derive(Clone)]
 pub struct Sent {
@@ -202,32 +187,6 @@ impl Composing {
             self.settles = ask;
             cx.notify(self.view.entity_id());
         }
-    }
-
-    pub fn is_stashing(&self) -> bool {
-        matches!(self.stash, StashState::Stashing)
-    }
-
-    /// Whether the composer has content that can be stashed as a prompt.
-    pub fn has_stashable(&self, cx: &App) -> bool {
-        !self.draft.read(cx).value().trim().is_empty()
-            || !self.attachments.is_empty()
-            || self
-                .context
-                .iter()
-                .any(|item| item.uri.starts_with("https://") || item.uri.starts_with("http://"))
-    }
-
-    /// Adds a local attachment path when not already present, flashing its tile.
-    pub(crate) fn attach_path(&mut self, path: &std::path::Path) -> bool {
-        if self.attachments.iter().any(|held| held == path) {
-            return false;
-        }
-        if self.attachments.add(path).is_some() {
-            self.fresh = Some((path.to_path_buf(), std::time::Instant::now()));
-            return true;
-        }
-        false
     }
 
     /// What the composer holds, to put back later.
@@ -455,8 +414,8 @@ pub(super) fn mounted_composer(
 }
 
 /// `owner`'s composer with the keys every composer takes: Backspace onto a chip, the arrows
-/// through sent prompts, Escape to stop the turn, ⌘S to stash, and the menu's keys while it
-/// offers something. Keys a composer has no use for go on to what holds it.
+/// through sent prompts, Escape to stop the turn, and the menu's keys while it offers
+/// something. Keys a composer has no use for go on to what holds it.
 pub fn mounted(
     owner: &str,
     composer: Composer,
@@ -473,13 +432,6 @@ pub fn mounted(
         .on_action(recall::<NewerPrompt>(owner, false, cx))
         .on_action(stop_turn(owner, cx))
         .on_action(take_suggestion(owner, cx))
-        .on_action({
-            let (owner, this) = (owner.to_owned(), cx.weak_entity());
-            move |_: &StashPrompt, window: &mut Window, cx: &mut App| {
-                this.update(cx, |bench, cx| bench.stash_prompt(&owner, window, cx))
-                    .ok();
-            }
-        })
         .child(
             div()
                 .when(offering, |menu| {
@@ -509,29 +461,9 @@ pub fn mounted(
         )
 }
 
-/// Why the core turned the last message down, or that it is being / was just stashed, with Undo.
-fn sent_notice(composing: &Composing, owner: &str, this: &WeakEntity<Workbench>) -> Option<Notice> {
-    composing
-        .refusal
-        .clone()
-        .map(|refusal| Notice::Refused(refusal, None))
-        .or_else(|| match &composing.stash {
-            StashState::Idle => None,
-            StashState::Stashing => Some(Notice::Waiting(t!("Saving…").into())),
-            StashState::Stashed { id, .. } => {
-                let (this, owner, id) = (this.clone(), owner.to_owned(), id.clone());
-                let undo: Act = Rc::new(move |window: &mut Window, cx: &mut App| {
-                    this.update(cx, |bench, cx| {
-                        bench.unstash_prompt(&owner, &id, window, cx)
-                    })
-                    .ok();
-                });
-                Some(Notice::Done(
-                    t!("Saved for later").into(),
-                    (t!("Undo").into(), undo),
-                ))
-            }
-        })
+/// Why the core turned the last message down.
+fn sent_notice(composing: &Composing) -> Option<Notice> {
+    (composing.refusal.clone()).map(|refusal| Notice::Refused(refusal, None))
 }
 
 /// The chat's one-line notice, which its pane draws above the dock and the box: the agent
@@ -543,13 +475,12 @@ pub(super) fn notice(
 ) -> Option<Notice> {
     let composing = bench.composing(agent)?;
     let this = cx.weak_entity();
-    installing::notice(bench, composing, &this).or_else(|| sent_notice(composing, agent, &this))
+    installing::notice(bench, composing, &this).or_else(|| sent_notice(composing))
 }
 
 /// What every composer offers, whatever it sends to: the files and chips going with the
 /// message, the menu over the word at the caret, the mic and the words spoken into it, and why
-/// the core turned the last message down or that it was just stashed; and whether the menu is
-/// open over it.
+/// the core turned the last message down; and whether the menu is open over it.
 pub fn drafting(
     bench: &Workbench,
     owner: &str,
@@ -616,7 +547,7 @@ pub fn drafting(
         cx,
     )
     .map(IntoElement::into_any_element);
-    let notice = sent_notice(composing, owner, &this);
+    let notice = sent_notice(composing);
     let acts = bench.dictation_acts(owner, cx);
     let composer = Composer::new(&composing.draft, provider, label, on_send, on_stop)
         .hint(composing.hint.clone())
@@ -654,22 +585,6 @@ pub fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
         })
         .ok();
     })
-}
-
-/// What was saved for later, over `owner`'s draft while `&` is typed in it, and whether it is.
-pub fn with_saved(
-    bench: &Workbench,
-    owner: &str,
-    composer: Composer,
-    cx: &mut Context<Workbench>,
-) -> (Composer, bool) {
-    let tray = bench.composing(owner).and_then(|composing| {
-        let menu = (composing.menu.as_ref()).filter(|menu| menu.answers(composing.draft.read(cx)));
-        menu.and_then(|menu| menu.tray())
-    });
-    let tray = tray.map(|tray| crate::stash::tray(bench, owner, &tray, cx));
-    let open = tray.is_some();
-    (composer.tray(tray), open)
 }
 
 /// Why `agent`'s models could not be read, in the person's words, with the account to sign in
@@ -792,13 +707,12 @@ pub(super) fn composer(
             .ok();
         })
     };
-    let composer = composer
+    let mut composer = composer
         .when(cfg!(target_os = "macos"), |composer| {
             composer.snapshot(snapshot(&agent.id, &this))
         })
         .live_call(call_active, on_live_call)
         .suggested(composing.suggested.is_some());
-    let (mut composer, tray_open) = with_saved(bench, &agent.id, composer, cx);
     let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
@@ -969,7 +883,7 @@ pub(super) fn composer(
                 .map(|picker| (picker, pick.clone())),
         });
     }
-    Some((composer, offering || tray_open))
+    Some((composer, offering))
 }
 
 /// Whether no agent is running the chat: it rests until the person writes, is connecting, or ended.
@@ -1052,7 +966,7 @@ pub(super) fn strip(
                 (git.branch.clone().into(), about.into())
             })
         }
-        Some((Switch::Always | Switch::Preparing { .. }, _)) => None,
+        Some((Switch::Preparing { .. }, _)) => None,
     };
     let worktree = switch
         .filter(|(switch, _)| !matches!(switch, Switch::In { .. }))
@@ -1168,7 +1082,6 @@ pub(super) fn strip(
         // A chat on its way to another host starts no worktree here.
         worktree: worktree.filter(|_| !syncing),
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
-        team: super::team_thread::pill(bench, agent, cx),
         listening: {
             let own = head.map_or(&[][..], |head| head.triggers.as_slice());
             let local_project = project
@@ -1553,7 +1466,6 @@ impl Workbench {
             tracked_context: HashMap::new(),
             refusal: None,
             refusal_transient: false,
-            stash: StashState::Idle,
             stage: ComposeStage::Writing,
             synced: Default::default(),
             read_rev: 0,

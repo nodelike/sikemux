@@ -8,7 +8,7 @@ use gpui_kit::{
     canvas, div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled,
 };
-use sikemux_calls::harness::{ListedPage, ReceivedKind};
+use sikemux_calls::harness::ListedPage;
 
 use super::{folder_of, life_words};
 use crate::agents::searched;
@@ -228,14 +228,9 @@ fn row(
         (true, false) => t.accent,
         (false, false) => t.text_tertiary,
     };
-    let mark = match &page.from_teammate {
-        Some(sender) if !page.pinned => match sender.kind {
-            ReceivedKind::Artifact => Icon::Presentation,
-            ReceivedKind::Chat => Icon::Message,
-            ReceivedKind::Screenshot => Icon::Image,
-        },
-        _ if page.pinned => Icon::StarFill,
-        _ => Icon::Presentation,
+    let mark = match page.pinned {
+        true => Icon::StarFill,
+        false => Icon::Presentation,
     };
     let sender_avatar = page.from_teammate.as_ref().map(|sender| {
         div()
@@ -251,7 +246,7 @@ fn row(
         .filter(|sender| sender.unread)
         .map(|_| div().size(px(6.)).rounded_full().bg(t.accent).flex_none());
     let (id, open_on) = (page.id.clone(), open_on.map(str::to_owned));
-    let page_for_click = page.clone();
+    let received = page.from_teammate.is_some();
     let (menu_id, pinned, bench_menu) = (page.id.clone(), page.pinned, cx.weak_entity());
     div()
         .child(
@@ -270,9 +265,9 @@ fn row(
             )
             .children(unread_dot)
             .on_click(cx.listener(
-                move |bench, event: &gpui_kit::ClickEvent, window, cx| {
-                    if page_for_click.from_teammate.is_some() {
-                        bench.open_received_item(page_for_click.clone(), window, cx);
+                move |bench, event: &gpui_kit::ClickEvent, _, cx| {
+                    if received {
+                        bench.open_received_item(&id, cx);
                         return;
                     }
                     let (at, front) = (bench.target(), bench.front_agent());

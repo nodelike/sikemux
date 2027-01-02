@@ -10,17 +10,13 @@ host temple
 project storefront shop
 account "edon Studio" 46 2
 git checkout -q -b feat/spare-laptop-models
-chat Juniper
-title "Set up the mods"
-say composer-triggers-mod.txt
-settle 4
 chat Wren
 title "Plan the local model work"
 trigger "Check the nightly build" 3600
 trigger "Sum up yesterday's orders" 86400
 core addTrigger "{\"prompt\":\"Read the failed checks\",\"when\":{\"kind\":\"every\",\"seconds\":7200},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
 core addTrigger "{\"prompt\":\"Tidy the stale branches\",\"when\":{\"kind\":\"every\",\"seconds\":604800},\"wakes\":{\"kind\":\"project\",\"project\":\"$project\"}}"
-say "Watch the Posts mod for new drafts."
+say "Watch the card provider's review and tell me when it moves."
 settle 6
 front Wren
 settle 3

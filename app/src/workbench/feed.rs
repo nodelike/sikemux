@@ -45,7 +45,6 @@ fn layout_only_front_changed(
         })
         && strips_only_active_changed(&prev.terminals, &next.terminals)
         && prev.chosen_host == next.chosen_host
-        && prev.mods == next.mods
         && prev.desk_terminals == next.desk_terminals
 }
 
@@ -631,7 +630,6 @@ impl Workbench {
             return;
         }
         let front_asks_before = self.front_asks();
-        self.mods_follow(&place, crate::mod_pane::Moved::View, cx);
         let calls_moved = self
             .view_at(&place)
             .is_none_or(|shown| shown.calls != view.calls);
@@ -644,8 +642,6 @@ impl Workbench {
                     || shown.workspace.spaces != view.workspace.spaces
                     || org_links(shown).ne(org_links(&view))
             });
-        let faces_moved =
-            here && (self.view_at(&place)).is_some_and(|shown| shown.face_style != view.face_style);
         let orgs_moved = self
             .view_at(&place)
             .is_none_or(|shown| org_links(shown).ne(org_links(&view)));
@@ -690,9 +686,6 @@ impl Workbench {
                 self.feeds.this.view = Some(Arc::clone(&view));
                 self.limit_card &= self.stopped_at_limit().is_some();
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
-                if faces_moved {
-                    Target::here(&self.asks).watch_plain(Read::TeamThreads);
-                }
                 if team_moved {
                     crate::settings::team_changed(self, cx);
                     crate::team_presence::moved(self, cx);
@@ -738,7 +731,6 @@ impl Workbench {
             .as_ref()
             .and_then(|moment| self.celebrated_in(moment));
         crate::ui::grain::celebrate(moment.as_ref(), in_pane.as_deref(), cx);
-        self.keep_desk_mods(&place, cx);
         self.keep_desk_terminals(&place, cx);
         self.fulfill_new_page(cx);
         self.fulfill_ask(cx);
@@ -803,14 +795,6 @@ impl Workbench {
             crate::editor::changed(self, &place, paths.as_deref().unwrap_or_default(), cx);
         }
         self.project_changed(&place, topic, project.as_deref(), paths.as_deref(), cx);
-        match topic {
-            Topic::Mods => self.mods_moved(&place, paths.as_deref(), cx),
-            Topic::ModData => self.mods_data_moved(&place, paths.as_deref(), cx),
-            _ => {}
-        }
-        if topic != Topic::ModData {
-            self.mods_follow(&place, crate::mod_pane::Moved::Topic(topic), cx);
-        }
         if topic == Topic::Git {
             crate::editor::git_changed(self, &place, project.as_deref(), paths.as_deref(), cx);
         }
@@ -983,9 +967,6 @@ impl Workbench {
             self.leave_place(&place);
         }
         let target = Target::new(&self.asks, place.clone());
-        if place_changed || self.feeds.at(&place).is_none_or(|feed| feed.mods.is_none()) {
-            target.watch_plain(Read::Mods);
-        }
         if self.rails.page == sikemux_view::prefs::TabRailPage::Terminals {
             self.read_ssh_hosts();
         }

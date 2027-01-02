@@ -7,12 +7,11 @@ use crate::workbench::actions::CommandId;
 
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window,
+    div, px, Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use crate::agents::menu::{AgentMenu, HeaderView};
@@ -465,51 +464,6 @@ fn agent_header(
                 None => popup,
             }),
         );
-    let shared = agent.id.clone();
-    let shared_project = Some(project.path.to_string_lossy().into_owned());
-    let open_share_dialog = cx.listener({
-        let shared = shared.clone();
-        move |bench, _, window, cx| bench.open_share(&shared, window, cx)
-    });
-    let share = match bench.share_of(&agent.id) {
-        Some(share) => {
-            let viewers = share.viewers;
-            div()
-                .id("agent-share")
-                .h(px(24.))
-                .min_w(px(24.))
-                .px(SPACE_1H)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(3.))
-                .rounded(crate::theme::radius_2())
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .text_color(t.live)
-                .tooltip(ui::tooltip(crate::share::watching(share)))
-                .clicks(open_share_dialog)
-                .child(ui::icon(Icon::Eye, 13.).text_color(t.live))
-                .when(viewers > 0, |button| button.child(viewers.to_string()))
-                .into_any_element()
-        }
-        None => {
-            let weak = cx.weak_entity();
-            KitButton::new("agent-share")
-                .ghost()
-                .compact()
-                .w(px(24.))
-                .h(px(24.))
-                .tooltip(t!("Share"))
-                .child(ui::icon(Icon::Share, 14.).text_color(t.text_secondary))
-                .dropdown_menu_with_anchor(
-                    Anchor::TopRight,
-                    ui::menu(move |popup, _, _| {
-                        share_menu(popup.min_w(px(236.)), &weak, &shared, &shared_project)
-                    }),
-                )
-                .into_any_element()
-        }
-    };
     let id = agent.id.clone();
     let editing = bench
         .overlays
@@ -586,51 +540,7 @@ fn agent_header(
                 .flatten(),
             |header, badge| header.action(badge),
         )
-        .when(has_chat, |header| header.action(share))
         .action(more)
-}
-
-/// Does `work` once the menu that asked for it has closed.
-fn after(
-    weak: &WeakEntity<Workbench>,
-    work: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let (weak, work) = (weak.clone(), Rc::new(work));
-    move |_, window, cx| {
-        let (weak, work) = (weak.clone(), work.clone());
-        window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |bench, cx| work(bench, window, cx));
-        });
-    }
-}
-
-/// The two ways a chat reaches someone else.
-fn share_menu(
-    popup: PopupMenu,
-    weak: &WeakEntity<Workbench>,
-    agent: &str,
-    project: &Option<String>,
-) -> PopupMenu {
-    let linked = agent.to_owned();
-    let subject = crate::send_to::SendSubject::Chat {
-        agent_id: agent.to_owned(),
-        project: project.clone(),
-    };
-    popup
-        .item(
-            PopupMenuItem::new(t!("Create a read-only link"))
-                .icon(Icon::Link)
-                .on_click(after(weak, move |bench, window, cx| {
-                    bench.open_share(&linked, window, cx)
-                })),
-        )
-        .item(
-            PopupMenuItem::new(t!("Send to a teammate"))
-                .icon(Icon::User)
-                .on_click(after(weak, move |bench, window, cx| {
-                    bench.open_send_to_teammate(subject.clone(), window, cx)
-                })),
-        )
 }
 
 /// A side chat's tag naming the chat it was opened beside, which brings that chat to the front.

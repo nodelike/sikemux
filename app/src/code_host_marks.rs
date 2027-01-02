@@ -17,16 +17,3 @@ pub fn pull_look(state: PullState, t: &Tokens) -> (Icon, Hsla, &'static str) {
         PullState::Merged => (Icon::Merge, t.accent, t!("Merged")),
     }
 }
-
-/// An issue's state as a glyph, its colour and its name.
-pub fn issue_look(state: &str, reason: Option<&str>, t: &Tokens) -> (Icon, Hsla, &'static str) {
-    match (state, reason) {
-        ("open", _) => (Icon::Issues, t.live, t!("Open")),
-        (_, Some("not_planned")) => (
-            Icon::MarkCancelled,
-            t.text_tertiary,
-            t!("Closed as not planned"),
-        ),
-        _ => (Icon::Check, t.accent, t!("Closed")),
-    }
-}

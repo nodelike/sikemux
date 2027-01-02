@@ -52,8 +52,6 @@ pub struct Modes {
 pub enum Notice {
     Refused(SharedString, Option<(SharedString, Act)>),
     Waiting(SharedString),
-    /// Something just done, and how to take it back.
-    Done(SharedString, (SharedString, Act)),
 }
 pub type Pick = Rc<dyn Fn(&str, &str, &mut Window, &mut App)>;
 type Paste = Rc<dyn Fn(&ClipboardItem, &mut Window, &mut App) -> bool>;
@@ -99,8 +97,6 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
-    /// Team threads open on the chat's project, right-aligned; it opens the one in front.
-    pub team: Option<AnyElement>,
     /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
@@ -123,7 +119,6 @@ impl Strip {
             && self.branch.is_none()
             && self.worktree.is_none()
             && self.pull.is_none()
-            && self.team.is_none()
             && self.listening.is_none()
             && self.account.is_none()
             && self.sync.is_none()
@@ -171,8 +166,7 @@ pub struct Composer {
     menu: Option<DockMenu>,
     /// The + picks folders as well as files.
     folders: bool,
-    /// What was saved for later, docked over the top edge while `&` is typed.
-    tray: Option<AnyElement>,
+    /// What the composer has to say, docked over its top edge.
     notice: Option<Notice>,
     /// What takes a SnapShot of another app's window into the draft.
     snapshot: Option<Act>,
@@ -241,7 +235,6 @@ impl Composer {
             attachments: None,
             folders: false,
             menu: None,
-            tray: None,
             notice: None,
             snapshot: None,
             dictation: None,
@@ -434,11 +427,6 @@ impl Composer {
 
     pub fn notice(mut self, notice: Option<Notice>) -> Self {
         self.notice = notice;
-        self
-    }
-
-    pub fn tray(mut self, tray: Option<AnyElement>) -> Self {
-        self.tray = tray;
         self
     }
 
@@ -750,10 +738,7 @@ impl RenderOnce for Composer {
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
                 // What opens over the box goes under it, so the box's round corners close it.
-                let card = card
-                    .children(promise)
-                    .children(self.menu)
-                    .children(self.tray.map(|tray| ui::dock_shell(cx).child(tray)));
+                let card = card.children(promise).children(self.menu);
                 card.child(
                     div()
                         .relative()
@@ -888,15 +873,6 @@ fn notice_line_row(notice: Notice, full_width: bool, cx: &App) -> gpui_kit::Div 
         Notice::Waiting(words) => {
             line.child(ui::shimmer::shimmer("composer-notice-waiting", words))
         }
-        Notice::Done(words, (label, act)) => line
-            .text_color(t.text_secondary)
-            .child(ui::icon(Icon::Check, 12.).text_color(t.live))
-            .child(words)
-            .child(div().text_color(t.text_disabled).child("·"))
-            .child(
-                ui::sign_in::link("composer-notice-undo", label, cx)
-                    .clicks(move |_, window, cx| act(window, cx)),
-            ),
     }
 }
 
@@ -1051,7 +1027,7 @@ fn context_line(mut strip: Strip, width: f32, full_width: bool, cx: &App) -> imp
             .tooltip(ui::tooltip(why))
             .into_any_element()
     });
-    let counts = [strip.team, strip.listening, smart].into_iter().flatten();
+    let counts = [strip.listening, smart].into_iter().flatten();
     // One flat row, so every name on it shortens against all the others.
     div()
         .w_full()

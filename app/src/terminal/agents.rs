@@ -22,8 +22,8 @@ use crate::core::TerminalAsk;
 use crate::desk::DeskItem;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::send_to::{self, Recipient};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_XS};
+use crate::to_agent::{self, Recipient};
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -153,7 +153,7 @@ pub(super) fn floats(
     let ask = terminal
         .failure(session)
         .filter(|_| session.agent_id.is_none() && terminal.cell.height > px(0.))
-        .filter(|_| send_to::nearest(bench).is_some())
+        .filter(|_| to_agent::nearest(bench).is_some())
         .map(|failure| ask_pill(this, id, terminal, failure, window, cx));
     let readers = (!session.readers.is_empty())
         .then(|| readers(bench, this, id, session, terminal, window, cx));
@@ -280,7 +280,7 @@ fn ask_pill(
         },
     );
     let ask = window.listener_for(this, move |bench, _: &gpui_kit::ClickEvent, window, cx| {
-        let Some(to) = send_to::nearest(bench) else {
+        let Some(to) = to_agent::nearest(bench) else {
             return;
         };
         if let Some(terminal) = bench.terminals.open.get_mut(&id) {
@@ -392,12 +392,12 @@ pub(super) fn quote(
     let text = async move {
         let text = text.await.ok()?;
         let fenced = match known {
-            Some(session) => send_to::terminal_fence(session, &text),
-            None => send_to::code_fence(&text),
+            Some(session) => to_agent::terminal_fence(session, &text),
+            None => to_agent::code_fence(&text),
         };
         Some(format!("{heading}:\n\n{fenced}\n"))
     };
-    send_to::send(bench, to, text, window, cx);
+    to_agent::send(bench, to, text, window, cx);
 }
 
 impl Workbench {

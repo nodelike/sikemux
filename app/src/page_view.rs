@@ -1,5 +1,5 @@
 //! A web page in a view of its own, placed where its element is laid out: an MCP app in a
-//! reply, a mod's panel, or an HTML file as it reads.
+//! reply, or an HTML file as it reads.
 
 use gpui_kit::{App, Window};
 use gpui_native_view::NativeSurface;

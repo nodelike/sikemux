@@ -11,7 +11,7 @@ use gpui_kit::{
 use gpui_native_view::NativeSurface;
 use sikemux_browser::BrowserManager;
 use sikemux_calls::call;
-use sikemux_calls::layout::{DeskModParams, DeskTerminalParams, OpenDeskTerminalParams};
+use sikemux_calls::layout::{DeskTerminalParams, OpenDeskTerminalParams};
 use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::runs::RunStatus;
@@ -24,7 +24,7 @@ use super::engine::DeskPage;
 use super::render::{idle_blank, shown_address, view_of};
 use super::{
     listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PlacedAgent,
-    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, DESK_WANTED_FOR, SIM_TAB,
+    BLIND_FILL_BADGE_TTL, DESKS_SETTLE, DESK_WANTED_FOR, SIM_TAB,
 };
 use crate::agents::rows::AgentRow;
 use crate::core::Target;
@@ -377,9 +377,6 @@ impl Workbench {
             }
             (departed, sim_ended)
         });
-        if !departed.is_empty() {
-            crate::chat::team_thread::release(self, cx);
-        }
         for agent in &departed {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
             self.desktop.evict_agent(agent);
@@ -623,96 +620,6 @@ impl Workbench {
         if let Some((strip, tab, view)) = agent_place_in(view, agent) {
             self.split_desk(&core, &strip, &tab, &view, agent, true);
         }
-    }
-
-    /// Opens the mod `id` on the agent's desk, in front of what is there when `front`, bringing
-    /// the desk out if it is closed.
-    pub(crate) fn open_mod_on(
-        &mut self,
-        agent: &str,
-        id: &str,
-        front: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((core, view)) = self.home_of(agent) else {
-            return;
-        };
-        let item = DeskItem::Mod(id.to_owned());
-        let listed =
-            (view.layout.mods.get(agent)).is_some_and(|mods| mods.iter().any(|it| it == id));
-        if listed && self.desks.read(cx).holds(agent, &item) {
-            return self.put_out_mod(agent, item, front, cx);
-        }
-        core.call_typed::<call::OpenDeskMod>(DeskModParams {
-            agent: agent.to_owned(),
-            id: id.to_owned(),
-        });
-        self.desks.update(cx, |desks, _| {
-            desks.mod_wanted = Some(WantedMod {
-                agent: agent.to_owned(),
-                id: id.to_owned(),
-                front,
-            })
-        });
-    }
-
-    fn put_out_mod(&mut self, agent: &str, item: DeskItem, front: bool, cx: &mut Context<Self>) {
-        self.desks
-            .update(cx, |desks, cx| desks.put(agent, item, front, cx));
-        self.ensure_desk_open(agent, cx);
-        self.parts.redraw_stage(cx);
-        self.parts.redraw(&self.parts.agents, cx);
-    }
-
-    /// Puts on the desks of the host at `place` the mods its core lists on each, and takes off
-    /// those it no longer does.
-    pub(crate) fn keep_desk_mods(&mut self, place: &crate::hosts::Place, cx: &mut Context<Self>) {
-        let Some(view) = self.view_at(place) else {
-            return;
-        };
-        let listed = &view.layout.mods;
-        let desks = self.desks.read(cx);
-        let mut came: Vec<(String, DeskItem)> = Vec::new();
-        let mut gone: Vec<(String, DeskItem)> = Vec::new();
-        for (agent, mods) in listed {
-            let items = mods.iter().map(|id| DeskItem::Mod(id.clone()));
-            came.extend(
-                items
-                    .filter(|item| !desks.holds(agent, item))
-                    .map(|item| (agent.clone(), item)),
-            );
-        }
-        for agent in desks.items.keys() {
-            let listed = listed.get(agent).map_or(&[][..], Vec::as_slice);
-            let gone_here = (desks.mods_on(agent))
-                .filter(|id| !listed.iter().any(|it| it == id))
-                .map(|id| (agent.clone(), DeskItem::Mod(id.to_owned())));
-            let lives_here = agent_place_in(view, agent).is_some();
-            gone.extend(gone_here.filter(|_| lives_here));
-        }
-        let wanted = (desks.mod_wanted.as_ref()).is_some_and(|wanted| {
-            (listed.get(&wanted.agent)).is_some_and(|mods| mods.contains(&wanted.id))
-        });
-        if came.is_empty() && gone.is_empty() && !wanted {
-            return;
-        }
-        let wanted = self.desks.update(cx, |desks, cx| {
-            for (agent, item) in came {
-                desks.put(&agent, item, false, cx);
-            }
-            for (agent, item) in &gone {
-                desks.take_off(agent, item, cx);
-            }
-            wanted.then(|| desks.mod_wanted.take()).flatten()
-        });
-        for (agent, _) in gone {
-            self.shut_empty_desk(&agent, cx);
-        }
-        if let Some(WantedMod { agent, id, front }) = wanted {
-            self.put_out_mod(&agent, DeskItem::Mod(id), front, cx);
-        }
-        self.parts.redraw_stage(cx);
-        self.parts.redraw(&self.parts.agents, cx);
     }
 
     /// Puts on the desks of the host at `place` the terminals its core persists on each, and
@@ -1197,16 +1104,7 @@ impl Workbench {
     pub(crate) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
-            DeskItem::Terminal { .. } | DeskItem::TeamThread(_) => Vec::new(),
-            DeskItem::Mod(id) => {
-                if let Some((core, _)) = self.home_of(agent) {
-                    core.call_typed::<call::CloseDeskMod>(DeskModParams {
-                        agent: agent.to_owned(),
-                        id: id.clone(),
-                    });
-                }
-                return;
-            }
+            DeskItem::Terminal { .. } => Vec::new(),
         };
         let agent = agent.to_owned();
         crate::editor::close_unsaved(
@@ -1224,7 +1122,7 @@ impl Workbench {
                                 .remove(&key)
                                 .then_some((place.clone(), *session))
                         }
-                        DeskItem::File(_) | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
+                        DeskItem::File(_) => None,
                     }
                 });
                 if let Some((place, session)) = shell {
@@ -1235,7 +1133,6 @@ impl Workbench {
                         },
                     );
                 }
-                crate::chat::team_thread::release(bench, cx);
                 bench.shut_empty_desk(&agent, cx);
             },
             cx,

@@ -14,7 +14,6 @@ use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::{
     ListedPage, PageLife, PageParams, PageShare, PageVersion, PagesParams, PinPageParams,
-    ReceivedKind,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -117,6 +116,8 @@ pub(crate) struct Pages {
     listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
     listed_gen: HashMap<(Place, String), u64>,
     session_listed: HashMap<String, Option<Vec<ListedPage>>>,
+    /// Artifacts whose public link is being made or stopped.
+    link_busy: HashSet<String>,
     session_gen: HashMap<String, u64>,
     next_gen: u64,
     missing_refresh: HashSet<(Place, String, String)>,
@@ -165,6 +166,7 @@ impl Pages {
             listed: HashMap::new(),
             listed_gen: HashMap::new(),
             session_listed: HashMap::new(),
+            link_busy: HashSet::new(),
             session_gen: HashMap::new(),
             next_gen: 0,
             missing_refresh: HashSet::new(),
@@ -267,6 +269,17 @@ impl Pages {
     /// The link page `id` is shared through, as its project's list last said.
     pub(crate) fn share_of(&self, id: &str) -> Option<&PageShare> {
         self.page(id)?.shared.as_ref()
+    }
+
+    pub(crate) fn link_busy(&self, id: &str) -> bool {
+        self.link_busy.contains(id)
+    }
+
+    pub(crate) fn set_link_busy(&mut self, id: &str, busy: bool) {
+        match busy {
+            true => self.link_busy.insert(id.to_owned()),
+            false => self.link_busy.remove(id),
+        };
     }
 
     /// Page `id` is shared through `share` now, or no longer, as the core answered, until its
@@ -1011,33 +1024,11 @@ impl Workbench {
         items
     }
 
-    /// Opens an artifact, chat snapshot, or screenshot received from a teammate.
-    pub(crate) fn open_received_item(
-        &mut self,
-        page: ListedPage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(sender) = page.from_teammate.clone() {
-            if sender.kind == ReceivedKind::Screenshot {
-                if let Some(image_path) = sender.image_path.clone() {
-                    // Mark read in core quietly so the unread dot clears.
-                    let params = PageParams::new(&page.id).without_html().without_picture();
-                    self.target().call_quietly::<call::ReadPage>(params);
-                    self.show_received_picture(
-                        crate::picture::Picture::File(std::path::PathBuf::from(image_path)),
-                        page.title.into(),
-                        sender,
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-            }
-        }
+    /// Opens artifact `id` a teammate sent.
+    pub(crate) fn open_received_item(&mut self, id: &str, cx: &mut Context<Self>) {
         let at = self.target();
         let agent = self.front_agent().map(|(.., agent)| agent);
-        self.open_page_with(&page.id, agent.as_deref(), at, false, cx);
+        self.open_page_with(id, agent.as_deref(), at, false, cx);
     }
 
     fn notify_new_received_pages(&mut self, pages: &[ListedPage], cx: &mut Context<Self>) {
@@ -1062,22 +1053,13 @@ impl Workbench {
         }
         if let Some(arrived) = newest {
             if let Some(sender) = &arrived.from_teammate {
-                let noun = match sender.kind {
-                    ReceivedKind::Artifact => t!("an artifact"),
-                    ReceivedKind::Chat => t!("a chat"),
-                    ReceivedKind::Screenshot => t!("a screenshot"),
-                };
-                let text = t!(
-                    "{who} sent you {what}",
-                    who = sender.person.name,
-                    what = noun
-                );
+                let text = t!("{who} sent you an artifact", who = sender.person.name);
                 let bench_open = cx.weak_entity();
-                let open_page = arrived.clone();
+                let id = arrived.id.clone();
                 self.notify(
-                    toast::acting(text, t!("Open"), move |window, cx| {
+                    toast::acting(text, t!("Open"), move |_, cx| {
                         let _ = bench_open.update(cx, |bench, cx| {
-                            bench.open_received_item(open_page.clone(), window, cx);
+                            bench.open_received_item(&id, cx);
                         });
                     }),
                     cx,

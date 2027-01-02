@@ -51,8 +51,9 @@ pub fn of(kind: PaneKind) -> Kind {
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
         PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
-        PaneKind::Stash => kind_of(Icon::Stash, t!("Saved for later"), Never, true),
-        PaneKind::Unknown => kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true),
+        PaneKind::Stash | PaneKind::Unknown => {
+            kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true)
+        }
     }
 }
 
@@ -176,8 +177,9 @@ pub fn draw(
         PaneKind::Desk => crate::desk::pane(bench, drawn, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
-        PaneKind::Stash => only_words(t!("What you saved is in Work, under Saved for later."), cx),
-        PaneKind::Unknown => only_words(t!("This tab needs a newer Sikemux."), cx),
+        PaneKind::Stash | PaneKind::Unknown => {
+            only_words(t!("This tab needs a newer Sikemux."), cx)
+        }
     }
 }
 

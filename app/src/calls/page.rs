@@ -9,7 +9,7 @@ mod org_request;
 mod queue;
 mod snooze;
 mod story;
-mod work;
+pub(in crate::calls) mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
 use snooze::next_deck_until;

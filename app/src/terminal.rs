@@ -41,8 +41,8 @@ use crate::core::{Ask, Asks, Screenful, Target, TerminalAsk};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::keyboard::TakesKeys;
-use crate::send_to;
 use crate::theme::{self, Tokens, SPACE_2};
+use crate::to_agent;
 use crate::ui;
 use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeReset};
 use crate::workbench::Workbench;
@@ -2140,7 +2140,7 @@ fn terminal_menu(
                     agents::quote(bench, id, range, None, to, window, cx);
                 }
             };
-            popup = send_to::submenu(
+            popup = to_agent::submenu(
                 popup,
                 t!("Send Selection to Agent…"),
                 bench.clone(),

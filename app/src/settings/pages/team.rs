@@ -1,4 +1,4 @@
-//! Settings -> Team: what waits on an org's admins, whose agents may ask yours, and which projects
+//! Settings -> Team: what waits on an org's admins, and which projects
 //! each org has beside the ones only you have.
 
 use std::collections::HashSet;
@@ -9,16 +9,13 @@ use gpui_kit::{
     SharedString, Styled, Window,
 };
 use sikemux_accounts as accounts;
-use sikemux_calls::board::SetTeammateAskTrustParams;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
-use sikemux_view::peer_a2a::A2ATrustPosture;
 use sikemux_view::teammates::{
     ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, TeamOrg, TeamProject, TeamSharing,
-    TeammateTrust, TeammateTrustState, WorkIntakeMode,
 };
 use sikemux_view::workspace::ProjectInfo;
 
@@ -40,11 +37,6 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Team,
         "Waiting for you",
         "team approvals approve rules keep drop pending waiting admin",
-    ),
-    section(
-        Team,
-        "Teammates",
-        "team teammates trust allow revoke decline access off manual active workers reach asks work requests auto triage chief",
     ),
     section(
         Team,
@@ -175,115 +167,6 @@ fn first_name(name: &str) -> &str {
         .next()
         .filter(|part| !part.is_empty())
         .unwrap_or(name)
-}
-
-/// Sets whether a trusted teammate's work requests ask the person first or go to the chief.
-fn set_work_intake(
-    this: &Entity<Workbench>,
-    teammate: &TeammateTrust,
-    mode: WorkIntakeMode,
-    cx: &mut App,
-) {
-    let (org, person) = (teammate.org.clone(), &teammate.person);
-    let busy_key = format!("trust:{org}:{}", person.member);
-    let first = first_name(&person.name).to_owned();
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let asked = Target::here(&bench.asks).request_typed::<call::SetTeammateAskTrust>(
-            SetTeammateAskTrustParams {
-                org: Some(org),
-                member: person.member.clone(),
-                allow: true,
-                name: Some(person.name.clone()),
-                work_intake: Some(mode),
-            },
-        );
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_key, false, cx);
-                let said = match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                        });
-                        toast::success(match mode {
-                            WorkIntakeMode::AskFirst => {
-                                t!("{name}'s work requests ask you first", name = first)
-                            }
-                            WorkIntakeMode::AutoTriageChief => {
-                                t!("{name}'s work requests go to @Chief", name = first)
-                            }
-                        })
-                    }
-                    Err(error) => {
-                        toast::error(t!("Could not update work requests: {error}", error = error))
-                    }
-                };
-                bench.notify(said, cx);
-            });
-        })
-        .detach();
-    });
-}
-
-/// Under a trusted teammate's row: what happens to the work they send.
-fn work_intake_line(
-    teammate: &TeammateTrust,
-    busy: bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let allowed = teammate.org_auto_triage_allowed;
-    let auto = allowed && teammate.work_intake == WorkIntakeMode::AutoTriageChief;
-    let locked = (!allowed).then(|| t!("Auto-triage is off by org policy"));
-    let choice = ui::Segmented::words(
-        SharedString::from(format!(
-            "team-work-intake-{}-{}",
-            teammate.org, teammate.person.member
-        )),
-        vec![
-            (t!("Ask first").into(), None),
-            (t!("Auto-triage with @Chief").into(), None),
-        ],
-        usize::from(auto),
-    )
-    .disabled_because(locked)
-    .when(!busy, |choice| {
-        let (this, teammate) = (this.clone(), teammate.clone());
-        choice.on_select(move |at: &usize, _, cx| {
-            let mode = match *at {
-                0 => WorkIntakeMode::AskFirst,
-                _ => WorkIntakeMode::AutoTriageChief,
-            };
-            if (mode == WorkIntakeMode::AutoTriageChief) != auto {
-                set_work_intake(&this, &teammate, mode, cx);
-            }
-        })
-    });
-    let quiet = |words: &'static str| {
-        div()
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .text_color(t.text_tertiary)
-            .child(words)
-    };
-    div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(SPACE_2)
-        .pl(px(56.))
-        .pr(SPACE_4)
-        .pb(px(10.))
-        .border_b(theme::border())
-        .border_color(t.line_soft)
-        .child(quiet(t!("Work requests")).text_color(t.text_secondary))
-        .children(locked.map(quiet))
-        .child(div().flex_none().ml_auto().child(choice))
-        .into_any_element()
 }
 
 fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
@@ -498,116 +381,6 @@ fn waiting_section(
     };
     let meta = (!approvals.is_empty()).then(|| approvals.len().to_string().into());
     rows::section(n!("Waiting for you"), meta, None, lit, body, cx)
-}
-
-fn teammates_section(
-    bench: &Workbench,
-    teammates: &[TeammateTrust],
-    multi_org: bool,
-    busy: &HashSet<String>,
-    lit: bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let body: AnyElement = if teammates.is_empty() {
-        rows::note(
-            t!("When a teammate's agent asks yours for the first time, their request appears here."),
-            cx,
-        )
-    } else {
-        div()
-            .flex()
-            .flex_col()
-            .children(teammates.iter().map(|tm| {
-                let is_busy = busy.contains(&format!("trust:{}:{}", tm.org, tm.person.member));
-                let mark = crate::task_list::face(&tm.person, 24., &bench.asks, cx);
-                let org_suffix = if multi_org && !tm.org_name.is_empty() {
-                    format!(" · {}", tm.org_name)
-                } else {
-                    String::new()
-                };
-                let reach = crate::task_list::reach_of(bench, &tm.org, &tm.person.member, tm.state);
-                let (status_line, status_color) = match reach.posture {
-                    A2ATrustPosture::Pending => (
-                        format!(
-                            "{}{org_suffix}",
-                            t!(
-                                "Requested access · {age}",
-                                age = ui::time::age(tm.updated_at)
-                            )
-                        ),
-                        t.warn,
-                    ),
-                    posture => {
-                        let asked = (tm.ask_count > 0).then(|| {
-                            let count_label = match tm.ask_count {
-                                1 => t!("1 ask").to_owned(),
-                                n => t!("{count} asks", count = n),
-                            };
-                            match tm.last_asked_at.map(ui::time::age) {
-                                Some(age) if age == "now" => {
-                                    t!("{count} · just now", count = count_label)
-                                }
-                                Some(age) => {
-                                    t!("{count} · {age} ago", count = count_label, age = age)
-                                }
-                                None => count_label,
-                            }
-                        });
-                        let summary = match (asked, reach.note()) {
-                            (Some(asked), Some(note)) => format!("{asked} · {note}"),
-                            (Some(asked), None) => asked,
-                            (None, Some(note)) => note.to_owned(),
-                            (None, None) if matches!(posture, A2ATrustPosture::Allowed { .. }) => {
-                                t!("Allowed across connected projects").to_owned()
-                            }
-                            (None, None) => t!("Can't reach your agents").to_owned(),
-                        };
-                        (format!("{summary}{org_suffix}"), t.text_tertiary)
-                    }
-                };
-                let about = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(rows::about_line(status_line.into(), status_color))
-                    .children(
-                        (tm.state == TeammateTrustState::Pending)
-                            .then_some(tm.first_question.as_deref())
-                            .flatten()
-                            .filter(|q| !q.is_empty())
-                            .map(|q| rows::about_line(format!("“{q}”").into(), t.text_secondary)),
-                    )
-                    .into_any_element();
-                let controls = div()
-                    .when(is_busy, |it| it.opacity(0.5))
-                    .child(crate::task_list::posture_controls(
-                        &format!("team-trust-{}-{}", tm.org, tm.person.member),
-                        &tm.person,
-                        &reach,
-                        &this.downgrade(),
-                    ))
-                    .into_any_element();
-                let intake = (tm.state == TeammateTrustState::Allowed)
-                    .then(|| work_intake_line(tm, is_busy, this, cx));
-                let row = rows::row_parts(
-                    Some(mark),
-                    tm.person.name.clone(),
-                    Some(about),
-                    controls,
-                    cx,
-                );
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(row.when(intake.is_some(), |row| row.border_b(px(0.))))
-                    .children(intake)
-            }))
-            .into_any_element()
-    };
-    let meta = (!teammates.is_empty()).then(|| teammates.len().to_string().into());
-    rows::section(n!("Teammates"), meta, None, lit, body, cx)
 }
 
 fn project_asks_line(
@@ -1040,17 +813,6 @@ pub fn render(
             let lit = lit("Waiting for you");
             let waiting = waiting_section(&data.approvals, many, &fields.busy, lit, this, cx);
             sections.push(waiting);
-        }
-        if !data.teammates.is_empty() || !data.orgs.is_empty() {
-            sections.push(teammates_section(
-                bench,
-                &data.teammates,
-                many,
-                &fields.busy,
-                lit("Teammates"),
-                this,
-                cx,
-            ));
         }
     }
     for org in &orgs {

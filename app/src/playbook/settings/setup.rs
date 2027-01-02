@@ -12,8 +12,8 @@ use sikemux_tasks::config::{ConfigError, ConfigLoad, WorktreeHook};
 use super::layout::{match_row, setting_row, value_pill, value_row};
 use crate::icons::Icon;
 use crate::playbook::PlaybookTab;
-use crate::send_to::Recipient;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_XS};
+use crate::to_agent::Recipient;
 use crate::toast;
 use crate::ui::{self, Button, Clicks, Variant};
 use crate::workbench::Workbench;
@@ -77,12 +77,12 @@ impl Workbench {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
-        let to = crate::send_to::choices(self)
+        let to = crate::to_agent::choices(self)
             .into_iter()
             .map(|choice| choice.to)
             .find(|to| matches!(to, Recipient::NewChat { .. }));
         if let Some(to) = to {
-            crate::send_to::send(self, to, async move { Some(prompt) }, window, cx);
+            crate::to_agent::send(self, to, async move { Some(prompt) }, window, cx);
         }
     }
 }

@@ -56,7 +56,7 @@ pub struct AgentMenu {
     /// The host whose core its calls go to.
     place: Place,
     /// Its record on this host. An agent on another host has none, and its menu leaves out
-    /// what works on one: its buddy, pin, project, worktree, permissions, share and link.
+    /// what works on one: its buddy, pin, project, worktree, permissions and link.
     record: Option<WorkspaceAgent>,
     /// Its row, for an agent on another host, which that host closes.
     elsewhere: Option<AgentRow>,
@@ -66,8 +66,7 @@ pub struct AgentMenu {
     can_move: bool,
     pinned: Vec<PinnedChat>,
     can_skip_permissions: bool,
-    /// Whether it runs as a chat, which can be shared read-only.
-    can_share: bool,
+    /// The address that opens it from outside the app, once it has a session.
     link: Option<String>,
     /// Its header is on screen, where its title can be edited in place.
     in_front: bool,
@@ -139,7 +138,6 @@ impl AgentMenu {
             pinned: workspace.pinned.clone(),
             can_skip_permissions: catalog
                 .is_some_and(|kind| kind.can_skip_asking(bench.in_terminal(&agent.id))),
-            can_share: catalog.is_some_and(|kind| kind.chat.is_some()),
             link,
             in_front: bench.agent().is_some_and(|front| front.id == agent.id),
             faces_on: bench.shown().is_some_and(|view| view.face_style.on),
@@ -183,7 +181,6 @@ impl AgentMenu {
             can_move: false,
             pinned: Vec::new(),
             can_skip_permissions: false,
-            can_share: false,
             link: None,
             in_front: false,
             faces_on: false,
@@ -221,24 +218,6 @@ impl AgentMenu {
                     .item(cx)
                     .disabled(view.working)
                     .on_click(self.on_bench(move |bench, _| bench.switch_view(&id, terminal))),
-            );
-            let (bench, id) = (self.bench.clone(), self.id.clone());
-            popup = popup.submenu_with_icon(
-                Some(Icon::HandOff.into()),
-                t!("Hand off"),
-                window,
-                cx,
-                ui::menu(move |popup, _, cx| match bench.upgrade() {
-                    Some(shown) => crate::hand_off::menu(
-                        shown.read(cx),
-                        &id,
-                        sikemux_calls::baton::BatonReason::Manual,
-                        bench.clone(),
-                        popup,
-                        cx,
-                    ),
-                    None => popup,
-                }),
             );
         }
         popup = match self.pin_item() {
@@ -466,20 +445,6 @@ impl AgentMenu {
             );
         }
         popup = popup.separator();
-        if self.can_share && !under_header {
-            let (bench, shared) = (self.bench.clone(), id.clone());
-            popup = popup.item(
-                PopupMenuItem::new(t!("Share Read-Only…"))
-                    .icon(Icon::Share)
-                    .on_click(move |_, window, cx| {
-                        let (bench, shared) = (bench.clone(), shared.clone());
-                        window.defer(cx, move |window, cx| {
-                            let _ =
-                                bench.update(cx, |bench, cx| bench.open_share(&shared, window, cx));
-                        });
-                    }),
-            );
-        }
         let link = self.link.clone();
         popup.item(
             PopupMenuItem::new(t!("Copy Link"))

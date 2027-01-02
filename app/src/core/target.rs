@@ -116,9 +116,7 @@ impl Method {
     /// Agent id whose pending permission-mode switch must settle before this call hits the wire.
     pub(super) fn mode_barrier_agent(&self) -> Option<&str> {
         match self.name {
-            call::RetryFailed::METHOD | call::SendGuestMessage::METHOD => {
-                self.params.get("agentId").and_then(Value::as_str)
-            }
+            call::RetryFailed::METHOD => self.params.get("agentId").and_then(Value::as_str),
             _ => None,
         }
     }
@@ -383,29 +381,6 @@ impl Target {
     ) -> impl Future<Output = Result<Vec<sikemux_view::chat::DeliverableShare>, String>> + use<>
     {
         self.request_typed::<call::DeliverableShares>(params)
-    }
-
-    pub fn thought_dump(
-        &self,
-        params: sikemux_view::intake::ThoughtDumpRequest,
-    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
-    {
-        self.request_typed::<call::ThoughtDump>(params)
-    }
-
-    pub fn thought_receipt_action(
-        &self,
-        params: sikemux_view::intake::ThoughtReceiptActionRequest,
-    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
-    {
-        self.request_typed::<call::ThoughtReceiptAction>(params)
-    }
-
-    pub fn thought_list(
-        &self,
-        params: sikemux_view::intake::ThoughtListRequest,
-    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtListView, String>> + use<> {
-        self.request_typed::<call::ThoughtList>(Some(params))
     }
 
     pub fn servers_list(

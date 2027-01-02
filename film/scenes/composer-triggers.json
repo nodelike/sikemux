@@ -1,9 +1,9 @@
 [
   {
-    "when": "Watch the Posts mod",
+    "when": "Watch the card provider",
     "steps": [
-      { "tool": "mcp__sikemux-tools__trigger_add", "call": "trigger.add", "input": { "title": "New drafts in Posts", "prompt": "Read the new drafts and check their links", "mod": "posts/drafts" }, "ms": 400 },
-      { "say": "Watching Posts. I'll read each new draft as it lands.", "perSecond": 40 }
+      { "tool": "mcp__sikemux-tools__trigger_add", "call": "trigger.add", "input": { "title": "Provider review status", "prompt": "The provider's review moved: say what changed", "every": 900, "check": "echo pending" }, "ms": 400 },
+      { "say": "Watching it. I'll tell you as soon as the review moves.", "perSecond": 40 }
     ]
   }
 ]

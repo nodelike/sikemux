@@ -849,17 +849,14 @@ impl Workbench {
     }
 
     /// The composer floating over the artifact in tab `tab_id` of `agent`'s desk, when that
-    /// artifact is the one shown and draws one (a chat received from a teammate does not).
+    /// artifact is the one shown.
     pub(crate) fn artifact_composer(&self, agent: &str, tab_id: &str, cx: &App) -> Option<String> {
         let tab = self.desks.read(cx).live_tab(agent, tab_id)?;
         let page = page_id_of(tab.local_file.as_deref()?)?;
         if self.page_on_desk(agent, cx).as_deref() != Some(page) {
             return None;
         }
-        let received_chat = (self.pages.page(page))
-            .and_then(|kept| kept.from_teammate.as_ref())
-            .is_some_and(|sender| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
-        (!received_chat).then(|| crate::calls::reply::page_owner(page, agent))
+        Some(crate::calls::reply::page_owner(page, agent))
     }
 
     /// Hands words picked on the artifact in `tab_id` to the composer under it as a quote, with

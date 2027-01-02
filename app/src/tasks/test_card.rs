@@ -240,7 +240,7 @@ fn actions(output: Option<(u64, String)>, cx: &mut Context<Workbench>) -> gpui_k
 /// "Fix with an agent": the project's agents and a new chat with each, to hand the request to.
 fn fix_button(bench: &Workbench, request: String, cx: &mut Context<Workbench>) -> impl IntoElement {
     let this = cx.entity();
-    let choices = crate::send_to::choices(bench);
+    let choices = crate::to_agent::choices(bench);
     ui::menu_button(
         "run-card-fix-menu",
         Anchor::TopRight,
@@ -263,7 +263,7 @@ fn fix_button(bench: &Workbench, request: String, cx: &mut Context<Workbench>) -
                             let (to, text) = (to.clone(), text.clone());
                             this.update(cx, |bench, cx| {
                                 bench.close_run_card();
-                                crate::send_to::send(
+                                crate::to_agent::send(
                                     bench,
                                     to,
                                     async move { Some(text) },

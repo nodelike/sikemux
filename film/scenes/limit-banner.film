@@ -1,5 +1,5 @@
-# Handing a chat on once its account has run out: from the banner's button, then from the chat's
-# own menu. Shot in Dark, then Light.
+# A chat whose account has run out: the banner over its composer and what it offers instead.
+# Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -19,19 +19,9 @@ title "Move checkout onto payment intents"
 settle 8
 say "Move checkout and refunds onto the new payment intents API. Old receipts must still print."
 settle 15
-click "Hand off"
 move 500,300 0.2
 settle 2
-snap hand-off-banner-dark
-key escape
-settle 1
+snap limit-banner-dark
 prefer themeId aura-day
 settle 2
-click "Hand off"
-move 500,300 0.2
-settle 2
-snap hand-off-banner-light
-key escape
-settle 1
-prefer themeId aura-noir
-settle 2
+snap limit-banner-light

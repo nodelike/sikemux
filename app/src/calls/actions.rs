@@ -5,12 +5,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{App, Context, Task, Window};
 use sikemux_calls::call;
+use sikemux_calls::send_teammate::{ReclaimAskParams, SendBackAskParams};
 use sikemux_view::calls::{
     AnswerCallParams, BatchAnswerCallsParams, CallAnswer, CallClient, CallState, PersonCall,
     SnoozeCallParams,
 };
 use sikemux_view::device::DeviceView;
 
+use super::page::work::first_name;
 use super::popover::{answered_in_chat, CallPlace};
 use super::{
     forwarded_in, listed_in, open_in, prose, reply, settled_at, snoozed_in, stands_after, waits,
@@ -84,24 +86,55 @@ impl Workbench {
         self.open_call_page_on(&agent, id, page, place, cx);
     }
 
-    /// Opens artifact `page` of call `id`, routing received teammate screenshots to the native
-    /// picture viewer when available.
-    pub(crate) fn open_call_page_with_window(
+    pub(crate) fn reclaim_forwarded_ask(
         &mut self,
         id: &str,
-        page: &str,
-        window: &mut Window,
+        teammate_name: &str,
         cx: &mut Context<Self>,
     ) {
-        if let Some(listed) = self.pages.page(page).cloned().filter(|listed| {
-            listed.from_teammate.as_ref().is_some_and(|sender| {
-                sender.kind == sikemux_calls::harness::ReceivedKind::Screenshot
-            })
-        }) {
-            self.open_received_item(listed, window, cx);
-            return;
-        }
-        self.open_call_page(id, page, cx);
+        let asked = self
+            .target()
+            .request_typed::<call::ReclaimForwardedAsk>(ReclaimAskParams { id: id.to_owned() });
+        let who = first_name(teammate_name).to_owned();
+        cx.spawn(async move |bench, cx| {
+            let reply = asked.await;
+            let _ = bench.update(cx, |bench, cx| match reply {
+                Ok(()) => {
+                    bench.notify(toast::info(t!("Taken back from {who}", who = who)), cx);
+                }
+                Err(error) => {
+                    bench.notify(toast::error(error), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn send_back_forwarded_ask(
+        &mut self,
+        id: &str,
+        sender_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = self
+            .target()
+            .request_typed::<call::SendBackForwardedAsk>(SendBackAskParams {
+                id: id.to_owned(),
+                note: None,
+            });
+        let who = first_name(sender_name).to_owned();
+        cx.spawn(async move |bench, cx| {
+            let reply = asked.await;
+            let _ = bench.update(cx, |bench, cx| match reply {
+                Ok(()) => {
+                    bench.notify(toast::info(t!("Sent back to {who}", who = who)), cx);
+                }
+                Err(error) => {
+                    bench.notify(toast::error(error), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens artifact `page` of call `id` on the call's first desk, whatever is in front, as when

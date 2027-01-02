@@ -130,25 +130,6 @@ impl Workbench {
         matches!(self.runs_at(place, project), RunsAt::There)
     }
 
-    /// Whether work of `project`, held in front, may be sent to `host`, or stay where it is
-    /// without one.
-    pub(crate) fn may_run_on(&self, project: &str, host: Option<&str>) -> bool {
-        match (self.runs_at(&self.place(), project), host) {
-            (RunsAt::There, None) => true,
-            (RunsAt::There, Some(host)) => self
-                .held_at(&self.place(), project)
-                .and_then(kept)
-                .is_none_or(|link| self.is_org_host(host, &link.org_id)),
-            (RunsAt::OrgHost { host: org, .. }, Some(host)) => org == host,
-            (RunsAt::OrgHost { .. }, None) | (RunsAt::Nowhere, _) => false,
-        }
-    }
-
-    fn is_org_host(&self, host: &str, org: &str) -> bool {
-        (self.feeds.host(host).and_then(|feed| feed.view.as_deref()))
-            .is_some_and(|view| takes_work_of(view, org))
-    }
-
     /// Opens a new chat with `launcher` in `project`, on the organization's host when its work
     /// is kept there.
     pub(crate) fn open_chat_where_it_runs(

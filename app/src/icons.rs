@@ -224,7 +224,6 @@ icons!(
     Stack => "stack",
     Star => "star",
     StarFill => "star-fill",
-    Stash => "stash",
     Status => "status",
     Steps => "steps",
     Stop => "stop",

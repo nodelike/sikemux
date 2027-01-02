@@ -3,8 +3,7 @@
 //! asks for its source and what follows its answer, not for its field or the site that watches it.
 
 use sikemux_calls::about::WhatsNew;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
 
 use gpui_kit::Context;
 use serde::de::DeserializeOwned;
@@ -17,9 +16,7 @@ use sikemux_calls::outside::OutsideView;
 use sikemux_calls::plugins::PluginOutcome;
 use sikemux_calls::project_roots::RootEntry;
 use sikemux_calls::remote::Admission;
-use sikemux_calls::share::ShareView;
 use sikemux_calls::ssh::SshHost;
-use sikemux_calls::stash::{ShownStash, ShownStashItem};
 use sikemux_view::catalog::CatalogAgent;
 use sikemux_view::changed::Topic;
 use sikemux_view::git::GitStatus;
@@ -49,8 +46,6 @@ pub enum Read {
     Update,
     Trust,
     Questions,
-    Shares,
-    Stash,
     Catalog,
     Usage,
     Skills,
@@ -65,7 +60,6 @@ pub enum Read {
     ActivityWeek,
     /// What the project in front holds.
     Activity,
-    Mods,
     Tasks,
     /// The project in front's one list of tasks.
     TaskList,
@@ -98,16 +92,11 @@ pub enum Read {
     VaultApprovals,
     /// Pending agent-drafted bug reports awaiting explicit human approval.
     BugReports,
-
-    /// This host's open team threads: teammates' agents working with the person's.
-    TeamThreads,
-    /// How far each teammate's agents may reach the person's, on this host.
-    TeamTrust,
 }
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 23] = [
+    pub const FROM_THE_START: [Read; 19] = [
         Read::Theme,
         Read::Servers,
         Read::Plugins,
@@ -116,8 +105,6 @@ impl Read {
         Read::Update,
         Read::Trust,
         Read::Questions,
-        Read::Shares,
-        Read::Stash,
         Read::Catalog,
         Read::Usage,
         Read::Skills,
@@ -129,15 +116,12 @@ impl Read {
         Read::VaultRequests,
         Read::VaultApprovals,
         Read::BugReports,
-        Read::TeamThreads,
-        Read::TeamTrust,
     ];
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 9] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 8] = [
         Read::Activity,
-        Read::Mods,
         Read::Tasks,
         Read::TaskList,
         Read::Runs,
@@ -169,8 +153,6 @@ impl Read {
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
             Read::Trust => (call::TrustAsks::METHOD, &[Topic::Trust]),
             Read::Questions => (call::Questions::METHOD, &[Topic::Questions]),
-            Read::Shares => (call::Shares::METHOD, &[Topic::Shares]),
-            Read::Stash => (call::Stash::METHOD, &[Topic::Stash, Topic::Account]),
             Read::Catalog => (call::AgentCatalog::METHOD, &[Topic::Catalog]),
             Read::Usage => (call::AgentUsages::METHOD, &[Topic::Usage]),
             Read::Skills => (call::SkillsOverview::METHOD, &[Topic::Skills]),
@@ -182,7 +164,6 @@ impl Read {
             Read::Activity | Read::ActivityEverywhere | Read::ActivityWeek => {
                 (call::ActivitySummary::METHOD, &[Topic::Activity])
             }
-            Read::Mods => (call::Mods::METHOD, &[Topic::Mods]),
             Read::Tasks => (call::Tasks::METHOD, &[Topic::Tasks, Topic::Runs]),
             Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards, Topic::Account]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs, Topic::Tailscale]),
@@ -206,11 +187,6 @@ impl Read {
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
             Read::VaultApprovals => (call::VaultApprovals::METHOD, &[Topic::Vault]),
             Read::BugReports => (call::BugReportsPending::METHOD, &[Topic::BugReports]),
-            Read::TeamThreads => (
-                call::A2AThreads::METHOD,
-                &[Topic::Boards, Topic::Account, Topic::SwarmSafety],
-            ),
-            Read::TeamTrust => (call::A2ATrustList::METHOD, &[Topic::Boards, Topic::Account]),
         }
     }
 
@@ -326,12 +302,6 @@ pub struct Reads {
     pub news_since: Option<String>,
     /// How much of its plan each account has used, as the core last read it.
     pub usage: Vec<AccountUsage>,
-    /// The chats this host shares read-only.
-    pub shares: Vec<ShareView>,
-    /// The account's Stash, as this host last listed it.
-    pub stash: Option<ShownStash>,
-    /// Optimistic in-flight stash removals and additions awaiting server reconciliation.
-    pub stash_pending: StashPending,
     pub themes: Vec<ThemeSummary>,
     /// Activity across every project, for Settings; `Some(None)` when the core refused it.
     pub activity_everywhere: Option<Option<ActivitySummary>>,
@@ -343,178 +313,6 @@ pub struct Reads {
     pub outside: Option<OutsideView>,
     /// Everyone this host and its linked hosts let in, newest first.
     pub admissions: Vec<Admission>,
-}
-
-const STASH_PENDING_TTL: Duration = Duration::from_secs(15);
-
-struct PendingRemoval {
-    item: ShownStashItem,
-    finished_at: Option<Instant>,
-}
-
-struct PendingAddition {
-    temp_id: String,
-    server_id: Option<String>,
-    item: ShownStashItem,
-    finished_at: Option<Instant>,
-}
-
-#[derive(Default)]
-pub struct StashPending {
-    removing: HashMap<String, PendingRemoval>,
-    adding: Vec<PendingAddition>,
-}
-
-impl Reads {
-    pub fn is_stash_removing(&self, id: &str) -> bool {
-        self.stash_pending.removing.contains_key(id)
-    }
-
-    /// Removes `id` from the local stash snapshot right away and remembers it so a stale
-    /// `Read::Stash` cannot resurrect it while the mutation is in flight, and so an error can
-    /// restore it cleanly.
-    pub fn optimistic_remove_stash(&mut self, id: &str) -> Option<ShownStashItem> {
-        let stash = self.stash.as_mut()?;
-        let at = stash.items.iter().position(|shown| shown.item.id == id)?;
-        let item = stash.items.remove(at);
-        self.stash_pending.removing.insert(
-            id.to_owned(),
-            PendingRemoval {
-                item: item.clone(),
-                finished_at: None,
-            },
-        );
-        self.stash_pending
-            .adding
-            .retain(|added| added.temp_id != id && added.server_id.as_deref() != Some(id));
-        Some(item)
-    }
-
-    pub fn finish_remove_stash(&mut self, id: &str) {
-        if let Some(entry) = self.stash_pending.removing.get_mut(id) {
-            entry.finished_at = Some(Instant::now());
-        }
-    }
-
-    pub fn rollback_remove_stash(&mut self, id: &str) -> bool {
-        let Some(entry) = self.stash_pending.removing.remove(id) else {
-            return false;
-        };
-        if let Some(stash) = self.stash.as_mut() {
-            if !stash.items.iter().any(|shown| shown.item.id == id) {
-                let target_ms = stash_epoch_ms(&entry.item.item.created_at);
-                let at = stash
-                    .items
-                    .iter()
-                    .position(|shown| stash_epoch_ms(&shown.item.created_at) < target_ms)
-                    .unwrap_or(stash.items.len());
-                stash.items.insert(at, entry.item);
-            }
-        }
-        true
-    }
-
-    /// Prepends an optimistic prompt item right when stashing starts so open Stash trays and
-    /// counts reflect it immediately.
-    pub fn optimistic_add_stash(&mut self, temp_id: String, item: ShownStashItem) {
-        self.stash_pending.adding.push(PendingAddition {
-            temp_id,
-            server_id: None,
-            item: item.clone(),
-            finished_at: None,
-        });
-        if let Some(stash) = self.stash.as_mut().filter(|stash| stash.signed_in) {
-            stash.items.insert(0, item);
-        }
-    }
-
-    pub fn reconcile_add_stash(&mut self, temp_id: &str, server_id: String) {
-        if let Some(entry) = self
-            .stash_pending
-            .adding
-            .iter_mut()
-            .find(|entry| entry.temp_id == temp_id)
-        {
-            entry.server_id = Some(server_id.clone());
-            entry.item.item.id = server_id.clone();
-            entry.finished_at = Some(Instant::now());
-        }
-        if let Some(stash) = self.stash.as_mut() {
-            let already_listed = stash.items.iter().any(|shown| shown.item.id == server_id);
-            if already_listed {
-                stash.items.retain(|shown| shown.item.id != temp_id);
-            } else if let Some(shown) = stash
-                .items
-                .iter_mut()
-                .find(|shown| shown.item.id == temp_id)
-            {
-                shown.item.id = server_id;
-            }
-        }
-    }
-
-    pub fn rollback_add_stash(&mut self, temp_id: &str) {
-        self.stash_pending
-            .adding
-            .retain(|entry| entry.temp_id != temp_id);
-        if let Some(stash) = self.stash.as_mut() {
-            stash.items.retain(|shown| shown.item.id != temp_id);
-        }
-    }
-
-    /// Keeps the stash the core listed, and says whether it differs from the one kept. When
-    /// this window counted the stash seen later than the answer says, its time stands.
-    fn keep_stash(&mut self, value: Value) -> bool {
-        let Some(mut told) = decoded::<ShownStash>(value, "stash") else {
-            return false;
-        };
-        let seen = |stash: &ShownStash| {
-            let at = stash.seen_at.as_deref()?;
-            chrono::DateTime::parse_from_rfc3339(at).ok()
-        };
-        if let Some(kept) = self.stash.as_ref() {
-            if seen(kept).is_some_and(|at| seen(&told).is_none_or(|told| told < at)) {
-                told.seen_at = kept.seen_at.clone();
-            }
-        }
-        let now = Instant::now();
-        let told_ids: HashSet<String> = told.items.iter().map(|s| s.item.id.clone()).collect();
-        self.stash_pending.removing.retain(|id, entry| {
-            let Some(done) = entry.finished_at else {
-                return true;
-            };
-            told_ids.contains(id) && now.saturating_duration_since(done) <= STASH_PENDING_TTL
-        });
-        told.items
-            .retain(|shown| !self.stash_pending.removing.contains_key(&shown.item.id));
-        self.stash_pending.adding.retain(|entry| {
-            if let Some(server_id) = &entry.server_id {
-                if told_ids.contains(server_id) {
-                    return false;
-                }
-            }
-            entry
-                .finished_at
-                .is_none_or(|done| now.saturating_duration_since(done) <= STASH_PENDING_TTL)
-        });
-        if told.signed_in {
-            for entry in self.stash_pending.adding.iter().rev() {
-                let id = &entry.item.item.id;
-                if !self.stash_pending.removing.contains_key(id)
-                    && !told.items.iter().any(|shown| shown.item.id == *id)
-                {
-                    told.items.insert(0, entry.item.clone());
-                }
-            }
-        }
-        keep(&mut self.stash, Some(told))
-    }
-}
-
-fn stash_epoch_ms(at: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|at| at.timestamp_millis())
 }
 
 impl Workbench {
@@ -652,9 +450,6 @@ impl Workbench {
                 if let Some(palette) = decoded(value, "theme") {
                     theme::apply(&palette, cx);
                     crate::syntax::restyle(cx);
-                    for pane in self.mod_panes.values() {
-                        pane.update(cx, |pane, cx| pane.retheme(cx));
-                    }
                     cx.refresh_windows();
                     self.redraw_all(cx);
                 }
@@ -746,13 +541,6 @@ impl Workbench {
                 crate::notifications::kept_running(self, cx);
                 self.redraw_all(cx);
             }
-            Read::Stash => {
-                if !self.reads.keep_stash(value) {
-                    return;
-                }
-                self.refresh_stash_trays(cx);
-                self.parts.redraw_stage(cx);
-            }
             Read::Drafts => {
                 let elsewhere = place != Place::This;
                 let feed = self.feeds.at_mut(&place);
@@ -776,21 +564,6 @@ impl Workbench {
                     dirty |= PartSet::STAGE;
                 }
                 self.parts.redraw_set(dirty, cx);
-            }
-            Read::Shares => {
-                if !keep_decoded(&mut self.reads.shares, value, "shares") {
-                    return;
-                }
-                self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
-            }
-            Read::Mods => {
-                let read = decoded(value, "mods");
-                let kept = &mut self.feeds.at_mut(&place).mods;
-                if !read.is_some_and(|read| keep(kept, Some(read))) {
-                    return;
-                }
-                self.parts
-                    .redraw_set(PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::Themes => {
                 if !keep_decoded(&mut self.reads.themes, value, "themes") {
@@ -987,31 +760,6 @@ impl Workbench {
                     self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
                 }
             }
-
-            Read::TeamThreads => {
-                if keep_decoded(
-                    &mut self.feeds.at_mut(&place).team_threads,
-                    value,
-                    "team threads",
-                ) {
-                    crate::chat::team_thread::threads_changed(self, cx);
-                    self.desks
-                        .update(cx, |desks, cx| desks.redraw_call_pages(cx));
-                    self.redraw(PartSet::STAGE, cx);
-                }
-            }
-            Read::TeamTrust => {
-                if keep_decoded(
-                    &mut self.feeds.at_mut(&place).team_trust,
-                    value,
-                    "team trust",
-                ) {
-                    self.desks
-                        .update(cx, |desks, cx| desks.redraw_call_pages(cx));
-                    self.redraw(PartSet::STAGE, cx);
-                    crate::settings::team_changed(self, cx);
-                }
-            }
         }
     }
 
@@ -1095,129 +843,4 @@ fn decoded<T: DeserializeOwned>(value: Value, what: &str) -> Option<T> {
     serde_json::from_value(value)
         .inspect_err(|error| eprintln!("sikemux: the core's {what} did not read: {error}"))
         .ok()
-}
-
-#[cfg(test)]
-mod stash_pending_tests {
-    use super::*;
-    use sikemux_accounts::protocol::{StashItem, StashKind};
-
-    fn shown_prompt(id: &str, text: &str, created_at: &str) -> ShownStashItem {
-        ShownStashItem {
-            item: StashItem {
-                id: id.to_owned(),
-                kind: StashKind::Prompt,
-                url: None,
-                text: Some(text.to_owned()),
-                note: None,
-                name: None,
-                mime: None,
-                size: None,
-                preview: None,
-                links: None,
-                attachments: None,
-                target: None,
-                from_device: None,
-                created_at: created_at.to_owned(),
-                taken_at: None,
-            },
-            title: text.to_owned(),
-            fresh: false,
-            links: None,
-            words: Some(text.to_owned()),
-        }
-    }
-
-    #[test]
-    fn optimistic_take_stays_hidden_across_stale_reads_and_rolls_back_on_error() {
-        let mut reads = Reads::default();
-        let a = shown_prompt("a", "first prompt", "2026-12-16T02:00:00Z");
-        let b = shown_prompt("b", "second prompt", "2026-12-16T01:00:00Z");
-        let initial = ShownStash {
-            signed_in: true,
-            items: vec![a.clone(), b.clone()],
-            cursor: None,
-            seen_at: None,
-        };
-        assert!(reads.keep_stash(serde_json::to_value(&initial).unwrap()));
-
-        // Clicking an item removes it immediately and marks it in-flight.
-        let removed = reads.optimistic_remove_stash("a");
-        assert!(removed.is_some());
-        assert!(reads.is_stash_removing("a"));
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 1);
-        assert_eq!(reads.stash.as_ref().unwrap().items[0].item.id, "b");
-
-        // A stale Read::Stash arriving before the server finishes cannot resurrect "a".
-        reads.keep_stash(serde_json::to_value(&initial).unwrap());
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 1);
-        assert_eq!(reads.stash.as_ref().unwrap().items[0].item.id, "b");
-
-        // If the server fails, rollback puts "a" back in newest-first order.
-        assert!(reads.rollback_remove_stash("a"));
-        assert!(!reads.is_stash_removing("a"));
-        let ids: Vec<&str> = reads
-            .stash
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|s| s.item.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["a", "b"]);
-    }
-
-    #[test]
-    fn optimistic_add_reconciles_without_duplicates_and_rolls_back() {
-        let mut reads = Reads::default();
-        let existing = shown_prompt("old", "existing", "2026-12-16T01:00:00Z");
-        let initial = ShownStash {
-            signed_in: true,
-            items: vec![existing.clone()],
-            cursor: None,
-            seen_at: None,
-        };
-        reads.keep_stash(serde_json::to_value(&initial).unwrap());
-
-        let pending = shown_prompt("pending:1", "new prompt", "2026-12-16T02:00:00Z");
-        reads.optimistic_add_stash("pending:1".to_owned(), pending);
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 2);
-        assert_eq!(reads.stash.as_ref().unwrap().items[0].item.id, "pending:1");
-
-        // Stale server read before upload finishes preserves the pending optimistic entry.
-        reads.keep_stash(serde_json::to_value(&initial).unwrap());
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 2);
-        assert_eq!(reads.stash.as_ref().unwrap().items[0].item.id, "pending:1");
-
-        // Server returns real id, then authoritative Read::Stash arrives: still exactly 2 items.
-        reads.reconcile_add_stash("pending:1", "real-1".to_owned());
-        assert_eq!(reads.stash.as_ref().unwrap().items[0].item.id, "real-1");
-
-        let server_after = ShownStash {
-            signed_in: true,
-            items: vec![
-                shown_prompt("real-1", "new prompt", "2026-12-16T02:00:00Z"),
-                existing,
-            ],
-            cursor: None,
-            seen_at: None,
-        };
-        reads.keep_stash(serde_json::to_value(&server_after).unwrap());
-        let ids: Vec<&str> = reads
-            .stash
-            .as_ref()
-            .unwrap()
-            .items
-            .iter()
-            .map(|s| s.item.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["real-1", "old"]);
-
-        // Rollback removes a failed pending entry cleanly.
-        let failing = shown_prompt("pending:2", "will fail", "2026-12-16T03:00:00Z");
-        reads.optimistic_add_stash("pending:2".to_owned(), failing);
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 3);
-        reads.rollback_add_stash("pending:2");
-        assert_eq!(reads.stash.as_ref().unwrap().items.len(), 2);
-    }
 }

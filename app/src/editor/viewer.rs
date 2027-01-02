@@ -29,7 +29,6 @@ use super::{copies, Editors, FileKey};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::send_to::SendSubject;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H,
     TEXT_SM, TEXT_XS, TEXT_XS_H,
@@ -1409,8 +1408,7 @@ fn deck_bar(
         .into_any_element()
 }
 
-/// What shares a deck: sending to a teammate, copying or stopping its public link, copying
-/// the shown slide's text or all of it as Markdown, or adding the file to the chat in front.
+/// What shares a deck: copying or stopping its public link, copying the shown slide's text or all of it as Markdown, or adding the file to the chat in front.
 fn deck_share(
     this: &Entity<Workbench>,
     key: &FileKey,
@@ -1434,63 +1432,30 @@ fn deck_share(
         Anchor::TopRight,
         trigger,
         move |popup, _, cx| {
-            let (shown, whole, for_team) = (slides.clone(), slides.clone(), slides.clone());
-            let (team_bench, link_bench, stop_bench) = (this.clone(), this.clone(), this.clone());
-            let (team_key, link_key, stop_key) = (key.clone(), key.clone(), key.clone());
-            let (team_name, link_name, md_name) = (name.clone(), name.clone(), name.clone());
+            let (shown, whole) = (slides.clone(), slides.clone());
+            let (link_bench, stop_bench) = (this.clone(), this.clone());
+            let (link_key, stop_key) = (key.clone(), key.clone());
+            let (link_name, md_name) = (name.clone(), name.clone());
             let editors = this.read(cx).editors.read(cx);
             let is_shared = editors.deck_share_of(&key).is_some();
             let busy = editors.deck_share_busy(&key);
-            let has_deck = for_team.read(cx).deck().is_some();
 
             let link_label = match busy && !is_shared {
                 true => t!("Making link…"),
                 false => t!("Copy public link"),
             };
-            let popup = popup
-                .min_w(px(232.))
-                .item(
-                    MenuRow::new(t!("Send to teammate"))
-                        .icon(Icon::Send)
-                        .item(cx)
-                        .disabled(!has_deck)
-                        .on_click(move |_, window, cx| {
-                            let Some(deck) = for_team.read(cx).deck() else {
-                                return;
-                            };
-                            let (key, title) = (team_key.clone(), team_name.clone());
-                            team_bench.update(cx, |bench, cx| {
-                                let project = bench
-                                    .projects_at(&key.place)
-                                    .iter()
-                                    .find(|p| key.path.starts_with(&p.path))
-                                    .or_else(|| bench.project())
-                                    .map(|p| p.path.to_string_lossy().into_owned());
-                                bench.open_send_to_teammate(
-                                    SendSubject::Deck {
-                                        key,
-                                        title,
-                                        project,
-                                        deck,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-                .item(
-                    MenuRow::new(link_label)
-                        .icon(Icon::Link)
-                        .item(cx)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            let (key, title) = (link_key.clone(), link_name.clone());
-                            link_bench.update(cx, |bench, cx| {
-                                bench.copy_deck_public_link(&key, &title, window, cx)
-                            });
-                        }),
-                );
+            let popup = popup.min_w(px(232.)).item(
+                MenuRow::new(link_label)
+                    .icon(Icon::Link)
+                    .item(cx)
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        let (key, title) = (link_key.clone(), link_name.clone());
+                        link_bench.update(cx, |bench, cx| {
+                            bench.copy_deck_public_link(&key, &title, cx)
+                        });
+                    }),
+            );
             let popup = if is_shared {
                 let stop_label = match busy {
                     true => t!("Stopping…"),
@@ -1501,11 +1466,10 @@ fn deck_share(
                         .icon(Icon::Unlink)
                         .item(cx)
                         .disabled(busy)
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |_, _, cx| {
                             let key = stop_key.clone();
-                            stop_bench.update(cx, |bench, cx| {
-                                bench.stop_deck_public_link(&key, window, cx)
-                            });
+                            stop_bench
+                                .update(cx, |bench, cx| bench.stop_deck_public_link(&key, cx));
                         }),
                 )
             } else {

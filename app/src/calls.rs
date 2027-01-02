@@ -46,7 +46,7 @@ pub(crate) use in_work::also_row;
 pub(crate) use page::{composer_column, project_of, takes_files, waiting_on_desk, Foot, Page};
 pub use popover::InChat;
 use popover::*;
-pub(crate) use popover::{chip, goes, RowOnDesk};
+pub(crate) use popover::{chip, goes};
 pub(crate) use prose::{install, plain_line, AskProse, Put};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.

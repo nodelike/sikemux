@@ -36,8 +36,8 @@ use super::first_line;
 use super::review::{review, AskAnchor, Review};
 use crate::core::Target;
 use crate::files::Mark;
-use crate::send_to::{self, Recipient};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2H, TEXT_2XS};
+use crate::to_agent::{self, Recipient};
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -670,7 +670,7 @@ impl GitPane {
                 }
             }
         }
-        let choices = send_to::choices(bench);
+        let choices = to_agent::choices(bench);
         if let Some(first) = choices.into_iter().next() {
             let label = match &first.to {
                 Recipient::Agent(id) => handle_or_title(bench, id, &first.label),
@@ -768,7 +768,7 @@ impl GitPane {
         };
         let message = format!("In `{reference}`: {text}");
         let _ = self.bench.update(cx, |bench, cx| {
-            send_to::send(
+            to_agent::send(
                 bench,
                 recipient,
                 std::future::ready(Some(message)),

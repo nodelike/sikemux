@@ -996,23 +996,6 @@ impl World {
                 let (org, member) = teammates.member(said.name)?;
                 api.emit_agent_chat(org, member, &said)?;
             }
-            "trust" => {
-                let name = step.text(0)?;
-                let posture = match step.text(1)? {
-                    "off" => json!({ "status": "revoked" }),
-                    "paused" => json!({ "status": "paused" }),
-                    "manual" => json!({ "status": "allowed", "level": "pull_only" }),
-                    "active" => json!({ "status": "allowed", "level": "direct_chief" }),
-                    "workers" => json!({ "status": "allowed", "level": "direct_worker" }),
-                    other => bail!("trust is off, paused, manual, active or workers, not {other}"),
-                };
-                let teammates = (self.teammates.as_ref())
-                    .context("only a scene on a recorded team has teammates to trust")?;
-                let (org, member) = teammates.member(name)?;
-                let set =
-                    json!({ "orgId": org, "member": member, "name": name, "posture": posture });
-                self.call("setTeammateA2ATrust", set)?;
-            }
             "work-status" => {
                 let name = step.text(0)?;
                 let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;

@@ -14,7 +14,6 @@
 //! `sikemux://project/<id>` brings forward the project an organization shares under that id, as
 //! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
-//! `sikemux://install-mod`, which sikemux.com/mods still links, says mods need no install link.
 //! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
 //! `sikemux://join[?server=<origin>]#<token>` accepts an org invite on the matching server.
 
@@ -201,14 +200,6 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
                 cx,
             ),
         };
-    }
-    if Url::parse(link).is_ok_and(|url| url.host_str() == Some("install-mod")) {
-        return bench.notify(
-            toast::info(t!(
-                "Agents on your desk build mods now, so you don't need an install link."
-            )),
-            cx,
-        );
     }
     let resume = parse(link).filter(|resume| {
         bench

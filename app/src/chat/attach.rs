@@ -22,7 +22,7 @@ use gpui_transcript::FilePress;
 use sikemux_view::chat::{
     is_media_reply_uri, media_reply_label, tracked_at, tracked_title, SentChip, SentChipKind,
     SentSpan, TrackedKind, AGENT_URI, ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI,
-    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, TERMINAL_URI, WOKEN_URI,
+    REPLY_URI, SIDE_URI, SKILL_URI, TERMINAL_URI, WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -38,8 +38,8 @@ use crate::core::ChatAsk;
 use crate::drag::{DraggedChat, DraggedPath};
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::send_to::Recipient;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_SM, TEXT_XS};
+use crate::to_agent::Recipient;
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -674,7 +674,7 @@ impl Workbench {
             waiting.push(made);
             return Some(t!("the new chat").into());
         }
-        let Some(choice) = crate::send_to::choices(self).into_iter().next() else {
+        let Some(choice) = crate::to_agent::choices(self).into_iter().next() else {
             let note = t!("Start an agent first — {kind} go to its chat", kind = kind);
             self.notify(crate::toast::info(note), cx);
             return None;
@@ -1454,8 +1454,8 @@ pub(crate) fn unknown_agent_pill(
         .flex_none()
         .bg(rest)
         .text_size(theme::ui_text(look.size));
-    // A teammate's agent lives on their host, and a team thread's session only on the desk, so
-    // there is no chat here to open.
+    // A teammate's agent lives on their host, and the session that answers it is no chat of the
+    // person's, so there is none here to open.
     if id.is_empty() || id.starts_with("a2a-") {
         return face.into_any_element();
     }
@@ -1970,13 +1970,12 @@ fn open_why(bench: &mut Workbench, open: WhyOpen, cx: &mut Context<Workbench>) {
     }
 }
 
-/// Something a sent message names in its text: the words it wrote, the chip they stood for
-/// in the draft, and the file or address it carried for it.
+/// Something a sent message names in its text: the words it wrote and the chip they stood for
+/// in the draft.
 pub(crate) struct Mention {
     pub written: String,
     pub id: String,
     pub label: String,
-    pub carried: String,
 }
 
 /// The agents a text by `writer` may name, `(name, id)`, its own project's first, so a name two
@@ -2032,8 +2031,7 @@ pub(super) fn written_with_pills(message: &ChatMessage) -> InputContent {
     pills::with_tokens(text, tokens)
 }
 
-/// What `written` names of the files and context it went with, and of `agents`. A stash item is
-/// read here as the core reads a sent message.
+/// What `written` names of the files and context it went with, and of `agents`.
 pub(crate) fn named(
     written: &str,
     attachments: &[String],
@@ -2100,7 +2098,6 @@ fn mention_of(written: &str, chip: &SentChip) -> Option<Mention> {
         written: written.to_owned(),
         id,
         label,
-        carried,
     })
 }
 
@@ -2288,7 +2285,6 @@ pub(crate) fn context_chip(
         None if uri.starts_with(ELEMENT_URI) => (Icon::Focus, title.to_owned()),
         None if uri.starts_with(QUOTE_URI) => (Icon::Reply, title.to_owned()),
         None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
-        None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
         None if uri.starts_with(TERMINAL_URI) => (Icon::Terminal, title.to_owned()),
         None if uri.starts_with(SKILL_URI) => (

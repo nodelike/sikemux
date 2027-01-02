@@ -188,8 +188,6 @@ pub struct Workbench {
     pub asks: Asks,
     pub terminals: terminal::Terminals,
     pub editors: Entity<crate::editor::Editors>,
-    /// The pages of the mods on the desks of the host in front, by mod.
-    pub mod_panes: HashMap<String, Entity<crate::mod_pane::ModPane>>,
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
@@ -573,7 +571,6 @@ impl Workbench {
             asks,
             terminals: terminal::Terminals::default(),
             editors,
-            mod_panes: HashMap::new(),
             settings: cx.new(|_| crate::settings::Settings::default()),
             window: window.window_handle(),
             parts: Parts::new(cx),
@@ -685,7 +682,7 @@ impl Workbench {
     }
 
     /// Makes what the tab in front needs before it is drawn, which takes a window: its composer
-    /// and the hint in it, its pane, its mods' panes and its desk, then who waits for the keys.
+    /// and the hint in it, its pane and its desk, then who waits for the keys.
     fn settle_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let here = self.stage_elsewhere.is_none();
         if here {
@@ -695,7 +692,6 @@ impl Workbench {
         if here {
             self.hint(window, cx);
             self.make_front_pane(window, cx);
-            self.mod_panes(cx);
         }
         crate::desk::prepare(self, window, cx);
         self.settle_takes_keys();
@@ -994,14 +990,6 @@ impl Workbench {
         self.store.update(cx, |store, _| {
             store.report_on_screen(window_id, agent_ids);
         });
-    }
-
-    /// Counts the stash as seen up to `at` here at once, ahead of the server, whose answer
-    /// then agrees.
-    pub fn seen_stash_at(&mut self, at: &str) {
-        if let Some(stash) = self.reads.stash.as_mut() {
-            stash.seen_at = Some(at.to_owned());
-        }
     }
 
     /// The agent whose chat last took the keys.

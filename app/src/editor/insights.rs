@@ -21,8 +21,8 @@ use super::{go, OpenAt};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::send_to;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_2, SPACE_2H, SPACE_3, TEXT_XS};
+use crate::to_agent;
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -494,7 +494,7 @@ fn problem_menu(
                     }),
             )
             .separator();
-        send_to::submenu_with_text(
+        to_agent::submenu_with_text(
             popup,
             t!("Send to Agent…"),
             this.downgrade(),
@@ -525,7 +525,7 @@ fn delivery(problem: &Problem, at: &OpenAt, project: Option<&Path>) -> String {
         false => format!(" from {}", source.join(" ")),
     };
     let message = match problem.message.contains('\n') {
-        true => send_to::code_fence(&problem.message),
+        true => to_agent::code_fence(&problem.message),
         false => problem.message.to_string(),
     };
     format!(

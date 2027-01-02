@@ -489,25 +489,7 @@ fn aside(call: &PersonCall, through: Through, t: &Tokens, cx: &App) -> AnyElemen
             Icon::More,
             t!("More"),
         ),
-        move |mut popup, _, cx| {
-            if held.can_forward() {
-                let (bench, call) = (menu_bench.clone(), held.clone());
-                popup = popup.item(
-                    ui::MenuRow::new(t!("Send to teammate"))
-                        .icon(Icon::Send)
-                        .item(cx)
-                        .on_click(move |_, window, cx| {
-                            let subject = crate::send_to::SendSubject::Ask {
-                                id: call.id.clone(),
-                                project: (!call.project.is_empty()).then(|| call.project.clone()),
-                                asker_name: call.asker.name.clone(),
-                            };
-                            let _ = bench.update(cx, |bench, cx| {
-                                bench.open_send_to_teammate(subject, window, cx)
-                            });
-                        }),
-                );
-            }
+        move |popup, _, cx| {
             let (bench, id) = (menu_bench.clone(), held.id.clone());
             popup.item(
                 ui::MenuRow::new(t!("Open ask"))

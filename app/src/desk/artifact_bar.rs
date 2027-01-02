@@ -559,38 +559,21 @@ fn share_button(
         true => (t!("Shared"), t.accent),
         false => (t!("Share"), t.text_secondary),
     };
-    let (share_id, share_title) = (id.to_owned(), title.to_owned());
-    let project = Some(listed.project.clone()).filter(|p| !p.is_empty());
+    let (bench, id, title) = (cx.weak_entity(), id.to_owned(), title.to_owned());
+    let pad = if narrow { 6. } else { 8. };
+    let trigger = ui::Button::new("page-share-face", label, ui::Variant::Ghost)
+        .icon(Icon::Share)
+        .ink(ink)
+        .sized(24., pad, TEXT_XS)
+        .icon_only(narrow);
     Some(
-        div()
-            .id("page-share")
-            .flex_none()
-            .h(px(24.))
-            .px(if narrow { SPACE_1H } else { SPACE_2 })
-            .rounded(radius_2())
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_color(ink)
-            .hover(move |btn| btn.bg(t.surface_hover))
-            .tooltip(ui::tooltip(label))
-            .child(ui::icon(Icon::Share, 13.).flex_none())
-            .when(!narrow, |btn| {
-                btn.child(ui::text(label, TEXT_XS, FontWeight::MEDIUM))
-            })
-            .clicks(cx.listener(move |bench, _, window, cx| {
-                bench.open_send_to_teammate(
-                    crate::send_to::SendSubject::Artifact {
-                        page_id: share_id.clone(),
-                        title: share_title.clone(),
-                        project: project.clone(),
-                    },
-                    window,
-                    cx,
-                );
-            }))
-            .into_any_element(),
+        ui::menu_button(
+            "page-share",
+            Anchor::TopRight,
+            trigger,
+            move |popup, _, cx| crate::public_links::artifact_rows(popup, &bench, &id, &title, cx),
+        )
+        .into_any_element(),
     )
 }
 

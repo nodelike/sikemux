@@ -223,15 +223,11 @@ impl Workbench {
         places.find_map(|place| agent_handle_in_view(self.view_at(&place)?, id))
     }
 
-    /// Agent `id`'s mark as the rail draws it, a team thread's session's with the face its thread
-    /// gives it, else the mark of its CLI `cli`.
+    /// Agent `id`'s mark as the rail draws it, else the mark of its CLI `cli`.
     pub fn agent_mark(&self, id: &str, cli: &str, size: f32, cx: &App) -> AnyElement {
         match self.agent_by_id(id) {
             Some(row) => row.mark(size, cx),
-            None => match crate::chat::team_thread::session_mark(self, id, cx) {
-                Some(session) => session.draw(cli, size, cx),
-                None => crate::ui::mark(cli, size, cx),
-            },
+            None => crate::ui::mark(cli, size, cx),
         }
     }
 

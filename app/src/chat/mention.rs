@@ -1,8 +1,8 @@
-//! The menu the draft opens over itself while a word starts with `@`, `+`, `/` or `&`: the
-//! agents to name, the project's files and folders to hand over, the session's commands,
-//! or what waits in the Stash, which goes into the draft as an attachment. A named agent, earlier chat or file goes into the draft as a token, which
-//! is what the message sends: the agent or chat for the core to describe (an earlier
-//! chat the core opens again first), the file as a path.
+//! The menu the draft opens over itself while a word starts with `@`, `+`, `/`, `$`, `#` or `!`:
+//! the agents to name, the project's files and folders to hand over, the session's commands and
+//! skills, and the code host's issues and pull requests. A named agent, earlier chat or file goes
+//! into the draft as a token, which is what the message sends: the agent or chat for the core to
+//! describe (an earlier chat the core opens again first), the file as a path.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -23,7 +23,6 @@ use sikemux_calls::codehost::TrackedContextParams;
 use sikemux_calls::names::ClosedAgentsParams;
 use sikemux_calls::plugins::PluginOutcome;
 use sikemux_calls::saved::SessionSearchParams;
-use sikemux_calls::stash::ShownStashItem;
 use sikemux_plugin_api::codehost::{TrackedItem, TrackedKind};
 use sikemux_plugin_api::FailureCategory;
 use sikemux_view::skills::Skill;
@@ -44,7 +43,6 @@ use sikemux_view::sent::SentNames;
 const SHOWN: usize = 8;
 const MATES_SHOWN: usize = 200;
 const COMMANDS_SHOWN: usize = 10;
-const STASH_SHOWN: usize = 8;
 pub(crate) const AGENT: &str = "agent:";
 pub(crate) const FILE: &str = "file:";
 pub(crate) const FOLDER: &str = "folder:";
@@ -118,7 +116,7 @@ fn typed(text: &str, caret: usize) -> Option<Typed> {
     let mut chars = rest.chars();
     let trigger = chars
         .next()
-        .filter(|first| matches!(first, '@' | '+' | '/' | '#' | '!' | '&' | '$'))
+        .filter(|first| matches!(first, '@' | '+' | '/' | '#' | '!' | '$'))
         .filter(|&first| first != '/' || head.trim().is_empty())?;
     Some(Typed {
         trigger,
@@ -215,8 +213,6 @@ enum Choice {
         active_at: Option<u64>,
     },
     Tracked(TrackedItem),
-    /// An item of the Stash, as the core lists it.
-    Stashed(Box<ShownStashItem>),
 }
 
 /// The code host's open issues and pull requests, as `codeHostTracked` answers.
@@ -289,66 +285,18 @@ fn tracked_empty(
 pub struct Menu {
     typed: Typed,
     choices: Rc<[Choice]>,
-    /// Total matching items behind `choices` (may exceed `STASH_SHOWN` for Stash).
-    total: usize,
     selected: usize,
     /// What the menu says while it has no choices, where that depends on more than the trigger.
     empty: Option<SharedString>,
-    /// The stash items that were new when the tray opened.
-    fresh: Rc<[String]>,
     /// Where the menu's rows are scrolled, so the keys keep the picked one in sight.
     scroll: ScrollHandle,
     _ranking: Option<Task<()>>,
-}
-
-/// The Stash's tray as the menu holds it: its items, total matching count, the one picked,
-/// those new when it opened, and what was typed after `&`.
-pub struct Tray<'a> {
-    pub items: Vec<&'a ShownStashItem>,
-    pub total: usize,
-    pub selected: usize,
-    pub fresh: &'a [String],
-    pub needle: &'a str,
-    pub scroll: ScrollHandle,
 }
 
 impl Menu {
     /// Whether the caret is still at the end of the word the menu was made for.
     pub fn answers(&self, draft: &TextareaState) -> bool {
         writing(draft).as_ref() == Some(&self.typed)
-    }
-
-    /// Updates an open Stash menu's choices, total count, fresh badges, and selection clamp.
-    fn refresh_stash(&mut self, choices: Rc<[Choice]>, total: usize, live_ids: &HashSet<String>) {
-        self.choices = choices;
-        self.total = total;
-        self.selected = self.selected.min(self.choices.len().saturating_sub(1));
-        self.fresh = self
-            .fresh
-            .iter()
-            .filter(|id| live_ids.contains(*id))
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
-    }
-
-    /// The Stash's tray, when the menu is it.
-    pub fn tray(&self) -> Option<Tray<'_>> {
-        (self.typed.trigger == '&').then(|| Tray {
-            items: self
-                .choices
-                .iter()
-                .filter_map(|choice| match choice {
-                    Choice::Stashed(item) => Some(&**item),
-                    _ => None,
-                })
-                .collect(),
-            total: self.total,
-            selected: self.selected,
-            fresh: &self.fresh,
-            needle: &self.typed.needle,
-            scroll: self.scroll.clone(),
-        })
     }
 }
 
@@ -421,84 +369,18 @@ impl Workbench {
         self.redraw_composer(agent, cx);
     }
 
-    fn stash_choices(&self, needle: &str) -> (Rc<[Choice]>, usize) {
-        let stash = crate::stash::Stash::of(self);
-        let fresh = stash.new_items();
-        let (mut new, old): (Vec<&ShownStashItem>, Vec<&ShownStashItem>) = stash
-            .items
-            .iter()
-            .filter(|shown| crate::stash::matches(&shown.item, needle))
-            .partition(|item| fresh.contains(item));
-        new.extend(old);
-        let total = new.len();
-        let choices = new
-            .into_iter()
-            .take(STASH_SHOWN)
-            .map(|item| Choice::Stashed(Box::new(item.clone())))
-            .collect::<Vec<_>>()
-            .into();
-        (choices, total)
-    }
-
-    /// Refreshes any open `&` Stash popover/tray whenever the stash list changes so rows and the
-    /// `STASH N` count reflect takes, removals, optimistic additions, and `Read::Stash` live.
-    pub fn refresh_stash_trays(&mut self, cx: &mut Context<Self>) {
-        let open: Vec<(String, String)> = self
-            .composers()
-            .filter_map(|(owner, composing)| {
-                let typed = &composing.menu.as_ref()?.typed;
-                (typed.trigger == '&').then(|| (owner.to_owned(), typed.needle.clone()))
-            })
-            .collect();
-        if !open.is_empty() {
-            let live_ids: HashSet<String> = crate::stash::Stash::of(self)
-                .items
-                .iter()
-                .map(|shown| shown.item.id.clone())
-                .collect();
-            for (agent, needle) in open {
-                let (choices, total) = self.stash_choices(&needle);
-                if let Some(menu) = self
-                    .composing_mut(&agent)
-                    .and_then(|composing| composing.menu.as_mut())
-                {
-                    menu.refresh_stash(choices, total, &live_ids);
-                    self.redraw_composer(&agent, cx);
-                }
-            }
-        }
-        self.redraw_composers(cx);
-        self.parts.redraw(&self.parts.stage, cx);
-    }
-
     fn menu(&mut self, agent: &str, typed: Typed, cx: &mut Context<Self>) -> Menu {
         let needle = typed.needle.to_lowercase();
-        let (choices, total): (Rc<[Choice]>, usize) = match typed.trigger {
-            '@' => {
-                let c: Rc<[Choice]> = (self.mates(agent, &needle).into_iter())
-                    .chain(self.terminal_choices(agent, &needle))
-                    .collect();
-                let n = c.len();
-                (c, n)
-            }
-            '$' => {
-                let c: Rc<[Choice]> = self.skill_choices(agent, &typed.needle).into();
-                let n = c.len();
-                (c, n)
-            }
-            '/' => {
-                let c: Rc<[Choice]> = self.commands(agent, &needle).into();
-                let n = c.len();
-                (c, n)
-            }
+        let choices: Rc<[Choice]> = match typed.trigger {
+            '@' => (self.mates(agent, &needle).into_iter())
+                .chain(self.terminal_choices(agent, &needle))
+                .collect(),
+            '$' => self.skill_choices(agent, &typed.needle).into(),
+            '/' => self.commands(agent, &needle).into(),
             '#' | '!' => {
-                let tracked = self.tracked_of(agent);
-                let c: Rc<[Choice]> = tracked_choices(tracked, typed.trigger, &typed.needle).into();
-                let n = c.len();
-                (c, n)
+                tracked_choices(self.tracked_of(agent), typed.trigger, &typed.needle).into()
             }
-            '&' => self.stash_choices(&typed.needle),
-            _ => (Rc::from(Vec::new()), 0),
+            _ => Rc::from(Vec::new()),
         };
         let ranking = match typed.trigger {
             '+' => Some(self.rank_entries(agent, typed.needle.clone(), cx)),
@@ -510,25 +392,11 @@ impl Workbench {
             .then(|| tracked_empty(self.project(), self.tracked_of(agent), typed.trigger))
             .flatten()
             .map(SharedString::from);
-        let fresh: Rc<[String]> = match typed.trigger {
-            '&' => {
-                let fresh = crate::stash::Stash::of(self)
-                    .new_items()
-                    .iter()
-                    .map(|shown| shown.item.id.clone())
-                    .collect();
-                self.see_stash();
-                fresh
-            }
-            _ => Rc::from(Vec::new()),
-        };
         Menu {
             typed,
             choices,
-            total,
             selected: 0,
             empty,
-            fresh,
             scroll: ScrollHandle::new(),
             _ranking: ranking,
         }
@@ -1101,20 +969,6 @@ impl Workbench {
             }
             return self.redraw_composer(agent, cx);
         }
-        let stashed = match &choice {
-            Choice::Stashed(shown) => Some(shown.item.id.clone()),
-            _ => None,
-        };
-        if let Some(id) = stashed
-            .as_deref()
-            .filter(|id| crate::stash::is_pending_id(id))
-        {
-            let _ = id;
-            if let Some(composing) = self.composing_mut(agent) {
-                composing.menu = Some(menu);
-            }
-            return self.redraw_composer(agent, cx);
-        }
         if let (Choice::Tracked(item), Some(project)) = (&choice, &project) {
             let id = tracked_id(item);
             let answer =
@@ -1219,7 +1073,7 @@ impl Workbench {
                     format!("{EARLIER}{cli}/{session}"),
                     format!("@{name}"),
                 )),
-                Choice::Earlier { .. } | Choice::Page(_) | Choice::Stashed(_) | Choice::Own(..) => {
+                Choice::Earlier { .. } | Choice::Page(_) | Choice::Own(..) => {
                     draft.replace("", window, cx);
                     None
                 }
@@ -1240,13 +1094,8 @@ impl Workbench {
                     eprintln!("sikemux: a mention did not go into the draft: {error}");
                 }
             }
-            if stashed.is_none() {
-                draft.replace(" ", window, cx);
-            }
+            draft.replace(" ", window, cx);
         });
-        if let Some(id) = stashed {
-            self.add_from_stash(agent, vec![id], window, cx);
-        }
         self.redraw_composer(agent, cx);
     }
 }
@@ -1407,13 +1256,12 @@ fn duplicates_skill(command_name: &str, skills: &[Skill]) -> bool {
 }
 
 /// The kinds of thing the menu names, in the order its heading lists them.
-const SCOPES: [(char, Icon, &str); 6] = [
+const SCOPES: [(char, Icon, &str); 5] = [
     ('@', Icon::Agent, n!("Agents")),
     ('$', Icon::Book, n!("Skills")),
     ('#', Icon::Issue, n!("Issues")),
     ('!', Icon::PullRequest, n!("Pull requests")),
     ('+', Icon::File, n!("Files")),
-    ('&', Icon::Stash, n!("Saved for later")),
 ];
 
 /// Whether `owner`'s draft names things with `trigger`. A composer outside a chat names
@@ -1436,9 +1284,6 @@ pub fn dock(
     let searches = bench.searches();
     let t = crate::theme::Tokens::get(cx).clone();
     let trigger = menu.typed.trigger;
-    if trigger == '&' {
-        return None;
-    }
     let headed = |dock: DockMenu| {
         if trigger == '/' {
             let title = if bench.skills_for(agent).is_empty() {
@@ -1644,11 +1489,6 @@ pub fn dock(
                 DockRow::new(format!("{sign}{}", item.number), choose)
                     .mark(ui::icon(icon, 13.).text_color(tint).into_any_element())
                     .detail(item.title.clone())
-            }
-            Choice::Stashed(shown) => {
-                DockRow::new(clipped(&crate::stash::title(&shown.item)), choose)
-                    .mark(crate::stash::mark(bench, &shown.item, 15., cx))
-                    .detail(crate::stash::place(&shown.item))
             }
         }
     });
@@ -2112,71 +1952,5 @@ mod tests {
             mate_ids(&ranked_mates("self", "throne:sike", nameable)),
             vec![("chief-1", "Chief on throne", "sikemux")]
         );
-    }
-}
-
-#[cfg(test)]
-mod stash_tray_tests {
-    use super::*;
-    use sikemux_accounts::protocol::{StashItem, StashKind};
-
-    fn stash_choice(id: &str) -> Choice {
-        Choice::Stashed(Box::new(ShownStashItem {
-            item: StashItem {
-                id: id.to_owned(),
-                kind: StashKind::Prompt,
-                url: None,
-                text: Some(format!("prompt {id}")),
-                note: None,
-                name: None,
-                mime: None,
-                size: None,
-                preview: None,
-                links: None,
-                attachments: None,
-                target: None,
-                from_device: None,
-                created_at: "2026-12-16T02:00:00Z".to_owned(),
-                taken_at: None,
-            },
-            title: format!("prompt {id}"),
-            fresh: true,
-            links: None,
-            words: Some(format!("prompt {id}")),
-        }))
-    }
-
-    #[test]
-    fn open_stash_tray_refreshes_rows_total_count_selection_and_fresh_live() {
-        let mut menu = Menu {
-            typed: Typed {
-                trigger: '&',
-                start: 0,
-                needle: String::new(),
-            },
-            choices: vec![stash_choice("s1"), stash_choice("s2"), stash_choice("s3")].into(),
-            total: 10,
-            selected: 2,
-            empty: None,
-            fresh: vec!["s1".to_owned(), "s2".to_owned()].into(),
-            scroll: ScrollHandle::new(),
-            _ranking: None,
-        };
-
-        // Taking s1 removes it immediately from the open tray, decrements total (10 -> 9),
-        // clamps selection (2 -> 1), and drops s1 from fresh badges.
-        let live: HashSet<String> = ["s2", "s3"].into_iter().map(str::to_owned).collect();
-        menu.refresh_stash(
-            vec![stash_choice("s2"), stash_choice("s3")].into(),
-            9,
-            &live,
-        );
-
-        let tray = menu.tray().expect("stash tray");
-        let ids: Vec<&str> = tray.items.iter().map(|i| i.item.id.as_str()).collect();
-        assert_eq!(ids, vec!["s2", "s3"]);
-        assert_eq!(tray.total, 9);
-        assert_eq!(tray.selected, 1);
-        assert_eq!(tray.fresh, &["s2".to_owned()]);
     }
 }

@@ -84,9 +84,9 @@ made for other apps.
   live in another window wears a small grey window icon on its rail row.
 - A window opened on one project or workspace names it in a small chip after back and forward,
   whose ✕ shows everything again. With one plain window none of this is drawn.
-- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯`, Terminal and Desk, the
+- A chat's header is 44 tall: its title and `@handle`, then `⋯`, Terminal and Desk, the
   same in a split and in Focus mode. The title opens the recent chats; it gives way first, then
-  the handle, never the buttons. Everything about the chat that is not Share, Terminal or Desk
+  the handle, never the buttons. Everything about the chat that is not Terminal or Desk
   sits in `⋯`, Switch to TUI first.
 - Terminal in a chat's header opens one on that chat's Desk, as ⌘T does for the chat in front,
   the only one whose tooltip names the key. While the Desk is shown alone the header is out of
@@ -264,8 +264,6 @@ made for other apps.
   A search works inside the picked chip and starts the list from its top, every chip stays put
   and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
   never denies Work that is there.
-- What was saved for later, from a phone or a chat, is one quiet folded row at the end of Work's
-  All list. It opens in place, each line offering Add to chat and Remove, and is gone when empty.
 - A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
   it or not. Its empty draft names who reads it: `Add a note or tell @Nami what to do next…`, or
   `Tell @Nami what to do or pass on to Ankit…` once a teammate is on it, never "everyone". With an
@@ -274,21 +272,9 @@ made for other apps.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
-- A team thread (a teammate's agent and the person's working in a session of its own) opens as
-  a desk tab, never in the chat on the left: their face and name, the project, one Work state
-  label and `Turn n of max` over that session's own chat, its ask as the row any chat lists it
-  in but without the asker the header already names, and a steer box with Stop while it runs.
-  Paused and escalated threads trade the box for one line saying to resume, and a thread the
-  core will not let the person steer for the core's reason. The composer shows open threads as
-  one quiet line in its strip, `Mina · running` or
-  `3 team threads · 1 needs you` (warn ink only then), and opens the one that matters most.
-- How far a teammate's agents may reach the person's is one ladder everywhere, Work's Team
-  section and Settings → Team alike: `Off`, `Manual`, `Active`, `Active + Workers`, each saying
-  what it allows over it. A first request is Decline or Allow (Manual) instead. An org policy
-  that turns it off disables the ladder and says why; a rung above the org's ceiling says so in
-  a toast instead of moving. A paused teammate lights no rung and says `Paused`. The Team
-  section's cap counts teammates, not threads. Pause on it stops every teammate's agent on that
-  project at once; one Resume brings them back.
+- Work's Team section only reads: who shares the project, then each teammate whose agents asked,
+  one line each, opening in place on what was asked and answered. Nothing there grants, pauses or
+  ranks trust, because teammates in the same org already have it.
 - A project is a name and a place to work; repositories are something it may have. With none,
   nothing about git shows: no Changes row in the tree, no worktree switch, and Changes itself is
   one calm line with a way to attach one, never a warning. With one, git reads as it always has.
@@ -419,7 +405,7 @@ made for other apps.
   column has room (Mac), then the file name, in mono 12 on the raised surface with a strong
   border. A tap opens the file or shows the full path.
 - Voice lives in the surfaces already there, never in a box of its own inside one. Every
-  composer has the mic but Send to Teammate's one-line note; none changes size as it starts to
+  composer has the mic; none changes size as it starts to
   listen. Dictation writes into the composer's text area (heard words in tertiary ink until
   kept) and the composer's one row becomes discard, the level strip, the timer, keep and send,
   the strip in `--text-secondary` and as wide as the room between; its hints sit outside the
@@ -446,7 +432,7 @@ made for other apps.
   banner above home says so and leads to Voice settings.
 - The composer's box has a neutral edge: `--border` at rest, `--border-strong` while it is
   written or spoken in, never the accent, YOLO included. Its one `+` adds
-  files or a folder; typing `&` lists what was saved for later. The sheets `&`, `/` and `@` open
+  files or a folder. The sheets `/` and `@` open
   are as wide as the box and run behind its top corners, so the chat never shows between them.
 - Everything that sits on the composer shares its one sheet, the dock, a hairline between parts:
   asks, queued messages, the agent's plan, then what is running. Each part has the same 30 tall

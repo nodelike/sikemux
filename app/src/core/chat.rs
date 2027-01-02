@@ -62,7 +62,7 @@ impl ModeBarrier {
 
 /// Serializes and coalesces permission-mode switches per `(host, agent)` with a single-flight
 /// worker so rapid toggles never reorder or run concurrently, and dependent RPCs (`Prompt`,
-/// `Edit`, `Steer`, `Restart`, `Move`, `RetryFailed`, `SendGuestMessage`) can barrier on
+/// `Edit`, `Steer`, `Restart`, `Move`, `RetryFailed`) can barrier on
 /// settlement before hitting the wire.
 #[derive(Default)]
 pub(super) struct ModeQueues {
@@ -1013,10 +1013,9 @@ mod tests {
     }
 
     #[test]
-    fn mode_barrier_agent_covers_move_retry_and_guest_message() {
+    fn mode_barrier_agent_covers_move_and_retry() {
         use sikemux_calls::agent_accounts::ChatAccountsParams;
         use sikemux_calls::call;
-        use sikemux_calls::share::GuestMessageParams;
         use sikemux_calls::workspace::AgentPatch;
 
         use super::super::target::Method;
@@ -1032,12 +1031,6 @@ mod tests {
             agent_id: "worker-1".into(),
         });
         assert_eq!(retry.mode_barrier_agent(), Some("worker-1"));
-
-        let guest = Method::of::<call::SendGuestMessage>(GuestMessageParams {
-            agent_id: "worker-2".into(),
-            id: "msg-1".into(),
-        });
-        assert_eq!(guest.mode_barrier_agent(), Some("worker-2"));
 
         let unrelated = Method::of::<call::Composing>(sikemux_calls::params::AgentParams {
             agent_id: "worker-1".into(),

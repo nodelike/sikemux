@@ -19,7 +19,6 @@ use sikemux_calls::harness::{ListedPage, PageParams};
 
 use super::folder_of;
 use crate::icons::Icon;
-use crate::send_to::SendSubject;
 use crate::stage_screen::Screen;
 use crate::theme::{self, Tokens, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS, TEXT_XS_H};
 use crate::ui::{self, Clicks};
@@ -353,18 +352,6 @@ impl Workbench {
             self.library.kind = kind;
         }
         self.parts.redraw_stage(cx);
-    }
-
-    fn share_from_library(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(page) = self.pages.page(id) else {
-            return;
-        };
-        let subject = SendSubject::Artifact {
-            page_id: id.to_owned(),
-            title: page.title.clone(),
-            project: self.project().map(|project| project.id.clone()),
-        };
-        self.open_send_to_teammate(subject, window, cx);
     }
 }
 
@@ -791,18 +778,20 @@ fn card(
     };
     let id = page.id.clone();
     let share = {
-        let id = id.clone();
-        ui::IconButton::new(
-            SharedString::from(format!("library-share-{id}")),
+        let (bench, id, title) = (cx.weak_entity(), id.clone(), page.title.clone());
+        let trigger = ui::IconButton::new(
+            SharedString::from(format!("library-share-face-{id}")),
             Icon::Share,
             t!("Share"),
         )
         .small()
-        .glyph(13.)
-        .on_click(cx.listener(move |bench, _, window, cx| {
-            cx.stop_propagation();
-            bench.share_from_library(&id, window, cx);
-        }))
+        .glyph(13.);
+        ui::menu_button(
+            SharedString::from(format!("library-share-{id}")),
+            Anchor::TopRight,
+            trigger,
+            move |popup, _, cx| crate::public_links::artifact_rows(popup, &bench, &id, &title, cx),
+        )
     };
     let star = star_button(format!("library-star-{id}"), &id, page.pinned, cx);
     let versions = (page.versions > 1).then(|| {
@@ -963,7 +952,7 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
                 }
             }))
     };
-    let share_id = id.to_owned();
+    let (sharing, share_id, share_title) = (cx.weak_entity(), id.to_owned(), title.to_string());
     let head = bar(cx)
         .child(back)
         .child(vsep(cx))
@@ -999,14 +988,16 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
         ))
         .child(go("library-next", Icon::Chevron, t!("Next"), after, cx))
         .child(vsep(cx))
-        .child(
-            ui::Button::new("library-share", t!("Share"), ui::Variant::Outline)
+        .child(ui::menu_button(
+            "library-share",
+            Anchor::TopRight,
+            ui::Button::new("library-share-face", t!("Share"), ui::Variant::Outline)
                 .icon(Icon::Share)
-                .sized(28., 10., TEXT_XS_H)
-                .on_click(cx.listener(move |bench, _, window, cx| {
-                    bench.share_from_library(&share_id, window, cx)
-                })),
-        );
+                .sized(28., 10., TEXT_XS_H),
+            move |popup, _, cx| {
+                crate::public_links::artifact_rows(popup, &sharing, &share_id, &share_title, cx)
+            },
+        ));
     let shown: AnyElement = match (&lib.view, &lib.failed) {
         (_, Some(error)) => note(
             t!("This artifact can't be shown: {error}", error = error),

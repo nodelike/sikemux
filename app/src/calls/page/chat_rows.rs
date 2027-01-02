@@ -120,8 +120,6 @@ pub(crate) fn chat_fold(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum RowFrame {
     Own,
-    /// On its own under a header that already names the asker.
-    Unnamed,
     InBlock,
     LastInBlock,
 }
@@ -170,9 +168,8 @@ pub(crate) fn chat_row(
             (None, Some(dots)) => dots,
             (None, None) => prose::age(call).into_any_element(),
         });
-    let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
-    let asker = (frame != RowFrame::Unnamed)
-        .then(|| list::asker_pill(call, through.target, through.bench, cx));
+    let alone = frame == RowFrame::Own;
+    let asker = list::asker_pill(call, through.target, through.bench, cx);
     let bell = alone.then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let face = PillFace::on_raised(11.5);
     let headline = prose::plain_headline(call);
@@ -222,7 +219,7 @@ pub(crate) fn chat_row(
                 .ok();
         })
         .children(bell)
-        .children(asker)
+        .child(asker)
         .children(words)
         .map(|row| match tab_action {
             Some(action) => row

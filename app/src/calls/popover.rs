@@ -4,7 +4,7 @@ use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, Anchor, AnyElement, App, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Subscription, WeakEntity, Window,
+    ParentElement, SharedString, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_view::calls::PersonCall;
 
@@ -132,32 +132,6 @@ impl InChat {
                 )
                 .into_any_element(),
         )
-    }
-}
-
-/// A call of this host as a chat lists it, without its asker, opening on agent `desk`'s desk. An element of its own,
-/// since the row reads the workbench and the desk is drawn while the workbench is held.
-#[derive(IntoElement)]
-pub(crate) struct RowOnDesk {
-    pub(crate) call: PersonCall,
-    pub(crate) desk: String,
-    pub(crate) bench: WeakEntity<Workbench>,
-}
-
-impl RenderOnce for RowOnDesk {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Some(bench) = self.bench.upgrade() else {
-            return div().into_any_element();
-        };
-        let held = bench.read(cx);
-        let (target, cards) = (Target::here(&held.asks), held.calls.clone());
-        let through = Through {
-            target: &target,
-            cards: &cards,
-            bench: &self.bench,
-            on_work: false,
-        };
-        page::chat_row(&self.call, &self.desk, through, page::RowFrame::Unnamed, cx)
     }
 }
 

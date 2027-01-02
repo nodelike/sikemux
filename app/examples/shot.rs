@@ -11,8 +11,7 @@
 //!                                 "keys cmd-w cmd-w" to press several in one go, faster than the core answers,
 //!                                 "swipe x,y pixels" or "swipe x,y pixels hold" for a sideways trackpad swipe,
 //!                                 "drag x,y path…" or "drop x,y path…" to hold files over
-//!                                 a place or drop them there, "copy-image file.png", or "share" to open the
-//!                                 share dialog of the chat in front; "press x,y", "hold x,y" and
+//!                                 a place or drop them there, or "copy-image file.png"; "press x,y", "hold x,y" and
 //!                                 "release x,y" drag the pointer with its button down, and
 //!                                 "clipboard" prints the text copied; "state" prints one line of what
 //!                                 the window shows (Settings, any modal, the front view, the focus, the tabs,
@@ -495,15 +494,6 @@ fn main() -> anyhow::Result<()> {
                             PlatformInput::FileDrop(FileDropEvent::Submit { position }),
                             cx,
                         );
-                    }
-                }
-                "share" => {
-                    if let Some(bench) = bench.borrow().clone() {
-                        bench.update(cx, |bench, cx| {
-                            if let Some(agent) = bench.agent() {
-                                bench.open_share(&agent.id, window, cx);
-                            }
-                        });
                     }
                 }
                 "copy-image" => {

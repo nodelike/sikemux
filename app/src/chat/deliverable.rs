@@ -515,7 +515,7 @@ fn share(key: &str, slot: Slot, window: &mut Window, cx: &mut App) {
     let _ = bench.update(cx, |bench, cx| {
         bench.confirm(
             t!("Create a public link?"),
-            crate::i18n::tr(crate::send_to::PUBLIC_LINK_BODY),
+            crate::i18n::tr(crate::public_links::PUBLIC_LINK_BODY),
             t!("Create public link"),
             false,
             move |_, yes, window, cx| {

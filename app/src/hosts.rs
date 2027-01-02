@@ -17,7 +17,6 @@ use sikemux_calls::call;
 use sikemux_calls::hosts::AliasParams as HostAliasParams;
 use sikemux_calls::hosts::HostRow;
 use sikemux_calls::hosts::Reach as HostReach;
-use sikemux_calls::mods::ModList;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::ports::ProjectPort;
 use sikemux_calls::remote::ApprovalSetting;
@@ -89,14 +88,11 @@ pub struct Feed {
     pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
     pub bug_reports: Vec<sikemux_calls::bug_reports::BugReportPendingApproval>,
     pub skills: Vec<sikemux_view::skills::Skill>,
-    pub team_threads: Vec<sikemux_view::peer_a2a::A2AThreadSummary>,
-    pub team_trust: Vec<sikemux_view::peer_a2a::A2ATrustEntry>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
     pub activity: Option<ActivitySummary>,
-    pub mods: Option<ModList>,
     pub git_project_repo: Option<ProjectRepo>,
     /// The repository's status, or why it did not read.
     pub git_status: Option<Result<GitStatus, String>>,
@@ -185,7 +181,6 @@ impl Feed {
     /// Lets go of what the project in front held, as this core stops being in front.
     pub fn leave(&mut self) {
         self.clear_project();
-        self.mods = None;
     }
 }
 

@@ -4,7 +4,6 @@
 
 use std::rc::Rc;
 
-use crate::stash::Piece;
 use crate::ui::Clicks;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
@@ -15,13 +14,14 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::QueuedParams;
-use sikemux_calls::share::GuestMessageParams;
 use sikemux_view::chat::{
     AgentLetter, AsyncTask, ChatTrigger, PlanEntry, PlanStatus, QueuedMessage, SubagentCard,
     SubagentState, TaskState, TriggerWhen, WorkflowAgent, WorkflowAgentState,
 };
 
 use super::asked::{CardRoom, PEEK};
+use super::mention::FILE;
+use super::pills::IMAGE;
 use super::tools::word;
 use super::Chat;
 use crate::agents::rows::AgentRow;
@@ -218,7 +218,6 @@ fn elapsed(task: &AsyncTask) -> Option<String> {
 pub(super) const PLAN: &str = "plan";
 const RUNNING: &str = "dock";
 const QUEUED: &str = "queued";
-const GUESTS: &str = "guests";
 const HANDOFF: &str = "handoff";
 
 /// How tall the plan's steps stand before they scroll.
@@ -247,11 +246,10 @@ pub fn dock(
     cx: &mut Context<Workbench>,
 ) -> Vec<Div> {
     let handoff = handoff(bench, agent, chat, cx);
-    let guests = guests(&agent.id, chat, cx);
     let queued = queued(bench, &agent.id, chat, cx);
     let plan = plan(&agent.id, chat, cx);
     let running = running(agent, chat, cx);
-    let groups: Vec<Group> = [handoff, guests, queued, plan, running]
+    let groups: Vec<Group> = [handoff, queued, plan, running]
         .into_iter()
         .flatten()
         .collect();
@@ -1020,10 +1018,10 @@ fn queued_words(
         .overflow_hidden()
         .gap(SPACE_1);
     let mut run = Vec::new();
-    for piece in crate::stash::pieces(&line, &named, &[]) {
+    for piece in pieces(&line, &named) {
         match piece {
             Piece::Word(word) => run.push(word),
-            Piece::Pill { id, label, .. } => {
+            Piece::Pill { id, label } => {
                 if !run.is_empty() {
                     words = words.child(std::mem::take(&mut run).join(" "));
                 }
@@ -1041,6 +1039,57 @@ fn queued_words(
         words = words.child(rest);
     }
     words.into_any_element()
+}
+
+/// A word of a queued line, or a pill for something it names.
+enum Piece {
+    Word(String),
+    Pill { id: String, label: SharedString },
+}
+
+/// How many words and pills a queued line lays out, more than any pane is wide.
+const WORDS_LAID: usize = 48;
+
+/// `text` with what `named` names in it as pills.
+fn pieces(text: &str, named: &[super::Mention]) -> Vec<Piece> {
+    let mut marks: Vec<(usize, usize, &super::Mention)> = Vec::new();
+    for mention in named {
+        let written = mention.written.as_str();
+        let self_delimited =
+            mention.id.starts_with(IMAGE) || written.starts_with('[') || written.starts_with('“');
+        if self_delimited {
+            let found = text.match_indices(written);
+            marks.extend(found.map(|(at, written)| (at, at + written.len(), mention)));
+        } else {
+            let found = super::find_mention_ranges(text, written);
+            marks.extend((found.into_iter()).map(|range| (range.start, range.end, mention)));
+        }
+    }
+    sikemux_base::sort::by_key(&mut marks, |(at, end, _)| (*at, std::cmp::Reverse(*end)));
+    let words = |text: &str| {
+        text.split_whitespace()
+            .map(|word| Piece::Word(word.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for (at, end, mention) in marks {
+        if at < from || pieces.len() >= WORDS_LAID {
+            continue;
+        }
+        pieces.extend(words(text.get(from..at).unwrap_or_default()));
+        pieces.push(Piece::Pill {
+            id: match mention.id.strip_prefix(IMAGE) {
+                Some(name) => format!("{FILE}{name}"),
+                None => mention.id.clone(),
+            },
+            label: mention.label.clone().into(),
+        });
+        from = end;
+    }
+    pieces.extend(words(text.get(from..).unwrap_or_default()));
+    pieces.truncate(WORDS_LAID);
+    pieces
 }
 
 /// What the chat's next message hands to the agent that took it over, or that starts it as a
@@ -1289,79 +1338,6 @@ fn remove_button(id: SharedString, label: String, t: &Tokens) -> BaseButton {
         .text_color(t.text_disabled)
         .hover(move |remove| remove.bg(Hsla { a: 0.16, ..danger }).text_color(danger))
         .child(ui::icon(Icon::Close, 10.).text_color(t.text_disabled))
-}
-
-/// What viewers of the chat's share link wrote, waiting for the person to send each to the
-/// agent or dismiss it.
-fn guests(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
-    let waiting = &chat.state.as_ref()?.guests;
-    if waiting.is_empty() {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let accent = t.accent;
-    let icon = ui::icon(Icon::Link, 11.)
-        .text_color(t.text_tertiary)
-        .into_any_element();
-    let words = vec![counted(
-        icon,
-        t!("{count} from guests", count = waiting.len()),
-        &t,
-    )];
-    let rows = waiting
-        .iter()
-        .map(|message| {
-            let params = GuestMessageParams {
-                agent_id: agent.to_owned(),
-                id: message.id.clone(),
-            };
-            let (agent, sending) = (agent.to_owned(), params.clone());
-            let send = tinted_button(
-                SharedString::from(format!("guest-send:{}", message.id)),
-                t!("Send"),
-                accent,
-                &t,
-            )
-            .on_click(cx.listener(move |bench, _, _, _| {
-                bench
-                    .chat_target(&agent)
-                    .call_typed::<call::SendGuestMessage>(sending.clone());
-            }));
-            let (agent, dismissing) = (params.agent_id.clone(), params);
-            let dismiss = remove_button(
-                SharedString::from(format!("guest-dismiss:{}", message.id)),
-                t!("Dismiss the guest's message").to_owned(),
-                &t,
-            )
-            .on_click(cx.listener(move |bench, _, _, _| {
-                bench
-                    .chat_target(&agent)
-                    .call_typed::<call::DismissGuestMessage>(dismissing.clone());
-            }));
-            let mark = ui::icon(Icon::Message, 12.)
-                .text_color(t.text_tertiary)
-                .into_any_element();
-            let end = div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .child(send)
-                .child(dismiss)
-                .into_any_element();
-            let who = match &message.name {
-                Some(name) => t!("{name} · guest", name = name),
-                None => t!("Guest").to_owned(),
-            };
-            let text = div().child(one_line(&message.text)).into_any_element();
-            work_row(&t, mark, who, Some((text, false)), None, Some(end)).into_any_element()
-        })
-        .collect();
-    Some(Group {
-        key: GUESTS,
-        words,
-        action: None,
-        rows,
-    })
 }
 
 const WEEKDAYS: [&str; 7] = [

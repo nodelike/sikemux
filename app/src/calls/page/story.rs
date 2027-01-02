@@ -32,7 +32,7 @@ pub(super) fn story_card(
     let shown = through.cards.read(cx).effective_pick(call).cloned();
     let asker = &call.asker.agent_id;
     let in_view = chat.beside && asker == chat.of;
-    // A team thread's session has no chat of its own.
+    // The session that answers a teammate's agent is no chat of the person's.
     let has_chat = !asker.is_empty() && !asker.starts_with("a2a-");
     let open_chat = (has_chat && !in_view).then(|| {
         let (bench, target) = (through.bench.clone(), through.target.clone());
@@ -146,24 +146,12 @@ fn forwarded_ask_banner(
             .unwrap_or_else(|| call.project.clone());
         let is_share = call.asker.agent_id.is_empty();
         let heading = if is_share {
-            let what = call
-                .page
-                .as_ref()
-                .and_then(|page| read.as_ref()?.read(cx).pages.page(&page.id))
-                .and_then(|listed| listed.from_teammate.as_ref())
-                .map(|received| match received.kind {
-                    sikemux_calls::harness::ReceivedKind::Artifact => t!("an artifact"),
-                    sikemux_calls::harness::ReceivedKind::Chat => t!("a chat"),
-                    sikemux_calls::harness::ReceivedKind::Screenshot => t!("a screenshot"),
-                })
-                .unwrap_or_else(|| t!("an artifact"));
             if project_name.is_empty() {
-                t!("{who} shared {what}", who = sender.name, what = what)
+                t!("{who} shared an artifact", who = sender.name)
             } else {
                 t!(
-                    "{who} shared {what} · {project}",
+                    "{who} shared an artifact · {project}",
                     who = sender.name,
-                    what = what,
                     project = project_name
                 )
             }
@@ -368,11 +356,9 @@ fn hero_preview(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
                 .hover(move |s| s.bg(hover))
-                .on_click(move |_, window, cx| {
+                .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.open_call_page_with_window(&id, &page_id, window, cx)
-                    });
+                    let _ = bench.update(cx, |bench, cx| bench.open_call_page(&id, &page_id, cx));
                 })
                 .child(ui::icon(Icon::Resize, 11.5).text_color(t.text_secondary))
                 .child(t!("Open"))

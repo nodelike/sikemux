@@ -197,7 +197,6 @@ const DRAWN = {
   releases: [ICONS, "IconTag"],
   sort: [ICONS, "IconSort"],
   sparkle: [ICONS, "IconSparkle"],
-  stash: [ICONS, "IconStash"],
   tablet: [ICONS, "IconTablet"],
   tag: [ICONS, "IconTag"],
   viewport: [ICONS, "IconViewport"],

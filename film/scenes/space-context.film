@@ -6,7 +6,7 @@ prefer themeId aura-noir
 project storefront shop
 project checkout checkout-shop
 project ledger line-shop
-project field-notes mods-book
+project field-notes field-notes
 core updateProject "{\"id\":\"storefront\",\"patch\":{\"space\":\"personal\"}}"
 core updateProject "{\"id\":\"checkout\",\"patch\":{\"space\":\"personal\"}}"
 core updateProject "{\"id\":\"ledger\",\"patch\":{\"space\":\"personal\"}}"

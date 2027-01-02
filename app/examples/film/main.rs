@@ -287,7 +287,7 @@ fn main() -> anyhow::Result<()> {
     let asks = (steps.iter()).any(|step| {
         matches!(
             step.verb.as_str(),
-            "ask" | "work-request" | "work-status" | "a2a" | "trust"
+            "ask" | "work-request" | "work-status" | "a2a"
         )
     });
     let account = (steps.iter())

@@ -1,1 +1,0 @@
-shell mkdir -p "$HOME/.config/sikemux/mods.dev/posts" && printf '{ "name": "Posts", "icon": "share", "description": "Each day'"'"'s drafted posts, to copy and tick." }\n' >"$HOME/.config/sikemux/mods.dev/posts/mod.json"

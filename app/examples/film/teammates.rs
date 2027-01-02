@@ -2070,7 +2070,7 @@ impl Teammates {
     }
 }
 
-/// What a teammate's agent says in team thread `thread`, about the org project `project`.
+/// What a teammate's agent says in the exchange `thread`, about the org project `project`.
 pub(super) struct AgentSaid<'a> {
     pub(super) name: &'a str,
     pub(super) agent: &'a str,

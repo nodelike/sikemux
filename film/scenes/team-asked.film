@@ -1,0 +1,43 @@
+# What a teammate's agent asked on a shared project: the chat it does not touch, the Work's Team
+# section that lists it, and Settings → Team. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies team-asked.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Rimuru
+title "Checkout layout"
+say "Build the new checkout form."
+settle 3
+org-catalog org-projects.json
+settle 4
+core shareProject {"project":"$project","org":"org_acme"}
+settle 4
+a2a Maya Juno proj_storefront checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
+settle 8
+move 720,150
+snap team-asked-chat-dark
+key cmd-alt-7
+settle 3
+move 720,150
+snap team-asked-work-dark
+settings team
+settle 3
+move 720,150
+snap team-asked-settings-dark
+key escape
+settle 1
+prefer themeId aura-day
+settle 3
+snap team-asked-work-light
+key cmd-alt-7
+settle 3
+move 720,150
+snap team-asked-chat-light
+settings team
+settle 3
+move 720,150
+snap team-asked-settings-light

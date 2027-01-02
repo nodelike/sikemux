@@ -38,7 +38,7 @@ impl Holder {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BatonHop {
+pub(crate) struct Hop {
     pub who: Holder,
     /// The agent that did it, by bare name: one of ours, or the teammate's own.
     pub agent: Option<String>,
@@ -49,7 +49,7 @@ pub(crate) struct BatonHop {
     pub to: Option<String>,
 }
 
-impl BatonHop {
+impl Hop {
     /// The groups a hop passed between, in the org's own words.
     pub(crate) fn groups(&self) -> Option<String> {
         match (self.from.as_deref(), self.to.as_deref()) {
@@ -152,7 +152,7 @@ pub(crate) struct WorkItem {
     pub group: Option<String>,
     pub stage: Option<String>,
     pub outputs: Vec<Output>,
-    pub trail: Vec<BatonHop>,
+    pub trail: Vec<Hop>,
     pub blocker: Option<ExternalBlocker>,
     /// Whether the core can look at that blocker again on demand.
     pub can_check: bool,
@@ -279,7 +279,7 @@ impl WorkItem {
     pub(crate) fn activity(&self) -> Vec<Event> {
         let mut events = Vec::with_capacity(self.trail.len());
         let mut held_since = self.trail.first().map_or(0, |hop| hop.at);
-        let mut before: Option<&BatonHop> = None;
+        let mut before: Option<&Hop> = None;
         for hop in &self.trail {
             let handoff = before
                 .filter(|before| is_handoff(before, hop))
@@ -309,7 +309,7 @@ impl WorkItem {
     }
 }
 
-fn is_handoff(before: &BatonHop, hop: &BatonHop) -> bool {
+fn is_handoff(before: &Hop, hop: &Hop) -> bool {
     !before.who.same_side(&hop.who)
         || matches!(
             (hop.from.as_deref(), hop.to.as_deref()),
@@ -443,7 +443,7 @@ fn of_item(
     listed_pages: &crate::pages::Pages,
 ) -> WorkItem {
     let trail = (item.baton_history.iter())
-        .map(|hop| BatonHop {
+        .map(|hop| Hop {
             who: holder_of(&hop.actor, hop.agent),
             agent: match hop.agent {
                 true => agent_name(&hop.actor),
@@ -624,7 +624,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 group: None,
                 stage: None,
                 outputs: Vec::new(),
-                trail: vec![BatonHop {
+                trail: vec![Hop {
                     who: requester,
                     agent: None,
                     at: call.raised_at,
