@@ -160,9 +160,9 @@ const SERVER_ONLY = new Set([
   "cloud-state.json",
   "ask-inbox.json",
   "work-ledger.json",
+  "share.json",
 ]);
 const CORE_ONLY = new Map([
-  ["share.json", { module: "share.rs", imports: FROM_THE_WIRE }],
   [
     "host.json",
     { module: "host.rs", imports: `\nuse super::protocol::*;${FROM_THE_WIRE}` },

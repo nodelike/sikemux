@@ -2626,11 +2626,7 @@ pub(crate) struct StubCheckInputs {
 
 pub(crate) fn agent_has_chat_history(core: &Core, agent_id: &str) -> bool {
     if let Some(chat) = core.chats().get(agent_id) {
-        if chat.feed.holds_said()
-            || chat.feed.has_queued()
-            || chat.feed.has_guests()
-            || !chat.unstarted()
-        {
+        if chat.feed.holds_said() || chat.feed.has_queued() || !chat.unstarted() {
             return true;
         }
     }

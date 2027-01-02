@@ -1,5 +1,5 @@
 //! What the core shares with the accounts server at api.sikemux.com. The types
-//! in [`protocol`], [`share`], [`host`], [`hooks`], [`vault`] and [`orgvault`] are generated from `server/protocol/schema`.
+//! in [`protocol`], [`host`], [`hooks`], [`vault`] and [`orgvault`] are generated from `server/protocol/schema`.
 
 pub mod ask_inbox;
 pub mod auth_config;
@@ -11,7 +11,6 @@ pub mod live;
 pub mod org_id;
 pub mod orgvault;
 pub mod peer;
-pub mod share;
 pub mod shed;
 pub mod socket;
 pub mod triggers;

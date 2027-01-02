@@ -987,17 +987,6 @@ impl Remote {
         inner.accounts_api.clone()
     }
 
-    pub fn shares(&self) -> Vec<StoredShare> {
-        self.inner.locked().stored.shares.clone()
-    }
-
-    pub fn keep_shares(&self, shares: Vec<StoredShare>) -> CoreResult<()> {
-        self.change(|stored| {
-            stored.shares = shares;
-            Ok(())
-        })
-    }
-
     /// The key this host signs with, once it has loaded.
     pub fn host_key(&self) -> Option<SecretKey> {
         self.inner.locked().secret.clone()

@@ -74,7 +74,6 @@ pub enum PaneKind {
     Desk,
     ProjectSettings,
     InstallSikemux,
-    Stash,
     #[serde(other)]
     Unknown,
 }

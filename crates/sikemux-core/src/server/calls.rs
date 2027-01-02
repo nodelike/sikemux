@@ -23,7 +23,7 @@ use super::connection::{blocking, ClientConn};
 use super::workspace;
 use super::{
     agent_accounts, agent_sign_in, attachments, board, edits, goals, inbox, lsp, memory, messages,
-    model_providers, names, person_calls, plugins, questions, remote, saved, saved_sessions, share,
+    model_providers, names, person_calls, plugins, questions, remote, saved, saved_sessions,
     skill_library, who_wrote, Core, CoreError, CoreResult,
 };
 
@@ -247,10 +247,12 @@ calls! { core, client, method, params;
     "chatToolDetail" = ChatToolDetail: Watch, any_program => {
         super::chat::tool_detail(&core, &params.agent_id, &params.tool_call_id)?
     },
-    "sendGuestMessage" = SendGuestMessage: Full, counted => share::send_guest(&core, params).await?,
+    // phone-compat: 0.2.4
+    "sendGuestMessage" = SendGuestMessage: Full, counted => { let _ = params; },
     "dismissSignIn" = DismissSignIn: Full => super::sign_in_asks::dismiss(&core, &params),
     "syncSignInHarness" = SyncSignInHarness: Owner => super::sign_in_asks::sync_harness(&core, params).await?,
-    "dismissGuestMessage" = DismissGuestMessage: Full => share::dismiss_guest(&core, params),
+    // phone-compat: 0.2.4
+    "dismissGuestMessage" = DismissGuestMessage: Full => { let _ = params; },
     "chatLeftOut" = ChatLeftOut: Watch, counted => {
         let reading = core.clone();
         blocking(move || super::chat::left_out(&reading, &params.agent_id, &params.message_id)).await?
@@ -514,12 +516,6 @@ calls! { core, client, method, params;
     "authenticateChat" = AuthenticateChat: NoDevice => {
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
     },
-    "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => {
-        let server = super::shares::server_for_caller_and_peer(&core, &client.peer, Some(&params.agent_id), "")?;
-        share::share_chat_for_on(&core, &server, params)?
-    },
-    "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,
-    "shares" = Shares: Full, any_program => share::list(&core),
     "pairing" = RemotePairing: Owner, any_program => remote::pairing_for_peer(&core, &client.peer)?,
     "admissions" = Admissions: Owner => remote::admissions_for_peer(&core, &client.peer)?,
     "deviceChallenge": NoDevice => answer(super::account::devices::device_challenge(&core).await?),
@@ -591,17 +587,22 @@ calls! { core, client, method, params;
     "addExampleMod" = AddExampleMod: Owner => super::mods::add_example(&core, params).await?,
     "previewRepoMod" = PreviewRepoMod: Owner => super::mods::github::preview(&core, params).await?,
     "installRepoMod" = InstallRepoMod: Owner, counted => super::mods::github::install(&core, params).await?,
-    "stash" = Stash: Owner => super::stash::list(&core, &client.peer, params.unwrap_or_default()).await?,
+    // phone-compat: 0.2.4 (never return Ok for stashPrompt or released phones wipe drafts)
     "stashPrompt" = StashPrompt: Owner, counted => {
-        super::stash::stash_prompt(&core, &client.peer, params).await?
+        let _ = params;
+        Err::<sikemux_calls::stash::StashedPrompt, _>(CoreError::from(
+            "Stash has been retired. Keep drafts in Work or chat.",
+        ))?
     },
-    "seeStash" = SeeStash: Owner => super::stash::see(&core, &client.peer, params).await?,
-    "stashFile" = StashFile: Owner, counted => super::stash::keep(&core, &client.peer, params).await?,
-    "stashPicture" = StashPicture: Full => super::stash::picture(&core, &client.peer, params).await?,
+    // phone-compat: 0.2.4
     "attachStash" = AttachStash: Owner, counted => {
-        super::stash::attach(&core, &client.peer, params).await?
+        let _ = params;
+        Err::<sikemux_calls::stash::AttachedStash, _>(CoreError::from(
+            "Stash has been retired. Keep drafts in Work or chat.",
+        ))?
     },
-    "removeStash" = RemoveStash: Owner => super::stash::remove(&core, &client.peer, params).await?,
+    // phone-compat: 0.2.4
+    "removeStash" = RemoveStash: Owner => { let _ = params; },
     "vault" = Vault: NoDevice => super::vault::shown::vault(&core),
     "orgVaults" = OrgVaults: NoDevice => super::vault::org::shown(&core),
     "orgModelKeyAdd" = OrgModelKeyAdd: NoDevice, counted => super::vault::org::add_model_key(&core, params).await?,

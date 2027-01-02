@@ -13,7 +13,7 @@ use sikemux_view::device::{
     AccountInfo, AccountOrg, ServerAccountView, ServerOrgView, ServerReach,
 };
 
-use crate::server::{account, remote, share, CoreError, CoreResult};
+use crate::server::{account, remote, CoreError, CoreResult};
 
 /// Persisted metadata for one configured server in `<data_dir>/servers/registry.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,7 +182,6 @@ struct AuthConfigRefreshState {
 /// - `Remote` (Ed25519 host keypair, `iroh::Endpoint` bound exclusively to this server's `RelayMap`,
 ///   `remote.json`, `/v1/live` WebSocket, paired devices/links).
 /// - `Account` (cached profile, orgs, autonomy policies, in-flight browser/code sign-in).
-/// - `Shares` (`/v1/share` WebSocket and active read-only chat shares).
 /// - Per-server storage directories under `<data_dir>/servers/<server_id>/` and TLS config.
 pub struct ServerContext {
     pub server_id: ServerId,
@@ -197,7 +196,6 @@ pub struct ServerContext {
     pub remote_path: Option<PathBuf>,
     pub remote: remote::Remote,
     pub account: account::Account,
-    pub shares: share::Shares,
 }
 
 impl ServerContext {
@@ -236,7 +234,6 @@ impl ServerContext {
             remote_path,
             remote,
             account: account::Account::default(),
-            shares: share::Shares::default(),
         };
         ctx.sync_join_keys();
         ctx

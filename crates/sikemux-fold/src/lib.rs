@@ -44,7 +44,7 @@ use sikemux_view::chat::{
 };
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatDraft, ChatGoal, ChatHead, ChatPart, ChatTrigger,
-    GuestMessage, PlanEntry, QueuedMessage, RestoredPart, ToolDetail, CHIEF_ROLE,
+    PlanEntry, QueuedMessage, RestoredPart, ToolDetail, CHIEF_ROLE,
 };
 use sikemux_view::shown::TurnShown;
 use sikemux_view::turn::TurnState;
@@ -381,13 +381,6 @@ impl Fold {
         if self.head.mail != mail {
             self.head.mail = mail;
             self.set_head("mail");
-        }
-    }
-
-    pub fn set_guests(&mut self, guests: Vec<GuestMessage>) {
-        if self.head.guests != guests {
-            self.head.guests = guests;
-            self.set_head("guests");
         }
     }
 

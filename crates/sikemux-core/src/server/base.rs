@@ -40,9 +40,7 @@ use super::{
     harness, hosts, lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes,
     triggers, upgrade, worktree, Core, CoreResult,
 };
-use super::{
-    finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash, swarm_safety,
-};
+use super::{finished, followed_releases, hooks, inbox, mods, org_routes, shares, swarm_safety};
 use serde_json::Value;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -526,7 +524,6 @@ pub(super) fn remote_above() -> RemoteAbove {
                 .unwrap_or_default()
         },
         account_heard: |core, events| {
-            stash::heard(core, events);
             mods::heard(core, events);
             super::agent_vault::personal::heard(core, events);
         },
@@ -543,7 +540,6 @@ pub(super) fn remote_above() -> RemoteAbove {
         ask_inbox_device_added: super::ask_inbox::on_device_added,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
-            stash::catch_up(core);
             mods::catch_up(core);
             followed_releases::tell(core);
             harness::pages::signed_in(core);

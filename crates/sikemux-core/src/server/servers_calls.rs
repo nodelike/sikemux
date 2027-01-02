@@ -26,7 +26,6 @@ use super::parts::Parts;
 use super::registry::{RemovedServer, ServerContext, ServerEntry};
 use super::remote;
 use super::remote_state::RemoteParts;
-use super::share;
 use super::{Core, CoreError, CoreResult};
 
 fn source_label(source: DiscoverySource) -> &'static str {
@@ -256,7 +255,6 @@ pub(crate) async fn sign_out(
         .get(&server_id)
         .ok_or_else(|| CoreError::from("That server is no longer configured."))?;
     hooks::disconnect_server(core, &server.server_id);
-    share::stop_all_on(core, &server);
     account::sign_out_on(core, &server, peer).await?;
     core.vault().orgs().clear_server(&server.server_id);
     core.org_catalog_sync().clear_server(&server.server_id);
@@ -310,7 +308,6 @@ pub(crate) async fn remove(
             core.org_catalog_sync().clear_server(&server_id);
             account::cancel_sign_in_on(&server);
             hooks::disconnect_server(core, &server_id);
-            share::stop_all_on(core, &server);
 
             let _ = account::sign_out_on(core, &server, peer).await;
             remote::teardown_server(core, &server).await;
@@ -334,7 +331,6 @@ pub(crate) async fn remove(
 
             account::cancel_sign_in_on(&server);
             hooks::disconnect_server(core, &server_id);
-            share::stop_all_on(core, &server);
 
             // Best-effort server-side deregistration so removing an offline/decommissioned server still succeeds.
             let _ = account::sign_out_on(core, &server, peer).await;

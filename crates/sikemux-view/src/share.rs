@@ -1,3 +1,4 @@
+// phone-compat: 0.2.4
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};

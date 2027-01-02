@@ -479,11 +479,9 @@ fn fitted(
         PaneKind::Terminal => terminals.contains(target),
         // A kind no core makes any more, saved in an older layout.
         PaneKind::Unknown => false,
-        PaneKind::Files
-        | PaneKind::Git
-        | PaneKind::ProjectSettings
-        | PaneKind::InstallSikemux
-        | PaneKind::Stash => true,
+        PaneKind::Files | PaneKind::Git | PaneKind::ProjectSettings | PaneKind::InstallSikemux => {
+            true
+        }
     };
     let shown = |kind: PaneKind, target: &str| shown_in(None, kind, target);
     layout.mods.retain(|agent, mods| {
@@ -1424,11 +1422,7 @@ pub(crate) async fn lay_out_carried(
     let shown = |kind: PaneKind, target: &str| match kind {
         PaneKind::Agent => made.contains(target),
         PaneKind::Desk | PaneKind::InstallSikemux | PaneKind::Unknown => false,
-        PaneKind::Terminal
-        | PaneKind::Files
-        | PaneKind::Git
-        | PaneKind::ProjectSettings
-        | PaneKind::Stash => true,
+        PaneKind::Terminal | PaneKind::Files | PaneKind::Git | PaneKind::ProjectSettings => true,
     };
     let mut carried = Vec::new();
     for mut tab in tabs {

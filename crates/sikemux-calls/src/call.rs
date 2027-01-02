@@ -61,11 +61,12 @@ crate::calls! {
     "typeInTerminal" TypeInTerminal (crate::session::TypeInTerminalParams) -> ();
     "snoozeAgents" SnoozeAgents (crate::settling::SnoozeParams) -> ();
     "settleAgents" SettleAgents (crate::settling::SettleParams) -> ();
+    // phone-compat: 0.2.4
     "sendGuestMessage" SendGuestMessage (crate::share::GuestMessageParams) -> ();
     "dismissSignIn" DismissSignIn (crate::plugins::SignInCardParams) -> ();
     "syncSignInHarness" SyncSignInHarness (crate::plugins::SyncSignInHarnessParams) -> ();
+    // phone-compat: 0.2.4
     "dismissGuestMessage" DismissGuestMessage (crate::share::GuestMessageParams) -> ();
-    "stopShare" StopShare (crate::share::StopShareParams) -> ();
     // phone-compat: 0.2.4
     "checkDesktopAction" CheckDesktopAction (crate::desktop::DesktopActionParams) -> Option<String>;
     "streamCancel" StreamCancel (crate::streams::StreamParams) -> ();
@@ -227,8 +228,6 @@ crate::calls! {
     "chatAccounts" ChatAccounts (crate::agent_accounts::ChatAccountsParams) -> crate::agent_accounts::ChatAccounts;
     "moveChatAccount" MoveChatAccount (crate::agent_accounts::MoveChatParams) -> ();
     "authenticateChat" AuthenticateChat (crate::agent_accounts::Authenticate) -> ();
-    "shareChat" ShareChat (crate::share::ShareChatParams) -> crate::share::ShareView;
-    "shares" Shares (crate::params::NoParams) -> Vec<crate::share::ShareView>;
     "projectFiles" ProjectFiles (crate::project_files::ProjectFilesParams) -> crate::project_files::ProjectFiles;
     "projectEntries" ProjectEntries (crate::project_files::ProjectEntriesParams) -> Vec<sikemux_corekit::fuzzy::ProjectEntry>;
     "foundProjects" FoundProjects (crate::params::NoParams) -> sikemux_view::sessions::FoundProjects;
@@ -255,11 +254,11 @@ crate::calls! {
     "previewRepoMod" PreviewRepoMod (crate::mods::RepoParams) -> crate::mods::RepoMod;
     // phone-compat: 0.2.4
     "installRepoMod" InstallRepoMod (crate::mods::InstallRepoParams) -> String;
+    // phone-compat: 0.2.4
     "stashPrompt" StashPrompt (crate::stash::StashPromptParams) -> crate::stash::StashedPrompt;
-    "seeStash" SeeStash (crate::stash::SeeParams) -> sikemux_accounts::protocol::StashSeen;
-    "stashFile" StashFile (crate::stash::StashItemParams) -> crate::stash::StashKept;
-    "stashPicture" StashPicture (crate::stash::StashItemParams) -> crate::remote_image::PictureData;
+    // phone-compat: 0.2.4
     "attachStash" AttachStash (crate::stash::AttachStashParams) -> crate::stash::AttachedStash;
+    // phone-compat: 0.2.4
     "removeStash" RemoveStash (crate::stash::StashItemParams) -> ();
     "vault" Vault (crate::params::NoParams) -> crate::vault::ShownVault;
     "orgVaults" OrgVaults (crate::params::NoParams) -> Vec<crate::vault::ShownOrgVault>;
@@ -404,7 +403,6 @@ crate::calls! {
     "splitPane" SplitPane (crate::layout::SplitPane) -> String;
     "addAgentAccount" AddAgentAccount (crate::agent_accounts::Adding) -> String;
     "saveAgentAccount" SaveAgentAccount (crate::agent_accounts::Saving) -> sikemux_view::agent_accounts::Book;
-    "stash" Stash (Option<crate::stash::ListParams>) -> crate::stash::ShownStash;
     // phone-compat: 0.2.0
     "answerQuestion" AnswerQuestion (crate::questions::AnswerParams) -> ();
     "answerQuestions" AnswerQuestions (crate::questions::AnswersParams) -> ();

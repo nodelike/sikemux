@@ -34,7 +34,6 @@ use crate::accounts::protocol::PushKind;
 use crate::push::{self, MAX_PLAINTEXT};
 use crate::text::clipped_line;
 use sikemux_view::calls::PersonCall;
-use sikemux_view::chat::GuestMessage;
 use sikemux_view::inbox::{InboxItem, InboxKind};
 use sikemux_view::push::{
     NotificationCard, NotificationCategory, NotificationKind, NotificationOption,
@@ -131,15 +130,6 @@ pub enum Signal {
         id: String,
         agent_id: String,
     },
-    /// A viewer of the chat's share link wrote it a message, which waits for the person.
-    Guest {
-        agent_id: String,
-        guest: GuestMessage,
-    },
-    GuestCleared {
-        agent_id: String,
-        id: String,
-    },
     Pairing {
         server_id: String,
         device: PendingDevice,
@@ -219,8 +209,6 @@ struct State {
     deferred_questions: HashSet<(String, String)>,
     /// Inbox entries whose phone push was deferred by quiet hours or Decision Deck schedule.
     deferred_inbox: HashSet<String>,
-    /// Guest notifications deferred during quiet hours, by agent and guest message id.
-    deferred_guests: HashMap<(String, String), Draft>,
     /// What each inbox item that needs the person told them, by item; none
     /// until the inbox was first looked at, which tells of nothing.
     inbox: Option<HashMap<String, Draft>>,
@@ -354,8 +342,8 @@ fn release_deferred(core: &Core, now: u64) {
     if (core.remote_above().attention_quiet_now)(core, now) {
         return;
     }
-    let (has_deferred_inbox, deferred_questions, deferred_guests) = {
-        let mut state = core.notify().state.locked();
+    let (has_deferred_inbox, deferred_questions) = {
+        let state = core.notify().state.locked();
         let has_deferred_inbox = !state.deferred_inbox.is_empty();
         let deferred_questions: Vec<((String, String), Asked)> = state
             .deferred_questions
@@ -368,12 +356,7 @@ fn release_deferred(core: &Core, now: u64) {
                     .map(|asked| (key.clone(), asked))
             })
             .collect();
-        let deferred_guests: Vec<Draft> = state
-            .deferred_guests
-            .drain()
-            .map(|(_, draft)| draft)
-            .collect();
-        (has_deferred_inbox, deferred_questions, deferred_guests)
+        (has_deferred_inbox, deferred_questions)
     };
     if has_deferred_inbox {
         inbox(core, now);
@@ -389,9 +372,6 @@ fn release_deferred(core: &Core, now: u64) {
                 alert_all_with(core, &draft, now, true);
             }
         }
-    }
-    for draft in deferred_guests {
-        alert_all_with(core, &draft, now, true);
     }
 }
 
@@ -645,28 +625,6 @@ fn apply(core: &Core, signal: Signal, now: u64) {
             }
             clear_all(core, &agent_id, &question_card(&agent_id, &id), None, now);
         }
-        Signal::Guest { agent_id, guest } => {
-            if let Some(draft) = guest_wrote(core, &agent_id, &guest) {
-                let quiet = (core.remote_above().attention_quiet_now)(core, now);
-                if quiet {
-                    (core.remote_above().attention_note_quiet_held)(core);
-                    core.notify()
-                        .state
-                        .locked()
-                        .deferred_guests
-                        .insert((agent_id.clone(), guest.id.clone()), draft.clone());
-                }
-                alert_all_with(core, &draft, now, !quiet);
-            }
-        }
-        Signal::GuestCleared { agent_id, id } => {
-            core.notify()
-                .state
-                .locked()
-                .deferred_guests
-                .remove(&(agent_id.clone(), id.clone()));
-            clear_all(core, &agent_id, &guest_card(&agent_id, &id), None, now);
-        }
         Signal::Pairing { server_id, device } => {
             alert_all(core, &pairing(core, &server_id, &device), now)
         }
@@ -770,10 +728,6 @@ fn permission_card(agent_id: &str, request_id: &str) -> String {
 
 fn question_card(agent_id: &str, id: &str) -> String {
     format!("question|{agent_id}|{id}")
-}
-
-fn guest_card(agent_id: &str, id: &str) -> String {
-    format!("guest|{agent_id}|{id}")
 }
 
 fn input_card(agent_id: &str) -> String {
@@ -1151,28 +1105,6 @@ fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<(Dra
             .collect();
     }
     Some((draft, allows_push))
-}
-
-fn guest_wrote(core: &Core, agent_id: &str, guest: &GuestMessage) -> Option<Draft> {
-    let named = name(core, agent_id)?;
-    let mut draft = named.draft(
-        NotificationKind::Input,
-        guest_card(agent_id, &guest.id),
-        agent_id,
-        guest.at,
-        PERMISSION_LIFE_MS,
-    );
-    let who = match &guest.name {
-        Some(name) => format!("{name} (guest)"),
-        None => "A guest".to_owned(),
-    };
-    draft.title = clipped_line(&format!("{who} wrote to @{}", named.agent), MAX_TITLE_CHARS);
-    draft.body = clipped_line(&guest.text, MAX_BODY_CHARS);
-    draft.detail = Some(clipped_line(
-        &named.whereabouts(core, true),
-        MAX_DETAIL_CHARS,
-    ));
-    Some(draft)
 }
 
 fn needs_input(core: &Core, agent_id: &str, now: u64) -> Option<Draft> {

@@ -16,8 +16,8 @@ use sikemux_process::sync::Locked;
 
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::chat::{
-    ChatChange, ChatDraft, ChatGoal, ChatPage, ChatTrigger, GuestMessage, PlanEntry, PlanStatus,
-    QueuedMessage, SentContext, ToolDetail,
+    ChatChange, ChatDraft, ChatGoal, ChatPage, ChatTrigger, PlanEntry, PlanStatus, QueuedMessage,
+    SentContext, ToolDetail,
 };
 use sikemux_view::shown::TurnShown;
 use sikemux_view::turn::TurnState;
@@ -48,7 +48,6 @@ pub const MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_REPLAY_EVENTS: usize = 20_000;
 const MAX_PAGE_TURNS: usize = 100;
 /// The most share viewers' messages that wait for the person at once.
-const MAX_GUESTS: usize = 10;
 /// Raw JSONL event bytes per history page/reload (tool outputs inflate raw events ~5-10x over
 /// folded `ROW_BYTES`, so 4 MB raw avoids slicing routine tool-heavy turns mid-turn).
 const PAGE_BYTES: u64 = 4 * 1024 * 1024;
@@ -86,8 +85,6 @@ pub struct Inner {
     holding: bool,
     /// What the person sent while the agent was at work, oldest first.
     queued: Vec<Queued>,
-    /// What viewers of the chat's share link wrote, oldest first.
-    guests: Vec<GuestMessage>,
     triggers: Vec<ChatTrigger>,
     asked_by: Vec<sikemux_view::task_list::TeammateAsk>,
     /// What the core's mailbox holds for the agent, as the agent will read it.
@@ -161,8 +158,6 @@ pub struct Feed {
     warm_fold: AtomicBool,
     /// When the last subscriber left while keeping `inner.fold` warm, in epoch ms.
     detached_at: AtomicU64,
-    /// Share viewers' messages wait for the person, read without the chat's lock.
-    guests_waiting: AtomicBool,
     /// `gif_cut` is holding an unfinished `[gif:` tag prefix from an earlier chunk.
     pending_gif: AtomicBool,
     earlier: Mutex<Option<Earlier>>,
@@ -331,7 +326,6 @@ impl Feed {
             heard: AtomicU64::new(epoch_ms()),
             warm_fold: AtomicBool::new(false),
             detached_at: AtomicU64::new(0),
-            guests_waiting: AtomicBool::new(false),
             pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
@@ -354,7 +348,6 @@ impl Feed {
                 closed: false,
                 holding: false,
                 queued: Vec::new(),
-                guests: Vec::new(),
                 triggers: Vec::new(),
                 asked_by: Vec::new(),
                 mail: Vec::new(),
@@ -454,7 +447,6 @@ impl Feed {
             heard: AtomicU64::new(epoch_ms()),
             warm_fold: AtomicBool::new(false),
             detached_at: AtomicU64::new(0),
-            guests_waiting: AtomicBool::new(false),
             pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
@@ -477,7 +469,6 @@ impl Feed {
                 closed: false,
                 holding: false,
                 queued: state.queued,
-                guests: Vec::new(),
                 triggers: Vec::new(),
                 asked_by: Vec::new(),
                 mail: Vec::new(),
@@ -590,7 +581,6 @@ impl Feed {
                 // The events kept may no longer reach back to where a long turn started.
                 fold.set_running(inner.replay.in_turn);
                 fold.set_queued(queued_view(&inner.queued));
-                fold.set_guests(inner.guests.clone());
                 fold.set_triggers(inner.triggers.clone());
                 fold.set_asked_by(inner.asked_by.clone());
                 fold.set_mail(&inner.mail);
@@ -902,54 +892,6 @@ impl Feed {
             inner.queued.clear();
             self.queue_changed(&mut inner);
         }
-    }
-
-    /// Keeps a share viewer's message for the person to send or dismiss, unless as many already
-    /// wait.
-    pub fn add_guest(&self, name: Option<String>, text: String) -> Option<GuestMessage> {
-        let mut inner = self.inner.locked();
-        if inner.guests.len() >= MAX_GUESTS {
-            return None;
-        }
-        let guest = GuestMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            name,
-            text,
-            at: epoch_ms(),
-        };
-        inner.guests.push(guest.clone());
-        self.guests_changed(&mut inner);
-        Some(guest)
-    }
-
-    pub fn has_guests(&self) -> bool {
-        self.guests_waiting.load(Ordering::Relaxed)
-    }
-
-    pub fn take_guest(&self, id: &str) -> Option<GuestMessage> {
-        let mut inner = self.inner.locked();
-        let at = inner.guests.iter().position(|guest| guest.id == id)?;
-        let taken = inner.guests.remove(at);
-        self.guests_changed(&mut inner);
-        Some(taken)
-    }
-
-    pub fn clear_guests(&self) -> Vec<GuestMessage> {
-        let mut inner = self.inner.locked();
-        let cleared = std::mem::take(&mut inner.guests);
-        if !cleared.is_empty() {
-            self.guests_changed(&mut inner);
-        }
-        cleared
-    }
-
-    fn guests_changed(&self, inner: &mut Inner) {
-        self.guests_waiting
-            .store(!inner.guests.is_empty(), Ordering::Relaxed);
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_guests(inner.guests.clone());
-        }
-        self.flush_locked(inner);
     }
 
     /// The chat's triggers changed; clients already hearing the chat are told.

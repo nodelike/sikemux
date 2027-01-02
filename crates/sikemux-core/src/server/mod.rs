@@ -195,7 +195,6 @@ pub mod spare;
 mod spawn;
 pub mod ssh;
 mod stalls;
-pub mod stash;
 pub mod streams;
 pub mod swarm_safety;
 pub(crate) mod tailscale;
@@ -2428,38 +2427,10 @@ mod tests {
             .remote
             .set_accounts_api(&format!("http://{cloud_addr}"));
         ee.remote.set_accounts_api(&format!("http://{ee_addr}"));
-        let ee_stash_server = super::stash::server_for_peer(&core, &ee_peer)
-            .expect("EE peer resolves EE stash server");
-        assert_eq!(ee_stash_server.server_id, ee.server_id);
-        let cloud_stash_server = super::stash::server_for_peer(&core, &cloud_peer)
-            .expect("Cloud peer resolves Cloud stash server");
-        assert_eq!(cloud_stash_server.server_id, cloud.server_id);
-        assert!(super::stash::server_for_peer(&core, &unknown_peer).is_err());
-
-        let ee_stash = super::stash::list(&core, &ee_peer, super::stash::ListParams::default())
-            .await
-            .expect("EE stash list routes to EE mock");
-        assert!(ee_stash.signed_in);
-        assert_eq!(
-            ee_hits.load(Ordering::SeqCst),
-            1,
-            "EE stash::list must hit EE server"
-        );
-        assert_eq!(
-            cloud_hits.load(Ordering::SeqCst),
-            0,
-            "EE stash::list must NEVER hit Cloud primary"
-        );
-        assert!(
-            super::stash::list(&core, &unknown_peer, super::stash::ListParams::default())
-                .await
-                .is_err()
-        );
-        assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
         cloud_task.abort();
         ee_task.abort();
 
-        // Personal (non-org) share routing for shareChat / sharePage / shareDeliverable must
+        // Personal (non-org) share routing for sharePage / shareDeliverable must
         // target the peer's own server and fail closed for unknown servers.
         assert_eq!(
             super::shares::personal_server_for_peer(&core, &ee_peer)

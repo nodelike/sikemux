@@ -269,10 +269,6 @@ impl DeviceViewCore for Core {
             || super::sign_in_asks::waiting(self, agent_id).is_some()
             || self.agent_vault().has_open_for(agent_id)
             || self.bug_reports().has_open_for(agent_id)
-            || self
-                .chats()
-                .heard(agent_id)
-                .is_some_and(|feed| feed.has_guests())
     }
 
     fn chat_infos(&self) -> Vec<sikemux_wire::protocol::ChatInfo> {
