@@ -46,11 +46,6 @@ final class Identity {
         return made
     }
 
-    /// This phone's key in hex, for the share extension, which signs its requests to the accounts server with it.
-    func keyHex() throws -> String {
-        try key().hex
-    }
-
     /// This phone on the network. A failure is not kept, so the next call tries again.
     func device() async throws -> Device {
         if let online {

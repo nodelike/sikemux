@@ -123,6 +123,7 @@ struct RootView: View {
             if required != nil { registry.goOfflineAll() }
         }
         .task {
+            ShareExtension.deleteSharedKeys()
             Task { _ = await Network.shared.relays() }
             await account.load()
             await registry.loadAll()

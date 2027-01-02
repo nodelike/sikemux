@@ -115,7 +115,6 @@ targets:
     dependencies:
       - target: SikemuxCore
       - target: SikemuxNotifications
-      - target: SikemuxShare
       - target: SikemuxWidgets
       - sdk: SystemConfiguration.framework
       - sdk: WebKit.framework
@@ -221,6 +220,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(SIKEMUX_BUNDLE_ID).notifications
         CODE_SIGN_STYLE: Automatic
 
+  # Not in the app until sharing straight to a chat works; the app then depends on it again.
   SikemuxShare:
     type: app-extension
     platform: iOS

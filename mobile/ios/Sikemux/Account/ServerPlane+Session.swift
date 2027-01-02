@@ -103,7 +103,6 @@ extension ServerPlane {
         endSession()
         follow(nil)
         await Notify.shared.forget(serverId: serverId)
-        StashShared.setKey(nil, serverId: serverId.rawValue)
         HostJoins.shared.forgetServer(serverId)
         await withTaskGroup(of: Void.self) { group in
             for device in Hub.shared.devices where device.owningServerId == serverId {

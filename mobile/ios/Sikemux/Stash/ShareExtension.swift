@@ -1,13 +1,10 @@
 import Foundation
-import OSLog
 
-private let log = Logger(subsystem: "com.nodelike.sikemux", category: "stash")
-
-/// Keeps what the share extension needs where it can read it while signed in: every project's chief,
-/// where the accounts server is, and this phone's key. Signing out takes them all away.
+/// Keeps every project's chief, and where the accounts server is, where dictation can read them while
+/// signed in. Signing out takes them away.
 @MainActor
 enum ShareExtension {
-    /// Hosts change their views in bursts; the extension's copy follows once they settle.
+    /// Hosts change their views in bursts; dictation's copy follows once they settle.
     private static let settle: Duration = .seconds(1)
     private static let lastProjectKey = "sikemux.last-open-project"
 
@@ -23,7 +20,7 @@ enum ShareExtension {
         return (core, project)
     }
 
-    /// Remembers the project the phone had open last, so its chief leads the share sheet.
+    /// Remembers the project the phone had open last, so dictation offers its chief first.
     static func noteOpenProject(core: String, project: String?) {
         guard let project else { return }
         if lastOpen?.core == core && lastOpen?.project == project { return }
@@ -34,22 +31,6 @@ enum ShareExtension {
 
     static func signIn() {
         signedIn = true
-        let registry = ServerRegistry.shared
-        let activePlane = registry.activePlane
-        do {
-            StashShared.setKey(try activePlane.identity.keyHex())
-        } catch {
-            log.error("could not hand the share extension the active server key: \(error, privacy: .public)")
-        }
-        for plane in registry.planes where plane.isSignedIn {
-            do {
-                StashShared.setKey(try plane.identity.keyHex(), serverId: plane.serverId.rawValue)
-            } catch {
-                log.error(
-                    "could not hand the share extension key for \(plane.serverId.rawValue, privacy: .public): \(error, privacy: .public)"
-                )
-            }
-        }
         write()
     }
 
@@ -58,10 +39,14 @@ enum ShareExtension {
         settling?.cancel()
         written = nil
         ChiefSnapshots.write(nil)
-        StashShared.setKey(nil)
-        for plane in ServerRegistry.shared.planes {
-            StashShared.setKey(nil, serverId: plane.serverId.rawValue)
+    }
+
+    /// Earlier versions left copies of this phone's key where the share extension could read them.
+    static func deleteSharedKeys() {
+        guard let group = Bundle.main.object(forInfoDictionaryKey: "SikemuxStashKeychainGroup") as? String else {
+            return
         }
+        Keychain(service: "sikemux.stash", group: group).clear()
     }
 
     /// A host sent a new view, which may change its project chiefs.

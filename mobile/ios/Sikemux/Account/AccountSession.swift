@@ -318,7 +318,6 @@ enum Leave {
             let others = ServerRegistry.shared.planes.contains { !$0.isCloud && $0.hasAccount }
             if others {
                 await Notify.shared.forget(serverId: .cloud)
-                StashShared.setKey(nil, serverId: ServerId.cloud.rawValue)
             } else {
                 await forgetPhone()
             }
