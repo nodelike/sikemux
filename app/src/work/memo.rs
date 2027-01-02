@@ -1158,7 +1158,11 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &mut App) ->
         let bench = bench.read(cx);
         let asked: Vec<&str> = (page.shown_ask(item))
             .and_then(|id| bench.call_at(id))
-            .map(|(_, call)| call.pages().map(|page| page.id.as_str()).collect())
+            .map(|(_, call)| {
+                (call.pages())
+                    .flat_map(|page| [page.id.as_str(), bench.pages.listed_as(&page.id)])
+                    .collect()
+            })
             .unwrap_or_default();
         let outputs: Vec<&Output> = (item.outputs.iter())
             .filter(|output| {
