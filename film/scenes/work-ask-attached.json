@@ -3,8 +3,8 @@
     "when": "look into the cart prices",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Faster cart prices",
           "group": "Web",

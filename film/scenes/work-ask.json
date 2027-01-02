@@ -3,8 +3,8 @@
     "when": "redesign the store console",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Store console redesign",
           "group": "Web",
@@ -43,8 +43,8 @@
     "when": "put the annual plan at",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Annual plan price to $96",
           "group": "Billing",

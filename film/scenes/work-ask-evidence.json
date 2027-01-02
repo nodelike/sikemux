@@ -3,8 +3,8 @@
     "when": "look into the slow checkout",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Checkout timeout",
           "group": "Web",
@@ -39,8 +39,8 @@
     "when": "look into moving the store",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Move the store to Frankfurt",
           "group": "Hosting",

@@ -21,7 +21,6 @@
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -68,6 +67,7 @@ import {
   isShallowRepo,
   SAFE_SHOOTER,
 } from "./lib/shots-checkout.mjs";
+import { prepareSideDir, writeComparison } from "./lib/shots-compare.mjs";
 import { filmEnv } from "./lib/shots-env.mjs";
 
 const HELP = `Usage:
@@ -80,7 +80,7 @@ const HELP = `Usage:
 
 Notes:
   - Builds run concurrently in ~/Library/Caches/com.nodelike.sikemux/shots/builds/ and reuse cached per-commit binaries; only Mac capture + compare holds the global queue lock.
-  - "Before" is the last picture under the same scene name; keep scene names stable for visual changes.
+  - "Before" uses an existing <out>/before/ if present (preserved across runs), otherwise the last picture under the same scene name; keep scene names stable for visual changes.
   - --scene-file shoots an uncommitted/scratch .film file without touching committed "before" baselines; relative fixtures resolve beside the file and fall back to film/scenes/.
   - Use real-core folded data (recorded showcase chats or film scene replies), never hand-drawn rows.
   - Writes compare.html beside the pictures for page_show.`;
@@ -621,8 +621,7 @@ async function runMac(side) {
     const captureLock = await takeCaptureTurn();
     const lockStarted = Date.now();
     try {
-      rmSync(out, { recursive: true, force: true });
-      mkdirSync(out, { recursive: true });
+      prepareSideDir(out, side);
       await moveTo(captureCheckout, commit, { label: "capture checkout" });
       const captureStarted = Date.now();
       for (const scene of macScenes) {
@@ -828,8 +827,7 @@ async function runPhone(side) {
     },
   );
   try {
-    rmSync(out, { recursive: true, force: true });
-    mkdirSync(out, { recursive: true });
+    prepareSideDir(out, side);
     copyFast(join(prepared.entryDir, "showcase.json"), showcaseData);
     mkdirSync(androidApps, { recursive: true });
     copyFast(
@@ -908,8 +906,7 @@ async function runIphone(side) {
     },
   );
   try {
-    rmSync(out, { recursive: true, force: true });
-    mkdirSync(out, { recursive: true });
+    prepareSideDir(out, side);
     copyFast(join(prepared.entryDir, "showcase.json"), showcaseData);
     mkdirSync(iphoneApps, { recursive: true });
     copyFast(
@@ -935,49 +932,11 @@ function iphoneSteps() {
 then run this again with --compare for compare.html; a picture keeps its name across commits to have a before. -SikemuxShowcaseOpen takes any of the app's links, such as sikemux-dev://device/${core}/chat/<agent>; the agents are in ${showcaseData}.`);
 }
 
-function pictures(folder) {
-  if (!existsSync(folder)) return [];
-  return readdirSync(folder).flatMap((name) => {
-    const path = join(folder, name);
-    if (statSync(path).isDirectory()) return pictures(path);
-    return /\.(png|jpg)$/.test(name) ? [path] : [];
-  });
-}
-
 function compare() {
-  const after = pictures(join(out, "after"))
-    .map((path) => relative(join(out, "after"), path))
-    .sort();
-  const externalScenes = new Set(
-    macScenes.filter((scene) => scene.external).map((scene) => scene.name),
-  );
-  const isExternal = (name) => externalScenes.has(name.split(/[/\\]/)[0]);
-  if (!existsSync(join(out, "before"))) {
-    for (const name of after) {
-      if (!isExternal(name) && existsSync(join(kept, name)))
-        cpSync(join(kept, name), join(out, "before", name));
-    }
-  }
-  for (const name of after) {
-    if (!isExternal(name)) cpSync(join(out, "after", name), join(kept, name));
-  }
-  const pairs = after
-    .map((name) => {
-      const before = existsSync(join(out, "before", name))
-        ? `<img src="before/${name}">`
-        : "<p>No before: no picture was taken under this name yet.</p>";
-      return `<h2>${name}</h2><h3>Before</h3>${before}<h3>After</h3><img src="after/${name}">`;
-    })
-    .join("\n");
   const title = git(here, "log", "-1", "--format=%h %s", commit)
     .slice(0, 120)
     .replace(/[<&]/g, "");
-  writeFileSync(
-    join(out, "compare.html"),
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Before and after</title>
-<style>body{margin:24px;background:#111;color:#ddd;font:14px system-ui}img{width:100%;display:block}h2{margin-top:40px}h3{color:#999;font-weight:500}</style>
-<h1>${title}</h1>\n${pairs}\n`,
-  );
+  writeComparison({ out, kept, title, platform, macScenes });
 }
 
 function pruneOldShots() {

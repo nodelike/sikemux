@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -19,6 +20,7 @@ import {
   isShallowRepo,
   SAFE_SHOOTER,
 } from "./lib/shots-checkout.mjs";
+import { prepareSideDir, writeComparison } from "./lib/shots-compare.mjs";
 import { filmEnv } from "./lib/shots-env.mjs";
 
 // On 22 Nov a teammate ran the shots.mjs of its own branch, behind the fix, and the throwaway core
@@ -365,5 +367,77 @@ test("filmEnv strips host model, provider, XDG, and Sikemux env vars while isola
     "DEEPSEEK_API_KEY",
   ]) {
     assert.equal(key in env, false, `expected ${key} to be stripped`);
+  }
+});
+
+test("prepareSideDir preserves before/ while clearing stale after/ and compare uses both", () => {
+  const root = mkdtempSync(join(tmpdir(), "shots-before-"));
+  try {
+    const out = join(root, "out");
+    const kept = join(root, "kept");
+    mkdirSync(join(out, "before", "work-ask"), { recursive: true });
+    mkdirSync(join(out, "after", "work-ask"), { recursive: true });
+    mkdirSync(join(kept, "work-ask"), { recursive: true });
+    mkdirSync(join(kept, "work-v2"), { recursive: true });
+
+    writeFileSync(join(out, "before", "work-ask", "01.png"), "base-before");
+    writeFileSync(join(out, "after", "work-ask", "stale.png"), "stale-after");
+    writeFileSync(join(kept, "work-ask", "01.png"), "newer-kept");
+    writeFileSync(join(kept, "work-v2", "01.png"), "kept-v2-before");
+
+    prepareSideDir(out, "after");
+    assert.equal(
+      readFileSync(join(out, "before", "work-ask", "01.png"), "utf8"),
+      "base-before",
+    );
+    assert.equal(
+      existsSync(join(out, "after", "work-ask", "stale.png")),
+      false,
+    );
+
+    mkdirSync(join(out, "after", "work-ask"), { recursive: true });
+    mkdirSync(join(out, "after", "work-v2"), { recursive: true });
+    writeFileSync(join(out, "after", "work-ask", "01.png"), "head-after");
+    writeFileSync(join(out, "after", "work-v2", "01.png"), "head-v2-after");
+
+    writeComparison({
+      out,
+      kept,
+      title: "abc1234 Fix work ask",
+      platform: "mac",
+      macScenes: [
+        { name: "work-ask", path: "/tmp/work-ask.film", external: true },
+        { name: "work-v2", path: null, external: false },
+      ],
+    });
+
+    // Pre-existing before/ survives for external --scene-file scenes too, and is not overwritten by kept.
+    assert.equal(
+      readFileSync(join(out, "before", "work-ask", "01.png"), "utf8"),
+      "base-before",
+    );
+    // Scenes without a pre-existing before/<scene> still backfill from kept.
+    assert.equal(
+      readFileSync(join(out, "before", "work-v2", "01.png"), "utf8"),
+      "kept-v2-before",
+    );
+    // External scenes do not overwrite kept; committed scenes do.
+    assert.equal(
+      readFileSync(join(kept, "work-ask", "01.png"), "utf8"),
+      "newer-kept",
+    );
+    assert.equal(
+      readFileSync(join(kept, "work-v2", "01.png"), "utf8"),
+      "head-v2-after",
+    );
+
+    const html = readFileSync(join(out, "compare.html"), "utf8");
+    assert.match(html, /<img src="before\/work-ask\/01\.png">/);
+    assert.match(html, /<img src="after\/work-ask\/01\.png">/);
+    assert.match(html, /<img src="before\/work-v2\/01\.png">/);
+    assert.match(html, /<img src="after\/work-v2\/01\.png">/);
+    assert.doesNotMatch(html, /No before:/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

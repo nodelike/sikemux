@@ -11,8 +11,8 @@
     "when": "auto-triaged",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Pick a direction for the checkout redesign",
           "prompt": "Check both checkout directions against the brief on a narrow phone, then name the one to build and why.",

@@ -3,8 +3,8 @@
     "when": "try a new cart layout",
     "steps": [
       {
-        "tool": "mcp__sikemux-tools__task",
-        "call": "task.add",
+        "tool": "mcp__sikemux-tools__work_create",
+        "call": "work.create",
         "input": {
           "title": "Cart page layout",
           "group": "Web",
