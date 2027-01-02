@@ -453,23 +453,29 @@ impl Workbench {
         }
     }
 
-    /// Steps the front desk's page back or forward through its history.
-    pub fn step_front_page(&self, by: i32, cx: &App) {
-        if let Some(agent) = self.front_pages(cx) {
-            let target = self.desks.read(cx).displayed_page(&agent).map(|page| {
-                (
-                    page.owner(&agent).to_owned(),
-                    page.tab().id.clone(),
-                    page.tab().is_artifact(),
-                )
-            });
-            match target {
-                Some((_, _, true)) => {}
-                Some((owner, tab_id, false)) => {
-                    self.with_engine(cx, |engine| engine.history_tab(&owner, &tab_id, by))
-                }
-                None => self.with_engine(cx, |engine| engine.history(&agent, by)),
+    /// Steps the front desk's page back or forward through its history. An artifact has none, and
+    /// a page at its first one goes back to where it was opened from.
+    pub fn step_front_page(&mut self, by: i32, cx: &mut Context<Self>) {
+        let Some(agent) = self.front_pages(cx) else {
+            return;
+        };
+        let target = self.desks.read(cx).displayed_page(&agent).map(|page| {
+            let tab = page.tab();
+            let at_first = by < 0 && !tab.can_go_back;
+            (
+                page.owner(&agent).to_owned(),
+                tab.id.clone(),
+                tab.is_artifact(),
+                at_first,
+            )
+        });
+        match target {
+            Some((.., true, _)) => self.step_visit(by as isize, cx),
+            Some((.., true)) if self.go_back_on_desk(&agent, cx) => {}
+            Some((owner, tab_id, ..)) => {
+                self.with_engine(cx, |engine| engine.history_tab(&owner, &tab_id, by))
             }
+            None => self.with_engine(cx, |engine| engine.history(&agent, by)),
         }
     }
 

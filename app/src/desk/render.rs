@@ -153,7 +153,7 @@ fn work_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     Some(crate::work::focus_of(page, cx))
 }
 
-/// Where the keys go in the agent's desk while it shows a page or its Work.
+/// Where the keys go in the agent's desk while it shows a page, its Work or an ask.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
     match bench.desk_kind(agent, cx) {
@@ -161,6 +161,7 @@ pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<Foc
             .page(bench.window_id, agent)
             .map(|page| page.focus.clone()),
         DeskKind::Tasks => work_focus(bench, agent, cx),
+        DeskKind::Calls => desks.call_pages.get(agent)?.read(cx).focus_shown(),
         _ => None,
     }
 }

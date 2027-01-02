@@ -151,6 +151,11 @@ impl Page {
         self.detail.as_deref()
     }
 
+    /// Where the keys go while an ask is open here.
+    pub(crate) fn focus_shown(&self) -> Option<FocusHandle> {
+        self.shows_one().then(|| self.focus.clone())
+    }
+
     /// Opens something from a key pressed on this page, once the page is free to be read.
     fn open_from_here(
         &self,
