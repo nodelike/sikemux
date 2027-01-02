@@ -3,6 +3,7 @@ package com.nodelike.sikemux.chat.dock
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
@@ -57,7 +58,7 @@ private fun SubagentRow(
         onClickLabel = "Open subagent",
     ) {
         DockWords(name = card.name, detail = card.activityText().firstLine().takeIf { it != card.name })
-        card.tokens?.takeIf { it > 0L }?.let { DockMeta(ChatWords.tokens(it)) }
+        card.tokens?.takeIf { it > 0L }?.let { TokensMeta(it) }
         if (acts.canAct && card.canStop == true) StopAction(card.sessionId, acts) else LivingMatrix()
     }
 }
@@ -83,13 +84,18 @@ private fun TaskRow(
         val tokens = task.usage?.totalTokens?.takeIf { it > 0L }
         when {
             agents.isNotEmpty() -> DockMeta("${agents.finished()}/${agents.size} agents")
-            tokens != null -> DockMeta(ChatWords.tokens(tokens))
+            tokens != null -> TokensMeta(tokens)
         }
         task.usage?.durationMs?.takeIf { it >= 1_000L }?.let {
             DockMeta(ChatWords.elapsed((it / 1_000L).toInt()))
         }
         if (acts.canAct && task.canStop) StopAction(task.asyncTaskId, acts)
     }
+}
+
+@Composable
+private fun TokensMeta(tokens: Long) {
+    DockMeta("${ChatWords.tokens(tokens)} tokens")
 }
 
 @Composable
@@ -125,7 +131,7 @@ private fun WorkflowAgentRow(
             nameColor = if (quiet) palette.tertiary else palette.ink,
             nameWeight = FontWeight.Normal,
         )
-        agent.tokens?.takeIf { it > 0L }?.let { DockMeta(ChatWords.tokens(it)) }
+        agent.tokens?.takeIf { it > 0L }?.let { TokensMeta(it) }
         Box(contentAlignment = Alignment.Center, modifier = Modifier.size(14.dp)) {
             when (agent.state) {
                 WorkflowAgentState.RUNNING -> LivingMatrix()
@@ -171,11 +177,13 @@ private fun QueuedRow(
         files?.let { DockMeta(if (it == 1) "1 file" else "$it files") }
         acts.onSteer?.let { steer -> DockAction("Steer", onClick = { steer(listOf(held.id)) }) }
         if (acts.canAct) {
+            // Pressed past its own room, so the row stays as tight as the others.
             Box(
                 contentAlignment = Alignment.Center,
                 modifier =
                     Modifier
                         .size(width = 32.dp, height = DOCK_ROW)
+                        .requiredWidth(DOCK_TOUCH)
                         .clickable(onClickLabel = "Remove", role = Role.Button) { acts.onDropQueued(held.id) },
             ) {
                 BrandMark(

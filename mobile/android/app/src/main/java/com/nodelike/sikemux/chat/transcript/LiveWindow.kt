@@ -6,9 +6,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -40,6 +43,8 @@ private const val KEPT = 8
 private const val MOST = 24
 
 // The newest of the running work under its line, as tall as its lines up to the cap. Pressing it opens the whole trace.
+// The keyboard folds it, leaving its line.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LiveWindow(
     live: LiveLine?,
@@ -48,7 +53,8 @@ internal fun LiveWindow(
 ) {
     val still = SikemuxTheme.reducedMotion
     val thought = live?.peek?.takeIf { live.thinking }
-    val shown = live != null && !live.open && (thought != null || live.calls.isNotEmpty())
+    val typing = WindowInsets.isImeVisible
+    val shown = live != null && !live.open && !typing && (thought != null || live.calls.isNotEmpty())
     Box(modifier = Modifier.fillMaxWidth().animateContentSize(tween(if (still) 0 else GROW_MS, easing = EaseOut))) {
         if (shown) LiveLines(live.calls, thought, still, ctx, callbacks)
     }

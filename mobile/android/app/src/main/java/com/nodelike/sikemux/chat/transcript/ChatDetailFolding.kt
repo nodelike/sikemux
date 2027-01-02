@@ -7,7 +7,8 @@ import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.normalized
 
 // The line over a turn's running work: what the agent does now and since when the turn runs. It stands on the row at
-// `start`, the one its settled line will stand on. `calls` are what it folds, and `peek` the newest thought.
+// `start`, the one its settled line will stand on. `calls` are what it folds, and `peek` the newest thought. While the
+// turn waits for the person, `waitsSince` is from when, or 0 before the core has said.
 @Immutable
 data class LiveLine(
     val start: Int = 0,
@@ -17,7 +18,11 @@ data class LiveLine(
     val open: Boolean = false,
     val calls: List<ChatPart.Tool> = emptyList(),
     val thinking: Boolean = false,
-)
+    val waitsSince: Long? = null,
+) {
+    val workedMs: Long?
+        get() = if (waitsSince == null || sinceMs == null) null else (waitsSince - sinceMs).takeIf { it >= 1_000L }
+}
 
 internal object ChatDetailFolding {
     fun liveTurnStart(rows: ChatRows): Int? {
@@ -83,6 +88,7 @@ internal object ChatDetailFolding {
         doing: DoingLine?,
         sinceMs: Long,
         open: Boolean,
+        waitsSince: Long? = null,
     ): LiveLine? {
         if (detail.normalized() != ChatDetail.QUIET || !hasLiveWork(rows)) return null
         val start = liveTurnStart(rows) ?: return null
@@ -95,6 +101,7 @@ internal object ChatDetailFolding {
             open = open,
             calls = work.filterIsInstance<ChatPart.Tool>().filter(::partTuckedWhileLive),
             thinking = work.lastOrNull() is ChatPart.Thought,
+            waitsSince = waitsSince,
         )
     }
 

@@ -1,8 +1,6 @@
 package com.nodelike.sikemux.chat.composer
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,8 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -44,7 +40,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.chat.dock.DOCK_TOUCH
 import com.nodelike.sikemux.core.DiffSummary
@@ -55,7 +50,6 @@ import com.nodelike.sikemux.core.ToolAction
 import com.nodelike.sikemux.core.ToolCall
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.fadeScrollSides
@@ -66,10 +60,9 @@ import kotlinx.serialization.json.JsonPrimitive
 
 // Lets the command line up under the title, past the shield.
 private val UNDER_TITLE = 24.dp
-private val MENU_GAP = 8.dp
 private const val SHORT_ANSWER = 12
 
-private data class PermissionAnswer(
+internal data class PermissionAnswer(
     val optionId: String?,
     val label: String,
     val rejects: Boolean,
@@ -93,18 +86,29 @@ fun PermissionDock(
     val index = page.coerceAtMost(requests.size - 1)
     val request = requests[index]
     val answers = remember(request) { PermissionAnswers.of(request.options) }
-    Column(modifier = modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s1)) {
-        TitleLine(PermissionWords.title(request.toolCall), index, requests.size) { page = it }
-        key(request.requestId) {
-            CommandLine(
-                command = PermissionWords.asked(request.toolCall),
-                run = PermissionWords.kind(request.toolCall) == "run",
-                diff = request.diff,
-            )
+    val busy = request.requestId in answering
+    var more by remember(request.requestId) { mutableStateOf(false) }
+    val answerWith = { answer: PermissionAnswer ->
+        if (answer.rejects) haptics.askDeny() else haptics.askApprove()
+        onAnswer(request.requestId, answer.optionId)
+    }
+    Box(modifier = modifier) {
+        Column(modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s1)) {
+            TitleLine(PermissionWords.title(request.toolCall), index, requests.size) { page = it }
+            key(request.requestId) {
+                CommandLine(
+                    command = PermissionWords.asked(request.toolCall),
+                    run = PermissionWords.kind(request.toolCall) == "run",
+                    diff = request.diff,
+                )
+            }
+            AnswerLine(answers, busy = busy, onMore = { more = true }, onAnswer = answerWith)
         }
-        AnswerLine(answers, busy = request.requestId in answering) { answer ->
-            if (answer.rejects) haptics.askDeny() else haptics.askApprove()
-            onAnswer(request.requestId, answer.optionId)
+        if (more && !busy) {
+            MoreAnswersMenu(answers.more, onDismiss = { more = false }) {
+                more = false
+                answerWith(it)
+            }
         }
     }
 }
@@ -208,6 +212,7 @@ private fun CommandLine(
 private fun AnswerLine(
     answers: PermissionAnswers,
     busy: Boolean,
+    onMore: () -> Unit,
     onAnswer: (PermissionAnswer) -> Unit,
 ) {
     Row(
@@ -221,7 +226,16 @@ private fun AnswerLine(
     ) {
         answers.no?.let { AnswerButton(it.onButton("No"), filled = false, enabled = !busy) { onAnswer(it) } }
         answers.yes?.let { AnswerButton(it.onButton("Yes"), filled = true, enabled = !busy) { onAnswer(it) } }
-        if (answers.more.isNotEmpty()) MoreAnswers(answers.more, enabled = !busy, onAnswer = onAnswer)
+        if (answers.more.isNotEmpty()) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier =
+                    Modifier
+                        .size(DOCK_TOUCH)
+                        .clickable(enabled = !busy, role = Role.Button, onClick = onMore)
+                        .semantics { contentDescription = "More answers" },
+            ) { BrandMark(PhoneIcons.More, size = 18.dp, tint = SikemuxTheme.palette.secondary) }
+        }
     }
 }
 
@@ -266,48 +280,6 @@ private fun RowScope.AnswerButton(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-    }
-}
-
-// The agent's other answers, over the dock so the card keeps its shape.
-@Composable
-private fun MoreAnswers(
-    answers: List<PermissionAnswer>,
-    enabled: Boolean,
-    onAnswer: (PermissionAnswer) -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    var shown by remember { mutableStateOf(false) }
-    Box {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier =
-                Modifier
-                    .size(DOCK_TOUCH)
-                    .clickable(enabled = enabled, role = Role.Button) { shown = true }
-                    .semantics { contentDescription = "More answers" },
-        ) { BrandMark(PhoneIcons.More, size = 18.dp, tint = palette.secondary) }
-        DropdownMenu(
-            expanded = shown,
-            onDismissRequest = { shown = false },
-            offset = DpOffset(-MENU_GAP, 0.dp),
-            shape = RoundedCornerShape(SikemuxRadius.row),
-            containerColor = palette.raised,
-            tonalElevation = 0.dp,
-            border = BorderStroke(1.dp, palette.borderStrong),
-        ) {
-            answers.forEach { answer ->
-                DropdownMenuItem(
-                    text = {
-                        Text(answer.label, style = SikemuxTheme.typography.ui(14f), color = palette.ink)
-                    },
-                    onClick = {
-                        shown = false
-                        onAnswer(answer)
-                    },
-                )
-            }
         }
     }
 }

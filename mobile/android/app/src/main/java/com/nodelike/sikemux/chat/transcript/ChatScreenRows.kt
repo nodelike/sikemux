@@ -6,6 +6,7 @@ import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.SubagentCard
+import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.normalized
 
 // What the running turn is on now, or null where nothing is named.
@@ -15,6 +16,17 @@ internal fun ChatSessionState.doing(): DoingLine? =
         permissions.isEmpty() -> ChatWords.doing(rows.head.activity)
         else -> null
     }
+
+// Since when the turn waits for the person; 0 when the permission came before the core said so.
+private fun ChatSessionState.waitsSince(): Long? {
+    val turn = rows.head.turn
+    return when {
+        stoppingTurn -> null
+        turn?.state == TurnPhase.NEEDS_YOU -> turn.since
+        permissions.isNotEmpty() -> 0L
+        else -> null
+    }
+}
 
 @Composable
 internal fun rememberShownEntries(
@@ -55,7 +67,15 @@ internal fun rememberShownEntries(
             rows = mergedRows,
             isOpen = state::isFoldOpen,
             detail = detail,
-            live = ChatDetailFolding.liveLine(state.rows, detail, state.doing(), state.turnSinceMs, liveOpen),
+            live =
+                ChatDetailFolding.liveLine(
+                    rows = state.rows,
+                    detail = detail,
+                    doing = state.doing(),
+                    sinceMs = state.turnSinceMs,
+                    open = liveOpen,
+                    waitsSince = state.waitsSince(),
+                ),
             decorate = { message, look ->
                 val unsent = outbox.unsent[message.id]
                 val strip = if (message.id == state.openStripRowId) StripHelper.of(msgs, message.id) else null

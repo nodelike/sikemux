@@ -135,9 +135,11 @@ private fun WorkLine(
                 modifier = Modifier.height(24.dp).pressFill(pressed, palette.active),
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(TRACE_NODE_WIDTH)) {
-                    if (live != null) LivingMatrix() else mark()
+                    if (live != null && live.waitsSince == null) LivingMatrix() else mark()
                 }
-                if (live != null) {
+                if (live?.waitsSince != null) {
+                    WaitingWords(workedMs = live.workedMs, ink = ink, modifier = Modifier.weight(1f, fill = false))
+                } else if (live != null) {
                     LiveWords(live = live, ink = ink, modifier = Modifier.weight(1f, fill = false))
                 } else {
                     SettledWords(said = said, ink = ink, modifier = Modifier.weight(1f, fill = false))
@@ -192,6 +194,24 @@ private fun LiveWords(
             LiveElapsedSeconds(sinceMs = since, color = ink, style = style.copy(fontFeatureSettings = "tnum"))
         }
     }
+}
+
+// Nothing runs while the agent waits for the person, so neither the words nor the time move.
+@Composable
+private fun WaitingWords(
+    workedMs: Long?,
+    ink: Color,
+    modifier: Modifier = Modifier,
+) {
+    val worked = workedMs?.let { " · ${ChatWords.duration(it.toDouble())} of work" }.orEmpty()
+    Text(
+        text = "Waiting for you$worked",
+        style = SikemuxTheme.typography.ui(12.5f, FontWeight.Medium),
+        color = ink,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
 }
 
 // The first way of saying the line that the column has room for; the shortest where none fits.

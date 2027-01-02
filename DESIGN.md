@@ -221,7 +221,8 @@ made for other apps.
   names at the left, the main one on top.
 - On phones a permission is always the same three lines: the shield and title with `‹ 1 of 2 ›` at
   the right, the command on one line that scrolls sideways and fades at the edge with more, then
-  `No` and `Yes` at the right. The agent's other answers sit behind `…`, in its own words.
+  `No` and `Yes` at the right. The agent's other answers sit behind `…`, in its own words, in a menu
+  above the card.
 - When the requests are too tall for the pane they alone scroll, down to one line, and the bar
   shows while part of one is out of sight; questions, queued messages and the message box stay
   put. Only a pane too short for that line cuts the message box. A sheet under 160 wide halves
@@ -388,7 +389,7 @@ made for other apps.
   the reply grows into the window's room; what a short one leaves folds once as the turn
   ends. Under reduced motion the lines snap, at most once every 0.8 s, and behind another app
   they land as they come. Caught up, shut away or out of sight, it draws no frames.
-- On phones the live window grows to 100 tall, about three rows.
+- On phones the live window grows to 100 tall, about three rows. The keyboard folds it to its line.
 - The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
   stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
   left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on
