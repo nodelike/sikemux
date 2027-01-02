@@ -14,6 +14,7 @@ use super::tools::{proxied_mcp_target, sikemux_tool_name, sikemux_tool_of};
 const HOUSEKEEPING: &[&str] = &[
     "ToolSearch",
     "Skill",
+    "skill",
     "StructuredOutput",
     "guide",
     "skills",
@@ -146,9 +147,9 @@ fn named(
     };
     let (family, intent, subject) = match name {
         "Bash" | "PowerShell" => return Some(command(tool, full_input)),
-        "WebSearch" | "search_web" => (F::Web, I::Search, arg("query")),
-        "WebFetch" => (F::Web, I::Fetch, None),
-        "Write" | "write_file" => (F::Files, I::Write, None),
+        "WebSearch" | "search_web" | "websearch" => (F::Web, I::Search, arg("query")),
+        "WebFetch" | "webfetch" => (F::Web, I::Fetch, None),
+        "Write" | "write_file" | "write" => (F::Files, I::Write, None),
         "Glob" | "Grep" => {
             return Some(Kind {
                 family: F::Files,

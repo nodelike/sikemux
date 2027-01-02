@@ -7,14 +7,14 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value};
 use sikemux_view::chat::{
-    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolFamily, ToolRow,
+    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolFamily, ToolIntent, ToolRow,
 };
 
 use super::kinds;
 use super::own;
 use super::servers;
 use super::tool_rows::SPECS;
-use super::tools::{proxied_mcp_target, sikemux_tool_name, sikemux_tool_of};
+use super::tools::{proxied_mcp_target, short_input, sikemux_tool_name, sikemux_tool_of};
 
 #[cfg(test)]
 #[path = "row_tests.rs"]
@@ -37,7 +37,14 @@ const MAX_ACTIVITY_CHARS: usize = 40;
 const MAX_DETAIL_CHARS: usize = 120;
 const MAX_VERB_CHARS: usize = 12;
 
-pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
+pub(super) fn row(
+    tool: &ToolCall,
+    full_input: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> ToolRow {
+    if is_code_mode_execute(tool, full_input, raw_output) {
+        return code_mode_row(tool, full_input, raw_output);
+    }
     let args = arguments(tool.raw_input.as_ref());
     let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
     let mut row = match spec(called.as_ref())
@@ -51,6 +58,7 @@ pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
             } else {
                 let mut row = theirs(tool, &args);
                 own::reword(tool, &args, &mut row, full_input);
+                dedup_row(&mut row, &args);
                 row
             }
         }
@@ -70,6 +78,389 @@ pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
             .map(|path| format!("{}:{lines}", without_line(&path)));
     }
     row
+}
+
+pub(super) fn has_code_mode_tool_calls(raw_output: Option<&Value>) -> bool {
+    code_mode_tool_calls(raw_output).is_some()
+}
+
+fn code_mode_tool_calls(raw_output: Option<&Value>) -> Option<&[Value]> {
+    let output = raw_output?;
+    let calls = output
+        .pointer("/metadata/toolCalls")
+        .or_else(|| output.get("toolCalls"))?
+        .as_array()?;
+    (!calls.is_empty()).then_some(calls.as_slice())
+}
+
+fn code_mode_code<'a>(
+    raw_input: Option<&'a Value>,
+    full_input: Option<&'a Value>,
+) -> Option<&'a str> {
+    let from = |value: Option<&'a Value>| {
+        value
+            .and_then(Value::as_object)
+            .and_then(|map| map.get("code"))
+            .and_then(Value::as_str)
+            .filter(|code| !code.trim().is_empty())
+    };
+    from(full_input).or_else(|| from(raw_input))
+}
+
+fn is_code_mode_execute(
+    tool: &ToolCall,
+    full_input: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> bool {
+    if tool.kind.as_deref() == Some("execute") {
+        return false;
+    }
+    let named_execute = tool_name(tool).is_some_and(|name| name.eq_ignore_ascii_case("execute"))
+        || tool.title.trim().eq_ignore_ascii_case("execute");
+    if !named_execute {
+        return false;
+    }
+    tool.name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("execute"))
+        || code_mode_tool_calls(raw_output).is_some()
+        || code_mode_code(tool.raw_input.as_ref(), full_input).is_some()
+}
+
+fn code_mode_row(
+    tool: &ToolCall,
+    full_input: Option<&Value>,
+    raw_output: Option<&Value>,
+) -> ToolRow {
+    if let Some(calls) = code_mode_tool_calls(raw_output) {
+        let folded: Vec<ToolRow> = calls
+            .iter()
+            .filter_map(|entry| {
+                let name = entry
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())?;
+                Some(fold_code_mode_subcall(name, entry.get("input")))
+            })
+            .collect();
+        if !folded.is_empty() {
+            return combine_code_mode_rows(folded);
+        }
+    }
+    if let Some(code) = code_mode_code(tool.raw_input.as_ref(), full_input) {
+        let extracted = extract_code_tools(code);
+        if extracted.len() == 1 {
+            if let Some(only) = extracted.first() {
+                return fold_code_mode_subcall(only, None);
+            }
+        }
+        if extracted.len() >= 2 {
+            let names: Vec<&str> = extracted
+                .iter()
+                .take(3)
+                .map(|name| name.split_once('.').map_or(name.as_str(), |(_, tool)| tool))
+                .collect();
+            let mut target = names.join(", ");
+            if extracted.len() > 3 {
+                target.push_str(&format!(", +{} more", extracted.len() - 3));
+            }
+            let mut row = said(ToolAction::Other, "run", Some("code"), target, None);
+            row.family = ToolFamily::Other;
+            row.intent = ToolIntent::Use;
+            return row;
+        }
+        let target = safe_code_preview(code).unwrap_or_default();
+        let mut row = said(ToolAction::Other, "code", Some("code"), target, None);
+        if row.target.is_empty() {
+            row.activity = None;
+        }
+        row.family = ToolFamily::Other;
+        row.intent = ToolIntent::Use;
+        return row;
+    }
+    let mut row = said(ToolAction::Other, "run", Some("code"), String::new(), None);
+    row.activity = None;
+    row.family = ToolFamily::Other;
+    row.intent = ToolIntent::Use;
+    row
+}
+
+fn fold_code_mode_subcall(tool_id: &str, input: Option<&Value>) -> ToolRow {
+    if tool_id.eq_ignore_ascii_case("search") {
+        let query = input
+            .and_then(Value::as_object)
+            .and_then(|map| map.get("query"))
+            .and_then(|value| safe_fallback_value("query", value));
+        let (target, detail) = match query {
+            Some(query) => (query, Some("tools".to_owned())),
+            None => ("tools".to_owned(), None),
+        };
+        let mut row = said(ToolAction::Search, "search", Some("plug"), target, detail);
+        row.family = ToolFamily::Housekeeping;
+        row.intent = ToolIntent::Search;
+        return row;
+    }
+    if tool_id.eq_ignore_ascii_case("execute") {
+        let mut row = said(ToolAction::Other, "run", Some("code"), String::new(), None);
+        row.activity = None;
+        row.family = ToolFamily::Other;
+        row.intent = ToolIntent::Use;
+        return row;
+    }
+    let (title, name, kind, path) = match tool_id.split_once('.') {
+        Some((server, tool)) if !server.is_empty() && !tool.is_empty() => (
+            format!("mcp__{server}__{tool}"),
+            tool.to_owned(),
+            "other",
+            None,
+        ),
+        _ => {
+            let lower = tool_id.to_ascii_lowercase();
+            let kind = match lower.as_str() {
+                "shell" | "bash" => "execute",
+                "read" => "read",
+                "edit" | "write" | "patch" | "apply_patch" => "edit",
+                "grep" | "glob" | "websearch" => "search",
+                "webfetch" => "fetch",
+                "subagent" | "task" => "think",
+                _ => "other",
+            };
+            let path = matches!(kind, "read" | "edit")
+                .then(|| {
+                    input.and_then(Value::as_object).and_then(|map| {
+                        ["path", "filePath", "file_path"]
+                            .into_iter()
+                            .find_map(|key| map.get(key)?.as_str())
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_owned)
+                    })
+                })
+                .flatten();
+            (tool_id.to_owned(), tool_id.to_owned(), kind, path)
+        }
+    };
+    let sub = ToolCall {
+        title,
+        name: Some(name),
+        kind: Some(kind.to_owned()),
+        path,
+        raw_input: short_input(input),
+        ..ToolCall::default()
+    };
+    row(&sub, input, None)
+}
+
+fn effective_verb(row: &ToolRow) -> &str {
+    if let Some(verb) = row.verb.as_deref().filter(|v| !v.is_empty()) {
+        return verb;
+    }
+    if let Some(server) = row.server.as_deref().filter(|s| !s.is_empty()) {
+        return server;
+    }
+    action_word(row.action)
+}
+
+fn format_sub_summary(row: &ToolRow) -> String {
+    let verb = effective_verb(row);
+    if row.target.is_empty() {
+        verb.to_owned()
+    } else {
+        format!("{verb} {}", row.target)
+    }
+}
+
+fn combine_code_mode_rows(mut rows: Vec<ToolRow>) -> ToolRow {
+    if rows.len() == 1 {
+        return rows.pop().unwrap_or_default();
+    }
+    let count = rows.len();
+    let same_verb = rows.first().is_some_and(|first| {
+        let verb = effective_verb(first);
+        rows.iter()
+            .skip(1)
+            .all(|other| effective_verb(other).eq_ignore_ascii_case(verb))
+    });
+    if same_verb {
+        let pick = rows
+            .iter()
+            .position(|row| !row.target.is_empty())
+            .unwrap_or(0);
+        let mut base = rows.swap_remove(pick);
+        if base.target.is_empty() {
+            base.target = format!("{count} calls");
+            base.detail = None;
+        } else {
+            base.detail = Some(format!("+{} more", count - 1));
+        }
+        if let Some(verb) = base.verb.as_deref() {
+            base.activity = Some(activity(verb, &base.target));
+        }
+        return base;
+    }
+    let primary_idx = rows
+        .iter()
+        .position(|row| row.family != ToolFamily::Housekeeping)
+        .unwrap_or(0);
+    let mut primary = rows.remove(primary_idx);
+    let extra = if rows.len() == 1 {
+        rows.first()
+            .map(|other| truncate_subject(&format!("+ {}", format_sub_summary(other))))
+    } else {
+        let verbs: Vec<&str> = rows.iter().take(2).map(effective_verb).collect();
+        let text = if rows.len() > 2 {
+            format!("+ {}, +{} more", verbs.join(", "), rows.len() - 2)
+        } else {
+            format!("+ {}", verbs.join(", "))
+        };
+        Some(truncate_subject(&text))
+    };
+    primary.detail = extra.filter(|detail| {
+        !detail.is_empty()
+            && !detail.eq_ignore_ascii_case(&primary.target)
+            && primary
+                .verb
+                .as_deref()
+                .is_none_or(|verb| !detail.eq_ignore_ascii_case(verb))
+    });
+    if let Some(verb) = primary.verb.as_deref() {
+        primary.activity = Some(activity(verb, &primary.target));
+    }
+    primary
+}
+
+fn parse_js_prop(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    match bytes.get(at).copied()? {
+        b'.' => {
+            at += 1;
+            while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            let start = at;
+            while bytes
+                .get(at)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'$'))
+            {
+                at += 1;
+            }
+            let name = std::str::from_utf8(bytes.get(start..at)?).ok()?;
+            (!name.is_empty()).then(|| (name.to_owned(), at))
+        }
+        b'[' => {
+            at += 1;
+            while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                at += 1;
+            }
+            let quote = bytes.get(at).copied()?;
+            if !matches!(quote, b'"' | b'\'') {
+                return None;
+            }
+            at += 1;
+            let start = at;
+            while let Some(&b) = bytes.get(at) {
+                if b == quote {
+                    let name = std::str::from_utf8(bytes.get(start..at)?).ok()?;
+                    at += 1;
+                    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+                        at += 1;
+                    }
+                    if bytes.get(at).copied() != Some(b']') {
+                        return None;
+                    }
+                    return (!name.is_empty()).then(|| (name.to_owned(), at + 1));
+                }
+                if b == b'\\' || b == b'\n' || b == b'\r' {
+                    return None;
+                }
+                at += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `tools.<name>(...)` and `tools["<server>"].<tool>(...)` calls from Code Mode JS
+/// before runtime `toolCalls` metadata is available.
+fn extract_code_tools(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let needle = b"tools";
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() && found.len() < 16 {
+        if bytes.get(i..i + needle.len()) != Some(needle) {
+            i += 1;
+            continue;
+        }
+        let prev_ok = i
+            .checked_sub(1)
+            .and_then(|idx| bytes.get(idx))
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'$' | b'.')));
+        if !prev_ok {
+            i += needle.len();
+            continue;
+        }
+        let Some((first, mut after)) = parse_js_prop(bytes, i + needle.len()) else {
+            i += needle.len();
+            continue;
+        };
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        let parsed = if bytes.get(after).copied() == Some(b'(') {
+            Some((first, after + 1))
+        } else if let Some((second, mut after2)) = parse_js_prop(bytes, after) {
+            while bytes.get(after2).is_some_and(u8::is_ascii_whitespace) {
+                after2 += 1;
+            }
+            (bytes.get(after2).copied() == Some(b'('))
+                .then(|| (format!("{first}.{second}"), after2 + 1))
+        } else {
+            None
+        };
+        if let Some((name, next)) = parsed {
+            if !found.contains(&name) {
+                found.push(name);
+            }
+            i = next;
+        } else {
+            i += needle.len();
+        }
+    }
+    found
+}
+
+fn safe_code_preview(code: &str) -> Option<String> {
+    let line = code.lines().find(|line| !line.trim().is_empty())?.trim();
+    if looks_secret(line) || looks_pii(line) {
+        return None;
+    }
+    let has_inline_secret = line
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'))
+        .any(|chunk| has_secret_token_shape(chunk) || looks_auth_header(chunk));
+    if has_inline_secret {
+        return None;
+    }
+    Some(truncate_subject(line))
+}
+
+fn action_word(action: ToolAction) -> &'static str {
+    match action {
+        ToolAction::Read => "read",
+        ToolAction::Edit => "edit",
+        ToolAction::Delete => "delete",
+        ToolAction::Move => "move",
+        ToolAction::Search => "search",
+        ToolAction::Execute => "run",
+        ToolAction::Think => "think",
+        ToolAction::Fetch => "fetch",
+        ToolAction::SwitchMode => "mode",
+        ToolAction::Mcp => "mcp",
+        ToolAction::Other => "tool",
+    }
 }
 
 /// Names each agent one of our agent tools reached by its `@name`, keeping their ids for clients
@@ -671,6 +1062,12 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
             .collect::<String>()
             .to_lowercase()
     });
+    let aside = aside.filter(|aside| {
+        !aside.eq_ignore_ascii_case(&target)
+            && verb
+                .as_deref()
+                .is_none_or(|verb| !aside.eq_ignore_ascii_case(verb))
+    });
     let activity = if action != ToolAction::Other || target.is_empty() {
         None
     } else if stripped_run.is_some() {
@@ -694,6 +1091,47 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
         verb,
         target,
         ..ToolRow::default()
+    }
+}
+
+/// Ensures a generic/unknown tool row never duplicates the same word as both its verb/label
+/// and its target (or detail), surfacing a safe argument or `toolSummary` when available.
+fn dedup_row(row: &mut ToolRow, args: &Map<String, Value>) {
+    if row.server.is_some() || row.plugin.is_some() {
+        return;
+    }
+    if row.target.is_empty() {
+        return;
+    }
+    let matches_verb = match row.verb.as_deref() {
+        Some(verb) => !verb.is_empty() && verb.eq_ignore_ascii_case(&row.target),
+        None => row.target.eq_ignore_ascii_case(action_word(row.action)),
+    };
+    if matches_verb {
+        if let Some(arg_target) = meaningful_argument(args).or_else(|| tool_summary_fallback(args))
+        {
+            row.target = arg_target;
+            if let Some(verb) = row.verb.as_deref() {
+                row.activity = Some(activity(verb, &row.target));
+            }
+        } else if row.action == ToolAction::Other
+            && row.icon.is_none()
+            && !row.target.eq_ignore_ascii_case("tool")
+        {
+            row.verb = None;
+        } else {
+            row.target.clear();
+            row.activity = row.verb.clone();
+        }
+    }
+    let label = row
+        .verb
+        .as_deref()
+        .unwrap_or_else(|| action_word(row.action));
+    if row.detail.as_deref().is_some_and(|detail| {
+        detail.eq_ignore_ascii_case(&row.target) || detail.eq_ignore_ascii_case(label)
+    }) {
+        row.detail = None;
     }
 }
 

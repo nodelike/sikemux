@@ -31,6 +31,7 @@ fn kind(name: &str) -> &'static str {
     match canonical(name).as_str() {
         "shell" => "execute",
         "webfetch" => "fetch",
+        "websearch" => "search",
         "edit" | "patch" | "write" => "edit",
         "grep" | "glob" | "context" => "search",
         "read" => "read",
@@ -113,7 +114,7 @@ pub fn pending(id: &str, name: &str, cwd: &Path) -> Value {
 
 /// A call whose input OpenCode has written, now running.
 pub fn running(id: &str, call: &Call, cwd: &Path) -> Value {
-    json!({
+    let mut update = json!({
         "sessionUpdate": UpdateKind::ToolCallUpdate,
         "toolCallId": id,
         "status": "in_progress",
@@ -121,7 +122,13 @@ pub fn running(id: &str, call: &Call, cwd: &Path) -> Value {
         "title": title(&call.name, &call.input),
         "locations": locations(&call.name, &call.input, cwd),
         "rawInput": raw_input(&call.name, &call.input, cwd),
-    })
+    });
+    if !call.metadata.is_null() {
+        if let Some(fields) = update.as_object_mut() {
+            fields.insert("rawOutput".to_owned(), raw_output(&call.metadata));
+        }
+    }
+    update
 }
 
 /// What a tool said, as the chat's content blocks: its text, and the pictures it showed.

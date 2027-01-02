@@ -401,7 +401,6 @@
                   "row": {
                     "action": "read",
                     "target": "app",
-                    "detail": "Read",
                     "path": "/repo/app:1",
                     "family": "files",
                     "intent": "read"
@@ -987,7 +986,7 @@
                   "status": "pending",
                   "row": {
                     "action": "edit",
-                    "target": "Edit",
+                    "target": "",
                     "family": "files",
                     "intent": "edit"
                   }
@@ -2147,9 +2146,9 @@
                   },
                   "row": {
                     "action": "other",
-                    "target": "Other",
+                    "target": "1",
                     "verb": "other",
-                    "activity": "Other"
+                    "activity": "other 1"
                   }
                 },
                 "startedAt": 1000
@@ -2228,9 +2227,9 @@
                   },
                   "row": {
                     "action": "other",
-                    "target": "MultiEdit",
+                    "target": "a",
                     "verb": "multiedit",
-                    "activity": "MultiEdit"
+                    "activity": "multiedit a"
                   }
                 },
                 "startedAt": 1000

@@ -1108,3 +1108,423 @@ fn output_agents_resolves_delivery_receipt_attribution_for_message_and_worker_st
         )
     );
 }
+
+#[test]
+fn opencode_code_mode_execute_git_commit_and_page_folds_to_real_tools() {
+    use sikemux_view::chat::ToolIntent;
+
+    let mut fold = Fold::new(PermissionMode::Bypass);
+    let mut idx = 0u64;
+    let push = |fold: &mut Fold, idx: &mut u64, kind: ChatEventKind, payload: Value, at: u64| {
+        fold.apply(*idx, kind, &payload, at);
+        *idx += 1;
+    };
+    let tool_row = |fold: &mut Fold| -> ToolRow {
+        fold.flush();
+        let view = fold.view(false);
+        view.rows
+            .iter()
+            .flat_map(|row| &row.parts)
+            .find_map(|part| match part {
+                ChatPart::Tool { tool, .. } if tool.tool_call_id == "call_73f25542" => {
+                    Some((*tool.row).clone())
+                }
+                _ => None,
+            })
+            .expect("call_73f25542 row")
+    };
+
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::Prompt,
+        json!({ "text": "Commit docs and show page", "paths": [] }),
+        1_000,
+    );
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::TurnStarted,
+        json!({}),
+        1_001,
+    );
+
+    // 1. OpenCode session.tool.input.started -> pending execute with empty input
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses_d2b6fdc80ffeoRqhUDtUwP6P7U",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_73f25542",
+                "name": "execute",
+                "title": "execute",
+                "kind": "other",
+                "status": "pending",
+                "locations": [],
+                "rawInput": {},
+            }
+        }),
+        1_010,
+    );
+    let pending = tool_row(&mut fold);
+    assert_eq!(pending.verb.as_deref(), Some("run"));
+    assert_eq!(pending.icon.as_deref(), Some("code"));
+    assert_eq!(pending.target, "");
+
+    // 2. OpenCode session.tool.called -> in_progress with Code Mode JS
+    let code = r#"const [commit, page] = await Promise.allSettled([
+  tools["sikemux-tools"].git_commit({
+    message: "Add crypto income research (passive + active, Jan 2027) and start-questions brief",
+    paths: ["docs/crypto-income-2027-research.md", "docs/crypto-start-questions.md"],
+    push: true,
+    toolSummary: "Commit crypto income research and start-questions brief"
+  }),
+  tools["sikemux-tools"].page({
+    action: "show",
+    path: "/Users/nodelike/proj/pers/afters/docs/crypto-start-questions.md",
+    id: "1b9cce05d5ea4406a3e1b9cdeda26219",
+    title: "Crypto start: research landed, pick a track",
+    work_id: "work_3",
+    toolSummary: "Update crypto start artifact page"
+  }),
+]);
+return { commit, page };"#;
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses_d2b6fdc80ffeoRqhUDtUwP6P7U",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_73f25542",
+                "status": "in_progress",
+                "kind": "other",
+                "title": "execute",
+                "locations": [],
+                "rawInput": { "code": code },
+            }
+        }),
+        1_020,
+    );
+    let called = tool_row(&mut fold);
+    assert_eq!(called.verb.as_deref(), Some("run"));
+    assert_eq!(called.icon.as_deref(), Some("code"));
+    assert_eq!(called.target, "git_commit, page");
+
+    // 3. OpenCode session.tool.progress -> live metadata.toolCalls
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses_d2b6fdc80ffeoRqhUDtUwP6P7U",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_73f25542",
+                "status": "in_progress",
+                "kind": "other",
+                "title": "execute",
+                "locations": [],
+                "rawInput": { "code": code },
+                "rawOutput": {
+                    "metadata": {
+                        "toolCalls": [
+                            {
+                                "tool": "sikemux-tools.git_commit",
+                                "status": "running",
+                                "input": {
+                                    "message": "Add crypto income research (passive + active, Jan 2027) and start-questions brief",
+                                    "paths": ["docs/crypto-income-2027-research.md", "docs/crypto-start-questions.md"],
+                                    "push": true
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }),
+        2_000,
+    );
+    let progress = tool_row(&mut fold);
+    assert_eq!(progress.verb.as_deref(), Some("commit"));
+    assert_eq!(progress.icon.as_deref(), Some("commit"));
+    assert_eq!(
+        progress.target,
+        "Add crypto income research (passive + active, Jan 2027) and start-questions brief"
+    );
+
+    // 4. OpenCode session.tool.success -> both subcalls completed
+    push(
+        &mut fold,
+        &mut idx,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses_d2b6fdc80ffeoRqhUDtUwP6P7U",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_73f25542",
+                "status": "completed",
+                "locations": [],
+                "content": [{ "type": "content", "content": { "type": "text", "text": "{\"commit\":{},\"page\":{}}" } }],
+                "rawOutput": {
+                    "metadata": {
+                        "toolCalls": [
+                            {
+                                "tool": "sikemux-tools.git_commit",
+                                "status": "completed",
+                                "input": {
+                                    "message": "Add crypto income research (passive + active, Jan 2027) and start-questions brief",
+                                    "paths": ["docs/crypto-income-2027-research.md", "docs/crypto-start-questions.md"],
+                                    "push": true
+                                }
+                            },
+                            {
+                                "tool": "sikemux-tools.page",
+                                "status": "completed",
+                                "input": {
+                                    "action": "show",
+                                    "id": "1b9cce05d5ea4406a3e1b9cdeda26219",
+                                    "path": "/Users/nodelike/proj/pers/afters/docs/crypto-start-questions.md",
+                                    "title": "Crypto start: research landed, pick a track",
+                                    "work_id": "work_3"
+                                }
+                            }
+                        ],
+                        "truncated": false
+                    }
+                }
+            }
+        }),
+        15_000,
+    );
+    let done = tool_row(&mut fold);
+    assert_eq!(done.verb.as_deref(), Some("commit"));
+    assert_eq!(done.icon.as_deref(), Some("commit"));
+    assert_eq!(
+        done.target,
+        "Add crypto income research (passive + active, Jan 2027) and start-questions brief"
+    );
+    assert_eq!(
+        done.detail.as_deref(),
+        Some("+ show Crypto start: research landed, pick a track")
+    );
+    assert_eq!(done.family, ToolFamily::Git);
+    assert_eq!(done.intent, ToolIntent::Commit);
+}
+
+#[test]
+fn opencode_code_mode_execute_handles_single_homogeneous_housekeeping_and_pure_js() {
+    let exec_row = |input: Value, output: Value| -> ToolRow {
+        let raw = json!({
+            "toolCallId": "exec-1",
+            "name": "execute",
+            "title": "execute",
+            "kind": "other",
+            "rawInput": input,
+            "rawOutput": output,
+        });
+        *tools::call(raw.as_object().unwrap()).row
+    };
+
+    // Single sikemux-tools.ask
+    let ask = exec_row(
+        json!({ "code": "return await tools[\"sikemux-tools\"].ask({ title: \"Pick track\" });" }),
+        json!({
+            "metadata": {
+                "toolCalls": [{
+                    "tool": "sikemux-tools.ask",
+                    "status": "completed",
+                    "input": { "title": "Pick crypto track", "work_id": "work_3" }
+                }]
+            }
+        }),
+    );
+    assert_eq!(ask.verb.as_deref(), Some("ask"));
+    assert_eq!(ask.target, "Pick crypto track");
+
+    // Single sikemux-tools.call wrapping decide
+    let decide = exec_row(
+        json!({ "code": "return await tools[\"sikemux-tools\"].call({ name: \"decide\" });" }),
+        json!({
+            "metadata": {
+                "toolCalls": [{
+                    "tool": "sikemux-tools.call",
+                    "status": "completed",
+                    "input": {
+                        "name": "decide",
+                        "arguments": { "text": "Ship fix to nightly" }
+                    }
+                }]
+            }
+        }),
+    );
+    assert_eq!(decide.verb.as_deref(), Some("decide"));
+    assert_eq!(decide.target, "Ship fix to nightly");
+
+    // OpenCode built-in Code Mode `tools.search`
+    let search_tools = exec_row(
+        json!({ "code": "return await tools.search({ query: \"git_commit\", limit: 5 });" }),
+        json!({
+            "metadata": {
+                "toolCalls": [{
+                    "tool": "search",
+                    "status": "completed",
+                    "input": { "query": "git_commit", "limit": 5 }
+                }]
+            }
+        }),
+    );
+    assert_eq!(search_tools.verb.as_deref(), Some("search"));
+    assert_eq!(search_tools.icon.as_deref(), Some("plug"));
+    assert_eq!(search_tools.target, "git_commit");
+    assert_eq!(search_tools.detail.as_deref(), Some("tools"));
+    assert_eq!(search_tools.family, ToolFamily::Housekeeping);
+
+    // Sensitive sikemux-tools.vault inside execute must never leak secrets
+    let vault = exec_row(
+        json!({ "code": "return await tools[\"sikemux-tools\"].vault({});" }),
+        json!({
+            "metadata": {
+                "toolCalls": [{
+                    "tool": "sikemux-tools.vault",
+                    "status": "completed",
+                    "input": { "note": "hunter2", "toolSummary": "Read hunter2" }
+                }]
+            }
+        }),
+    );
+    assert_eq!(vault.verb.as_deref(), Some("vault"));
+    assert_eq!(vault.target, "");
+
+    // Multi-call homogeneous (3x web search)
+    let multi_search = exec_row(
+        json!({ "code": "await Promise.all([...])" }),
+        json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "sikemux-tools.call", "input": { "name": "web", "arguments": { "action": "search", "query": "solana staking yield 2027" } } },
+                    { "tool": "sikemux-tools.call", "input": { "name": "web", "arguments": { "action": "search", "query": "eth restaking apy 2027" } } },
+                    { "tool": "sikemux-tools.call", "input": { "name": "web", "arguments": { "action": "search", "query": "stablecoin defi rates 2027" } } }
+                ]
+            }
+        }),
+    );
+    assert_eq!(multi_search.verb.as_deref(), Some("search"));
+    assert_eq!(multi_search.target, "solana staking yield 2027");
+    assert_eq!(multi_search.detail.as_deref(), Some("+2 more"));
+
+    // Multi-call mixed with housekeeping first prefers non-housekeeping primary
+    let mixed = exec_row(
+        json!({ "code": "await tools[\"sikemux-tools\"].guide({});" }),
+        json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "sikemux-tools.guide", "input": { "topic": "work" } },
+                    { "tool": "sikemux-tools.work", "input": { "action": "create", "title": "Track crypto brief" } }
+                ]
+            }
+        }),
+    );
+    assert_eq!(mixed.verb.as_deref(), Some("create"));
+    assert_eq!(mixed.target, "Track crypto brief");
+    assert_eq!(mixed.detail.as_deref(), Some("+ guide work"));
+
+    // Pure JS with no tool calls shows safe first-line preview
+    let pure_js = exec_row(
+        json!({ "code": "const total = items.length;\nreturn total;" }),
+        json!({ "metadata": { "toolCalls": [], "truncated": false } }),
+    );
+    assert_eq!(pure_js.verb.as_deref(), Some("code"));
+    assert_eq!(pure_js.icon.as_deref(), Some("code"));
+    assert_eq!(pure_js.target, "const total = items.length;");
+
+    // Pure JS containing a secret token is scrubbed
+    let secret_js = exec_row(
+        json!({ "code": "const tok = \"ghp_0123456789abcdefghijklmnop\";" }),
+        json!({ "metadata": { "toolCalls": [] } }),
+    );
+    assert_eq!(secret_js.verb.as_deref(), Some("code"));
+    assert_eq!(secret_js.target, "");
+}
+
+#[test]
+fn opencode_lowercase_builtins_and_unknown_tools_never_duplicate_verb_and_target() {
+    let named_row = |name: &str, kind: &str, input: Value| -> ToolRow {
+        let raw = json!({
+            "toolCallId": "t1",
+            "name": name,
+            "title": name,
+            "kind": kind,
+            "rawInput": input,
+        });
+        *tools::call(raw.as_object().unwrap()).row
+    };
+
+    let ws = named_row(
+        "websearch",
+        "search",
+        json!({ "query": "opencode code mode" }),
+    );
+    assert_eq!(ws.verb.as_deref(), Some("search"));
+    assert_eq!(ws.icon.as_deref(), Some("search"));
+    assert_eq!(ws.target, "opencode code mode");
+    assert_eq!(ws.detail.as_deref(), Some("web"));
+
+    let ws_pending = named_row("websearch", "search", json!({}));
+    assert_eq!(ws_pending.verb.as_deref(), Some("search"));
+    assert_eq!(ws_pending.target, "");
+
+    let wf = named_row(
+        "webfetch",
+        "fetch",
+        json!({ "url": "https://example.com/docs/guide" }),
+    );
+    assert_eq!(wf.verb.as_deref(), Some("read"));
+    assert_eq!(wf.icon.as_deref(), Some("globe"));
+    assert_eq!(wf.target, "example.com");
+    assert_eq!(wf.detail.as_deref(), Some("/docs/guide"));
+
+    let wf_pending = named_row("webfetch", "fetch", json!({}));
+    assert_eq!(wf_pending.verb.as_deref(), Some("read"));
+    assert_eq!(wf_pending.target, "");
+
+    let write_pending = named_row("write", "edit", json!({}));
+    assert_eq!(write_pending.verb.as_deref(), Some("write"));
+    assert_eq!(write_pending.target, "");
+
+    let skill_pending = named_row("skill", "other", json!({}));
+    assert_eq!(skill_pending.verb.as_deref(), Some("skill"));
+    assert_eq!(skill_pending.target, "");
+
+    // Unknown single-word tool with toolSummary surfaces the summary instead of `foo  foo`
+    let with_summary = row_of(
+        "dispatch",
+        Some("other"),
+        json!({ "toolSummary": "Dispatch batch job" }),
+    );
+    assert_eq!(with_summary.verb.as_deref(), Some("dispatch"));
+    assert_eq!(with_summary.target, "Dispatch batch job");
+    assert_eq!(
+        with_summary.activity.as_deref(),
+        Some("dispatch Dispatch batch job")
+    );
+
+    // Unknown single-word tool with no args clears verb so it renders `tool  dispatch`, never `dispatch  dispatch`
+    let bare = row_of("dispatch", Some("other"), json!({}));
+    assert_eq!(bare.verb, None);
+    assert_eq!(bare.target, "dispatch");
+
+    // Literal `tool` never renders `tool  tool`
+    let literal_tool = row_of("tool", Some("other"), json!({}));
+    assert_eq!(literal_tool.verb.as_deref(), Some("tool"));
+    assert_eq!(literal_tool.target, "");
+
+    // Pending built-in `read` never renders `read  read`
+    let pending_read = row_of("read", Some("read"), json!({}));
+    assert_eq!(pending_read.verb, None);
+    assert_eq!(pending_read.target, "");
+}

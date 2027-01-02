@@ -42,20 +42,29 @@ pub(super) fn reword(
             row.detail = text("subagent_type");
             ("delegate", "agents")
         }
-        "Write" | "write_file" => ("write", "file-plus"),
-        "WebSearch" | "search_web" => {
+        "Write" | "write_file" | "write" => {
+            if row.target.eq_ignore_ascii_case(name) {
+                row.target.clear();
+            }
+            ("write", "file-plus")
+        }
+        "WebSearch" | "search_web" | "websearch" => {
             if let Some(target) = text("query") {
                 row.target = target;
+            } else if row.target.eq_ignore_ascii_case(name) {
+                row.target.clear();
             }
-            row.detail = text("domain").or_else(|| Some("web".into()));
+            row.detail = text("domain").or_else(|| (!row.target.is_empty()).then(|| "web".into()));
             ("search", "search")
         }
-        "WebFetch" => {
+        "WebFetch" | "webfetch" => {
             if let Some(url) = text("url") {
                 let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
                 let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
                 row.target = host.to_owned();
                 row.detail = (!path.is_empty()).then(|| format!("/{path}"));
+            } else if row.target.eq_ignore_ascii_case(name) {
+                row.target.clear();
             }
             row.path = None;
             ("read", "globe")
@@ -66,9 +75,11 @@ pub(super) fn reword(
             }
             ("load", "plug")
         }
-        "Skill" => {
-            if let Some(target) = text("skill") {
+        "Skill" | "skill" => {
+            if let Some(target) = text("skill").or_else(|| text("name")) {
                 row.target = target;
+            } else if row.target.eq_ignore_ascii_case(name) {
+                row.target.clear();
             }
             ("skill", "book")
         }
@@ -314,7 +325,9 @@ pub(super) fn reword(
     row.verb = Some(verb.to_owned());
     row.icon = Some(icon.to_owned());
     row.activity = Some(activity(verb, &row.target));
-    if row.detail.as_deref() == Some(row.target.as_str()) {
+    if row.detail.as_deref().is_some_and(|detail| {
+        detail.eq_ignore_ascii_case(&row.target) || detail.eq_ignore_ascii_case(verb)
+    }) {
         row.detail = None;
     }
 }

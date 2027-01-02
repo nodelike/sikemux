@@ -877,15 +877,18 @@ impl Fold {
                 tool.raw_input = restated.raw_input;
                 tool.description = restated.description;
             }
+            let output_changed = row::has_code_mode_tool_calls(patch.get("rawOutput"));
             let keep_shell_row = !raw_changed
+                && !output_changed
                 && tool.row.action == sikemux_view::chat::ToolAction::Execute
                 && tool
                     .raw_input
                     .as_ref()
                     .and_then(|input| input.get("command"))
                     .is_some();
-            let rebuild_row =
-                raw_changed || (!keep_shell_row && (title_changed || kind_changed || path_changed));
+            let rebuild_row = raw_changed
+                || output_changed
+                || (!keep_shell_row && (title_changed || kind_changed || path_changed));
             let times = tool.row.times;
             let prev = (
                 tool.row.agents.clone(),
@@ -896,7 +899,10 @@ impl Fold {
             );
             let mut call = std::mem::take(tool);
             if rebuild_row {
-                call = call.with_row_from(raw_changed.then(|| patch.get("rawInput")).flatten());
+                call = call.with_row_from(
+                    raw_changed.then(|| patch.get("rawInput")).flatten(),
+                    patch.get("rawOutput"),
+                );
             }
             row::name_run(&mut call, &runs);
             call.row.times = times;

@@ -327,6 +327,12 @@ impl Session {
             "session.tool.called" => {
                 let id = text(data, "id");
                 let call = self.tools.entry(id.to_owned()).or_default();
+                if call.name.is_empty() {
+                    let name = text(data, "name");
+                    if !name.is_empty() {
+                        call.name = name.to_owned();
+                    }
+                }
                 call.input = data["input"].clone();
                 if tools::is_todo(&call.name) {
                     return vec![Effect::Update(tools::todo_plan(&call.input))];
@@ -351,11 +357,15 @@ impl Session {
                 if tools::is_todo(&call.name) {
                     return Vec::new();
                 }
+                let metadata = match &data["metadata"] {
+                    Value::Null => &call.metadata,
+                    metadata => metadata,
+                };
                 vec![Effect::Update(tools::completed(
                     id,
                     &call,
                     &data["content"],
-                    &data["metadata"],
+                    metadata,
                     &self.cwd,
                 ))]
             }
@@ -1150,5 +1160,84 @@ mod tests {
                 answer: json!({ "repo": "nodelike/sikemux", "private": true }),
             })
         );
+    }
+
+    #[test]
+    fn code_mode_execute_emits_progress_metadata_and_websearch_uses_search_kind() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+
+        let started = session.handle(&json!({
+            "type": "session.tool.input.started",
+            "data": { "sessionID": "ses-1", "id": "call_exec_1", "name": "execute" }
+        }));
+        let Effect::Update(pending) = &started[0] else {
+            panic!("expected pending tool update");
+        };
+        assert_eq!(pending["name"], "execute");
+        assert_eq!(pending["status"], "pending");
+
+        let called = session.handle(&json!({
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_exec_1",
+                "name": "execute",
+                "input": { "code": "await tools[\"sikemux-tools\"].git_commit({ push: true });" }
+            }
+        }));
+        let Effect::Update(running) = &called[0] else {
+            panic!("expected running tool update");
+        };
+        assert_eq!(running["status"], "in_progress");
+        assert!(running.get("rawOutput").is_none());
+
+        let tool_calls = json!({
+            "toolCalls": [
+                {
+                    "tool": "sikemux-tools.git_commit",
+                    "status": "completed",
+                    "input": { "message": "Ship fix", "push": true }
+                }
+            ]
+        });
+        let progress = session.handle(&json!({
+            "type": "session.tool.progress",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_exec_1",
+                "metadata": tool_calls
+            }
+        }));
+        let Effect::Update(progressed) = &progress[0] else {
+            panic!("expected progress tool update");
+        };
+        assert_eq!(progressed["status"], "in_progress");
+        assert_eq!(progressed["rawOutput"]["metadata"], tool_calls);
+
+        // If success omits metadata (null), previously received progress metadata is preserved.
+        let success = session.handle(&json!({
+            "type": "session.tool.success",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_exec_1",
+                "content": [{ "type": "text", "text": "ok" }],
+                "metadata": null
+            }
+        }));
+        let Effect::Update(done) = &success[0] else {
+            panic!("expected completed tool update");
+        };
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["rawOutput"]["metadata"], tool_calls);
+
+        // OpenCode websearch emits kind: "search".
+        let ws = session.handle(&json!({
+            "type": "session.tool.input.started",
+            "data": { "sessionID": "ses-1", "id": "call_ws_1", "name": "websearch" }
+        }));
+        let Effect::Update(ws_update) = &ws[0] else {
+            panic!("expected websearch update");
+        };
+        assert_eq!(ws_update["kind"], "search");
     }
 }
