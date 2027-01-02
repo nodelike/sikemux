@@ -46,6 +46,7 @@ final class Router {
     func root() {
         path = []
         entry = []
+        settingsShown = false
     }
 
     /// Opens what a link names over the devices list, unless the app is locked; it opens once it is not.
