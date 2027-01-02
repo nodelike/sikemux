@@ -88,7 +88,7 @@ pub struct Page {
     focus: FocusHandle,
     select: DocSelect,
     rendered: Option<Rc<RenderedCall>>,
-    /// Whether the column was last drawn too thin for a work request's three ways in a row.
+    /// Whether the column was last drawn too thin for a request's sender and tag in one row.
     tight: Rc<std::cell::Cell<bool>>,
     /// Whether the open call or its composer held the person's keys when last drawn.
     keys: bool,

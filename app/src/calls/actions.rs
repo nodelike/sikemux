@@ -228,8 +228,10 @@ impl Workbench {
         self.calls
             .update(cx, |cards, cx| cards.open(&wanted.id, cx));
         self.show_calls(&chat, cx);
-        self.desks
-            .update(cx, |desks, _| desks.set_trail(&chat, wanted.trail));
+        self.desks.update(cx, |desks, _| {
+            let asks = crate::desk::Opened::Kind(crate::desk::DeskKind::Calls);
+            desks.set_trail(&chat, wanted.trail, Some(asks));
+        });
         self.put_chat_beside_desk(&chat, cx);
         let page = crate::desk::call_page(self, &chat, cx);
         page.update(cx, |page, cx| page.open_detail(&wanted.id, cx));

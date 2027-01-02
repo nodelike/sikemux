@@ -434,8 +434,7 @@ fn head(
         .clicks(
             cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
                 bench.desks.update(cx, |desks, cx| {
-                    desks.cancel_opening_artifact(&switch_agent, cx);
-                    desks.turn_to_pages(&switch_agent, cx);
+                    desks.pick_page(&switch_agent, &switch_tab, cx);
                 });
                 if event.click_count() >= 2 && is_preview {
                     bench.set_tab_pinned(&switch_agent, &switch_tab, &switch_title, true, cx);
@@ -489,8 +488,7 @@ fn head(
         .tooltip(ui::tooltip(tooltip_text))
         .clicks(cx.listener(move |bench, _, _, cx| {
             bench.desks.update(cx, |desks, cx| {
-                desks.cancel_opening_artifact(&switch_agent, cx);
-                desks.turn_to_pages(&switch_agent, cx);
+                desks.pick_page(&switch_agent, &switch_tab, cx);
             });
             bench.with_engine(cx, |engine| engine.switch_tab(&switch_agent, &switch_tab));
         }))

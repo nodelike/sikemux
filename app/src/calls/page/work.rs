@@ -12,9 +12,9 @@ use super::super::prose::{self, Prose};
 use super::super::*;
 use super::org_request;
 
-/// Under this width Later and the ways to answer a request do not fit in one row.
+/// Under this width a request's tag goes below its sender instead of beside them.
 const ROOMY: f32 = 460.;
-/// The same for a project request, whose ways are wordier.
+/// The same for a project request, whose sender line also names the org.
 const ORG_ROOMY: f32 = 510.;
 
 pub(in crate::calls) fn first_name(name: &str) -> &str {

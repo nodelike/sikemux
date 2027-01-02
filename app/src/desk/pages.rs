@@ -14,7 +14,7 @@ use sikemux_view::layout::PaneKind;
 
 use super::engine::{run, runtime};
 use super::render::shown_address;
-use super::{DeskItem, DeskKind, PAGE_WANTED_FOR};
+use super::{DeskItem, DeskKind, Opened, PAGE_WANTED_FOR};
 use crate::toast;
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
@@ -518,13 +518,19 @@ impl Workbench {
         if self.desks.read(cx).engine.is_none() {
             return false;
         }
-        self.bring_pages_forward(agent, cx);
+        self.bring_pages_forward(agent, None, cx);
         self.show_on_desk(agent, url, cx)
     }
 
-    /// Brings the agent and its desk's pages to the front, with the page wanted in the keys.
-    pub(crate) fn bring_pages_forward(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.note_trail(agent, cx);
+    /// Brings the agent and its desk's pages to the front for `to`, with the page wanted in the
+    /// keys.
+    pub(crate) fn bring_pages_forward(
+        &mut self,
+        agent: &str,
+        to: Option<Opened>,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_trail(agent, to, cx);
         self.turn_desk_to_pages(agent, cx);
     }
 
@@ -752,16 +758,19 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return Task::ready(Err("this window has no browser".to_owned()));
         };
-        self.bring_pages_forward(agent, cx);
+        self.bring_pages_forward(agent, None, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
-        let (agent, url) = (agent.to_owned(), url(&engine));
+        let (desk, url) = (agent.to_owned(), url(&engine));
+        let (told, tab) = tokio::sync::oneshot::channel();
         let shown = runtime().spawn(async move {
             let url = url.await?;
-            let tab = show_once(&engine, &agent, &url, true).await?;
-            engine.keep(&agent, &tab);
+            let tab = show_once(&engine, &desk, &url, true).await?;
+            engine.keep(&desk, &tab);
+            let _ = told.send(tab);
             Ok(())
         });
+        self.lead_to_tab(agent, runtime().spawn(async move { tab.await.ok() }), cx);
         cx.background_executor()
             .spawn(async move { shown.await.unwrap_or_else(|error| Err(error.to_string())) })
     }
@@ -777,18 +786,20 @@ impl Workbench {
         });
         self.ensure_desk_open(agent, cx);
         let profile = self.default_tab_profile_for_agent(agent);
-        let (agent, url) = (agent.to_owned(), url.to_owned());
-        runtime().spawn(async move {
-            if let Err(error) = engine
-                .open_tab_in_profile(&agent, Some(&url), None, true, false, profile)
-                .await
-            {
-                eprintln!(
-                    "sikemux: the desk could not open {}: {error}",
-                    redacted_url(&url)
-                );
-            }
+        let (desk, url) = (agent.to_owned(), url.to_owned());
+        let opening = runtime().spawn(async move {
+            (engine
+                .open_tab_in_profile(&desk, Some(&url), None, true, false, profile)
+                .await)
+                .inspect_err(|error| {
+                    eprintln!(
+                        "sikemux: the desk could not open {}: {error}",
+                        redacted_url(&url)
+                    );
+                })
+                .ok()
         });
+        self.lead_to_tab(agent, opening, cx);
         true
     }
 
@@ -1005,8 +1016,10 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
-        self.note_trail(&desk, cx);
-        if engine.project_tab(&call_tab.tab_id, &desk).is_ok() {
+        let projected = engine.project_tab(&call_tab.tab_id, &desk).is_ok();
+        let to = projected.then(|| Opened::Page(call_tab.tab_id.clone()));
+        self.note_trail(&desk, to, cx);
+        if projected {
             self.bring_for_desk(&desk, cx);
             self.desks.update(cx, |desks, cx| {
                 desks.cancel_opening_artifact(&desk, cx);
@@ -1039,17 +1052,19 @@ impl Workbench {
         });
         self.ensure_desk_open(&desk, cx);
         let (desk_owned, url) = (desk.clone(), call_tab.url.clone());
-        runtime().spawn(async move {
-            if let Err(error) = engine
+        let opening = runtime().spawn(async move {
+            (engine
                 .open_tab_in_profile(&desk_owned, Some(&url), None, true, false, tab_profile)
-                .await
-            {
-                eprintln!(
-                    "sikemux: takeover fallback could not open {}: {error}",
-                    redacted_url(&url)
-                );
-            }
+                .await)
+                .inspect_err(|error| {
+                    eprintln!(
+                        "sikemux: takeover fallback could not open {}: {error}",
+                        redacted_url(&url)
+                    );
+                })
+                .ok()
         });
+        self.lead_to_tab(&desk, opening, cx);
         self.notify(
             toast::info(t!("Opened in a new tab — original tab had closed")),
             cx,
@@ -1070,7 +1085,7 @@ impl Workbench {
         };
         match front {
             CallFront::Simulator { agent_id, .. } => {
-                self.note_trail(&agent_id, cx);
+                self.note_trail(&agent_id, Some(Opened::Kind(DeskKind::Simulator)), cx);
                 self.bring_for_desk(&agent_id, cx);
                 self.show_simulator(&agent_id, cx);
             }
@@ -1082,7 +1097,7 @@ impl Workbench {
             } => {
                 let open = self.desks.read(cx).live_tab(&agent_id, &tab_id).is_some();
                 let desk = (self.opening_from_work()).unwrap_or_else(|| agent_id.clone());
-                self.bring_pages_forward(&desk, cx);
+                self.bring_pages_forward(&desk, open.then(|| Opened::Page(tab_id.clone())), cx);
                 self.ensure_desk_open(&desk, cx);
                 if open && desk != agent_id {
                     self.with_engine(cx, |engine| engine.project_tab(&tab_id, &desk));
@@ -1321,7 +1336,7 @@ impl Workbench {
         let Some(tab) = self.desks.read(cx).audible_tab(desk).map(str::to_owned) else {
             return;
         };
-        self.bring_pages_forward(desk, cx);
+        self.bring_pages_forward(desk, Some(Opened::Page(tab.clone())), cx);
         self.ensure_desk_open(desk, cx);
         self.with_engine(cx, |engine| engine.switch_tab(desk, &tab));
     }

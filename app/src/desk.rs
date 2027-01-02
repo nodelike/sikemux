@@ -46,7 +46,7 @@ use engine::{runtime, DeskHost};
 pub use render::pane;
 pub(crate) use render::{call_page, page_focus, terminal_button};
 use render::{idle_blank, shown_address};
-pub(crate) use trail::{open_from, Spot};
+pub(crate) use trail::{open_from, Opened, Spot};
 #[cfg(test)]
 use {
     actions::sim_active_agents,
@@ -69,7 +69,7 @@ pub struct Desks {
     /// What each agent's desk shows: its pages, its simulator or its calls.
     pub(crate) kinds: HashMap<String, DeskKind>,
     /// The places that led to what each desk shows, oldest first, which Back goes through.
-    trails: HashMap<String, Vec<Spot>>,
+    trails: HashMap<String, trail::Trail>,
     /// Each desk's calls page, made the first time the desk shows its calls.
     call_pages: HashMap<String, Entity<crate::calls::Page>>,
     /// The composer over each desk's artifacts, made the first time one shows.
@@ -729,9 +729,11 @@ impl Desks {
         if kind == DeskKind::Simulator && self.sim_tabs.insert(agent.to_owned()) {
             self.arrived(agent, SIM_TAB.to_owned());
         }
-        if kind == DeskKind::Tasks {
-            self.trails.remove(agent);
-        }
+        self.leave_trail(agent, |to| match (kind, to) {
+            (DeskKind::Tasks, _) | (DeskKind::Pages, Some(Opened::Kind(_))) => false,
+            (DeskKind::Pages, _) => true,
+            (_, to) => to == Some(&Opened::Kind(kind)),
+        });
         self.kinds.insert(agent.to_owned(), kind);
         cx.notify();
     }
@@ -928,12 +930,14 @@ impl Desks {
     /// Turns the desk to its pages, with no file or terminal in front of them.
     fn turn_to_pages(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.show_kind(agent, DeskKind::Pages, cx);
+        self.leave_trail(agent, |to| !matches!(to, Some(Opened::Item(_))));
         self.front.remove(agent);
     }
 
     /// Shows `item` in front of the agent's pages, remembered as its kind's last.
     fn bring_front(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         self.close_find_for(agent);
+        self.leave_trail(agent, |to| to == Some(&Opened::Item(item.key())));
         self.opening_artifacts.remove(agent);
         self.last_front
             .insert((agent.to_owned(), item.kind()), item.clone());
@@ -1202,6 +1206,65 @@ mod tests {
                 desks.show_kind("agent", DeskKind::Simulator, cx);
                 desks.turn_to_pages("agent", cx);
                 assert_eq!(desks.kind_of("agent"), DeskKind::Pages);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn the_way_back_goes_once_the_desk_shows_something_else(cx: &mut gpui::TestAppContext) {
+        const ARTIFACT: &str = "a18995d9aa354261815d9622f688aa4a";
+        let window = cx.add_empty_window();
+        let desks = window.update(|window, cx| cx.new(|cx| Desks::new(window, cx)));
+        let strip = |front: &str| {
+            let mut artifact = tab("artifact", "file:///artifact", front == "artifact");
+            artifact.local_file = Some(format!("/pages/{ARTIFACT}.html").into());
+            std::sync::Arc::new(BrowserSnapshot {
+                tabs: vec![
+                    artifact,
+                    tab("other", "https://example.com", front == "other"),
+                ],
+                active_tab_id: Some(front.into()),
+            })
+        };
+        let file = DeskItem::File("/notes.md".into());
+        let from_work = vec![Spot::Work("agent".into())];
+        window.update(|_, cx| {
+            desks.update(cx, |desks, cx| {
+                let open = |desks: &mut Desks, cx: &mut Context<Desks>| {
+                    let to = Opened::Artifact(ARTIFACT.into());
+                    desks.set_trail("agent", from_work.clone(), Some(to));
+                    desks.turn_to_pages("agent", cx);
+                    desks.strips.insert("agent".into(), strip("artifact"));
+                    assert_eq!(desks.trail_of("agent"), from_work);
+                };
+
+                open(desks, cx);
+                desks.pick_page("agent", "artifact", cx);
+                assert_eq!(desks.trail_of("agent"), from_work);
+                desks.pick_page("agent", "other", cx);
+                assert!(desks.trail_of("agent").is_empty());
+
+                // The agent turns its own desk to another tab.
+                open(desks, cx);
+                desks.strips.insert("agent".into(), strip("other"));
+                assert!(desks.trail_of("agent").is_empty());
+
+                open(desks, cx);
+                desks.bring_front("agent", file.clone(), cx);
+                assert!(desks.trail_of("agent").is_empty());
+                desks.turn_to_pages("agent", cx);
+                assert!(desks.trail_of("agent").is_empty());
+
+                open(desks, cx);
+                desks.show_kind("agent", DeskKind::Simulator, cx);
+                assert!(desks.trail_of("agent").is_empty());
+
+                let to = Opened::Item(file.key());
+                desks.set_trail("agent", from_work.clone(), Some(to));
+                desks.put("agent", file.clone(), true, cx);
+                assert_eq!(desks.trail_of("agent"), from_work);
+                desks.turn_to_pages("agent", cx);
+                assert!(desks.trail_of("agent").is_empty());
             })
         });
     }

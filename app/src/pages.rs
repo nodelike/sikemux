@@ -19,6 +19,7 @@ use sikemux_view::workspace::ProjectInfo;
 
 use crate::agents::searched::Search;
 use crate::core::Target;
+use crate::desk::Opened;
 use crate::hosts::Place;
 use crate::rail::Rail;
 use crate::toast;
@@ -434,7 +435,7 @@ impl Workbench {
                 let seq = self.desks.update(cx, |desks, cx| {
                     desks.begin_opening_artifact(agent, id, title.clone(), cx)
                 });
-                self.bring_pages_forward(agent, cx);
+                self.bring_pages_forward(agent, Some(Opened::Artifact(id.to_owned())), cx);
                 self.ensure_desk_open(agent, cx);
                 (agent.to_owned(), seq)
             });
@@ -478,7 +479,8 @@ impl Workbench {
                             });
                             active = Some((agent.clone(), seq));
                             bench.desks.update(cx, |desks, _| {
-                                desks.set_trail(&agent, std::mem::take(&mut trail));
+                                let to = Opened::Artifact(id.clone());
+                                desks.set_trail(&agent, std::mem::take(&mut trail), Some(to));
                             });
                         }
                         let resolved_title = page

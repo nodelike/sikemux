@@ -3,6 +3,9 @@
 use gpui_kit::{App, Context, SharedString, WeakEntity};
 use sikemux_view::calls::CallState;
 
+use sikemux_browser::BrowserTab;
+use sikemux_pages::page_id_of;
+
 use super::{DeskKind, Desks, DisplayedPage};
 use crate::icons::Icon;
 use crate::ui::IconButton;
@@ -15,6 +18,38 @@ pub(crate) enum Spot {
     Work(String),
     /// The page of this ask.
     Ask(String),
+}
+
+/// The one thing on a desk that a way back belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Opened {
+    /// The Asks page or the simulator.
+    Kind(DeskKind),
+    /// A file or a terminal, by its key.
+    Item(String),
+    /// An artifact, by its id, whichever tab holds it.
+    Artifact(String),
+    /// A browser tab, by its id.
+    Page(String),
+}
+
+impl Opened {
+    fn is_in(&self, tab: &BrowserTab) -> bool {
+        match self {
+            Opened::Page(id) => &tab.id == id,
+            Opened::Artifact(id) => {
+                tab.local_file.as_deref().and_then(page_id_of) == Some(id.as_str())
+            }
+            Opened::Kind(_) | Opened::Item(_) => false,
+        }
+    }
+}
+
+/// How the person came to one thing on a desk.
+pub(super) struct Trail {
+    spots: Vec<Spot>,
+    /// None while the browser has yet to say which tab it opened.
+    to: Option<Opened>,
 }
 
 /// Runs `open` for a click that puts something on a desk. One made `on_desk`, on a Work or an
@@ -34,11 +69,85 @@ pub(crate) fn open_from(
 }
 
 impl Desks {
-    pub(crate) fn set_trail(&mut self, agent: &str, trail: Vec<Spot>) {
-        match trail.is_empty() {
+    pub(crate) fn set_trail(&mut self, agent: &str, spots: Vec<Spot>, to: Option<Opened>) {
+        match spots.is_empty() {
             true => self.trails.remove(agent),
-            false => self.trails.insert(agent.to_owned(), trail),
+            false => self.trails.insert(agent.to_owned(), Trail { spots, to }),
         };
+    }
+
+    /// The places that led to what `agent`'s desk shows now, none once it shows anything else.
+    pub(super) fn trail_of(&self, agent: &str) -> &[Spot] {
+        (self.trails.get(agent))
+            .filter(|trail| (trail.to.as_ref()).is_none_or(|to| self.shows(agent, to)))
+            .map_or(&[], |trail| &trail.spots)
+    }
+
+    fn shows(&self, agent: &str, opened: &Opened) -> bool {
+        match opened {
+            Opened::Kind(kind) => self.kind_of(agent) == *kind,
+            Opened::Item(key) => {
+                self.on_pages(agent)
+                    && (self.front_item(agent)).is_some_and(|item| item.key() == *key)
+            }
+            Opened::Artifact(_) | Opened::Page(_) => {
+                if !self.on_pages(agent) || self.front_item(agent).is_some() {
+                    return false;
+                }
+                match self.opening_artifacts.get(agent) {
+                    Some(opening) => *opened == Opened::Artifact(opening.id.clone()),
+                    None => {
+                        (self.displayed_page(agent)).is_some_and(|page| opened.is_in(page.tab()))
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_pages(&self, agent: &str) -> bool {
+        self.kinds.get(agent).copied().unwrap_or_default() == DeskKind::Pages
+    }
+
+    /// Drops the way back once the desk turns to anything `stays` does not hold for.
+    pub(super) fn leave_trail(&mut self, agent: &str, stays: impl FnOnce(Option<&Opened>) -> bool) {
+        if (self.trails.get(agent)).is_some_and(|trail| !stays(trail.to.as_ref())) {
+            self.trails.remove(agent);
+        }
+    }
+
+    /// Turns the desk to the browser tab the person picked in its strip.
+    pub(super) fn pick_page(&mut self, agent: &str, tab: &str, cx: &mut Context<Self>) {
+        let lent = self.projected.get(agent).into_iter().flatten();
+        let own = self
+            .strips
+            .get(agent)
+            .into_iter()
+            .flat_map(|strip| &strip.tabs);
+        let holds = (own.chain(lent.map(|lent| &lent.tab)))
+            .find(|held| held.id == tab)
+            .zip(self.trails.get(agent).and_then(|trail| trail.to.as_ref()))
+            .is_some_and(|(held, to)| to.is_in(held));
+        self.leave_trail(agent, |_| holds);
+        self.cancel_opening_artifact(agent, cx);
+        self.turn_to_pages(agent, cx);
+    }
+
+    /// Ties a way back still waiting for its tab to `tab`, or drops it when none opened.
+    fn lead_to(&mut self, agent: &str, tab: Option<String>, cx: &mut Context<Self>) {
+        let Some(trail) = self
+            .trails
+            .get_mut(agent)
+            .filter(|trail| trail.to.is_none())
+        else {
+            return;
+        };
+        match tab {
+            Some(tab) => trail.to = Some(Opened::Page(tab)),
+            None => {
+                self.trails.remove(agent);
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -54,7 +163,7 @@ impl Workbench {
         match self.stored_desk_kind(&agent, cx) {
             DeskKind::Tasks => vec![Spot::Work(agent)],
             DeskKind::Calls => {
-                let mut trail = desks.trails.get(&agent).cloned().unwrap_or_default();
+                let mut trail = desks.trail_of(&agent).to_vec();
                 trail.retain(|spot| matches!(spot, Spot::Work(_)));
                 let shown = (desks.call_pages.get(&agent)).and_then(|page| page.read(cx).shown());
                 trail.extend(shown.map(|id| Spot::Ask(id.to_owned())));
@@ -64,11 +173,30 @@ impl Workbench {
         }
     }
 
-    /// Notes how the person came to what `agent`'s desk is about to show.
-    pub(crate) fn note_trail(&self, agent: &str, cx: &mut Context<Self>) {
+    /// Notes how the person came to what `agent`'s desk is about to show, which is `to`, or a tab
+    /// that [`Self::lead_to_tab`] names later.
+    pub(crate) fn note_trail(&self, agent: &str, to: Option<Opened>, cx: &mut Context<Self>) {
         let trail = self.leaving.clone();
         self.desks
-            .update(cx, |desks, _| desks.set_trail(agent, trail));
+            .update(cx, |desks, _| desks.set_trail(agent, trail, to));
+    }
+
+    /// Ties the way back just noted to the tab `opening` ends in.
+    pub(super) fn lead_to_tab(
+        &self,
+        agent: &str,
+        opening: tokio::task::JoinHandle<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = agent.to_owned();
+        cx.spawn(async move |bench, cx| {
+            let tab = opening.await.ok().flatten();
+            let _ = bench.update(cx, |bench, cx| {
+                bench.read_strips(cx);
+                (bench.desks).update(cx, |desks, cx| desks.lead_to(&agent, tab, cx));
+            });
+        })
+        .detach();
     }
 
     /// The agent in front while something opens from its Work, or from an ask that Work opened,
@@ -90,7 +218,7 @@ impl Workbench {
                     && (self.call_at(id)).is_some_and(|(_, call)| call.state == CallState::Open)
             }
         };
-        let trail = self.desks.read(cx).trails.get(agent)?;
+        let trail = self.desks.read(cx).trail_of(agent);
         let at = trail.iter().rposition(leads)?;
         Some((at, trail.get(at)?.clone()))
     }
@@ -101,9 +229,10 @@ impl Workbench {
 
     /// Whether a Work led to what `agent`'s desk shows, straight or through its ask.
     pub(super) fn came_from_work(&self, agent: &str, cx: &App) -> bool {
-        (self.desks.read(cx).trails.get(agent))
-            .and_then(|trail| trail.first())
-            .is_some_and(|spot| matches!(spot, Spot::Work(_)))
+        matches!(
+            self.desks.read(cx).trail_of(agent).first(),
+            Some(Spot::Work(_))
+        )
     }
 
     /// The way back from the desk in sight, for the window's own Back.
@@ -123,8 +252,10 @@ impl Workbench {
         let Some((at, spot)) = self.way_back_at(agent, cx) else {
             return false;
         };
-        let mut trail =
-            (self.desks.update(cx, |desks, _| desks.trails.remove(agent))).unwrap_or_default();
+        let mut trail = (self.desks)
+            .update(cx, |desks, _| desks.trails.remove(agent))
+            .map(|trail| trail.spots)
+            .unwrap_or_default();
         trail.truncate(at);
         match spot {
             Spot::Work(of) => {

@@ -23,7 +23,7 @@ use super::downloads::downloaded;
 use super::engine::DeskPage;
 use super::render::{idle_blank, shown_address, view_of};
 use super::{
-    listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PlacedAgent,
+    listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Opened, Page, PlacedAgent,
     BLIND_FILL_BADGE_TTL, DESKS_SETTLE, DESK_WANTED_FOR, SIM_TAB,
 };
 use crate::agents::rows::AgentRow;
@@ -980,7 +980,7 @@ impl Workbench {
         if self.is_child_agent(agent) && matches!(kind, DeskKind::Calls | DeskKind::Tasks) {
             return;
         }
-        self.note_trail(agent, cx);
+        self.note_trail(agent, Some(Opened::Kind(kind)), cx);
         self.desks
             .update(cx, |desks, cx| desks.show_kind(agent, kind, cx));
         self.ensure_desk_open(agent, cx);
@@ -1034,8 +1034,9 @@ impl Workbench {
             };
             self.editors.update(cx, |editors, _| editors.reveal(at));
         }
-        self.note_trail(agent, cx);
-        self.put_on_desk(agent, DeskItem::File(path), true, cx);
+        let file = DeskItem::File(path);
+        self.note_trail(agent, Some(Opened::Item(file.key())), cx);
+        self.put_on_desk(agent, file, true, cx);
     }
 
     /// Opens the picture at `path` on the agent's desk under `title`, as an ask calls it.
@@ -1051,8 +1052,9 @@ impl Workbench {
                 desks.titles.insert(path.clone(), title.to_owned());
             });
         }
-        self.note_trail(agent, cx);
-        self.put_on_desk(agent, DeskItem::File(path), true, cx);
+        let file = DeskItem::File(path);
+        self.note_trail(agent, Some(Opened::Item(file.key())), cx);
+        self.put_on_desk(agent, file, true, cx);
     }
 
     /// Opens local files dropped onto `agent`'s desk, skipping plain folders and focusing the
