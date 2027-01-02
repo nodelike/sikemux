@@ -8,7 +8,7 @@ import java.util.Locale
 object CallWords {
     const val TAB_TITLE = "Asks"
     const val ARTIFACT = "Artifact"
-    const val IN_ARTIFACTS = "In Artifacts"
+    const val IN_ARTIFACTS = "In Library"
     const val NOTHING_WAITS = "Nothing waits on you."
     const val PICK = "pick"
     const val AGAINST_IT = "Against it:"

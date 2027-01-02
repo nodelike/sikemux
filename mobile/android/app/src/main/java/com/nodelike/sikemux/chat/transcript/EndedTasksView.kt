@@ -63,7 +63,7 @@ fun PageCardView(
     modifier: Modifier = Modifier,
 ) {
     if (pages.isEmpty()) return
-    val subtitle = "In Artifacts"
+    val subtitle = "In Library"
     val pageIds = remember(pages) { pages.map { it.id } }
     var previews by remember(core, pageIds, fileCache) {
         val initial: Map<String, ImageBitmap> =

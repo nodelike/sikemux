@@ -5,7 +5,7 @@ import kotlin.math.roundToLong
 object ArtifactWords {
     const val ARTIFACT = "Artifact"
     const val BACK = "Back"
-    const val SEARCH = "Search artifacts…"
+    const val SEARCH = "Search library"
     const val LOADING_LIST = "Loading artifacts…"
     const val LOADING_PAGE = "Loading artifact…"
     const val NONE_YET = "No artifacts yet."
