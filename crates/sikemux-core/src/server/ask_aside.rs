@@ -50,7 +50,7 @@ impl Asks {
         let folder = data_dir.map(|dir| dir.join(FOLDER));
         Self {
             log: MessageLog::in_folder(data_dir, FOLDER),
-            teammates: super::teammate_asks::Teammates::new(folder.as_deref()),
+            teammates: super::teammate_asks::Teammates::default(),
             folder,
             recent: Mutex::new(Vec::new()),
         }

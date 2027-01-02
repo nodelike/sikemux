@@ -229,9 +229,9 @@ impl Triggers {
 
     pub(crate) fn new(data_dir: Option<&std::path::Path>) -> Self {
         let kept = Kept::new(data_dir, FILE);
-        let saved: Saved = kept.load();
+        let saved = load_saved(&kept);
         let mirrored_kept = Kept::new(data_dir, MIRRORED_FILE);
-        let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
+        let mirrored = load_mirrored(&mirrored_kept);
         let parked = Mutex::new(park::index(&saved));
         let mail_state = super::mail::MailTriggerStore::new(data_dir);
         let dedupe = dedupe::DedupeStore::new(data_dir);
@@ -755,5 +755,70 @@ impl Triggers {
         agents.sort();
         agents.dedup();
         agents
+    }
+}
+
+fn is_legacy_mod_trigger(entry: &serde_json::Value) -> bool {
+    entry
+        .get("when")
+        .and_then(|when| when.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("mod")
+}
+
+fn load_saved(kept: &Kept) -> Saved {
+    let Some(mut value) = kept.load::<Option<serde_json::Value>>() else {
+        return Saved::default();
+    };
+    let mut pruned = false;
+    if let Some(list) = value
+        .get_mut("triggers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let before = list.len();
+        list.retain(|entry| !is_legacy_mod_trigger(entry));
+        pruned = list.len() != before;
+    }
+    match serde_json::from_value::<Saved>(value) {
+        Ok(saved) => {
+            if pruned {
+                kept.save(&saved);
+            }
+            saved
+        }
+        Err(error) => {
+            kept.set_aside(&error.to_string());
+            Saved::default()
+        }
+    }
+}
+
+fn load_mirrored(kept: &Kept) -> HashMap<String, Vec<ReplicatedTrigger>> {
+    let Some(mut value) = kept.load::<Option<serde_json::Value>>() else {
+        return HashMap::new();
+    };
+    let mut pruned = false;
+    if let Some(map) = value.as_object_mut() {
+        for list in map.values_mut() {
+            if let Some(items) = list.as_array_mut() {
+                let before = items.len();
+                items.retain(|entry| !is_legacy_mod_trigger(entry));
+                if items.len() != before {
+                    pruned = true;
+                }
+            }
+        }
+    }
+    match serde_json::from_value::<HashMap<String, Vec<ReplicatedTrigger>>>(value) {
+        Ok(mirrored) => {
+            if pruned {
+                kept.save(&mirrored);
+            }
+            mirrored
+        }
+        Err(error) => {
+            kept.set_aside(&error.to_string());
+            HashMap::new()
+        }
     }
 }

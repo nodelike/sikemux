@@ -2026,10 +2026,13 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
     if let Some(me) = my_member.as_deref() {
         use sikemux_drivers::policy::A2ATrustCeiling;
         use sikemux_view::peer_a2a::A2ATrustLevel;
-        if super::swarm_safety::is_a2a_blocked(core) {
+        if !shares::active(core, &item.body.org_id) || super::swarm_safety::is_a2a_blocked(core) {
             return;
         }
-        if !folder.is_empty() && super::teammate_asks::is_project_paused(core, &folder) {
+        if !folder.is_empty()
+            && (shares::paused(core, &folder)
+                || super::teammate_asks::is_project_paused(core, &folder))
+        {
             return;
         }
         let org_policy = super::exec_policy::resolve_org_policy(core, &item.body.org_id);
@@ -2162,7 +2165,6 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 ev.body.a2a_turn.unwrap_or(1),
                 effective_max_hops,
                 effective_max_turns,
-                pull_only,
             ) else {
                 continue;
             };

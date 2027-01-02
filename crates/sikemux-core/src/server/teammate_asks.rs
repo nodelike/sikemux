@@ -1,33 +1,22 @@
 //! Per-project Pause/Resume switch and inbound firewall controls for outside MCP callers and
 //! worker status pings. Same-org teammates are auto-trusted.
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
-use super::kept::Kept as KeptFile;
 use super::roster;
 use super::Core;
 use crate::server::parts::Parts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
 
-const FILE: &str = "teammates.json";
 const HOUR_MS: u64 = 60 * 60 * 1000;
 const PING_WINDOW_MS: u64 = 10 * 60 * 1000;
 const PING_BURST_CAP: usize = 3;
-
-#[derive(Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Kept {
-    #[serde(default)]
-    paused_projects: BTreeSet<String>,
-}
 
 #[derive(Default)]
 struct OutsideGate {
@@ -37,42 +26,18 @@ struct OutsideGate {
     ping_bursts: HashMap<String, Vec<u64>>,
 }
 
+#[derive(Default)]
 pub(crate) struct Teammates {
-    kept: Mutex<Kept>,
     outside_gate: Mutex<OutsideGate>,
 }
 
-impl Teammates {
-    pub(crate) fn new(data_dir: Option<&Path>) -> Self {
-        let file = KeptFile::new(data_dir, FILE);
-        let kept: Kept = file.load();
-        Self {
-            kept: Mutex::new(kept),
-            outside_gate: Mutex::default(),
-        }
-    }
-
-    pub(crate) fn is_project_paused(&self, project: &str) -> bool {
-        let norm = normalize_project_key(project);
-        let kept = self.kept.locked();
-        kept.paused_projects
-            .iter()
-            .any(|p| normalize_project_key(p) == norm)
-    }
-}
-
-fn normalize_project_key(project: &str) -> &str {
-    project.trim().trim_end_matches('/')
-}
-
 pub(crate) fn is_project_paused(core: &Core, project: &str) -> bool {
-    let teammates = &core.harness().mailbox.asks.teammates;
-    if teammates.is_project_paused(project) {
+    if super::shares::paused(core, project) {
         return true;
     }
     crate::server::board::project_at(core, project)
         .ok()
-        .is_some_and(|resolved| teammates.is_project_paused(&resolved))
+        .is_some_and(|resolved| super::shares::paused(core, &resolved))
 }
 
 pub(crate) struct OutsidePermit {

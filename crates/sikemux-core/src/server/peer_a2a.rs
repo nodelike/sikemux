@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use sikemux_accounts::peer::PeerAgentMessage;
 use sikemux_calls::messages::{MessageKind, MessageOutcome};
+use sikemux_drivers::policy::A2ATrustCeiling;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::peer_a2a::{A2AThreadState, A2ATrustLevel};
@@ -58,8 +59,6 @@ pub(crate) struct PeerThreadRecord {
     pub(crate) work_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) session_agent_id: Option<String>,
-    #[serde(default)]
-    pub(crate) queued_pull_count: usize,
 }
 
 fn default_max_hops() -> u8 {
@@ -158,9 +157,30 @@ pub(crate) fn is_verified_same_org_a2a_consult(core: &Core, taint: &ExternalChat
     if !shares::active(core, &taint.org_id) || super::swarm_safety::is_a2a_blocked(core) {
         return false;
     }
+    if shares::paused(core, &taint.bound_folder)
+        || super::teammate_asks::is_project_paused(core, &taint.bound_folder)
+    {
+        return false;
+    }
+    let Some(registry) = super::peer::known_registry(core) else {
+        return false;
+    };
+    let is_active_peer_member = registry.orgs.iter().any(|list| {
+        shares::orgs_equal(core, &list.org, &taint.org_id)
+            && list
+                .members
+                .iter()
+                .any(|m| m.id == taint.peer_member && !m.you)
+    });
+    if !is_active_peer_member {
+        return false;
+    }
     if exec_policy::resolve_org_policy(core, &taint.org_id)
         .as_ref()
-        .is_some_and(|policy| !policy.effective_a2a_enabled())
+        .is_some_and(|policy| {
+            !policy.effective_a2a_enabled()
+                || policy.effective_a2a_max_trust() == A2ATrustCeiling::PullOnly
+        })
     {
         return false;
     }
@@ -272,7 +292,6 @@ pub(crate) fn record_outbound_sent(
                 last_message: None,
                 work_id: None,
                 session_agent_id: None,
-                queued_pull_count: 0,
             });
         entry.turns_seen = entry.turns_seen.max(message.turn);
         entry.last_hop = message.hop;
@@ -318,7 +337,6 @@ pub(crate) fn record_inbound_received(
     incoming_turn: u8,
     incoming_max_hops: Option<u8>,
     incoming_max_turns: Option<u8>,
-    pull_only: bool,
 ) -> Result<InboundThreadUpdate, String> {
     let now = epoch_ms();
     let mut stored = core.peer().a2a.stored.locked();
@@ -355,7 +373,6 @@ pub(crate) fn record_inbound_received(
             last_message: None,
             work_id: Some(work_id.to_owned()),
             session_agent_id: None,
-            queued_pull_count: 0,
         });
     if let Some(cap) = incoming_max_hops {
         entry.max_hops = entry.max_hops.min(cap).clamp(1, HARD_MAX_HOPS);
@@ -388,9 +405,6 @@ pub(crate) fn record_inbound_received(
     }
     if entry.bound_folder.is_empty() && !bound_folder.is_empty() {
         entry.bound_folder = bound_folder.to_owned();
-    }
-    if pull_only {
-        entry.queued_pull_count = entry.queued_pull_count.saturating_add(1);
     }
     let update = InboundThreadUpdate {
         turn: entry.turns_seen,

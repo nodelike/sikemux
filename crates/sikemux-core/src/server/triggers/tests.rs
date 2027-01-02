@@ -2706,3 +2706,112 @@ async fn purge_org_project_isolates_colliding_multiserver_org_and_project_ids() 
         "Server B and unscoped folderless triggers must survive Server A purge"
     );
 }
+
+#[test]
+fn legacy_mod_triggers_are_pruned_without_wiping_active_triggers() {
+    let dir = tempfile::tempdir().unwrap();
+    let triggers_path = dir.path().join(FILE);
+    let mirrored_path = dir.path().join(MIRRORED_FILE);
+
+    std::fs::write(
+        &triggers_path,
+        serde_json::to_vec_pretty(&json!({
+            "nextId": 9,
+            "triggers": [
+                {
+                    "id": 1,
+                    "agentId": AGENT,
+                    "title": "Legacy mod trigger",
+                    "prompt": "old mod watch",
+                    "when": { "kind": "mod", "on": "crm" },
+                    "nextAt": null,
+                    "modWatch": { "mod": "crm", "collection": "leads" }
+                },
+                {
+                    "id": 2,
+                    "agentId": AGENT,
+                    "title": "Active periodic trigger",
+                    "prompt": "check status",
+                    "when": { "kind": "every", "seconds": 300 },
+                    "nextAt": 5_000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        &mirrored_path,
+        serde_json::to_vec_pretty(&json!({
+            "/project": [
+                {
+                    "forBoard": true,
+                    "title": "Legacy mirrored mod",
+                    "prompt": "old",
+                    "when": { "kind": "mod", "on": "crm" },
+                    "nextAt": null
+                },
+                {
+                    "forBoard": true,
+                    "title": "Active mirrored every",
+                    "prompt": "keep me",
+                    "when": { "kind": "every", "seconds": 300 },
+                    "nextAt": 5_000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let triggers = Triggers::new(Some(dir.path()));
+    {
+        let state = triggers.state.locked();
+        assert_eq!(state.next_id, 9);
+        assert_eq!(state.triggers.len(), 1);
+        assert_eq!(state.triggers[0].id, 2);
+        assert_eq!(state.triggers[0].when, TriggerWhen::Every { seconds: 300 });
+    }
+    {
+        let mirrored = triggers.mirrored.locked();
+        let list = mirrored
+            .get("/project")
+            .expect("project mirrored triggers survive");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Active mirrored every");
+        assert_eq!(list[0].when, TriggerWhen::Every { seconds: 300 });
+    }
+
+    // No `.unreadable-*` backup files should be created when pruning legacy mod triggers.
+    let unreadable: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".unreadable-"))
+        .collect();
+    assert!(
+        unreadable.is_empty(),
+        "valid files with legacy mod triggers must not be moved aside: {unreadable:?}"
+    );
+
+    // Cleaned files must be saved back to disk without the legacy `"mod"` entries.
+    let cleaned_triggers: Value =
+        serde_json::from_slice(&std::fs::read(&triggers_path).unwrap()).unwrap();
+    assert_eq!(cleaned_triggers["triggers"].as_array().unwrap().len(), 1);
+    assert_eq!(cleaned_triggers["triggers"][0]["when"]["kind"], "every");
+
+    let cleaned_mirrored: Value =
+        serde_json::from_slice(&std::fs::read(&mirrored_path).unwrap()).unwrap();
+    assert_eq!(cleaned_mirrored["/project"].as_array().unwrap().len(), 1);
+    assert_eq!(cleaned_mirrored["/project"][0]["when"]["kind"], "every");
+
+    // Genuinely corrupt JSON still falls back safely and moves aside to `.unreadable-*`.
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    std::fs::write(corrupt_dir.path().join(FILE), b"{ not valid json").unwrap();
+    let corrupt = Triggers::new(Some(corrupt_dir.path()));
+    assert!(corrupt.state.locked().triggers.is_empty());
+    assert!(std::fs::read_dir(corrupt_dir.path())
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().contains(".unreadable-")));
+}

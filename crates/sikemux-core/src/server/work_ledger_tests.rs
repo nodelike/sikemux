@@ -738,6 +738,7 @@ async fn p0_5_inbound_a2a_auto_trusts_same_org_and_records_thread() {
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -1024,6 +1025,7 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -1203,7 +1205,6 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
         2,
         Some(5),
         Some(5),
-        false,
     )
     .is_err());
     assert!(crate::server::peer_a2a::record_inbound_received(
@@ -1220,7 +1221,6 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
         2,
         Some(5),
         Some(5),
-        false,
     )
     .is_err());
 
@@ -1417,6 +1417,7 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
     });
 
     // 1) 255u8 turn cap trips cleanly in both `record_inbound_received` and `prepare_outbound_thread`.
+    set_test_org_active(&core, "org_acme", true);
     let first = crate::server::peer_a2a::record_inbound_received(
         &core,
         "a2a-255-cap",
@@ -1431,7 +1432,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
         255,
         Some(128),
         Some(255),
-        false,
     )
     .expect("turn 255 should be accepted");
     assert_eq!(first.turn, 255);
@@ -1466,7 +1466,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
             255,
             Some(128),
             Some(255),
-            false,
         )
         .is_err(),
         "inbound turn 256 MUST trip at DEFAULT_MAX_TURNS = 255"
@@ -1493,7 +1492,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
         1,
         Some(20),
         Some(20),
-        false,
     )
     .unwrap();
     assert_eq!(t1.max_turns, 20);
@@ -1511,7 +1509,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
         2,
         Some(20),
         Some(20),
-        false,
     )
     .unwrap();
     assert_eq!(t2.turn, 2);
@@ -1531,7 +1528,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
             3,
             Some(20),
             Some(2),
-            false,
         )
         .is_err(),
         "tightened org policy max_turns MUST clamp existing thread and trip"
@@ -1699,6 +1695,7 @@ async fn p1_2_concurrent_append_gap_keeps_contiguous_last_synced_seq_and_deliver
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -2590,6 +2587,7 @@ async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_auto_t
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -2968,6 +2966,7 @@ async fn audit_p0_1_deliverable_materialization_isolates_page_id_preserves_local
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -3478,6 +3477,7 @@ async fn audit_p1_3_blocks_self_you_spoofing_and_verifies_authenticated_actors()
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -3968,6 +3968,7 @@ async fn audit_r2_p1_1_decision_requester_rejects_injected_decision_without_matc
 
     let tmp = tempfile::tempdir().unwrap();
     let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    set_test_org_active(&core, "org_acme", true);
     core.peer().set_registry_for_test(ShareRegistry {
         orgs: vec![OrgShareList {
             org: "org_acme".into(),
@@ -4573,5 +4574,364 @@ async fn audit_r2_p2_2_cas_retry_aborts_without_appending_when_decision_already_
     assert_eq!(
         server_item.latest_event_seq, 2,
         "aborted CAS retry must not append a spurious DecisionAnswered event"
+    );
+}
+
+fn set_test_org_active(core: &crate::server::Core, org_id: &str, active: bool) {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    core.servers().primary().account.stand_in(AccountInfo {
+        name: Some("Tester".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        orgs: vec![AccountOrg {
+            id: org_id.into(),
+            name: "Acme".into(),
+            role: OrgRole::Member,
+            active,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+    });
+}
+
+#[tokio::test]
+async fn audit_round2_same_org_a2a_consult_and_inbound_security_gates() {
+    use std::collections::{BTreeSet, HashMap};
+
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::account::OrgAutonomyPolicyRecord;
+    use crate::server::parts::Parts;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::space::taint::{ExternalChatTaint, ExternalTaintScope};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+    use sikemux_view::peer_a2a::A2ATrustLevel;
+    use sikemux_wire::protocol::BuildIdentity;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_folder = project_dir.path().to_string_lossy().into_owned();
+
+    // Pre-seed stale `agent-asks/teammates.json` with `pausedProjects` to prove it no longer
+    // causes permanent lockout after `teammateAsking` removal.
+    let asks_dir = tmp.path().join("agent-asks");
+    std::fs::create_dir_all(&asks_dir).unwrap();
+    std::fs::write(
+        asks_dir.join("teammates.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "pausedProjects": [project_folder.clone()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Pre-seed legacy `peer-threads.json` with `"queuedPullCount"` to prove backwards-safe load.
+    std::fs::write(
+        tmp.path().join("peer-threads.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "threads": {
+                "a2a-legacy-pull": {
+                    "threadId": "a2a-legacy-pull",
+                    "scopeId": "org:org_acme",
+                    "orgId": "org_acme",
+                    "peerMember": "mem_alice",
+                    "boundFolder": project_folder.clone(),
+                    "turnsSeen": 1,
+                    "lastHop": 1,
+                    "queuedPullCount": 4
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
+    assert!(
+        core.peer().a2a.thread_record("a2a-legacy-pull").is_some(),
+        "legacy peer-threads.json with queuedPullCount must deserialize cleanly"
+    );
+
+    let project = add_project(&core, AddProjectParams::at(project_dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let project_scope = super::org_project_scope_id("org_acme", "proj_1");
+    let set_link_paused = |paused: bool| {
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == project.id) {
+                    p.org_project = Some(OrgProjectLink {
+                        org_id: "org_acme".into(),
+                        org_name: Some("Acme".into()),
+                        org_logo: None,
+                        org_project_id: "proj_1".into(),
+                        slug: "repo".into(),
+                        role: ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: GitPermission::Write,
+                        org_sync_state: OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: None,
+                        via_break_glass: false,
+                        vault_epoch: None,
+                        last_synced_at: None,
+                        discoverable: false,
+                        paused,
+                        pending_server_move: None,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_link_paused(false);
+    set_test_org_active(&core, "org_acme", true);
+
+    // Stale `teammates.json` `pausedProjects` must NOT pause the project when `OrgProjectLink.paused == false`.
+    assert!(
+        !crate::server::teammate_asks::is_project_paused(&core, &folder),
+        "stale teammates.json pausedProjects must not permanently lock out A2A"
+    );
+
+    let make_registry = |include_alice: bool| ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: "org_acme".into(),
+            members: {
+                let mut members = vec![ShareMember {
+                    id: "mem_bob".into(),
+                    name: "Bob".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec!["dev_bob".into()]),
+                }];
+                if include_alice {
+                    members.push(ShareMember {
+                        id: "mem_alice".into(),
+                        name: "Alice".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(true),
+                        hosts: Some(vec!["dev_alice".into()]),
+                    });
+                }
+                members
+            },
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    };
+    core.peer().set_registry_for_test(make_registry(true));
+
+    let taint = ExternalChatTaint {
+        scope: ExternalTaintScope::SameOrg,
+        org_id: "org_acme".into(),
+        project_scope: project_scope.clone(),
+        bound_folder: folder.clone(),
+        thread_id: "a2a-consult-1".into(),
+        peer_member: "mem_alice".into(),
+        marked_at: 1_700_000_000_000,
+        permanent: false,
+        trust_level: Some(A2ATrustLevel::DirectChief),
+    };
+
+    // Baseline: active org, unpaused project, active non-self peer, default policy -> allowed.
+    assert!(crate::server::peer_a2a::is_verified_same_org_a2a_consult(
+        &core, &taint
+    ));
+
+    // (a) Offboarded/removed peer member is immediately denied consult tools.
+    core.peer().set_registry_for_test(make_registry(false));
+    assert!(
+        !crate::server::peer_a2a::is_verified_same_org_a2a_consult(&core, &taint),
+        "removed/offboarded peer member must be denied same-org consult tools"
+    );
+    // Self-member (`you: true`) must also never pass peer consult verification.
+    let self_taint = ExternalChatTaint {
+        peer_member: "mem_bob".into(),
+        ..taint.clone()
+    };
+    assert!(
+        !crate::server::peer_a2a::is_verified_same_org_a2a_consult(&core, &self_taint),
+        "self member must not pass peer consult check"
+    );
+    core.peer().set_registry_for_test(make_registry(true));
+    assert!(crate::server::peer_a2a::is_verified_same_org_a2a_consult(
+        &core, &taint
+    ));
+
+    // (b) Live policy downgrade to `PullOnly` revokes consult tools for an already-tainted agent.
+    let set_a2a_policy = |ceiling: &str| {
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::from([(
+                "org_acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org_acme".into(),
+                    org_name: "Acme".into(),
+                    a2a_enabled: Some(true),
+                    a2a_max_trust: Some(ceiling.into()),
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
+    };
+    set_a2a_policy("pull_only");
+    assert!(
+        !crate::server::peer_a2a::is_verified_same_org_a2a_consult(&core, &taint),
+        "live PullOnly policy downgrade must revoke consult tools for an already-tainted agent"
+    );
+    set_a2a_policy("direct_chief");
+    assert!(crate::server::peer_a2a::is_verified_same_org_a2a_consult(
+        &core, &taint
+    ));
+
+    let make_a2a_item = |work_id: &str, thread_id: &str| SyncedWorkItem {
+        work_id: work_id.into(),
+        server_id: "cloud".into(),
+        scope_id: project_scope.clone(),
+        creator_user_id: "user_alice".into(),
+        epoch: 1,
+        version: 1,
+        etag: format!("\"wl:{work_id}:1\""),
+        last_synced_seq: 1,
+        last_reconciled_a2a_seq: 0,
+        reconciled_a2a_seqs_above_watermark: BTreeSet::new(),
+        updated_at_ms: 1_700_000_050_000,
+        body: WorkLedgerItemBody {
+            schema_version: 1,
+            title: "Inbound security gate test".into(),
+            summary: String::new(),
+            status: WorkLedgerStatus::Open,
+            lifecycle: WorkLifecycle::Finite,
+            scope_id: project_scope.clone(),
+            org_id: "org_acme".into(),
+            project_key: Some("proj_1".into()),
+            project_name: Some("Repo".into()),
+            created_by: WorkActor {
+                member_id: "mem_alice".into(),
+                user_id: Some("user_alice".into()),
+                name: "Alice".into(),
+                agent: Some("Chief".into()),
+            },
+            owner: None,
+            participants: Vec::new(),
+            group: None,
+            stage: None,
+            files: Vec::new(),
+            decisions: Vec::new(),
+            deliverables: Vec::new(),
+            created_at_ms: 1_700_000_050_000,
+            updated_at_ms: 1_700_000_050_000,
+        },
+        events: vec![SyncedWorkEvent {
+            event_id: format!("evt_{work_id}"),
+            seq: 1,
+            epoch: 1,
+            actor_user_id: "user_alice".into(),
+            actor_device_id: Some("dev_alice".into()),
+            created_at_ms: 1_700_000_050_000,
+            body: WorkLedgerEventBody {
+                schema_version: 1,
+                kind: WorkLedgerEventKind::A2aMessage,
+                actor: WorkActor {
+                    member_id: "mem_alice".into(),
+                    user_id: Some("user_alice".into()),
+                    name: "Alice".into(),
+                    agent: Some("Chief".into()),
+                },
+                summary: "Ping".into(),
+                text: Some("Ping".into()),
+                status: None,
+                decision_id: None,
+                answer_label: None,
+                answer_note: None,
+                deliverable: None,
+                a2a_thread_id: Some(thread_id.into()),
+                a2a_to_agent: Some("Chief".into()),
+                a2a_to_member: Some("mem_bob".into()),
+                a2a_hop: Some(1),
+                a2a_turn: Some(1),
+                a2a_max_hops: Some(5),
+                a2a_max_turns: Some(5),
+                created_at_ms: 1_700_000_050_000,
+            },
+        }],
+    };
+
+    // (c1) Inactive org blocks both consult tools and inbound A2A dispatch.
+    set_test_org_active(&core, "org_acme", false);
+    assert!(!crate::server::peer_a2a::is_verified_same_org_a2a_consult(
+        &core, &taint
+    ));
+    let inactive_item = make_a2a_item("wk_inactive_org", "a2a-inactive-org");
+    reconcile_synced_item_into_core(&core, &inactive_item).await;
+    assert!(
+        core.peer().a2a.thread_record("a2a-inactive-org").is_none(),
+        "inactive org must block inbound A2A dispatch"
+    );
+    set_test_org_active(&core, "org_acme", true);
+
+    // (c2) Paused OrgProjectLink blocks both consult tools and inbound A2A dispatch.
+    set_link_paused(true);
+    assert!(crate::server::shares::paused(&core, &folder));
+    assert!(crate::server::teammate_asks::is_project_paused(
+        &core, &folder
+    ));
+    assert!(
+        !crate::server::peer_a2a::is_verified_same_org_a2a_consult(&core, &taint),
+        "paused project must block same-org consult tools"
+    );
+    let paused_item = make_a2a_item("wk_paused_proj", "a2a-paused-proj");
+    assert_eq!(
+        super::local_folder_for_item(&core, &paused_item).as_deref(),
+        Some(folder.as_str()),
+        "test fixture must resolve to the paused local project folder"
+    );
+    reconcile_synced_item_into_core(&core, &paused_item).await;
+    assert!(
+        core.peer().a2a.thread_record("a2a-paused-proj").is_none(),
+        "paused project must block inbound A2A dispatch"
+    );
+
+    // Unpausing restores both consult tools and inbound A2A dispatch.
+    set_link_paused(false);
+    assert!(!crate::server::teammate_asks::is_project_paused(
+        &core, &folder
+    ));
+    assert!(crate::server::peer_a2a::is_verified_same_org_a2a_consult(
+        &core, &taint
+    ));
+    let active_item = make_a2a_item("wk_active_proj", "a2a-active-proj");
+    reconcile_synced_item_into_core(&core, &active_item).await;
+    assert!(
+        core.peer().a2a.thread_record("a2a-active-proj").is_some(),
+        "unpaused active project must accept inbound A2A dispatch"
+    );
+
+    // PullOnly inbound A2A still records the fail-closed mailbox.log audit entry.
+    set_a2a_policy("pull_only");
+    let pull_only_item = make_a2a_item("wk_pull_only", "a2a-pull-only");
+    reconcile_synced_item_into_core(&core, &pull_only_item).await;
+    let logged = core.harness().mailbox.log.read(&folder, 10);
+    assert!(
+        logged.iter().any(|entry| entry.to == "pull_only"),
+        "PullOnly inbound A2A must still write fail-closed mailbox.log audit entry"
     );
 }
