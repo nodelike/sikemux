@@ -66,7 +66,7 @@ fn mend_prose(source: &str) -> String {
             .count()
     };
     while let Some(&byte) = bytes.get(at) {
-        if byte == b'\\' {
+        if byte == b'\\' && code.is_none() {
             at += 1;
             if at < bytes.len() {
                 at += char_len(at);
@@ -260,5 +260,15 @@ mod tests {
     #[test]
     fn emphasis_closed_inside_an_open_link() {
         super::mend("*a **[b** c");
+    }
+
+    #[test]
+    fn backslash_inside_inline_code_does_not_escape_closing_backticks() {
+        assert_eq!(super::mend("path `C:\\` ok"), None);
+        assert_eq!(
+            super::mend("`Ctrl+\\`` switchers"),
+            Some("`Ctrl+\\`` switchers`".to_owned())
+        );
+        assert_eq!(super::mend("literal \\`not code"), None);
     }
 }
