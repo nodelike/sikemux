@@ -636,7 +636,7 @@ jobs:
       needs.changes.outputs.mac_route == 'orchestrator' &&
       (needs.changes.outputs.gpui == 'true' || needs.changes.outputs.helpers == 'true' || needs.changes.outputs.simulator == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:

@@ -2,13 +2,13 @@ name: Nightly
 run-name: Nightly
 
 # Starts Release on the newest commit of main that passed CI at most every 6 hours (or immediately
-# via workflow_dispatch / scripts/nightly.sh now). When a Release or push CI run on main fails only
-# because GitHub never assigned a runner, reruns only its failed jobs up to a bound.
+# via workflow_dispatch / scripts/nightly.sh now). When a Release, push CI, or push Mobile CI run
+# on main fails only because GitHub never assigned a runner, reruns only its failed jobs up to a bound.
 on:
   schedule:
     - cron: "7 * * * *"
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI, Release, Mobile CI]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -35,6 +35,8 @@ jobs:
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' &&
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')) ||
+      (github.event.workflow_run.name == 'Mobile CI' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'failure') ||
       (github.event.workflow_run.name == 'Release' &&
       (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure' ||
       github.event.workflow_run.conclusion == 'cancelled'))
@@ -72,6 +74,22 @@ jobs:
             else
               echo "Leaving CI run $ci_id red (attempt $ci_attempt/$MAX_ATTEMPTS)" >>"$GITHUB_STEP_SUMMARY"
             fi
+          fi
+
+          mobile_ci_row="$(gh api "repos/$GH_REPO/actions/workflows/mobile-ci.yml/runs?branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] // empty | select(.status == "completed" and .conclusion == "failure") | "\(.id) \(.run_attempt) \(.path) \(.head_sha)"')"
+          if [[ -n "$mobile_ci_row" ]]; then
+            read -r mci_id mci_attempt mci_path mci_sha <<<"$mobile_ci_row"
+            if (( mci_attempt < MAX_ATTEMPTS )) && scripts/is-runner-shortage.sh "$mci_id" "$mci_attempt" "$mci_path" "$mci_sha"; then
+              gh api -X POST "repos/$GH_REPO/actions/runs/$mci_id/rerun-failed-jobs"
+              echo "Reran failed jobs of Mobile CI run $mci_id (attempt $((mci_attempt + 1))/$MAX_ATTEMPTS) after runner shortage" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "Leaving Mobile CI run $mci_id red (attempt $mci_attempt/$MAX_ATTEMPTS)" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" == workflow_run && "$TRIGGER_WORKFLOW" == "Mobile CI" ]]; then
+            exit 0
           fi
 
           if [[ "$EVENT_NAME" == workflow_run && "$TRIGGER_WORKFLOW" == CI && "$TRIGGER_CONCLUSION" != success ]]; then

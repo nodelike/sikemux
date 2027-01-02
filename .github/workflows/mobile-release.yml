@@ -104,19 +104,63 @@ jobs:
           fi
 
           mobile_latest_row="$(gh api "repos/$GH_REPO/actions/workflows/mobile-ci.yml/runs?branch=main&event=push&per_page=1" \
-            --jq '.workflow_runs[0] // empty | "\(.head_sha) \(.status) \(.conclusion // "")"')"
+            --jq '.workflow_runs[0] // empty | "\(.id) \(.run_attempt) \(.head_sha) \(.status) \(.conclusion // "")"')"
+          mobile_latest_id=""
+          mobile_latest_attempt=""
+          mobile_latest_sha=""
           mobile_latest_status=""
           mobile_latest_conclusion=""
           if [[ -n "$mobile_latest_row" ]]; then
-            read -r _ mobile_latest_status mobile_latest_conclusion <<<"$mobile_latest_row"
+            read -r mobile_latest_id mobile_latest_attempt mobile_latest_sha mobile_latest_status mobile_latest_conclusion <<<"$mobile_latest_row"
           fi
           mobile_green="$(gh api "repos/$GH_REPO/actions/workflows/mobile-ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
             --jq '.workflow_runs[0].head_sha // empty')"
           ci_green="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
             --jq '.workflow_runs[0].head_sha // empty')"
 
+          mobile_latest_ok=0
+          if [[ "$mobile_latest_status" == completed && "$mobile_latest_conclusion" == success ]]; then
+            mobile_latest_ok=1
+          elif [[ "$mobile_latest_status" == completed && "$mobile_latest_conclusion" == failure && -n "$mobile_green" && -n "$mobile_latest_id" ]]; then
+            # GitHub's macos-26 runner can drop Mobile CI's iOS job before step 1 while Android
+            # passes. Only advance past that run when zero iOS or shared-mobile files changed
+            # since the last full green Mobile CI run; iOS/shared changes always wait for iOS CI.
+            jobs_json="$(gh api "repos/$GH_REPO/actions/runs/$mobile_latest_id/attempts/$mobile_latest_attempt/jobs?per_page=100" 2>/dev/null || true)"
+            ios_starved_only="$(jq -r '
+              (.jobs // []) as $jobs |
+              if ($jobs | length) == 0 then "false"
+              elif (
+                ($jobs | any(.name == "Check and build the Android app" and .conclusion == "success")) and
+                ($jobs | any(.name == "Build the iPhone app" and .conclusion == "cancelled" and ((.runner_name // "") == "") and ((.steps | length) == 0))) and
+                ($jobs | all(
+                  .conclusion == "success" or
+                  .conclusion == "skipped" or
+                  (.name == "Build the iPhone app" and .conclusion == "cancelled" and ((.runner_name // "") == "") and ((.steps | length) == 0))
+                ))
+              ) then "true" else "false" end
+            ' <<<"$jobs_json" 2>/dev/null || echo "false")"
+            if [[ "$ios_starved_only" == true ]]; then
+              compare_json="$(gh api "repos/$GH_REPO/compare/$mobile_green...$mobile_latest_sha" 2>/dev/null || true)"
+              ios_untouched="$(jq -r '
+                if (.status == "ahead" or .status == "identical") and (.files != null) and ((.files | length) < 300) then
+                  if ([.files[].filename | select(
+                    (startswith("mobile/") and (startswith("mobile/android/") | not)) or
+                    test("^(crates/sikemux-(mobile|client|crypto|wire|view|calls|markdown)/|crates/sikemux-plugin-api/src/(codehost/mod|error)\\.rs$|crates/sikemux-corekit/src/fuzzy\\.rs$|crates/sikemux-core/src/assets/agent-catalog\\.json$|patches/|Cargo\\.(toml|lock)$|rust-toolchain\\.toml$|shared/|helpers/notch/(Sources/NotchKit/|settings\\.json$|Fonts/)|scripts/(install-xcodegen\\.sh$|generate-wire-types\\.mjs$|generate-notch-(icons|sources)\\.mjs$|wire/|lib/)|brand/mark/|app/assets/icons/|packaging/icons/|server/protocol/(src/release\\.json$|vectors/)|\\.github/actions/setup-(rust|sccache|xcode-ios)/)")
+                  )] | length) == 0 then "true" else "false" end
+                else "false" end
+              ' <<<"$compare_json" 2>/dev/null || echo "false")"
+              if [[ "$ios_untouched" == true ]]; then
+                mobile_green="$mobile_latest_sha"
+                mobile_latest_ok=1
+                echo "Mobile CI run $mobile_latest_id on $mobile_latest_sha passed Android while iOS never acquired a runner, and no iOS/shared-mobile files changed since prior green Mobile CI; treating $mobile_latest_sha as eligible" >>"$GITHUB_STEP_SUMMARY"
+              else
+                echo "Mobile CI run $mobile_latest_id on $mobile_latest_sha lost its iOS runner and iOS/shared-mobile files changed since $mobile_green; waiting for a green iOS check" >>"$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+
           candidate="$mobile_green"
-          if [[ "$mobile_latest_status" == completed && "$mobile_latest_conclusion" == success && -n "$ci_green" ]]; then
+          if (( mobile_latest_ok )) && [[ -n "$ci_green" ]]; then
             if [[ -z "$mobile_green" ]] || [[ "$(gh api "repos/$GH_REPO/compare/$mobile_green...$ci_green" --jq .status)" == ahead ]]; then
               candidate="$ci_green"
             fi
@@ -133,6 +177,49 @@ jobs:
             --jq '[.files[].filename | select(startswith(".github/workflows/"))] | join(", ")')"
           if [[ -n "$behind_workflows" ]]; then
             echo "Waiting for CI on main's change to $behind_workflows; $candidate can't be tagged" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Never loop automatically on a SHA whose non-cancelled nightly Mobile release run
+          # already failed (avoiding repeated 12h retries and burned mobile-claim-* build numbers).
+          # Manual workflow_dispatch or a new green commit on main always triggers the next run.
+          release_runs="$(gh api "repos/$GH_REPO/actions/workflows/mobile-release.yml/runs?per_page=30")"
+          failed_same_row="$(jq -r --arg sha "$candidate" --arg self "$GITHUB_RUN_ID" '
+            [.workflow_runs[] |
+              select(
+                (.id | tostring) != $self and
+                (.event == "schedule" or .event == "workflow_dispatch" or .event == "workflow_run") and
+                .status == "completed" and
+                (.conclusion == "failure" or .conclusion == "timed_out") and
+                (((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) == $sha)
+              )
+            ] | sort_by(.created_at) | last // empty |
+            "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
+          ' <<<"$release_runs")"
+          if [[ -z "$failed_same_row" ]]; then
+            claimed_tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/mobile-claim-" 2>/dev/null \
+              | jq -r --arg sha "$candidate" '[.[] | select(.object.sha == $sha) | .ref | sub("^refs/tags/"; "")] | last // empty' || true)"
+            if [[ -n "$claimed_tag" ]]; then
+              candidate_date="$(gh api "repos/$GH_REPO/commits/$candidate" --jq '.commit.committer.date // empty' 2>/dev/null || true)"
+              failed_same_row="$(jq -r --arg self "$GITHUB_RUN_ID" --arg since "$candidate_date" '
+                [.workflow_runs[] |
+                  select(
+                    (.id | tostring) != $self and
+                    .event == "schedule" and
+                    .status == "completed" and
+                    (.conclusion == "failure" or .conclusion == "timed_out") and
+                    ($since == "" or .created_at >= $since)
+                  )
+                ] | sort_by(.created_at) | last // empty |
+                "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
+              ' <<<"$release_runs")"
+            fi
+          fi
+          if [[ -n "$failed_same_row" ]]; then
+            read -r failed_same_id failed_same_attempt failed_same_conclusion failed_same_url <<<"$failed_same_row"
+            msg="Skipping automatic mobile nightly for $candidate: Mobile release run $failed_same_id (attempt $failed_same_attempt, $failed_same_conclusion${failed_same_url:+, $failed_same_url}) already failed on this exact SHA. Push a new green commit to main or trigger workflow_dispatch to retry."
+            echo "::notice::$msg"
+            echo "$msg" >>"$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -561,7 +648,7 @@ jobs:
   ios-orchestrate:
     name: Build and sign iOS (sikemux-release)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     needs: [plan, keep-workflows]
     if: ${{ !cancelled() && needs.plan.outputs.channel == 'nightly' && needs.plan.outputs.mac_route == 'orchestrator' }}
     steps:

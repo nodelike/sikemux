@@ -2,12 +2,14 @@
 # Dispatch a macOS desktop release, macOS release checks, or iOS release build to
 # private sikemux/sikemux-release, hand off the planned version/notes via an ephemeral
 # draft release when needed, wait for completion (cancelling and retrying on cloud if
-# the own Mac runner stalls in queue >1500s), and download final desktop artifacts when
-# --kind desktop.
+# the own Mac runner stalls in queue >1500s or goes offline/missing while queued), and
+# download final desktop artifacts when --kind desktop.
 set -euo pipefail
 
 ORCHESTRATOR_REPO="${ORCHESTRATOR_REPO:-sikemux/sikemux-release}"
+HOST_RUNNER_NAME="${HOST_RUNNER_NAME:-sikemux-mac-host}"
 HOST_QUEUE_TIMEOUT_SECONDS="${HOST_QUEUE_TIMEOUT_SECONDS:-1500}"
+HOST_PROBE_INTERVAL_SECONDS="${HOST_PROBE_INTERVAL_SECONDS:-60}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-10}"
 
 KIND=""
@@ -128,6 +130,25 @@ fi
 
 PREV_RUN_ID=""
 
+check_host_runner_state() {
+  local response
+  response="$(gh api "repos/$ORCHESTRATOR_REPO/actions/runners" 2>/dev/null || true)"
+  [[ -n "$response" ]] || { echo "unknown"; return 0; }
+  jq -r --arg name "$HOST_RUNNER_NAME" '
+    if (.runners | type) != "array" then "unknown"
+    else
+      .runners
+      | map(select(.name == $name or ((.labels // []) | any(.name == $name))))
+      | first
+      | if . == null then "missing"
+        elif .status == "online" and (.busy | not) then "ready"
+        elif .status == "online" and .busy then "busy"
+        else "offline"
+        end
+    end
+  ' <<<"$response" 2>/dev/null || echo "unknown"
+}
+
 dispatch_and_wait() {
   local mode="$1"
   local dispatch_args=(
@@ -188,6 +209,7 @@ dispatch_and_wait() {
   fi
 
   local host_queued_since=""
+  local last_host_probe_at=0
   while :; do
     local state_row run_status run_conclusion
     state_row="$(gh api "repos/$ORCHESTRATOR_REPO/actions/runs/$run_id" \
@@ -259,14 +281,26 @@ dispatch_and_wait() {
         now="$(date +%s)"
         if [[ -z "$host_queued_since" ]]; then
           host_queued_since="$now"
+          last_host_probe_at="$now"
         elif (( now - host_queued_since >= HOST_QUEUE_TIMEOUT_SECONDS )); then
-          echo "::warning::Job '$queued_host_job' stayed queued on sikemux-mac-host for ${HOST_QUEUE_TIMEOUT_SECONDS}s; cancelling run $run_id and failing over to $CLOUD_RUNNER"
+          echo "::warning::Job '$queued_host_job' stayed queued on $HOST_RUNNER_NAME for ${HOST_QUEUE_TIMEOUT_SECONDS}s; cancelling run $run_id and failing over to $CLOUD_RUNNER"
           gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
           ACTIVE_RUN_ID=""
           return 42
+        elif (( now - last_host_probe_at >= HOST_PROBE_INTERVAL_SECONDS )); then
+          last_host_probe_at="$now"
+          local runner_state
+          runner_state="$(check_host_runner_state)"
+          if [[ "$runner_state" == "offline" || "$runner_state" == "missing" ]]; then
+            echo "::warning::Host runner $HOST_RUNNER_NAME is $runner_state while job '$queued_host_job' is queued; cancelling run $run_id and failing over to $CLOUD_RUNNER"
+            gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
+            ACTIVE_RUN_ID=""
+            return 42
+          fi
         fi
       else
         host_queued_since=""
+        last_host_probe_at=0
       fi
     fi
 

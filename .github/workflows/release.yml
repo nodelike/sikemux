@@ -4,7 +4,7 @@ run-name: Release ${{ github.event_name == 'workflow_dispatch' && format('nightl
 # A stable release starts from a v* tag, which only the owner may push, and publishes a candidate
 # that only the staff feed serves; the Ship workflow makes it stable once it soaked there. A
 # nightly is a commit of main that passed CI, which the Nightly workflow starts here at most every
-# 50 minutes (or on demand); it goes to the staff feed at once and to nightly after a soak.
+# 6 hours (or on demand); it goes to the staff feed at once and to nightly after a soak.
 on:
   push:
     tags: ["v*"]
@@ -346,8 +346,8 @@ jobs:
       skip_macos: ${{ needs.plan.outputs.mac_route == 'orchestrator' }}
 
   # Dispatches remaining macOS checks immediately once pushed-checks resolves (in parallel
-  # with mac-orchestrate). Reuses sikemux-mac-host if idle or routes straight to Blacksmith
-  # if own Mac is busy building the release.
+  # with mac-orchestrate). Reuses sikemux-mac-host (queueing when busy, failing over to
+  # Blacksmith on offline/timeout).
   mac-checks:
     name: macOS checks (sikemux-release)
     needs: [plan, pushed-checks]
@@ -359,7 +359,7 @@ jobs:
       needs.pushed-checks.outputs.promotion_fast != 'true' &&
       needs.pushed-checks.outputs.macos_passed != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -543,7 +543,7 @@ jobs:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.mac_route == 'orchestrator' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:
