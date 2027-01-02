@@ -379,9 +379,10 @@ made for other apps.
   heads the turn's work in the transcript and live work folds as settled work does: shut
   until pressed, and work that a reply, a steer or a mid-turn message cuts off keeps a line
   of its own. The matrix honors reduced motion and sleeps at 0 Hz when settled.
-- Under the live line in `Quiet` stands the live window: the trace's own rows, held to 116
-  tall from the first thought, so the chat above never moves while work streams. New lines
-  come in from its foot at 96 to 260 points a second and fade out over 26 at its head. When
+- Under the live line in `Quiet` stands the live window: the trace's own rows, as tall as
+  they are, with no blank room under them. It grows with each new line to 116 tall and stays
+  there, so from then on the chat above never moves while work streams. New lines come in
+  from its foot at 96 to 260 points a second and fade out over 26 at its head. When
   more than two windows of work wait, the page fades out, the newest fades in as it rises 6,
   and each stays 0.8 s. Rows in it do not open, though a file's name is still a link. Pressing
   the line springs it open onto the whole trace. When the reply starts, the line settles and

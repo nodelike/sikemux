@@ -1,0 +1,31 @@
+# The live window growing with its work: one call, then three, then past its cap, where it stays
+# one height and fades at its head. By night, then by day.
+stage 1440 900
+window 1440 900
+replies live-window-size.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Fix the cart tests"
+say "Run the cart tests and fix what fails."
+settle 5
+snap live-window-one-row
+settle 9
+snap live-window-three-rows
+settle 14
+snap live-window-full
+prefer themeId aura-day
+settle 1.5
+snap live-window-full-light
+chat Wren
+title "Cart tests again"
+say "Run the cart tests once more."
+settle 4
+front Wren
+settle 1
+snap live-window-one-row-light
+settle 9
+snap live-window-three-rows-light

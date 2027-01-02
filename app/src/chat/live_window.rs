@@ -1,7 +1,8 @@
 //! The window under `Working` that a running turn's work streams through in `Quiet`: the rows
-//! its trace would draw, held to one height, so nothing above or under it moves. New lines are
-//! let in from its foot at a pace that can be read, and work that comes faster than that turns
-//! a page at a time instead. Only this view is drawn again on a frame, and only while it moves.
+//! its trace would draw, as tall as they are up to a cap, past which nothing above or under it
+//! moves. New lines are let in from its foot at a pace that can be read, and work that comes
+//! faster than that turns a page at a time instead. At its cap only this view is drawn again on
+//! a frame, and only while it moves; until then its row is too, as it grows.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -19,11 +20,12 @@ use super::trace::{
     self, Mark, BLEED, ENTRY, LINE_MIDDLE, RAIL, RAIL_GAP, TAIL, THOUGHT_ABOVE, THOUGHT_LINE,
 };
 use super::{tools, ChatRow, Drawn, Looks, PART_GAP};
+use crate::display_power;
 use crate::motion;
 use crate::theme::{self, TEXT_XS};
 use crate::ui::{clock, time};
 
-/// How tall the window stands while the work runs.
+/// The most the window grows to while the work runs.
 const HEIGHT: f32 = 116.;
 /// The space over its first line, which grows to the open trace's as the reader opens it.
 const TOP: f32 = 4.;
@@ -56,6 +58,8 @@ pub(super) struct Staged {
     /// When the work began, and once it is over how long it took.
     pub(super) began: Option<u64>,
     pub(super) worked: Option<u64>,
+    /// How tall the window was last drawn while the work ran.
+    tall: Cell<f32>,
     /// The least room the window and the reply under it take, once the reply has begun.
     floor: Cell<f32>,
     /// How tall what stands under the window in its row was drawn.
@@ -79,6 +83,7 @@ impl Staged {
             view,
             began: None,
             worked: None,
+            tall: Cell::new(0.),
             floor: Cell::new(0.),
             under: Rc::default(),
             over: Cell::new(false),
@@ -88,7 +93,11 @@ impl Staged {
     /// Leaves the window to the work now done, whose reply grows into the room it had. Work the
     /// reader has open gives up its room at once.
     pub(super) fn hold(mut self, open: bool) -> Self {
-        let floor = if open { 0. } else { HEIGHT + self.under.get() };
+        let floor = if open {
+            0.
+        } else {
+            self.tall.get() + self.under.get()
+        };
         self.floor.set(floor);
         self.worked = (self.began).map(|began| time::now_ms().saturating_sub(began));
         self
@@ -174,15 +183,20 @@ impl Staged {
         cx: &mut App,
     ) -> Option<Room> {
         let key = format!("live-room:{}", self.key);
-        let whole = self.view.read(cx).whole(share);
         let Some(ends) = ends else {
             motion::fold_rest(key, true, window, cx);
-            let tall = HEIGHT + (whole - HEIGHT) * share;
+            let (held, whole) = self.view.update(cx, |view, cx| {
+                view.grow(window, cx);
+                (view.held(), view.whole(share))
+            });
+            self.tall.set(held);
+            let tall = held + (whole - held) * share;
             return (share < 1.).then_some(Room {
                 tall: Some(tall),
                 least: 0.,
             });
         };
+        let whole = self.view.read(cx).whole(share);
         let left = motion::fold_share(key, !ends, window, cx);
         if share >= 1. {
             self.floor.set(0.);
@@ -411,7 +425,25 @@ impl LiveWindow {
         });
         ends.map(|end| lead + end)
             .find(|end| *end >= HEIGHT - 2.)
-            .unwrap_or(HEIGHT)
+            .map_or(HEIGHT, |end| end.max(HEIGHT))
+    }
+
+    /// How tall the window stands shut: what has been let in, up to its cap.
+    fn held(&self) -> f32 {
+        self.shown.min(HEIGHT)
+    }
+
+    /// Lets lines in before the row is measured, so the room it makes is the room they take, and
+    /// has the row drawn again while the window still grows.
+    fn grow(&mut self, window: &Window, cx: &App) {
+        if self.shown >= HEIGHT {
+            return;
+        }
+        if !display_power::window_animating(window) {
+            self.land();
+        } else if let Next::Frame = self.step(cx.reduce_motion(), motion::now()) {
+            window.request_animation_frame();
+        }
     }
 
     fn step(&mut self, reduced: bool, now: Instant) -> Next {
@@ -490,6 +522,14 @@ impl LiveWindow {
             });
         }
         true
+    }
+
+    /// Draws the window again, and its row with it while the window may still grow.
+    fn wake(&self, cx: &mut Context<Self>) {
+        match self.transcript.upgrade() {
+            Some(transcript) if self.shown < HEIGHT => transcript.update(cx, |_, cx| cx.notify()),
+            _ => cx.repaint(),
+        }
     }
 
     /// Lets in all there is at once: a window behind others gets no frames to move it in.
@@ -613,7 +653,7 @@ impl Render for LiveWindow {
                 self.waking = Some(cx.spawn(async move |this, cx| {
                     let left = at.saturating_duration_since(motion::now());
                     cx.background_executor().timer(left).await;
-                    this.update(cx, |_, cx| cx.repaint()).ok();
+                    this.update(cx, |view, cx| view.wake(cx)).ok();
                 }));
                 false
             }
@@ -626,7 +666,8 @@ impl Render for LiveWindow {
         let whole = self.whole(open);
         let shown = self.shown + (whole - self.shown) * open;
         // The reply may leave less of the window than this, which only hides more of the lines.
-        let tall = HEIGHT + (whole - HEIGHT).max(0.) * open;
+        let held = self.held();
+        let tall = held + (whole - held) * open;
         let over = (shown - tall).max(0.);
         let (clear, rise) = self.turned(now);
         let looks = self.looks.borrow().clone();
