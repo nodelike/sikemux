@@ -168,7 +168,7 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
         .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
 
-    // `where` on a non-mod, non-webhook trigger is rejected cleanly.
+    // `where` on a non-webhook trigger is rejected cleanly.
     let bad = add(
         &core,
         &HarnessRequest {
@@ -185,7 +185,7 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
         },
     )
     .await;
-    assert_eq!(bad.unwrap_err(), "where goes with mod or webhook");
+    assert_eq!(bad.unwrap_err(), "where goes with webhook");
 
     let filter = webhook_filter::WebhookFilter::parse(&json!({
         "pull_request.state": "open",
