@@ -1501,13 +1501,15 @@ impl Chat {
             .unwrap_or(Value::Null);
         if let Some(core) = self.core.upgrade() {
             let launch = self.current_launch();
-            let launcher = offers::launcher_for(self, &launch);
-            let told = ModelPick {
-                model: launch.model,
-                effort: launch.effort,
-            };
-            core.workspaces()
-                .note_config_options(&launcher, &raw_options, &told);
+            if launch.model_provider.is_none() {
+                let launcher = offers::launcher_for(self, &launch);
+                let told = ModelPick {
+                    model: launch.model,
+                    effort: launch.effort,
+                };
+                core.workspaces()
+                    .note_config_options(&launcher, &raw_options, &told);
+            }
             if !crate::acp::pickers::options_offer_any(&raw_options, "model") {
                 if let Some(hydrated) = offers::hydrate_degraded_options(&core, self, &raw_options)
                 {

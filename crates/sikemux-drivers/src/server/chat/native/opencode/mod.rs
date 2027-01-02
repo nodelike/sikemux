@@ -696,7 +696,12 @@ impl Backend for Opencode {
         let routed = launch.model_provider.is_some();
         let (catalog, commands, shape) = tokio::select! {
             result = async {
-                let catalog = Catalog::read(&client, launch.model.as_deref(), routed).await?;
+                let catalog = Catalog::read(
+                    &client,
+                    launch.model.as_deref(),
+                    launch.model_provider.as_deref(),
+                )
+                .await?;
                 let ((), commands, version) = tokio::try_join!(
                     Self::register_tools(&client, launch),
                     Self::read_commands(&client),

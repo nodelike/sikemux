@@ -162,9 +162,16 @@ impl Catalog {
     pub async fn read(
         client: &Client,
         wanted: Option<&str>,
-        require_wanted: bool,
+        model_provider: Option<&str>,
     ) -> Result<Self, String> {
-        let mut listed = Self::wait_for_models(client, wanted, require_wanted).await?;
+        let mut listed = Self::wait_for_models(client, wanted, model_provider.is_some()).await?;
+        if let Some(provider) = model_provider {
+            let routed_id = crate::launch::providers::agent_provider_id(provider);
+            listed.retain(|entry| entry.provider_id == routed_id);
+            if listed.is_empty() {
+                return Err(format!("OpenCode did not load any models for {provider}"));
+            }
+        }
         if listed.is_empty() {
             return Err("OpenCode has no models it can run".to_owned());
         }
@@ -172,11 +179,13 @@ impl Catalog {
             tokio::try_join!(client.get("/api/model/default"), client.get("/api/agent"))
                 .map_err(String::from)?;
         listed.sort_by(|a, b| (&a.provider_id, &a.name).cmp(&(&b.provider_id, &b.name)));
+        let default = serde_json::from_value::<Listed>(default)
+            .ok()
+            .map(|model| model.value())
+            .filter(|value| listed.iter().any(|entry| entry.value() == *value));
         Ok(Self {
             listed,
-            default: serde_json::from_value::<Listed>(default)
-                .ok()
-                .map(|model| model.value()),
+            default,
             modes: serde_json::from_value(modes).unwrap_or_default(),
         })
     }
@@ -311,7 +320,7 @@ pub async fn read_options(
     drop(gate);
     let client = (*server).clone();
     let catalog = tokio::select! {
-        catalog = Catalog::read(&client, model, false) => catalog,
+        catalog = Catalog::read(&client, model, None) => catalog,
         exited = server.exited() => Err(exited),
     };
     server.close().await;

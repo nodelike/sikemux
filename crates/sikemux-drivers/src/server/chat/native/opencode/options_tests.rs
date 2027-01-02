@@ -77,7 +77,7 @@ async fn cold_start_waits_for_models_even_when_plugins_are_already_ready() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client, None, false).await.unwrap();
+    let catalog = Catalog::read(&client, None, None).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "opencode/gpt-5-free");
@@ -154,7 +154,7 @@ async fn cold_start_retries_transient_transport_error_on_model_probe() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client, None, false).await.unwrap();
+    let catalog = Catalog::read(&client, None, None).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "opencode/gpt-5-free");
@@ -221,7 +221,7 @@ async fn cold_start_waits_past_a_brief_list_of_every_known_model() {
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client, None, false).await.unwrap();
+    let catalog = Catalog::read(&client, None, None).await.unwrap();
     server.abort();
 
     assert_eq!(catalog.model(None), "ollama/qwen3:30b");
@@ -277,6 +277,18 @@ async fn cold_start_waits_for_wanted_routed_model_past_identical_builtin_snapsho
                                 "name": "qwen4-abliterated",
                                 "enabled": true,
                             },
+                            {
+                                "id": "cyber-frost",
+                                "providerID": "sikemux-omlx",
+                                "name": "cyber-frost",
+                                "enabled": true,
+                            },
+                            {
+                                "id": "other-model",
+                                "providerID": "sikemux-lithosai",
+                                "name": "other-model",
+                                "enabled": true,
+                            },
                         ]
                     }),
                     "/api/model/default" => json!({
@@ -304,9 +316,13 @@ async fn cold_start_waits_for_wanted_routed_model_past_identical_builtin_snapsho
         "test-password".to_owned(),
         Path::new("/tmp"),
     );
-    let catalog = Catalog::read(&client, Some("sikemux-omlx/qwen4-abliterated"), true)
-        .await
-        .unwrap();
+    let catalog = Catalog::read(
+        &client,
+        Some("sikemux-omlx/qwen4-abliterated"),
+        Some("omlx"),
+    )
+    .await
+    .unwrap();
     server.abort();
 
     assert_eq!(
@@ -315,6 +331,21 @@ async fn cold_start_waits_for_wanted_routed_model_past_identical_builtin_snapsho
             .unwrap(),
         "sikemux-omlx/qwen4-abliterated"
     );
+    // Routed OpenCode catalogs drop built-in and other providers' models and never fall back to
+    // a built-in default.
+    let rows = catalog.rows("sikemux-omlx/qwen4-abliterated", None, None);
+    let (model, _) = sikemux_fold::pickers::pickers(&rows);
+    let values: Vec<String> = model
+        .expect("routed model picker")
+        .choices
+        .into_iter()
+        .map(|choice| choice.value)
+        .collect();
+    assert_eq!(
+        values,
+        vec!["sikemux-omlx/cyber-frost", "sikemux-omlx/qwen4-abliterated"]
+    );
+    assert_eq!(catalog.model(None), "sikemux-omlx/cyber-frost");
     assert!(model_calls.load(Ordering::SeqCst) >= 5);
 }
 

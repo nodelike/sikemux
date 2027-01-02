@@ -531,6 +531,21 @@ pub fn choose_while_asleep(
             .filter(|row| row["id"] == "model" || sikemux_fold::pickers::is_effort(row))
         {
             let is_model = row["id"] == "model";
+            if is_model && !pickers::choices_offer(&row["options"], &value) {
+                let name = agent
+                    .model_provider
+                    .as_deref()
+                    .and_then(|id| core.workspaces().providers()?.find(id))
+                    .map_or(value.as_str(), |provider| {
+                        provider.api_model(&agent.provider, &value)
+                    })
+                    .to_owned();
+                let choice = serde_json::json!({ "value": value, "name": name });
+                match row["options"].as_array_mut() {
+                    Some(choices) => choices.push(choice),
+                    None => row["options"] = Value::Array(vec![choice]),
+                }
+            }
             row["currentValue"] = Value::String(value);
             is_model
         } else if config_id == "model" {

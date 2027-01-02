@@ -1121,6 +1121,136 @@ async fn antigravity_degraded_session_retired_model_and_asleep_picker_stay_popul
 }
 
 #[tokio::test]
+async fn routed_opencode_keeps_native_launcher_cache_and_takes_newly_served_models_while_asleep() {
+    use crate::server::workspace::AddProjectParamsExt;
+    use sikemux_agents::acp::pickers;
+    use sikemux_agents::launch::AgentSpec;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_chat::server::chat::{set_config, Origin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::ChatLaunch;
+    use sikemux_workspace::server::workspace::{Launcher, ModelPick};
+    use sikemux_workspace::server::workspace_state::WorkspaceParts;
+
+    let core = Arc::new(crate::server::Core::new(Default::default(), None).unwrap());
+    let project_dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    core.workspaces().set_launchers(vec![Launcher {
+        id: "opencode".into(),
+        label: "OpenCode".into(),
+        agent: AgentSpec::new("opencode"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/nonexistent/opencode".into()),
+    }]);
+
+    let native_options = json!([{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opencode/gpt-5-free",
+        "options": [
+            { "value": "opencode/gpt-5-free", "name": "opencode/GPT-5 Free" },
+            { "value": "anthropic/claude-opus-5-6", "name": "anthropic/Claude Opus 5.6" }
+        ]
+    }]);
+    core.workspaces()
+        .note_config_options("opencode", &native_options, &ModelPick::default());
+
+    let routed_launch = ChatLaunch {
+        agent_id: "agent-omlx".into(),
+        provider: "opencode".into(),
+        program: std::path::PathBuf::from("/nonexistent/opencode"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: project.path.clone(),
+        permission_mode: PermissionMode::Bypass,
+        model: Some("sikemux-omlx/qwen4-abliterated".into()),
+        model_provider: Some("omlx".into()),
+        effort: None,
+        resume_id: Some("ses-omlx".into()),
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    core.workspaces().note_begun(&routed_launch, None, None);
+    let inserted = core
+        .chats()
+        .insert(&core, routed_launch, Origin::default(), None)
+        .unwrap();
+    let stale_routed = json!([{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "sikemux-omlx/qwen4-abliterated",
+        "options": [
+            { "value": "sikemux-omlx/qwen4-abliterated", "name": "sikemux-omlx/qwen4-abliterated" },
+            { "value": "sikemux-omlx/qwen4-oq4e", "name": "sikemux-omlx/qwen4-oq4e" }
+        ]
+    }]);
+    inserted.chat.mark_ready(ChatStart {
+        session_id: "ses-omlx".into(),
+        capabilities: json!({}),
+        setup: json!({ "configOptions": stale_routed }),
+    });
+
+    // Routed mark_ready must not overwrite OpenCode's native launcher cache.
+    let cached = core
+        .workspaces()
+        .launcher_options("opencode")
+        .expect("native opencode cache preserved");
+    let cached_values: Vec<String> = pickers::pickers(&cached)
+        .0
+        .expect("native choices")
+        .choices
+        .into_iter()
+        .map(|choice| choice.value)
+        .collect();
+    assert_eq!(
+        cached_values,
+        vec!["opencode/gpt-5-free", "anthropic/claude-opus-5-6"]
+    );
+
+    // Put the routed chat to sleep and pick a newly discovered oMLX model absent from stale_routed.
+    core.chats().rest(&inserted.chat);
+    core.chats().remove_if_current(&inserted.chat);
+    let answer = set_config(
+        &core,
+        "agent-omlx",
+        "model".into(),
+        "sikemux-omlx/cyber-frost".into(),
+    )
+    .await
+    .expect("sleeping routed chat accepts newly served model");
+    let picked = pickers::pickers(&answer["configOptions"])
+        .0
+        .expect("updated model picker");
+    assert_eq!(picked.current, "sikemux-omlx/cyber-frost");
+    assert!(
+        picked
+            .choices
+            .iter()
+            .any(|choice| choice.value == "sikemux-omlx/cyber-frost"
+                && choice.label == "cyber-frost"),
+        "newly chosen routed model should be added to configOptions with clean label"
+    );
+    assert_eq!(
+        core.workspaces()
+            .agent("agent-omlx")
+            .and_then(|agent| agent.model)
+            .as_deref(),
+        Some("sikemux-omlx/cyber-frost")
+    );
+}
+
+#[tokio::test]
 async fn racing_warm_fold_with_attach_subscribe_and_hold_clears_warm_cleanly() {
     let core = crate::server::Core::new(Default::default(), None).unwrap();
     let (client_a, mut frames_a) = ClientConn::inside(&core, crate::server::access::Peer::Local);

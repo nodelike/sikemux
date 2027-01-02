@@ -101,6 +101,11 @@ pub fn routed_id(model: &str) -> Option<&str> {
     routed_parts(model).map(|(id, _)| id)
 }
 
+/// The provider id as agents speaking OpenAI chat completions know a Sikemux-routed provider.
+pub fn agent_provider_id(id: &str) -> String {
+    format!("{AGENT_ID_PREFIX}{id}")
+}
+
 /// The model name without Sikemux's `sikemux-<id>/` routing prefix, when it carries one.
 pub fn unrouted_model(model: &str) -> &str {
     routed_parts(model).map_or(model, |(_, rest)| rest)
@@ -669,7 +674,7 @@ impl Provider {
     /// Its id as the agents that speak chat completions know it, apart from any
     /// provider of their own.
     fn agent_id(&self) -> String {
-        format!("{AGENT_ID_PREFIX}{}", self.id)
+        agent_provider_id(&self.id)
     }
 
     /// `model` as the provider's API names it, when `agent` named it its own way.
