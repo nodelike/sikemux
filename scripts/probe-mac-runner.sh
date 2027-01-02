@@ -76,7 +76,7 @@ case "$runner_state" in
     emit "orchestrator" "host" "$CLOUD_RUNNER_DEFAULT" "$HOST_RUNNER_NAME is online and idle (0s queue, $CLOUD_RUNNER_DEFAULT failover armed)"
     ;;
   busy)
-    emit "orchestrator" "cloud" "$CLOUD_RUNNER_DEFAULT" "$HOST_RUNNER_NAME is busy; routing directly to $CLOUD_RUNNER_DEFAULT"
+    emit "orchestrator" "host" "$CLOUD_RUNNER_DEFAULT" "$HOST_RUNNER_NAME is online and busy; queueing on host ($CLOUD_RUNNER_DEFAULT failover armed after queue timeout)"
     ;;
   offline)
     emit "orchestrator" "cloud" "$CLOUD_RUNNER_DEFAULT" "$HOST_RUNNER_NAME is offline or asleep; routing directly to $CLOUD_RUNNER_DEFAULT"

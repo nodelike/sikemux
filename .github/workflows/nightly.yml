@@ -1,7 +1,7 @@
 name: Nightly
 run-name: Nightly
 
-# Starts Release on the newest commit of main that passed CI at most every 50 minutes (or immediately
+# Starts Release on the newest commit of main that passed CI at most every 6 hours (or immediately
 # via workflow_dispatch / scripts/nightly.sh now). When a Release or push CI run on main fails only
 # because GitHub never assigned a runner, reruns only its failed jobs up to a bound.
 on:
@@ -56,7 +56,7 @@ jobs:
           TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           INPUT_SHA: ${{ inputs.sha }}
           NIGHTLY_HOLD: ${{ vars.NIGHTLY_HOLD }}
-          MIN_INTERVAL_MINUTES: 50
+          MIN_INTERVAL_MINUTES: 360
           # A nightly waiting or building longer than this lets a newer one queue behind it.
           REPLACE_AFTER_MINUTES: 90
           # Attempt 1 plus up to 3 reruns of failed jobs when every failure was an unacquired runner.

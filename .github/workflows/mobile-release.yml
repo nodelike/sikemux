@@ -1,19 +1,24 @@
 name: Mobile release
-run-name: Mobile release ${{ github.event_name == 'push' && github.ref_name || format('nightly from {0}', github.event.workflow_run.head_sha || github.sha) }}
+run-name: Mobile release ${{ github.event_name == 'push' && github.ref_name || (inputs.sha != '' && format('nightly from {0}', inputs.sha) || format('nightly ({0})', github.event_name)) }}
 
-# A phone nightly is cut from each push to main that CI passed and that changed what the phones build
-# from, and goes to testers: Play's closed test and TestFlight's internal group. A stable release starts from a mobile-v* tag on a nightly's
-# phone code: the iPhone build that nightly sent to TestFlight goes up for App Store review, and
-# Android is rebuilt from it for stable's update channel.
+# Phone nightlies are cut on a throttled schedule (twice daily, 12h cadence) from the newest green
+# commit on main when mobile-relevant paths changed since the last cut, or immediately via
+# workflow_dispatch, and go to testers: Play's closed test and TestFlight's internal group. A stable
+# release starts from a mobile-v* tag on a nightly's phone code: the iPhone build that nightly sent
+# to TestFlight goes up for App Store review, and Android is rebuilt from it for stable's update channel.
 on:
   push:
     tags: ["mobile-v*"]
-  workflow_run:
-    workflows: [CI, "Mobile CI"]
-    types: [completed]
-    branches: [main]
+  schedule:
+    # Twice daily (12h apart), staggered from nightly.yml's :07 cron.
+    - cron: "17 6,18 * * *"
   workflow_dispatch:
     inputs:
+      sha:
+        description: Optional commit on main to build immediately; empty builds main HEAD
+        required: false
+        default: ""
+        type: string
       mac_runner:
         description: iOS runner route (auto probes own Mac then falls back to Blacksmith)
         required: false
@@ -36,13 +41,13 @@ concurrency:
 jobs:
   plan:
     name: Plan the release
-    # A nightly needs a green CI run from a push to main, and nightlies not held by `scripts/nightly.sh hold`.
-    if: >-
-      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository &&
-      vars.NIGHTLY_HOLD == '')
+    # Scheduled nightlies respect `scripts/nightly.sh hold`; manual dispatches and mobile-v* tags always run.
+    if: github.event_name != 'schedule' || vars.NIGHTLY_HOLD == ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       version: ${{ steps.plan.outputs.version }}
       channel: ${{ steps.plan.outputs.channel }}
@@ -55,16 +60,96 @@ jobs:
       mac_build_mode: ${{ steps.mac_runner.outputs.mac_build_mode }}
       mac_cloud_runner: ${{ steps.mac_runner.outputs.mac_cloud_runner }}
     steps:
+      - name: Resolve target commit and nightly cadence
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_SHA: ${{ inputs.sha }}
+          # 11h floor lets 12h scheduled slots fire reliably even after ~30-45m build/publish time,
+          # while suppressing the next scheduled cut after a recent on-demand dispatch.
+          MIN_INTERVAL_MINUTES: 660
+        run: |
+          if [[ "$EVENT_NAME" == push ]]; then
+            echo "sha=$GITHUB_SHA" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ -n "$INPUT_SHA" ]]; then
+              target="$(gh api "repos/$GH_REPO/commits/$INPUT_SHA" --jq .sha)"
+              relation="$(gh api "repos/$GH_REPO/compare/$target...main" --jq .status)"
+              if [[ "$relation" != ahead && "$relation" != identical ]]; then
+                echo "::error::$INPUT_SHA ($target) is not on main ($relation)"
+                exit 1
+              fi
+            else
+              target="$GITHUB_SHA"
+            fi
+            echo "sha=$target" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Scheduled nightly: enforce cooldown against the last published mobile nightly.
+          last_row="$(gh release list --limit 50 --json tagName,publishedAt \
+            --jq '[.[] | select(.tagName | test("^mobile-v.*-nightly\\."))][0] // empty | "\(.tagName) \(.publishedAt)"')"
+          if [[ -n "$last_row" ]]; then
+            read -r last_tag last_published <<<"$last_row"
+            since_last=$(( ($(date +%s) - $(date -d "$last_published" +%s)) / 60 ))
+            if (( since_last < MIN_INTERVAL_MINUTES )); then
+              echo "Last mobile nightly ($last_tag) published ${since_last} min ago; waiting until ${MIN_INTERVAL_MINUTES} min (use workflow_dispatch to override)" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          mobile_latest_row="$(gh api "repos/$GH_REPO/actions/workflows/mobile-ci.yml/runs?branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] // empty | "\(.head_sha) \(.status) \(.conclusion // "")"')"
+          mobile_latest_status=""
+          mobile_latest_conclusion=""
+          if [[ -n "$mobile_latest_row" ]]; then
+            read -r _ mobile_latest_status mobile_latest_conclusion <<<"$mobile_latest_row"
+          fi
+          mobile_green="$(gh api "repos/$GH_REPO/actions/workflows/mobile-ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty')"
+          ci_green="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty')"
+
+          candidate="$mobile_green"
+          if [[ "$mobile_latest_status" == completed && "$mobile_latest_conclusion" == success && -n "$ci_green" ]]; then
+            if [[ -z "$mobile_green" ]] || [[ "$(gh api "repos/$GH_REPO/compare/$mobile_green...$ci_green" --jq .status)" == ahead ]]; then
+              candidate="$ci_green"
+            fi
+          fi
+
+          if [[ -z "$candidate" ]]; then
+            echo "No green Mobile CI run on main" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # GitHub refuses this workflow's token a tag on a commit whose workflows differ from main's,
+          # so a commit behind a workflow change waits for CI on main to pass.
+          behind_workflows="$(gh api "repos/$GH_REPO/compare/$candidate...main" \
+            --jq '[.files[].filename | select(startswith(".github/workflows/"))] | join(", ")')"
+          if [[ -n "$behind_workflows" ]]; then
+            echo "Waiting for CI on main's change to $behind_workflows; $candidate can't be tagged" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "sha=$candidate" >>"$GITHUB_OUTPUT"
+
       - name: Checkout
+        if: steps.target.outputs.sha != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ steps.target.outputs.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
 
       - name: Resolve version, channel and notes
         id: plan
+        if: steps.target.outputs.sha != ''
         run: |
           plan="$(mobile/scripts/plan-release.sh "$([[ "$GITHUB_EVENT_NAME" == push ]] && echo "$GITHUB_REF_NAME" || echo nightly)")"
           echo "$plan" >>"$GITHUB_OUTPUT"

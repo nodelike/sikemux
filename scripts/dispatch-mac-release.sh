@@ -2,12 +2,12 @@
 # Dispatch a macOS desktop release, macOS release checks, or iOS release build to
 # private sikemux/sikemux-release, hand off the planned version/notes via an ephemeral
 # draft release when needed, wait for completion (cancelling and retrying on cloud if
-# the own Mac runner stalls in queue >180s), and download final desktop artifacts when
+# the own Mac runner stalls in queue >1500s), and download final desktop artifacts when
 # --kind desktop.
 set -euo pipefail
 
 ORCHESTRATOR_REPO="${ORCHESTRATOR_REPO:-sikemux/sikemux-release}"
-HOST_QUEUE_TIMEOUT_SECONDS="${HOST_QUEUE_TIMEOUT_SECONDS:-180}"
+HOST_QUEUE_TIMEOUT_SECONDS="${HOST_QUEUE_TIMEOUT_SECONDS:-1500}"
 POLL_INTERVAL_SECONDS="${POLL_INTERVAL_SECONDS:-10}"
 
 KIND=""

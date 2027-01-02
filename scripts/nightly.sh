@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Steers the nightlies the Release workflow builds from the newest green main, as docs/releasing.md describes.
 #   nightly.sh why                 what the staff and nightly feeds serve, and whether builds are held
-#   nightly.sh now [sha]           dispatches an on-demand nightly right away, bypassing the 3-hour cadence
+#   nightly.sh now [sha]           dispatches an on-demand nightly right away, bypassing the 6-hour cadence
 #   nightly.sh hold [REASON] | unhold
 #   nightly.sh pull <version>      keeps a published nightly from nightly, or a stable candidate from shipping, and moves the feeds off it
 #   nightly.sh promote <version>   moves the nightly feed to a build that soaked on staff (the Nightly soak workflow runs it)
@@ -33,7 +33,7 @@ later() {
 why() {
   local hold
   hold="$(gh variable get NIGHTLY_HOLD 2>/dev/null || true)"
-  if [[ -n "$hold" ]]; then echo "held: $hold"; else echo "building the newest green main at most once every 3 hours"; fi
+  if [[ -n "$hold" ]]; then echo "held: $hold"; else echo "building the newest green main at most once every 6 hours"; fi
   echo "staff feed: v$(feed_version staff)"
   echo "nightly feed: v$(feed_version nightly)"
   gh run list --workflow release.yml --limit 3 --json displayTitle,status,conclusion \
