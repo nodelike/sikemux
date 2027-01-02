@@ -12,9 +12,7 @@ use gpui_kit::{
 
 use super::switcher::Held;
 use crate::icons::Icon;
-use crate::theme::{
-    self, Tokens, SPACE_2, SPACE_3, SPACE_4, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XS, TEXT_XS_H,
-};
+use crate::theme::{self, Tokens, SPACE_2, SPACE_3, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XS, TEXT_XS_H};
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
 
@@ -22,6 +20,7 @@ const WIDTH: f32 = 520.;
 /// The head's height and the foot's.
 const EDGE: f32 = 42.;
 const ROW: f32 = 36.;
+const CAP: f32 = 19.;
 const SHOWN: f32 = 10.;
 const NAME_MOST: f32 = 260.;
 /// A long name narrows to this to leave room for where it lives.
@@ -349,7 +348,7 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
         let tick = keys == "`";
         ui::keycap(keys, cx)
             .min_w(px(21.))
-            .h(px(19.))
+            .h(px(CAP))
             .items_center()
             .border_color(t.border_strong)
             .text_color(t.text_secondary)
@@ -361,7 +360,9 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
     let hint = |caps: Vec<SharedString>, said: SharedString| {
         div()
             .flex()
+            .flex_none()
             .items_center()
+            .h(px(CAP))
             .gap(px(6.))
             .child(div().flex().gap(px(3.)).children(caps.into_iter().map(cap)))
             .child(words(said))
@@ -381,19 +382,30 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
         .flex()
         .flex_none()
         .items_center()
-        .gap(SPACE_4)
+        .gap(SPACE_3)
         .h(px(EDGE))
         .px(px(18.))
         .border_t(theme::border())
         .border_color(t.border)
         .text_color(t.text_tertiary)
-        .child(hint(vec![key.clone()], t!("Next").into()))
-        .child(hint(vec![shift.into(), key], t!("Back").into()))
-        .child(hint(vec!["Esc".into()], t!("Cancel").into()))
-        .child(div().flex_1())
+        .child(
+            // A hint with no room wraps out of sight whole, so none is cut short.
+            div()
+                .flex()
+                .flex_1()
+                .flex_wrap()
+                .min_w_0()
+                .h(px(CAP))
+                .overflow_hidden()
+                .gap_x(SPACE_3)
+                .child(hint(vec![key.clone()], t!("Next").into()))
+                .child(hint(vec![shift.into(), key], t!("Back").into()))
+                .child(hint(vec!["Esc".into()], t!("Cancel").into())),
+        )
         .child(
             div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .child(words(lead.to_owned().into()).mr(lead_gap))
                 .child(cap(held.glyph().into()))
