@@ -14,8 +14,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, relative, AnyElement, App, AppContext, Context, Div, Entity, Focusable,
     FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Radians, SharedString, StatefulInteractiveElement, Styled, Subscription, Transformation,
-    WeakEntity, Window,
+    Radians, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Transformation, WeakEntity, Window,
 };
 #[cfg(test)]
 use gpui_transcript::Row;
@@ -339,6 +339,7 @@ pub struct Chat {
     groups_folded: HashSet<String>,
     waiting_seen: RefCell<motion::ListMemory<Waiting>>,
     card_room: Rc<asked::CardRoom>,
+    plan_scroll: ScrollHandle,
     cursor: Option<(String, usize)>,
     recalled: Option<(usize, String)>,
     replying: Option<String>,
@@ -547,6 +548,7 @@ impl Chat {
             groups_folded: HashSet::from([live::PLAN.to_owned()]),
             waiting_seen: RefCell::default(),
             card_room: Rc::default(),
+            plan_scroll: ScrollHandle::new(),
             cursor: None,
             recalled: None,
             replying: None,

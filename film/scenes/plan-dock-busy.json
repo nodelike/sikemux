@@ -1,0 +1,90 @@
+[
+  {
+    "when": "Read how the shop",
+    "steps": [
+      {
+        "say": "Checkout, refunds and receipts all still use the old charges API."
+      }
+    ]
+  },
+  {
+    "when": "payment intents",
+    "steps": [
+      {
+        "tool": "TodoWrite",
+        "input": {
+          "todos": [
+            {
+              "content": "Find every call to the old charges API",
+              "activeForm": "Finding the old calls",
+              "status": "completed"
+            },
+            {
+              "content": "Move checkout onto payment intents",
+              "activeForm": "Moving checkout",
+              "status": "completed"
+            },
+            {
+              "content": "Move refunds onto payment intents",
+              "activeForm": "Moving refunds",
+              "status": "completed"
+            },
+            {
+              "content": "Keep old receipts printing",
+              "activeForm": "Keeping old receipts",
+              "status": "in_progress"
+            },
+            {
+              "content": "Run the checkout, refund and receipt tests",
+              "activeForm": "Running the tests",
+              "status": "pending"
+            },
+            {
+              "content": "Write up what changed for the release notes",
+              "activeForm": "Writing it up",
+              "status": "pending"
+            }
+          ]
+        },
+        "result": "",
+        "ms": 200
+      },
+      {
+        "send": {
+          "type": "system",
+          "subtype": "task_started",
+          "task_id": "bash-receipts",
+          "description": "Reprint last month's receipts",
+          "task_type": "local_bash",
+          "is_backgrounded": true
+        },
+        "ms": 100
+      },
+      {
+        "tool": "Read",
+        "input": {
+          "file_path": "src/receipts.ts"
+        },
+        "result": "",
+        "ms": 40000
+      },
+      {
+        "send": {
+          "type": "control_request",
+          "request_id": "receipt-tests",
+          "request": {
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {
+              "command": "pnpm test receipts --run",
+              "description": "Run the receipt tests"
+            },
+            "tool_use_id": "toolu-receipt-tests",
+            "permission_suggestions": []
+          }
+        },
+        "ms": 600000
+      }
+    ]
+  }
+]

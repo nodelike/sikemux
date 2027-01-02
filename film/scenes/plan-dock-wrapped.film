@@ -1,0 +1,35 @@
+# A plan of eight long steps in the composer's dock: few steps, but more lines than it has room
+# for. At its top, in its middle and at its end, by night and by day.
+stage 1440 900
+window 1440 900
+replies plan-dock-wrapped.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Wren
+title "Open the shop"
+say "Go through the launch checklist before we open."
+settle 5
+move 480,688 0.2
+click
+move 600,200 0.2
+settle 1.5
+snap plan-dock-wrapped
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-wrapped-light
+move 600,600 0.2
+scroll -20
+settle 1
+snap plan-dock-wrapped-middle-light
+prefer themeId aura-noir
+settle 1.5
+snap plan-dock-wrapped-middle
+scroll -900
+settle 1
+snap plan-dock-wrapped-end
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-wrapped-end-light

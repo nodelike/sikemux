@@ -1,0 +1,43 @@
+# Everything the composer's dock can hold at once: a request to allow a command, a queued message,
+# the agent's plan and a running task. First all folded to one line, then all open. By night and
+# by day.
+stage 1440 900
+window 1440 900
+replies plan-dock-busy.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Move checkout onto payment intents"
+say "Read how the shop takes payments."
+settle 4
+click 410,811
+settle 1
+key down
+key enter
+settle 1
+say "Move checkout and refunds onto payment intents. Old receipts must still print."
+settle 4
+click 700,800
+type "Then update the refund email too." 400
+key cmd-enter
+settle 2
+click 480,558
+settle 1
+click 480,658
+move 600,200 0.2
+settle 1.5
+snap plan-dock-folded
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-folded-light
+click 480,688
+move 600,200 0.2
+prefer themeId aura-noir
+settle 30
+snap plan-dock-busy
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-busy-light

@@ -1,0 +1,64 @@
+[
+  {
+    "when": "launch checklist",
+    "steps": [
+      {
+        "tool": "TodoWrite",
+        "input": {
+          "todos": [
+            {
+              "content": "Check every price in the shop against the sheet the suppliers sent last week, and list any that are more than a cent out so they can be fixed before the doors open",
+              "activeForm": "Check every price in the shop against the sheet the suppliers sent last week, and list any that are more than a cent out so they can be fixed before the doors open",
+              "status": "completed"
+            },
+            {
+              "content": "Place a test order with a card and another with a coupon, then refund both and make sure the stock counts go back to what they were before the orders",
+              "activeForm": "Place a test order with a card and another with a coupon, then refund both and make sure the stock counts go back to what they were before the orders",
+              "status": "completed"
+            },
+            {
+              "content": "Read the order email, the refund email and the delivery email on a phone and on a laptop, and check that every link in them opens the right page",
+              "activeForm": "Reading the order email, the refund email and the delivery email on a phone and on a laptop, and checking that every link in them opens the right page",
+              "status": "in_progress"
+            },
+            {
+              "content": "Check shipping costs for every region we send to, including the islands and the two regions where the courier changed its prices this month",
+              "activeForm": "Check shipping costs for every region we send to, including the islands and the two regions where the courier changed its prices this month",
+              "status": "pending"
+            },
+            {
+              "content": "Check the tax on a large order, on an order with a coupon and on an order sent abroad, and compare each total with what the accounts team worked out",
+              "activeForm": "Check the tax on a large order, on an order with a coupon and on an order sent abroad, and compare each total with what the accounts team worked out",
+              "status": "pending"
+            },
+            {
+              "content": "Turn the sale banner on for everyone, then clear the page cache so nobody is shown last month's banner or last month's prices",
+              "activeForm": "Turn the sale banner on for everyone, then clear the page cache so nobody is shown last month's banner or last month's prices",
+              "status": "pending"
+            },
+            {
+              "content": "Watch the error log for ten minutes after the shop opens and write down anything new, even if the page seemed to work for the person using it",
+              "activeForm": "Watch the error log for ten minutes after the shop opens and write down anything new, even if the page seemed to work for the person using it",
+              "status": "pending"
+            },
+            {
+              "content": "Tell the support team the shop is live, with the returns page, the delivery times and the name of the person to call if the card payments stop working",
+              "activeForm": "Tell the support team the shop is live, with the returns page, the delivery times and the name of the person to call if the card payments stop working",
+              "status": "pending"
+            }
+          ]
+        },
+        "result": "",
+        "ms": 200
+      },
+      {
+        "tool": "Read",
+        "input": {
+          "file_path": "src/checkout.ts"
+        },
+        "result": "",
+        "ms": 600000
+      }
+    ]
+  }
+]

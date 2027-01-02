@@ -10,7 +10,7 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, px, AnyElement, App, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::call;
@@ -223,9 +223,6 @@ const HANDOFF: &str = "handoff";
 
 /// How tall the plan's steps stand before they scroll.
 const PLAN_MOST: Pixels = px(264.);
-
-/// A plan with more steps than this fades at the foot, over room kept under its last step.
-const PLAN_FITS: usize = 12;
 
 /// A group of the dock: what its header says, on its own or within the line the folded dock
 /// draws, the button it offers, and its rows.
@@ -486,14 +483,14 @@ fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
     let icon = ui::icon(Icon::ListTodo, 12.)
         .text_color(t.text_tertiary)
         .into_any_element();
-    let long = plan.len() > PLAN_FITS;
+    let scroll = chat.plan_scroll.clone();
     let steps = div()
         .id("chat-plan-steps")
         .max_h(PLAN_MOST)
         .overflow_y_scroll()
-        .pl(SPACE_2H)
-        .pr(SPACE_2)
-        .pb(if long { SPACE_6 } else { SPACE_1 })
+        .track_scroll(&scroll)
+        .px(SPACE_2)
+        .pb(SPACE_1)
         .flex()
         .flex_col()
         .gap(SPACE_1H)
@@ -502,8 +499,16 @@ fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
                 .enumerate()
                 .map(|(index, entry)| plan_step(agent, index, entry, cx)),
         );
+    let (above, below) = plan_fades(&scroll);
     let steps = div()
-        .when(long, |steps| steps.fade_edges(px(0.), SPACE_6))
+        .when(above + below > px(0.), |steps| {
+            steps.fade_edges(above, below)
+        })
+        .on_children_prepainted(move |_, window, cx| {
+            if plan_fades(&scroll) != (above, below) {
+                ui::redraw_after_paint(window, cx);
+            }
+        })
         .child(steps);
     Some(Group {
         key: PLAN,
@@ -514,6 +519,14 @@ fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
         action: None,
         rows: vec![steps.into_any_element()],
     })
+}
+
+/// How far the plan's steps fade at the top and the foot: only over steps out of sight there.
+fn plan_fades(scroll: &ScrollHandle) -> (Pixels, Pixels) {
+    let above = -scroll.offset().y;
+    let below = scroll.max_offset().y - above;
+    let fade = |hidden: Pixels| hidden.clamp(px(0.), SPACE_6);
+    (fade(above), fade(below))
 }
 
 /// One step of a plan, with a mark for how it stands: ticked when done, working while under way,
