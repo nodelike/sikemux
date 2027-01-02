@@ -374,12 +374,9 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
     let release = t!("Release {held} to open", held = HELD_KEY);
     let (before, after) = release.split_once(HELD_KEY).unwrap_or((&release, ""));
     // A comma or a particle that touches the key in the sentence touches it here too.
-    let space = |said: &str| px(if said.is_empty() { 0. } else { 6. });
     let (lead, trail) = (before.trim_end(), after.trim_start());
-    let (lead_gap, trail_gap) = (
-        space(&before[lead.len()..]),
-        space(&after[..after.len() - trail.len()]),
-    );
+    let gap = |said: &str, trimmed: &str| px(if said.len() > trimmed.len() { 6. } else { 0. });
+    let (lead_gap, trail_gap) = (gap(before, lead), gap(after, trail));
     div()
         .flex()
         .flex_none()
