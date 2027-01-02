@@ -125,23 +125,27 @@ impl Catalog {
     async fn wait_for_models(
         client: &Client,
         wanted: Option<&str>,
-        require_wanted: bool,
+        routed_id: Option<&str>,
+        wait: Duration,
     ) -> Result<Vec<Listed>, String> {
-        let deadline = Instant::now() + PLUGIN_WAIT;
+        let deadline = Instant::now() + wait;
         let mut wanted_deadline: Option<Instant> = None;
         let mut last: Option<Vec<String>> = None;
         loop {
             match Self::read_models(client).await {
                 Ok(listed) if !listed.is_empty() => {
                     let values: Vec<String> = listed.iter().map(Listed::value).collect();
-                    let has_wanted =
-                        wanted.is_none_or(|model| values.iter().any(|entry| entry == model));
+                    let has_wanted = match (wanted, routed_id) {
+                        (Some(model), _) => values.iter().any(|entry| entry == model),
+                        (None, Some(id)) => listed.iter().any(|entry| entry.provider_id == id),
+                        (None, None) => true,
+                    };
                     let settled = last.as_ref() == Some(&values);
                     let now = Instant::now();
                     if now >= deadline || (settled && has_wanted) {
                         return Ok(listed);
                     }
-                    if settled && !require_wanted {
+                    if settled && routed_id.is_none() {
                         let until = *wanted_deadline.get_or_insert(now + WANTED_WAIT);
                         if now >= until {
                             return Ok(listed);
@@ -164,9 +168,18 @@ impl Catalog {
         wanted: Option<&str>,
         model_provider: Option<&str>,
     ) -> Result<Self, String> {
-        let mut listed = Self::wait_for_models(client, wanted, model_provider.is_some()).await?;
-        if let Some(provider) = model_provider {
-            let routed_id = crate::launch::providers::agent_provider_id(provider);
+        Self::read_with_wait(client, wanted, model_provider, PLUGIN_WAIT).await
+    }
+
+    async fn read_with_wait(
+        client: &Client,
+        wanted: Option<&str>,
+        model_provider: Option<&str>,
+        wait: Duration,
+    ) -> Result<Self, String> {
+        let routed_id = model_provider.map(crate::launch::providers::agent_provider_id);
+        let mut listed = Self::wait_for_models(client, wanted, routed_id.as_deref(), wait).await?;
+        if let (Some(provider), Some(routed_id)) = (model_provider, routed_id.as_deref()) {
             listed.retain(|entry| entry.provider_id == routed_id);
             if listed.is_empty() {
                 return Err(format!("OpenCode did not load any models for {provider}"));

@@ -1251,6 +1251,206 @@ async fn routed_opencode_keeps_native_launcher_cache_and_takes_newly_served_mode
 }
 
 #[tokio::test]
+async fn ask_offers_skips_routed_launches_and_running_set_config_preserves_resume_id() {
+    use crate::server::workspace::AddProjectParamsExt;
+    use sikemux_agents::acp::pickers;
+    use sikemux_agents::launch::providers::Custom;
+    use sikemux_agents::launch::AgentSpec;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_chat::server::chat::{ask_offers, set_config, Origin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::ChatLaunch;
+    use sikemux_workspace::server::workspace::{Launcher, ModelPick};
+    use sikemux_workspace::server::workspace_state::WorkspaceParts;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let core =
+        Arc::new(crate::server::Core::new(Default::default(), Some(data_dir.path())).unwrap());
+    core.workspaces()
+        .providers()
+        .expect("providers store")
+        .add_custom(
+            Custom {
+                id: "omlx".into(),
+                label: "oMLX".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                keyed: false,
+                responses: false,
+                anthropic: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        AddProjectParams::at(project_dir.path().to_path_buf()),
+    )
+    .await
+    .unwrap();
+    core.workspaces().set_launchers(vec![Launcher {
+        id: "opencode".into(),
+        label: "OpenCode".into(),
+        agent: AgentSpec::new("opencode"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/nonexistent/opencode".into()),
+    }]);
+
+    let native_options = json!([{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "opencode/gpt-5-free",
+        "options": [
+            { "value": "opencode/gpt-5-free", "name": "opencode/GPT-5 Free" },
+            { "value": "anthropic/claude-opus-5-6", "name": "anthropic/Claude Opus 5.6" }
+        ]
+    }]);
+    core.workspaces()
+        .note_config_options("opencode", &native_options, &ModelPick::default());
+
+    let routed_launch = ChatLaunch {
+        agent_id: "agent-omlx-live".into(),
+        provider: "opencode".into(),
+        program: std::path::PathBuf::from("/nonexistent/opencode"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: project.path.clone(),
+        permission_mode: PermissionMode::Bypass,
+        model: Some("sikemux-omlx/qwen4-abliterated".into()),
+        model_provider: Some("omlx".into()),
+        effort: None,
+        resume_id: Some("ses-omlx-live".into()),
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    // ask_offers must return early for routed launches without starting an offer read or
+    // touching the native launcher cache.
+    ask_offers(&core, "opencode".into(), routed_launch.clone());
+    assert!(core.workspaces().last_offer_read("opencode").is_none());
+    assert!(
+        core.workspaces().start_offer_read("opencode"),
+        "routed ask_offers must not claim the native offer-read lock"
+    );
+
+    let stale_routed = json!([{
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": "sikemux-omlx/qwen4-abliterated",
+        "options": [
+            { "value": "sikemux-omlx/qwen4-abliterated", "name": "qwen4-abliterated" },
+            { "value": "sikemux-omlx/qwen4-oq4e", "name": "qwen4-oq4e" }
+        ]
+    }]);
+
+    // Mid-turn switch to an unlisted routed model must fail cleanly without stopping the chat.
+    let mut busy_launch = routed_launch.clone();
+    busy_launch.agent_id = "agent-omlx-busy".into();
+    core.workspaces().note_begun(&busy_launch, None, None);
+    let busy = core
+        .chats()
+        .insert(&core, busy_launch, Origin::default(), None)
+        .unwrap();
+    busy.chat.mark_ready(ChatStart {
+        session_id: "ses-omlx-live".into(),
+        capabilities: json!({}),
+        setup: json!({ "configOptions": stale_routed }),
+    });
+    busy.chat.start_prompted();
+    let mid_turn = set_config(
+        &core,
+        "agent-omlx-busy",
+        "model".into(),
+        "sikemux-omlx/cyber-frost".into(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        mid_turn.to_string().contains("Stop the current turn"),
+        "{mid_turn}"
+    );
+    assert_eq!(
+        core.workspaces()
+            .agent("agent-omlx-busy")
+            .and_then(|agent| agent.resume_id)
+            .as_deref(),
+        Some("ses-omlx-live")
+    );
+
+    // Idle running routed OpenCode chat switching to an unlisted model restarts onto the new
+    // model while preserving resume_id and without attaching a handoff summary.
+    core.workspaces().note_begun(&routed_launch, None, None);
+    let live = core
+        .chats()
+        .insert(&core, routed_launch, Origin::default(), None)
+        .unwrap();
+    live.chat.mark_ready(ChatStart {
+        session_id: "ses-omlx-live".into(),
+        capabilities: json!({}),
+        setup: json!({ "configOptions": stale_routed }),
+    });
+    let answer = set_config(
+        &core,
+        "agent-omlx-live",
+        "model".into(),
+        "sikemux-omlx/cyber-frost".into(),
+    )
+    .await
+    .expect("idle running routed chat restarts cleanly onto newly served model");
+
+    let agent = core
+        .workspaces()
+        .agent("agent-omlx-live")
+        .expect("workspace agent preserved");
+    assert_eq!(agent.provider, "opencode");
+    assert_eq!(agent.model_provider.as_deref(), Some("omlx"));
+    assert_eq!(agent.model.as_deref(), Some("sikemux-omlx/cyber-frost"));
+    assert_eq!(
+        agent.resume_id.as_deref(),
+        Some("ses-omlx-live"),
+        "same-provider unlisted routed switch must preserve resume_id"
+    );
+    assert!(
+        !core.chats().handoffs.has_pending("agent-omlx-live")
+            && core.chats().handoffs.shown("agent-omlx-live").is_none(),
+        "same-provider routed model switch must not attach a handoff banner"
+    );
+
+    let restarted = core
+        .chats()
+        .get("agent-omlx-live")
+        .expect("restarted waiting chat registered");
+    assert!(restarted.unstarted());
+    let restarted_launch = restarted.current_launch();
+    assert_eq!(restarted_launch.resume_id.as_deref(), Some("ses-omlx-live"));
+    assert_eq!(
+        restarted_launch.model.as_deref(),
+        Some("sikemux-omlx/cyber-frost")
+    );
+    assert_eq!(restarted_launch.model_provider.as_deref(), Some("omlx"));
+
+    let picked = pickers::pickers(&answer["configOptions"])
+        .0
+        .expect("updated model picker");
+    assert_eq!(picked.current, "sikemux-omlx/cyber-frost");
+    assert!(
+        !picked
+            .choices
+            .iter()
+            .any(|choice| choice.value == "opencode/gpt-5-free"
+                || choice.value == "anthropic/claude-opus-5-6"),
+        "routed waiting options must not leak native launcher models"
+    );
+}
+
+#[tokio::test]
 async fn racing_warm_fold_with_attach_subscribe_and_hold_clears_warm_cleanly() {
     let core = crate::server::Core::new(Default::default(), None).unwrap();
     let (client_a, mut frames_a) = ClientConn::inside(&core, crate::server::access::Peer::Local);

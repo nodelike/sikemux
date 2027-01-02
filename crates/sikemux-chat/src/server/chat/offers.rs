@@ -87,8 +87,10 @@ pub fn hydrate_degraded_options(core: &Core, chat: &Chat, raw_options: &Value) -
     } else {
         Value::Array(Vec::new())
     };
-    if let Some(fallback) = core.workspaces().launcher_options(&launcher) {
-        pickers::hydrate_missing_pickers(&mut options, &fallback);
+    if launch.model_provider.is_none() {
+        if let Some(fallback) = core.workspaces().launcher_options(&launcher) {
+            pickers::hydrate_missing_pickers(&mut options, &fallback);
+        }
     }
     if let Some(model) = &launch.model {
         offer_model(core, &launch, &mut options, model);
@@ -116,7 +118,7 @@ pub fn sleeping_options(
         .filter(|value| value.is_array())
         .cloned()
         .unwrap_or_else(|| Value::Array(Vec::new()));
-    if pickers::options_need_hydration(&options) {
+    if agent.model_provider.is_none() && pickers::options_need_hydration(&options) {
         if let Some(fallback) = core.workspaces().launcher_options(&launcher_of(agent)) {
             pickers::hydrate_missing_pickers(&mut options, &fallback);
         }
@@ -142,11 +144,14 @@ pub fn sleeping_options(
 pub fn waiting_options(core: &Core, chat: &Chat) -> Option<Value> {
     let launch = chat.current_launch();
     let launcher = launcher_for(chat, &launch);
-    let mut options = core
-        .workspaces()
-        .launcher_options(&launcher)
-        .filter(Value::is_array)
-        .unwrap_or_else(|| Value::Array(Vec::new()));
+    let mut options = if launch.model_provider.is_some() {
+        Value::Array(Vec::new())
+    } else {
+        core.workspaces()
+            .launcher_options(&launcher)
+            .filter(Value::is_array)
+            .unwrap_or_else(|| Value::Array(Vec::new()))
+    };
     let had_cached_models = pickers::options_offer_any(&options, "model");
     if let Some(model) = &launch.model {
         offer_model(core, &launch, &mut options, model);
@@ -359,6 +364,9 @@ pub fn read_models(core: &Arc<Core>, agent_id: &str) {
 /// Asks `launch`'s agent what it offers, for the chats of `launcher` that wait and those to
 /// come. One asked once already in a session opened for it is not asked again.
 pub fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
+    if launch.model_provider.is_some() {
+        return;
+    }
     let reads = native::reads_options(&launch.provider);
     let asks_in_session = reads == ReadsOptions::Unkept;
     let asks = match reads {
@@ -492,6 +500,7 @@ pub fn choose_before_start(
     match row {
         Some(row) if row["id"] == "model" => launch.model = Some(value),
         Some(row) if sikemux_fold::pickers::is_effort(row) => launch.effort = Some(value),
+        None if config_id == "model" => launch.model = Some(value),
         _ => return Err(format!("{config_id} is chosen once the chat starts").into()),
     }
     chat.set_current(launch);

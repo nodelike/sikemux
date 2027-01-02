@@ -742,6 +742,96 @@ pub async fn authenticate(core: &Core, agent_id: &str, method_id: String) -> Cor
         .map_err(CoreError::from)
 }
 
+/// Returns the normalized model id to restart onto when a running routed chat whose CLI
+/// registers routed models only at startup (OpenCode, Pi, OMP) is switched to a model on the same
+/// provider that the live server does not have loaded.
+fn routed_model_for_restart(chat: &Chat, value: &str) -> Option<String> {
+    let launch = chat.current_launch();
+    let model_provider = launch.model_provider.as_deref()?;
+    let registers_at_startup = crate::agent_catalog::agent(&launch.provider)
+        .and_then(|agent| agent.routed.as_ref())
+        .is_some_and(|routed| routed.api == crate::agent_catalog::RoutedApi::Chat);
+    if !registers_at_startup || !chat.is_ready() {
+        return None;
+    }
+    let normalized = match crate::launch::providers::routed_id(value) {
+        Some(other) if other != model_provider => return None,
+        Some(_) => value.to_owned(),
+        None => format!(
+            "{}/{value}",
+            crate::launch::providers::agent_provider_id(model_provider)
+        ),
+    };
+    let options = chat.feed.config_options()?;
+    let model_row = options
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == "model")?;
+    if pickers::choices_offer(&model_row["options"], &normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+async fn restart_for_routed_model(
+    core: &Arc<Core>,
+    chat: &Chat,
+    model: String,
+) -> CoreResult<Value> {
+    if chat.working() {
+        return Err(CoreError::from(
+            "Stop the current turn before switching to a newly added model",
+        ));
+    }
+    let agent_id = chat.agent_id().to_owned();
+    if let Some(source) = core.workspaces().agent(&agent_id) {
+        let patch = crate::server::workspace::AgentPatch {
+            model: Some(Some(model)),
+            effort: Some(None),
+            ..crate::server::workspace::AgentPatch::default()
+        };
+        super::handoff::restart(core, agent_id.clone(), patch, None, source.project).await?;
+    } else {
+        let mut launch = chat.current_now();
+        if launch.resume_id.is_none() {
+            let kind = crate::agent_catalog::AgentKind::from_name(&launch.provider);
+            launch.resume_id = chat
+                .feed
+                .start()
+                .map(|start| start.session_id)
+                .filter(|id| crate::sessions::is_session_id(kind, id));
+        }
+        let project = core.workspaces().project_of(&launch.cwd);
+        let plan = crate::server::chat_above::RestartChat {
+            agent_id: agent_id.clone(),
+            cwd: launch.cwd,
+            provider: launch.provider,
+            profile_id: launch.account.as_ref().map(|account| account.id.clone()),
+            launcher: chat.origin.launcher.clone(),
+            model: Some(model),
+            model_provider: launch.model_provider,
+            effort: None,
+            resume_id: launch.resume_id,
+            permission_mode: launch.permission_mode,
+            started_by: chat.origin.started_by.clone(),
+            waits_for_person: true,
+        };
+        super::handoff::restart_untracked(core, plan, None, project).await?;
+    }
+    let options = core
+        .chats()
+        .get(&agent_id)
+        .and_then(|restarted| {
+            restarted
+                .feed
+                .config_options()
+                .or_else(|| super::offers::waiting_options(core, &restarted))
+        })
+        .unwrap_or(Value::Null);
+    keep_model_choice(core, &agent_id, &options);
+    Ok(serde_json::json!({ "configOptions": options }))
+}
+
 pub async fn set_config(
     core: &Arc<Core>,
     agent_id: &str,
@@ -754,9 +844,16 @@ pub async fn set_config(
     let prev_provider = prev_agent.as_ref().map(|a| a.provider.clone());
     let prev_model = prev_agent.as_ref().and_then(|a| a.model.clone());
     let is_model = config_id == "model";
+    let mut switched_to = value.clone();
     let result = if let Ok(chat) = core.chats().running(agent_id) {
         if chat.unstarted() {
             choose_before_start(core, &chat, &config_id, value.clone())
+        } else if let Some(model) = is_model
+            .then(|| routed_model_for_restart(&chat, &value))
+            .flatten()
+        {
+            switched_to.clone_from(&model);
+            restart_for_routed_model(core, &chat, model).await
         } else {
             let (reply, answer) = oneshot::channel();
             chat.send(ChatCommand::SetConfig {
@@ -779,7 +876,7 @@ pub async fn set_config(
         unshelve(core, agent_id, None).await;
         choose_while_asleep(core, agent_id, &config_id, value.clone())
     };
-    if result.is_ok() && is_model && prev_model.as_deref() != Some(value.as_str()) {
+    if result.is_ok() && is_model && prev_model.as_deref() != Some(switched_to.as_str()) {
         (core.chat_above().executor_switched)(
             core,
             agent_id,
@@ -787,7 +884,7 @@ pub async fn set_config(
             prev_provider.as_deref(),
             prev_provider.as_deref(),
             prev_model.as_deref(),
-            Some(&value),
+            Some(&switched_to),
         );
     }
     result

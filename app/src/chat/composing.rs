@@ -806,7 +806,6 @@ pub(super) fn composer(
             model_provider: saved.model_provider.clone(),
             project: saved.project.clone(),
             locked: !fresh,
-            started,
             idle: idle(head),
             pending: match (started, reading) {
                 (true, _) => None,

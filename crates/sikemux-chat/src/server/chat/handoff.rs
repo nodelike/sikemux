@@ -901,7 +901,7 @@ async fn hand_off_untracked(core: &Arc<Core>, params: HandOffParams) -> CoreResu
     restart_untracked(core, plan, pending, project).await
 }
 
-async fn restart_untracked(
+pub(super) async fn restart_untracked(
     core: &Arc<Core>,
     plan: RestartChat,
     pending: Option<Pending>,
@@ -927,7 +927,7 @@ async fn restart_untracked(
 
 /// Stops the chat, moves it onto what `patch` says with `pending` waiting for its next message,
 /// and starts it again.
-async fn restart(
+pub(super) async fn restart(
     core: &Arc<Core>,
     agent_id: String,
     patch: AgentPatch,

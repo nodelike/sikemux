@@ -349,6 +349,140 @@ async fn cold_start_waits_for_wanted_routed_model_past_identical_builtin_snapsho
     assert!(model_calls.load(Ordering::SeqCst) >= 5);
 }
 
+#[tokio::test]
+async fn cold_start_without_wanted_model_still_waits_for_routed_provider_past_builtin_snapshots() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let served_calls = model_calls.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let calls = served_calls.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(read) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/api/model" if calls.fetch_add(1, Ordering::SeqCst) < 3 => json!({
+                        "data": [{
+                            "id": "claude-opus-5-6",
+                            "providerID": "anthropic",
+                            "name": "Claude Opus 5.6",
+                            "enabled": true,
+                        }]
+                    }),
+                    "/api/model" => json!({
+                        "data": [
+                            {
+                                "id": "claude-opus-5-6",
+                                "providerID": "anthropic",
+                                "name": "Claude Opus 5.6",
+                                "enabled": true,
+                            },
+                            {
+                                "id": "cyber-frost",
+                                "providerID": "sikemux-omlx",
+                                "name": "cyber-frost",
+                                "enabled": true,
+                            },
+                        ]
+                    }),
+                    _ => json!({ "data": [] }),
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = Client::new(
+        format!("http://{addr}"),
+        "test-password".to_owned(),
+        Path::new("/tmp"),
+    );
+    let catalog = Catalog::read(&client, None, Some("omlx")).await.unwrap();
+    server.abort();
+
+    assert_eq!(catalog.model(None), "sikemux-omlx/cyber-frost");
+    assert!(model_calls.load(Ordering::SeqCst) >= 5);
+}
+
+#[tokio::test]
+async fn routed_catalog_errors_when_provider_loads_zero_models() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(read) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(buf.get(..read).unwrap_or_default());
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = match path {
+                    "/api/model" => json!({
+                        "data": [{
+                            "id": "claude-opus-5-6",
+                            "providerID": "anthropic",
+                            "name": "Claude Opus 5.6",
+                            "enabled": true,
+                        }]
+                    }),
+                    _ => json!({ "data": [] }),
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = Client::new(
+        format!("http://{addr}"),
+        "test-password".to_owned(),
+        Path::new("/tmp"),
+    );
+    let error =
+        Catalog::read_with_wait(&client, None, Some("lithosai"), Duration::from_millis(150))
+            .await
+            .err()
+            .expect("expected 0-model routed provider error");
+    server.abort();
+
+    assert_eq!(error, "OpenCode did not load any models for lithosai");
+}
+
 #[test]
 fn require_model_refuses_silent_fallback_to_another_provider() {
     let catalog = Catalog {

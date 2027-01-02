@@ -115,8 +115,6 @@ pub struct Picked {
     pub project: String,
     /// The chat has started, so it keeps its agent, account and provider.
     pub locked: bool,
-    /// The chat's agent process is currently running.
-    pub started: bool,
     /// No agent is running the chat now, so the menu stays open to hand it to another.
     pub idle: bool,
     /// What the list says while the agent's models have not come yet.
@@ -298,9 +296,7 @@ fn catalog_models<'a>(
 
 struct LockedRouted<'a> {
     provider: &'a str,
-    profile: Option<&'a str>,
     model_provider: &'a str,
-    started: bool,
     current: &'a str,
     listed: &'a [ConfigChoice],
     paying: Option<&'a Route>,
@@ -309,7 +305,8 @@ struct LockedRouted<'a> {
 
 /// Builds the `OWN` rows for a started chat locked onto a routed provider: drops any native or
 /// other-provider choices leaked in persisted history, refreshes from the live `ModelRoute` once
-/// loaded, and keeps the chat's current model visible if the provider stopped listing it.
+/// loaded, and keeps the chat's current model visible if the provider stopped listing it or has
+/// not loaded yet.
 fn locked_routed_rows(input: LockedRouted<'_>) -> Vec<Row> {
     let prefix = format!("sikemux-{}/", input.model_provider);
     let uses_prefix = matches!(input.provider, "opencode" | "pi" | "omp")
@@ -327,59 +324,56 @@ fn locked_routed_rows(input: LockedRouted<'_>) -> Vec<Row> {
     } else {
         input.listed.iter().collect()
     };
-    let Some(route) = input.paying.filter(|route| !route.models.is_empty()) else {
-        return routed_listed
-            .into_iter()
-            .map(|choice| Row {
+    let mut rows = Vec::new();
+    let mut saw_current = input.current.is_empty();
+    if let Some(route) = input.paying.filter(|route| !route.models.is_empty()) {
+        rows.reserve(route.models.len() + 1);
+        for model in &route.models {
+            let matched = routed_listed
+                .iter()
+                .copied()
+                .find(|choice| route.named(model, &choice.value));
+            let chosen = route.named(model, input.current);
+            saw_current |= chosen;
+            let value = match matched {
+                Some(choice) => choice.value.clone(),
+                None if uses_prefix => format!("{prefix}{model}"),
+                None => model.clone(),
+            };
+            let info = facts(route, model);
+            let meta = (!info.is_empty())
+                .then(|| info.join(" · "))
+                .or_else(|| matched.and_then(|c| c.is_default.then(|| t!("Default").to_owned())));
+            rows.push(Row {
+                group: OWN,
+                mark: Some(input.mark),
+                label: model.clone(),
+                meta,
+                current: chosen,
+                act: Act::Set(value),
+            });
+        }
+    } else {
+        for choice in &routed_listed {
+            let chosen = !input.current.is_empty()
+                && same_route_model(Some(input.model_provider), &choice.value, input.current);
+            saw_current |= chosen;
+            rows.push(Row {
                 group: OWN,
                 mark: Some(input.mark),
                 label: choice.label.clone(),
                 meta: choice.is_default.then(|| t!("Default").to_owned()),
-                current: choice.value == input.current,
+                current: chosen,
                 act: Act::Set(choice.value.clone()),
-            })
-            .collect();
-    };
-    let mut rows = Vec::with_capacity(route.models.len() + 1);
-    let mut saw_current = input.current.is_empty();
-    for model in &route.models {
-        let matched = routed_listed
-            .iter()
-            .copied()
-            .find(|choice| route.named(model, &choice.value));
-        let chosen = route.named(model, input.current);
-        saw_current |= chosen;
-        let act = match matched {
-            Some(choice) => Act::Set(choice.value.clone()),
-            None if !input.started || !uses_prefix => Act::Set(if uses_prefix {
-                format!("{prefix}{model}")
-            } else {
-                model.clone()
-            }),
-            None => Act::Move(Moving {
-                provider: input.provider.to_owned(),
-                profile: input.profile.map(str::to_owned),
-                model: Some(model.clone()),
-                model_provider: Some(route.id.clone()),
-            }),
-        };
-        let info = facts(route, model);
-        let meta = (!info.is_empty())
-            .then(|| info.join(" · "))
-            .or_else(|| matched.and_then(|c| c.is_default.then(|| t!("Default").to_owned())));
-        rows.push(Row {
-            group: OWN,
-            mark: Some(input.mark),
-            label: model.clone(),
-            meta,
-            current: chosen,
-            act,
-        });
+            });
+        }
     }
     if !saw_current {
         let label = routed_listed
             .iter()
-            .find(|choice| choice.value == input.current)
+            .find(|choice| {
+                same_route_model(Some(input.model_provider), &choice.value, input.current)
+            })
             .map(|choice| choice.label.clone())
             .unwrap_or_else(|| {
                 strip_route_prefix(Some(input.model_provider), input.current).to_owned()
@@ -394,6 +388,39 @@ fn locked_routed_rows(input: LockedRouted<'_>) -> Vec<Row> {
         });
     }
     rows
+}
+
+/// The rows of the models new chats of an agent started on lately, deduplicated so legacy
+/// prefixed and unprefixed entries do not produce duplicate rows.
+fn recent_rows(model_provider: Option<&str>, recent: &[RecentModel], options: &[Row]) -> Vec<Row> {
+    let used = |row: &Row, recent: &RecentModel| match &row.act {
+        Act::Move(going) => {
+            going.model_provider == recent.provider
+                && going.model.as_deref().is_some_and(|model| {
+                    same_route_model(going.model_provider.as_deref(), model, &recent.model)
+                })
+        }
+        Act::Set(value) => {
+            recent.provider.as_deref() == model_provider
+                && same_route_model(model_provider, value, &recent.model)
+        }
+        _ => false,
+    };
+    let mut seen = HashSet::new();
+    recent
+        .iter()
+        .filter_map(|recent| {
+            options
+                .iter()
+                .enumerate()
+                .find(|(_, row)| used(row, recent))
+                .filter(|(index, _)| seen.insert(*index))
+                .map(|(_, row)| Row {
+                    group: RECENT,
+                    ..row.clone()
+                })
+        })
+        .collect()
 }
 
 /// The open menu: its search, the row the keys are on, and the connected providers.
@@ -634,9 +661,7 @@ impl Menu {
         {
             options.extend(locked_routed_rows(LockedRouted {
                 provider: shown,
-                profile: self.picked.profile.as_deref(),
                 model_provider,
-                started: self.picked.started,
                 current: &current,
                 listed: &listed,
                 paying,
@@ -805,30 +830,11 @@ impl Menu {
 
     /// The rows of the models new chats of the shown agent started on lately, as they stand below.
     fn recent(&self, bench: &Workbench, shown: &str, options: &[Row]) -> Vec<Row> {
-        let used = |row: &Row, recent: &RecentModel| match &row.act {
-            Act::Move(going) => {
-                going.model_provider == recent.provider
-                    && going.model.as_deref().is_some_and(|model| {
-                        same_route_model(going.model_provider.as_deref(), model, &recent.model)
-                    })
-            }
-            Act::Set(value) => {
-                recent.provider == self.picked.model_provider
-                    && same_route_model(self.picked.model_provider.as_deref(), value, &recent.model)
-            }
-            _ => false,
-        };
-        (bench.launchers_at(self.picked.target.place()).iter())
+        let recent = (bench.launchers_at(self.picked.target.place()).iter())
             .find(|launcher| launcher.provider == shown)
             .map(|launcher| launcher.recent_models.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|recent| options.iter().find(|row| used(row, recent)))
-            .map(|row| Row {
-                group: RECENT,
-                ..row.clone()
-            })
-            .collect()
+            .unwrap_or_default();
+        recent_rows(self.picked.model_provider.as_deref(), recent, options)
     }
 
     fn pick(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,10 +846,11 @@ impl Menu {
         (self.close)(window, cx);
         match act {
             Act::Set(value) => {
-                if let Some(model) = &self.picked.model {
-                    if value != model.current {
-                        (self.picked.set)(&model.id, &value, window, cx);
-                    }
+                let (id, current) = self.picked.model.as_ref().map_or(("model", ""), |model| {
+                    (model.id.as_str(), model.current.as_str())
+                });
+                if value != current {
+                    (self.picked.set)(id, &value, window, cx);
                 }
             }
             Act::Move(going) => (self.picked.moving)(going, window, cx),
@@ -2150,13 +2157,13 @@ fn sign_in_in_settings(
 #[cfg(test)]
 mod tests {
     use super::{
-        browse_target, catalog_models, locked_routed_rows, resolve_need, same_route_model, Act,
-        LockedRouted, Moving, Need, NeedInput, Route,
+        browse_target, catalog_models, locked_routed_rows, recent_rows, resolve_need,
+        same_route_model, Act, LockedRouted, Moving, Need, NeedInput, Route, Row, OWN, RECENT,
     };
     use crate::agents::setup::Installing;
     use crate::icons::Icon;
     use sikemux_view::agent_accounts::CliStatus as AgentStatus;
-    use sikemux_view::workspace::{ConfigChoice, ConfigPicker, LauncherInfo};
+    use sikemux_view::workspace::{ConfigChoice, ConfigPicker, LauncherInfo, RecentModel};
     use sikemux_wire::protocol::PermissionMode;
     use std::collections::BTreeMap;
 
@@ -2500,9 +2507,7 @@ mod tests {
         // Even before ModelRoutes arrives, leaked native and other-provider models are dropped.
         let before_routes = locked_routed_rows(LockedRouted {
             provider: "opencode",
-            profile: None,
             model_provider: "omlx",
-            started: false,
             current: "sikemux-omlx/qwen4-abliterated",
             listed: &persisted,
             paying: None,
@@ -2510,6 +2515,55 @@ mod tests {
         });
         let labels: Vec<&str> = before_routes.iter().map(|row| row.label.as_str()).collect();
         assert_eq!(labels, vec!["qwen4-abliterated", "qwen4-oq4e"]);
+        assert!(before_routes[0].current);
+
+        // When ModelRoutes has not loaded (or returned empty models) and current is absent from
+        // persisted choices, current stays visible so the active model is never hidden.
+        let missing_current_no_route = locked_routed_rows(LockedRouted {
+            provider: "opencode",
+            model_provider: "omlx",
+            current: "sikemux-omlx/cyber-frost",
+            listed: &persisted,
+            paying: None,
+            mark: Icon::Agent,
+        });
+        assert_eq!(
+            missing_current_no_route
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["qwen4-abliterated", "qwen4-oq4e", "cyber-frost"]
+        );
+        assert!(missing_current_no_route[2].current);
+        assert_eq!(
+            missing_current_no_route[2].act,
+            Act::Set("sikemux-omlx/cyber-frost".into())
+        );
+
+        let empty_omlx = Route {
+            id: "omlx".into(),
+            label: "oMLX".into(),
+            org: None,
+            local: true,
+            models: Vec::new(),
+            facts: BTreeMap::new(),
+            works: BTreeMap::new(),
+        };
+        let empty_route_no_listed = locked_routed_rows(LockedRouted {
+            provider: "opencode",
+            model_provider: "omlx",
+            current: "sikemux-omlx/cyber-frost",
+            listed: &[],
+            paying: Some(&empty_omlx),
+            mark: Icon::Agent,
+        });
+        assert_eq!(empty_route_no_listed.len(), 1);
+        assert_eq!(empty_route_no_listed[0].label, "cyber-frost");
+        assert!(empty_route_no_listed[0].current);
+        assert_eq!(
+            empty_route_no_listed[0].act,
+            Act::Set("sikemux-omlx/cyber-frost".into())
+        );
 
         let live_omlx = Route {
             id: "omlx".into(),
@@ -2526,19 +2580,18 @@ mod tests {
             works: BTreeMap::new(),
         };
 
-        // Asleep chat: stale qwen4-oq4e is gone, all 4 live oMLX models show up and use Act::Set.
-        let asleep = locked_routed_rows(LockedRouted {
+        // Locked routed OpenCode chat: stale qwen4-oq4e is gone, all 4 live oMLX models show up
+        // and use Act::Set (core handles restarting unlisted models while preserving resume_id).
+        let live_rows = locked_routed_rows(LockedRouted {
             provider: "opencode",
-            profile: None,
             model_provider: "omlx",
-            started: false,
             current: "sikemux-omlx/qwen4-abliterated",
             listed: &persisted,
             paying: Some(&live_omlx),
             mark: Icon::Agent,
         });
         assert_eq!(
-            asleep
+            live_rows
                 .iter()
                 .map(|row| row.label.as_str())
                 .collect::<Vec<_>>(),
@@ -2549,53 +2602,88 @@ mod tests {
                 "qwen4"
             ]
         );
-        assert_eq!(asleep[0].act, Act::Set("sikemux-omlx/cyber-frost".into()));
-        assert!(asleep[1].current);
         assert_eq!(
-            asleep[1].act,
+            live_rows[0].act,
+            Act::Set("sikemux-omlx/cyber-frost".into())
+        );
+        assert!(live_rows[1].current);
+        assert_eq!(
+            live_rows[1].act,
             Act::Set("sikemux-omlx/qwen4-abliterated".into())
         );
 
-        // Running OpenCode chat: startup-loaded models use Act::Set; newly added ones use Act::Move
-        // so the server restarts with fresh OPENCODE_CONFIG_CONTENT.
-        let running = locked_routed_rows(LockedRouted {
+        // When the live route stopped serving the chat's current model, current stays visible.
+        let removed_current = locked_routed_rows(LockedRouted {
             provider: "opencode",
-            profile: None,
             model_provider: "omlx",
-            started: true,
-            current: "sikemux-omlx/qwen4-abliterated",
+            current: "sikemux-omlx/qwen4-oq4e",
             listed: &persisted,
             paying: Some(&live_omlx),
             mark: Icon::Agent,
         });
+        assert_eq!(removed_current.last().unwrap().label, "qwen4-oq4e");
+        assert!(removed_current.last().unwrap().current);
         assert_eq!(
-            running[0].act,
-            Act::Move(Moving {
-                provider: "opencode".into(),
-                profile: None,
-                model: Some("cyber-frost".into()),
-                model_provider: Some("omlx".into()),
-            })
-        );
-        assert_eq!(
-            running[1].act,
-            Act::Set("sikemux-omlx/qwen4-abliterated".into())
+            removed_current.last().unwrap().act,
+            Act::Set("sikemux-omlx/qwen4-oq4e".into())
         );
 
-        // Running Claude routed chat accepts any model on the same provider live via Act::Set.
-        let claude_running = locked_routed_rows(LockedRouted {
+        // Routed Claude chat uses unprefixed Act::Set values.
+        let claude_rows = locked_routed_rows(LockedRouted {
             provider: "claude",
-            profile: None,
             model_provider: "omlx",
-            started: true,
             current: "qwen4-abliterated",
             listed: &[choice("qwen4-abliterated", "qwen4-abliterated")],
             paying: Some(&live_omlx),
             mark: Icon::Agent,
         });
-        assert_eq!(claude_running[0].act, Act::Set("cyber-frost".into()));
-        assert!(claude_running[1].current);
-        assert_eq!(claude_running[1].act, Act::Set("qwen4-abliterated".into()));
+        assert_eq!(claude_rows[0].act, Act::Set("cyber-frost".into()));
+        assert!(claude_rows[1].current);
+        assert_eq!(claude_rows[1].act, Act::Set("qwen4-abliterated".into()));
+
+        // Recent model matching deduplicates legacy prefixed + unprefixed entries for the same row.
+        let duplicate_recent = vec![
+            RecentModel {
+                provider: Some("omlx".into()),
+                model: "cyber-frost".into(),
+            },
+            RecentModel {
+                provider: Some("omlx".into()),
+                model: "sikemux-omlx/cyber-frost".into(),
+            },
+            RecentModel {
+                provider: Some("omlx".into()),
+                model: "qwen4-abliterated".into(),
+            },
+        ];
+        let deduped = recent_rows(Some("omlx"), &duplicate_recent, &live_rows);
+        assert_eq!(
+            deduped
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cyber-frost", "qwen4-abliterated"]
+        );
+        assert!(deduped.iter().all(|row| row.group == RECENT));
+
+        // Recent deduplication also applies to Act::Move rows (new/browsed chats).
+        let move_rows = vec![Row {
+            group: OWN,
+            mark: Some(Icon::Agent),
+            label: "cyber-frost".into(),
+            meta: None,
+            current: false,
+            act: Act::Move(Moving {
+                provider: "opencode".into(),
+                profile: None,
+                model: Some("cyber-frost".into()),
+                model_provider: Some("omlx".into()),
+            }),
+        }];
+        let deduped_move = recent_rows(None, &duplicate_recent, &move_rows);
+        assert_eq!(deduped_move.len(), 1);
+        assert_eq!(deduped_move[0].label, "cyber-frost");
+        assert_eq!(deduped_move[0].group, RECENT);
 
         // Recent model matching handles prefixed recent entries against unprefixed route rows.
         assert!(same_route_model(
