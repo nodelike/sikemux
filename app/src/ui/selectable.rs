@@ -4,9 +4,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, BorderStyle, Bounds, ClickEvent, Corners, Edges, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
-    PaintQuad, Pixels, SharedString, StyledText, Window,
+    App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, GlobalElementId, HighlightStyle,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels,
+    SharedString, StyledText, Window,
 };
 use gpui_kit::base::{
     TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
@@ -31,15 +31,6 @@ pub fn selectable(
 /// `text` in one colour, selectable as one piece under `id`.
 pub fn plain(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Selectable {
     selectable(id, text, std::iter::empty())
-}
-
-/// Whether `click` ended a drag that selected text, so a row holding the text is not also
-/// pressed by it.
-pub fn selected_by(click: &ClickEvent, window: &mut Window, cx: &mut App) -> bool {
-    // A row that keeps the click to itself also hides the button coming up, which would leave
-    // the text following the pointer.
-    TextSelection::end(window, cx);
-    matches!(click, ClickEvent::Mouse(_)) && !TextSelection::selected_text(window, cx).is_empty()
 }
 
 pub struct Selectable {

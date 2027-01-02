@@ -199,8 +199,6 @@ pub(crate) fn picked(markdown: &Markdown, span: Span, ix: usize, doc: usize) -> 
 pub struct DocSelect {
     ends: Rc<RefCell<Option<(Spot, Spot)>>>,
     dragging: Rc<Cell<bool>>,
-    /// Where the press that last set the ends landed.
-    pressed: Rc<Cell<Option<Point<Pixels>>>>,
     pub(crate) shown: Rc<RefCell<Vec<Shown>>>,
     budget: Rc<LayoutBudget>,
 }
@@ -209,14 +207,6 @@ impl DocSelect {
     pub fn clear(&self) {
         self.ends.borrow_mut().take();
         self.dragging.set(false);
-        self.pressed.set(None);
-    }
-
-    /// Whether the press that landed at `down` selected some text, so what holds the text is not
-    /// also clicked by it.
-    pub fn selected_from(&self, down: Point<Pixels>) -> bool {
-        self.pressed.get() == Some(down)
-            && (self.ends.borrow().as_ref()).is_some_and(|(anchor, head)| anchor != head)
     }
 
     fn span(&self) -> Option<Span> {
@@ -261,7 +251,6 @@ impl DocSelect {
         let Some(spot) = spot_at(&self.shown.borrow(), event.position) else {
             return;
         };
-        self.pressed.set(Some(event.position));
         let (_, doc_ix, block, n) = spot.key;
         let text = docs
             .get(doc_ix)

@@ -1,4 +1,7 @@
-use gpui_kit::{AppContext, Focusable, VisualTestContext};
+use gpui_kit::{
+    point, px, AppContext, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    Point, VisualTestContext,
+};
 use serde_json::json;
 use sikemux_view::chat::{ChatConnection, ChatHead};
 use sikemux_wire::protocol::{ChatAttachment, ChatMark};
@@ -281,4 +284,83 @@ fn answering_the_last_ask_returns_typing_to_the_chat_composer(cx: &mut gpui::Tes
     settle(window);
     let typed_after = window.update(|_, cx| draft.read(cx).value().to_string());
     assert_eq!(typed_after, "ship it now");
+}
+
+#[gpui::test]
+fn one_press_on_an_option_chooses_it_wherever_it_lands(cx: &mut gpui::TestAppContext) {
+    let (bench, updates, _asked, window) = chatting(cx);
+    let asker = json!({ "agentId": "chief", "name": "chief", "cli": "claude" });
+    let call = serde_json::from_value::<sikemux_view::calls::PersonCall>(json!({
+        "id": "ask-1", "project": "/tmp/sikemux", "kind": "taste", "asker": asker,
+        "about": asker, "question": "Which one?", "canHandBack": false, "state": "open",
+        "options": [
+            { "id": "a", "label": "Keep the long label", "detail": "Some words that say more" },
+            { "id": "b", "label": "Take the other label", "detail": "Other words that say more" },
+        ],
+        "pick": "a", "against": "It costs more words than the other one",
+        "raisedAt": 1, "shownIn": [],
+    }))
+    .expect("call");
+    updates
+        .send(Update::Connected("test".into()))
+        .expect("window listens");
+    settle(window);
+    let mut view = window.update(|_, cx| bench.read(cx).this_view().expect("view").clone());
+    view.calls = vec![call.clone()];
+    updates
+        .send(Update::View(Place::This, Box::new(view)))
+        .expect("window listens");
+    settle(window);
+    let bell = bounds_of("calls-chip-button", window).expect("bell drawn");
+    window.simulate_click(bell.center(), Modifiers::none());
+    settle(window);
+
+    let chosen = |window: &mut VisualTestContext| {
+        window.update(|_, cx| bench.read(cx).calls.read(cx).chosen(&call))
+    };
+    let press = |at: Point<Pixels>, slip: f32, clicks: usize, window: &mut VisualTestContext| {
+        let to = at + point(px(slip), px(0.));
+        window.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            click_count: clicks,
+            ..Default::default()
+        });
+        window.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        settle(window);
+        window.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            click_count: clicks,
+            ..Default::default()
+        });
+        settle(window);
+    };
+    for id in ["a", "b"] {
+        let row = bounds_of(&format!("call-ask-1-{id}"), window).expect("row drawn");
+        // Every few points down the row covers its padding, label, detail and point against.
+        let steps = (f32::from(row.size.height) / 6.) as usize;
+        for step in 0..steps {
+            for across in [18., 60.] {
+                let at = row.origin + point(px(across), px(3. + 6. * step as f32));
+                for (slip, clicks) in [(0., 1), (25., 1), (0., 2)] {
+                    window.update(|_, cx| {
+                        let cards = bench.read(cx).calls.clone();
+                        cards.update(cx, |cards, cx| {
+                            cards.chosen.clear();
+                            cx.notify();
+                        });
+                    });
+                    settle(window);
+                    press(at, slip, clicks, window);
+                    assert_eq!(chosen(window), [id], "{at:?} slip {slip} clicks {clicks}");
+                    let selected = window.update(gpui_base::TextSelection::selected_text);
+                    assert_eq!(selected, "", "a press on a row selects no text");
+                }
+            }
+        }
+        let middle = bounds_of(&format!("call-ask-1-{id}"), window).expect("row drawn");
+        press(middle.center(), 0., 2, window);
+        assert_eq!(chosen(window), [id], "a double click keeps the choice");
+    }
 }

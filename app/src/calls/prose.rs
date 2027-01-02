@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    canvas, div, px, relative, AnyElement, App, ClickEvent, ClipboardItem, FocusHandle, FontWeight,
+    canvas, div, px, relative, AnyElement, App, ClipboardItem, FocusHandle, FontWeight,
     HighlightStyle, InteractiveElement, KeyBinding, MouseButton, ParentElement, Pixels,
     ScrollHandle, SharedString, Styled, Window,
 };
@@ -440,14 +440,11 @@ impl<'a> Prose<'a> {
         id: SharedString,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<InPick> {
+    ) -> Option<gpui_kit::Div> {
         let against = (self.rendered.against.as_ref()).filter(|_| self.rendered.against_in_pick)?;
         let style = &self.styles.against;
         let drawn = self.pen.markdown_with(style, id, against, window, cx);
-        Some(InPick {
-            line: self.selectable(block(drawn)),
-            select: self.select.clone(),
-        })
+        Some(block(drawn))
     }
 
     pub(super) fn copy_action(&self) -> impl Fn(&Copy, &mut Window, &mut App) + 'static {
@@ -474,20 +471,6 @@ impl<'a> Prose<'a> {
         )
         .absolute()
         .inset_0()
-    }
-}
-
-/// The point against as an option holds it.
-pub(super) struct InPick {
-    pub(super) line: gpui_kit::Div,
-    pub(super) select: DocSelect,
-}
-
-/// Whether `click` ended a press that selected words of the point against in `select`.
-pub(super) fn dragged_over(select: Option<&DocSelect>, click: &ClickEvent) -> bool {
-    match (select, click) {
-        (Some(select), ClickEvent::Mouse(mouse)) => select.selected_from(mouse.down.position),
-        _ => false,
     }
 }
 

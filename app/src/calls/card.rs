@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::base::Button as BaseButton;
+use gpui_kit::base::{Button as BaseButton, GlobalState};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, relative, AnyElement, App, Context, Entity, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage,
-    WeakEntity, Window,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, Styled,
+    StyledImage, WeakEntity, Window,
 };
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
@@ -619,7 +619,7 @@ pub(super) fn card(
 /// opened. `in_pick` is the point against the chief's pick. A notice has nothing to choose.
 pub(super) fn answer_block(
     call: &PersonCall,
-    in_pick: Option<prose::InPick>,
+    in_pick: Option<gpui_kit::Div>,
     through: Through,
     window: &mut Window,
     cx: &mut App,
@@ -665,7 +665,7 @@ pub(super) fn answer_block(
 /// The choices of `call` alone, where a composer under them takes the person's own words.
 pub(super) fn choices(
     call: &PersonCall,
-    in_pick: Option<prose::InPick>,
+    in_pick: Option<gpui_kit::Div>,
     through: Through,
     cx: &App,
 ) -> Option<gpui_kit::Div> {
@@ -676,7 +676,7 @@ pub(super) fn choices(
 
 fn choice_rows(
     call: &PersonCall,
-    mut in_pick: Option<prose::InPick>,
+    mut in_pick: Option<gpui_kit::Div>,
     through: Through,
     t: &Tokens,
     cx: &App,
@@ -1039,12 +1039,11 @@ pub(super) fn option_row(
     option: &sikemux_view::calls::CallOption,
     chosen: &[String],
     (sending, waiting): (bool, bool),
-    against: Option<prose::InPick>,
+    against: Option<gpui_kit::Div>,
     cards: &Entity<Cards>,
     t: &Tokens,
 ) -> BaseButton {
     let on = chosen.contains(&option.id);
-    let select = against.as_ref().map(|against| against.select.clone());
     // The radio and the pick stand on the label's first line, however tall the row grows.
     let line = theme::ui_text(13. * 1.5);
     let key = div().h(line).flex().items_center().child(radio(on, t));
@@ -1056,21 +1055,15 @@ pub(super) fn option_row(
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(div().line_height(line).child(selectable::plain(
-            SharedString::from(format!("call-label-{}-{}", call.id, option.id)),
-            option.label.clone(),
-        )))
+        .child(div().line_height(line).child(option.label.clone()))
         .children(option.detail.clone().map(|detail| {
             div()
                 .text_size(theme::ui_text(11.5))
                 .line_height(relative(1.4))
                 .text_color(t.text_tertiary)
-                .child(selectable::plain(
-                    SharedString::from(format!("call-detail-{}-{}", call.id, option.id)),
-                    detail,
-                ))
+                .child(detail)
         }))
-        .children(against.map(|against| against.line));
+        .children(against);
     let (cards, call) = (cards.clone(), call.clone());
     let name = SharedString::from(option.label.clone());
     let option = option.id.clone();
@@ -1091,11 +1084,14 @@ pub(super) fn option_row(
         })
         .disabled(sending || waiting)
         .hover(move |style| style.bg(hover))
-        .on_click(move |click, window, cx| {
+        // A press here only ever chooses, so it must not start selecting text.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+        })
+        .on_click(move |click, _, cx| {
             cx.stop_propagation();
-            if selectable::selected_by(click, window, cx)
-                || prose::dragged_over(select.as_ref(), click)
-            {
+            // The second half of a double click would take the choice back.
+            if on && click.click_count() > 1 {
                 return;
             }
             cards.update(cx, |cards, cx| cards.choose(&call, &option, cx));
