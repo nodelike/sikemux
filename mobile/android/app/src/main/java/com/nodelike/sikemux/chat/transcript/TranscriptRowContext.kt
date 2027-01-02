@@ -67,6 +67,7 @@ data class TranscriptRowContext(
     val markWatched: (String, Boolean) -> Unit,
     val loadToolDetail: (suspend (String, Boolean) -> ToolDetail)?,
     val fileCache: HostFiles?,
+    val waiting: Boolean = false,
     val canAct: Boolean = false,
     val onOverruleDecision: (suspend (DecidedLine) -> Unit)? = null,
     val onUndoOverrule: (suspend (OverruledDecision) -> Unit)? = null,

@@ -105,6 +105,7 @@ internal fun buildRowContext(
         remember(session, state.rows.head.runningSubagents, state.rows.subagentRows) {
             { sessionId -> findSubagentCard(session.state.value.rows, sessionId) }
         }
+    val waiting = state.waitsSince() != null
     return remember(
         session,
         header.provider,
@@ -120,6 +121,7 @@ internal fun buildRowContext(
         state.watchedParts,
         state.folds,
         fileCache,
+        waiting,
     ) {
         TranscriptRowContext(
             core = session.core,
@@ -139,6 +141,7 @@ internal fun buildRowContext(
             markWatched = session::markWatched,
             loadToolDetail = session::toolDetail,
             fileCache = fileCache,
+            waiting = waiting,
             canAct = !header.watchOnly,
             onOverruleDecision = session::overruleDecision,
             onUndoOverrule = session::undoOverrule,

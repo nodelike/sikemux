@@ -214,7 +214,8 @@ internal fun TraceCallRow(
         TraceCallLine(icon = icon, tint = tint, verb = verb, width = scope.verb, said = said, modifier = tap, end = {
             part.diff?.let { DiffCountsText(adds = it.adds, dels = it.dels) }
             TraceTimes(times = wake?.times ?: row.times)
-            TraceTime(time = time, runningSince = part.startedAt.takeIf { tool.isRunning })
+            // While the turn waits for the person, an unfinished call's clock would outrun the turn's own.
+            TraceTime(time = time, runningSince = part.startedAt.takeIf { tool.isRunning && !ctx.waiting })
         }) {
             ToolRowTarget(
                 row = row,
