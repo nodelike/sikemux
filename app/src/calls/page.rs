@@ -1,5 +1,5 @@
-//! Desk Calls page: queue list and single-ask detail view with side arrows, the shared ask card
-//! under a bigger preview, and the composer that writes to whoever asked.
+//! Desk Calls page: queue list and single-ask detail view, the shared ask card under a bigger
+//! preview, and the composer that writes to whoever asked.
 
 mod actions;
 mod chat_rows;
@@ -24,15 +24,13 @@ use gpui_transcript::DocSelect;
 use super::prose::{self, Prose, ProseStyles, RenderedCall};
 use super::*;
 use actions::names_simulator;
-use header::{carousel_arrow, detail_header, list_header};
+use header::{detail_header, list_header};
 use queue::queue_list;
 use snooze::snooze_dropdown;
 use story::story_card;
 
 const ARTIFACT_FOOT_WIDTH: f32 = 720.;
 const SIDE: f32 = 24.;
-const ARROW: f32 = 30.;
-const ARROW_INSET: f32 = 10.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
 const HERO_PREVIEW_HEIGHT: f32 = 300.;
 
@@ -474,20 +472,6 @@ impl Render for Page {
             &self.bench,
             cx,
         );
-        let arrows =
-            nav.as_ref()
-                .filter(|(_, total, _, _)| *total > 1)
-                .map(|(_, _, prev, next)| {
-                    [
-                        prev.clone().map(|id| carousel_arrow(id, false, &this, &t)),
-                        next.clone().map(|id| carousel_arrow(id, true, &this, &t)),
-                    ]
-                });
-        let gutter = if arrows.is_some() {
-            ARROW_INSET + ARROW + 4.
-        } else {
-            0.
-        };
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open, &open.options);
         if changed {
             self.select.clear();
@@ -543,7 +527,7 @@ impl Render for Page {
                 div()
                     .w_full()
                     .min_h_full()
-                    .px(px(gutter + SIDE))
+                    .px(px(SIDE))
                     .pt(px(14.))
                     .flex()
                     .flex_col()
@@ -566,8 +550,7 @@ impl Render for Page {
             .flex_1()
             .min_h_0()
             .child(shown)
-            .child(prose.drag_overlay(self.scroll.clone()))
-            .children(arrows.into_iter().flatten().flatten());
+            .child(prose.drag_overlay(self.scroll.clone()));
         let page = div()
             .size_full()
             .relative()

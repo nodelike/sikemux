@@ -2,7 +2,7 @@ use gpui_kit::StatefulInteractiveElement;
 
 use super::super::prose;
 use super::super::*;
-use super::{Page, ARROW, ARROW_INSET};
+use super::Page;
 
 fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
     div()
@@ -104,7 +104,7 @@ pub(super) fn detail_header(
         );
 
     let right: AnyElement = match nav {
-        Some((pos, total, _, _)) => {
+        Some((pos, total, prev, next)) => {
             let page_snz = page.clone();
             let snz_btn = BaseButton::new("calls-detail-snooze-trigger")
                 .h(px(24.))
@@ -133,15 +133,7 @@ pub(super) fn detail_header(
                 .items_center()
                 .gap(px(4.))
                 .when(*total > 1, |row| {
-                    row.child(
-                        div()
-                            .px(px(6.))
-                            .text_size(theme::ui_text(11.5))
-                            .font_features(theme::tabular())
-                            .text_color(t.text_tertiary)
-                            .whitespace_nowrap()
-                            .child(t!("{pos} / {total}", pos = pos, total = total)),
-                    )
+                    row.child(pager(*pos, *total, prev.clone(), next.clone(), page, t))
                 })
                 .child(snz_btn)
                 .into_any_element()
@@ -202,47 +194,66 @@ pub(super) fn detail_header(
     )
 }
 
-pub(super) fn carousel_arrow(
-    target: String,
+/// The open ask's place among the others, between the arrows that step through them. At either end
+/// the arrow that leads nowhere stays, dimmed, so nothing beside it moves.
+fn pager(
+    pos: usize,
+    total: usize,
+    prev: Option<String>,
+    next: Option<String>,
+    page: &WeakEntity<Page>,
+    t: &Tokens,
+) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(step_button(prev, false, page, t))
+        .child(
+            div()
+                .px(px(3.))
+                .text_size(theme::ui_text(11.5))
+                .font_features(theme::tabular())
+                .text_color(t.text_secondary)
+                .whitespace_nowrap()
+                .child(t!("{pos} / {total}", pos = pos, total = total)),
+        )
+        .child(step_button(next, true, page, t))
+}
+
+fn step_button(
+    target: Option<String>,
     forward: bool,
     page: &WeakEntity<Page>,
     t: &Tokens,
-) -> AnyElement {
-    let (id, tip) = match forward {
-        true => ("calls-detail-next", t!("Next ask")),
-        false => ("calls-detail-prev", t!("Previous ask")),
+) -> impl IntoElement {
+    let (id, glyph, tip) = match forward {
+        true => ("calls-detail-next", Icon::Chevron, t!("Next ask")),
+        false => ("calls-detail-prev", Icon::ChevronLeft, t!("Previous ask")),
     };
-    let (hover, hover_border, ink) = (t.surface_hover, t.border_strong, t.text_primary);
+    let hover = t.surface_hover;
     let page = page.clone();
-    let chevron = ui::icon(Icon::Chevron, 14.).when(!forward, |icon| {
-        icon.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::Radians(
-            std::f32::consts::PI,
-        )))
-    });
-    let button = BaseButton::new(id)
-        .size(px(ARROW))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(t.surface_raised)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .text_color(t.text_tertiary)
-        .hover(move |style| style.bg(hover).border_color(hover_border).text_color(ink))
-        .tooltip(ui::tooltip(tip))
-        .on_click(move |_, _, cx| {
-            let _ = page.update(cx, |page, cx| page.open_detail(&target, cx));
+    BaseButton::new(id)
+        .accessibility_label(tip)
+        .disabled(target.is_none())
+        .size(px(24.))
+        .flex_none()
+        .rounded(radius_2())
+        .text_color(match target {
+            Some(_) => t.text_primary,
+            None => t.text_tertiary,
         })
-        .child(chevron);
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .when(forward, |side| side.right(px(ARROW_INSET)))
-        .when(!forward, |side| side.left(px(ARROW_INSET)))
-        .flex()
-        .items_center()
-        .child(button)
-        .into_any_element()
+        .tooltip(ui::tooltip(tip))
+        .when_some(target, |button, target| {
+            button
+                .hover(move |style| style.bg(hover))
+                .on_click(move |_, window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.open_detail(&target, cx);
+                        // Back to the ask, so ← and → go on from here.
+                        page.focus.focus(window, cx);
+                    });
+                })
+        })
+        .child(ui::icon(glyph, 14.))
 }

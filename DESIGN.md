@@ -35,6 +35,8 @@ made for other apps.
   only place an ask has a field of its own: where a composer stands under it, that takes the words.
 - On its own page an ask has no card around it. Its words stand on the page's surface, and only
   what is attached and the choices are on `surface_card`, so no card ever holds another.
+  It lines up with the composer under it at every width. With more than one open, `‹ 1 / 2 ›`
+  stands beside `Snooze` in its bar; at either end the arrow that leads nowhere dims and stays put.
 - Inside its Work an ask has no card. It is the top of the page's one column, its words before
   what is attached: who, the question, the context, the evidence, what would be sent, the rows,
   what would run, then the choices, each in its own hairline. An artifact, link or live tab is a

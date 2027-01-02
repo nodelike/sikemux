@@ -59,13 +59,13 @@ click "Answer anyway"
 move 520,560 0.3
 settle 1
 snap asks-updating-anyway
-click 335,446
+click "Previous ask"
 move 520,560 0.3
 settle 3
 snap asks-updating-previous
-click 1084,446
+click "Next ask"
 settle 2
-click 1084,446
+click "Next ask"
 move 520,560 0.3
 settle 3
 snap asks-updating-next

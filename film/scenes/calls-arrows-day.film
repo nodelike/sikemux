@@ -1,0 +1,53 @@
+# Stepping between open asks: arrows beside Snooze, dimmed at either end, on a narrow desk pane
+# beside the chat and on the desk alone; then two asks left, and one with no arrows, in light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer starAsked true
+replies calls-arrows.json
+project storefront shop
+chat Wren
+title "Take card payments"
+say "Wire card payments into checkout"
+settle 16
+front Wren
+settle 2
+click 673,662
+settle 1
+click 673,662
+settle 2
+snap calls-arrows-day-last
+click "Previous ask"
+move 900,700 0.3
+settle 2
+snap calls-arrows-day-middle
+click "Previous ask"
+move 900,700 0.3
+settle 2
+snap calls-arrows-day-first
+key cmd-k
+settle 2
+snap calls-arrows-day-alone
+key cmd-k
+settle 2
+key left
+settle 1
+key s
+settle 9
+snap calls-arrows-day-two-first
+key cmd-k
+settle 2
+snap calls-arrows-day-two-first-alone
+click "Next ask"
+move 900,700 0.3
+settle 2
+snap calls-arrows-day-two-last-alone
+key cmd-k
+settle 2
+snap calls-arrows-day-two-last
+key s
+settle 9
+snap calls-arrows-day-one
+key cmd-k
+settle 2
+snap calls-arrows-day-one-alone
