@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -41,8 +42,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.DialogBarIcons
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
+import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
@@ -55,7 +58,8 @@ fun ImageViewerDialog(
     onSave: ((ImageBitmap, String) -> Unit)? = null,
     onShare: ((ImageBitmap, String) -> Unit)? = null,
 ) {
-    val palette = SikemuxTheme.palette
+    // The viewer is near black in every theme.
+    val palette = SikemuxTheme.palette.takeUnless { it.isLight } ?: SikemuxPalette.Standard
     val typography = SikemuxTheme.typography
     val reduced = SikemuxTheme.reducedMotion
     var scale by remember(picture.id) { mutableFloatStateOf(1f) }
@@ -70,8 +74,9 @@ fun ImageViewerDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        DialogBarIcons(isLight = false)
         Box(
             modifier =
                 Modifier
@@ -195,6 +200,7 @@ fun ImageViewerDialog(
                         Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
+                            .navigationBarsPadding()
                             .padding(horizontal = 20.dp, vertical = 24.dp),
                 )
             }

@@ -33,7 +33,7 @@ enum class HomeTab(
 ) {
     Agents("agents", "Agents"),
     Asks("calls", "Asks"),
-    Artifacts("pages", "Artifacts"),
+    Artifacts("pages", "Library"),
     ;
 
     companion object {

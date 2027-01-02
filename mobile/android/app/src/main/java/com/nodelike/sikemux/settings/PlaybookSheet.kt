@@ -132,7 +132,7 @@ private fun PlaybookAttentionSection(
             windows = policy.deckWindowsMin.orEmpty(),
             queued = current.snapshot.deckQueued ?: 0L,
             onToggleWindow = { min ->
-                onUpdatePolicy("Updated deck schedule") { p ->
+                onUpdatePolicy("Batch times saved") { p ->
                     val now = p.deckWindowsMin.orEmpty()
                     val updated = if (min in now) now - min else (now + min).sorted()
                     p.copy(deckWindowsMin = updated)
@@ -158,7 +158,7 @@ private fun PlaybookAttentionSection(
         DailyCapRow(
             cap = policy.dailyTasteCap ?: 12L,
             today = current.snapshot.tasteToday ?: 0L,
-            onChange = { next -> onUpdatePolicy("Daily cap set to $next") { it.copy(dailyTasteCap = next) } },
+            onChange = { next -> onUpdatePolicy("$next small choices a day") { it.copy(dailyTasteCap = next) } },
         )
     }
     Row(
@@ -166,8 +166,8 @@ private fun PlaybookAttentionSection(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s2),
     ) {
-        Text(text = "Always rings:", style = typography.meta, color = palette.tertiary)
-        listOf("Money", "Access", "Production").forEach { tag ->
+        Text(text = "Always ring for", style = typography.meta, color = palette.tertiary)
+        listOf("Access", "Actions", "Money").forEach { tag ->
             Text(
                 text = tag,
                 style = typography.ui(11.5f, FontWeight.Medium),
@@ -188,7 +188,7 @@ private fun PlaybookGraduationSection(
     onDecide: (PlaybookGraduationCandidate, Boolean) -> Unit,
 ) {
     if (candidates.isEmpty()) return
-    InsetSectionLabel(text = "Trust graduation")
+    InsetSectionLabel(text = "Suggested rules")
     InsetCard {
         candidates.forEachIndexed { index, candidate ->
             if (index > 0) InsetDivider()

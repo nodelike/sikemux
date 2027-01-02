@@ -106,6 +106,7 @@ fun SikemuxSheet(
             }
         },
     ) {
+        DialogBarIcons(dimmedTop = true)
         Column(
             modifier =
                 Modifier

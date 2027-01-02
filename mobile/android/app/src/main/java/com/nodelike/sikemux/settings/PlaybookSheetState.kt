@@ -74,7 +74,7 @@ internal class PlaybookSheetState(
         val connection = connection() ?: return
         runCatching { connection.call(PhoneCall.FlushDecisionDeck, FlushDeckParams(project, false)) }
             .onSuccess { released ->
-                done("Released ${released.released} asks from deck")
+                done("Released ${released.released} asks")
                 Haptics.askApprove()
                 refresh()
             }.onFailure { err -> failed(problemOf(err)) }
@@ -97,7 +97,7 @@ internal class PlaybookSheetState(
             }
         }.onSuccess { updated ->
             playbook = updated
-            done(if (approve) "Graduated rule to Playbook" else "Dismissed offer")
+            done(if (approve) "Rule added to Playbook" else "Dismissed offer")
             if (approve) Haptics.askApprove()
         }.onFailure { err -> failed(problemOf(err)) }
     }

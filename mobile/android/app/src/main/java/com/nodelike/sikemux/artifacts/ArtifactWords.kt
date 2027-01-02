@@ -3,7 +3,6 @@ package com.nodelike.sikemux.artifacts
 import kotlin.math.roundToLong
 
 object ArtifactWords {
-    const val TAB_TITLE = "Artifacts"
     const val ARTIFACT = "Artifact"
     const val BACK = "Back"
     const val SEARCH = "Search artifacts…"

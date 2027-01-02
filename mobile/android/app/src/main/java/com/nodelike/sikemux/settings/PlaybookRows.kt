@@ -26,6 +26,9 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 
+/** The times the Mac offers in Settings > Notifications: 09:30, 10:30, 11:30, 16:30, 17:30 and 18:30. */
+private val BATCH_TIMES = listOf(570L, 630L, 690L, 990L, 1050L, 1110L)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun DecisionDecksRow(
@@ -41,7 +44,7 @@ internal fun DecisionDecksRow(
         modifier = Modifier.fillMaxWidth().padding(SikemuxSpace.s3),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text(text = "Decision decks", style = typography.ui(15f, FontWeight.Medium), color = palette.ink)
+            Text(text = "Question batches", style = typography.ui(15f, FontWeight.Medium), color = palette.ink)
             Spacer(modifier = Modifier.weight(1f))
             if (queued > 0) {
                 SikemuxChip(title = "Release $queued now", primary = true, onClick = onReleaseDeck)
@@ -51,7 +54,7 @@ internal fun DecisionDecksRow(
             horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
             verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
         ) {
-            listOf(9 * 60L, 14 * 60L, 18 * 60L).forEach { minutes ->
+            (BATCH_TIMES + windows).distinct().sorted().forEach { minutes ->
                 val active = minutes in windows
                 Text(
                     text = formatMinutesOfDay(minutes),
@@ -87,7 +90,7 @@ internal fun DailyCapRow(
         modifier = Modifier.fillMaxWidth().padding(SikemuxSpace.s3),
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = "Daily taste cap", style = typography.ui(15f, FontWeight.Medium), color = palette.ink)
+            Text(text = "Small choices a day", style = typography.ui(15f, FontWeight.Medium), color = palette.ink)
             Text(text = "$today of $cap today", style = typography.meta, color = palette.tertiary)
         }
         SikemuxChip(title = "-", onClick = { if (cap > 2) onChange(cap - 2) })

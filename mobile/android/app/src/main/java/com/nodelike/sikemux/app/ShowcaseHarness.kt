@@ -49,6 +49,20 @@ internal object ShowcaseHarness {
     const val PAGE_PERF_REPORT = "showcase-page-1"
     const val PAGE_DIFF_AUDIT = "showcase-page-2"
 
+    private val CHAT_SCENES =
+        mapOf(
+            "chat" to CHAT_ADAPTER_HUNT,
+            "quiet_stretch" to CHAT_QUIET_STRETCH,
+            "settled_turn" to CHAT_LOGIN_FIX,
+            "paid_chat" to CHAT_PAID,
+            "between_steps" to CHAT_BETWEEN_STEPS,
+            "live_turn" to CHAT_SIGNUP_CHECK,
+            "dictation" to CHAT_LOGIN_FIX,
+            "voice_call" to CHAT_LOGIN_FIX,
+            "voice_call_minimized" to CHAT_LOGIN_FIX,
+            "answered_ask" to CHAT_ASK_ANSWERED,
+        )
+
     private const val RUNNING_FOR_MS = 41_000L
     private val RUNNING = Regex(""""running": ?true""")
     private val SENT_TIME = Regex(""""sentAt": ?(\d{13})""")
@@ -112,17 +126,9 @@ internal object ShowcaseHarness {
     private fun resolveScene(
         core: String,
         scene: String?,
-    ): Triple<Route, HomeTab, Boolean> =
-        when (scene) {
-            "chat" -> Triple(Route.Chat(core = core, agentId = CHAT_ADAPTER_HUNT), HomeTab.Agents, false)
-            "quiet_stretch" -> Triple(Route.Chat(core = core, agentId = CHAT_QUIET_STRETCH), HomeTab.Agents, false)
-            "settled_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
-            "paid_chat" -> Triple(Route.Chat(core = core, agentId = CHAT_PAID), HomeTab.Agents, false)
-            "between_steps" -> Triple(Route.Chat(core = core, agentId = CHAT_BETWEEN_STEPS), HomeTab.Agents, false)
-            "live_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_SIGNUP_CHECK), HomeTab.Agents, false)
-            "dictation", "voice_call", "voice_call_minimized" ->
-                Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
-            "answered_ask" -> Triple(Route.Chat(core = core, agentId = CHAT_ASK_ANSWERED), HomeTab.Agents, false)
+    ): Triple<Route, HomeTab, Boolean> {
+        CHAT_SCENES[scene]?.let { return Triple(Route.Chat(core = core, agentId = it), HomeTab.Agents, false) }
+        return when (scene) {
             "call", "ask", "ask_dictation" ->
                 Triple(
                     Route.Call(core = core, callId = CALL_DB_MIGRATION),
@@ -136,6 +142,7 @@ internal object ShowcaseHarness {
                     HomeTab.Artifacts,
                     false,
                 )
+            "shared_gone" -> Triple(Route.ShareChat(shareId = "old", key = null), HomeTab.Agents, false)
             "new_chat", "new-chat", "new_chat_dictation" ->
                 Triple(Route.NewChat(core = core, projectId = "proj-sikemux"), HomeTab.Agents, false)
             "settings", "account" -> Triple(Route.Home, HomeTab.Agents, true)
@@ -143,6 +150,7 @@ internal object ShowcaseHarness {
             "artifacts" -> Triple(Route.Home, HomeTab.Artifacts, false)
             else -> Triple(Route.Home, HomeTab.Agents, false)
         }
+    }
 
     private val sceneAssets =
         mapOf(

@@ -64,15 +64,20 @@ internal fun FollowBarIcons(
     }
 }
 
-/** A full-screen dialog has a window of its own, so it sets its own bar icons. Call it inside the dialog. */
+/**
+ * A dialog has a window of its own, so it sets its own bar icons. Call it inside the dialog.
+ * [dimmedTop]: a sheet leaves the dimmed screen behind the status bar, dark in every theme.
+ */
 @Composable
-internal fun DialogBarIcons() {
+internal fun DialogBarIcons(
+    isLight: Boolean = SikemuxTheme.palette.isLight,
+    dimmedTop: Boolean = false,
+) {
     val view = LocalView.current
     val window = (view.parent as? DialogWindowProvider)?.window ?: return
-    val isLight = SikemuxTheme.palette.isLight
     SideEffect {
         WindowCompat.getInsetsController(window, view).run {
-            isAppearanceLightStatusBars = isLight
+            isAppearanceLightStatusBars = isLight && !dimmedTop
             isAppearanceLightNavigationBars = isLight
         }
     }
