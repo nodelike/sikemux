@@ -266,7 +266,7 @@ fn row(
                 .child(
                     ui::text(row.name, TEXT_MD, FontWeight::MEDIUM)
                         // All the giving way is the name's until it reaches its least.
-                        .flex_shrink(1000.)
+                        .flex_shrink(1_000_000.)
                         .min_w(name_least)
                         .truncate()
                         .text_color(t.text_primary),
