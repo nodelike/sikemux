@@ -1,0 +1,19 @@
+[
+  {
+    "when": "product page cache",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "kind": "taste", "title": "Product page cache", "question": "Which store should the product pages read from?", "choices": [{ "label": "Redis", "detail": "Shared by all three servers." }, { "label": "SQLite", "detail": "Nothing new to run." }], "pick": "Redis" }, "ms": 400 }
+    ]
+  },
+  {
+    "when": "declined card",
+    "steps": [
+      { "say": "Looking into it." },
+      { "tool": "Bash", "input": { "command": "pnpm test", "description": "Run the tests" }, "result": "ok", "ms": 600000 }
+    ]
+  },
+  {
+    "when": "refund totals",
+    "steps": [{ "say": "The refund totals add up on every order since March." }]
+  }
+]

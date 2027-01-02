@@ -103,7 +103,9 @@ made for other apps.
 - Leaving and ending are two words. `⌘W` closes an idle chat straight away, and leaves a
   working, split, or `@Chief` chat so it keeps running, never asking. End stops an agent, and
   asks only mid-turn. Both say so in a toast with Undo.
-- `⌃Tab` lists the recent chats while Ctrl is held. Held for 180 ms, `⌘` swaps the handles of
+- `⌃Tab` lists the recent tabs while Ctrl is held, and ``⌃` `` the projects, in one panel: mark,
+  name, where it lives and how it stands, each column in line on every row. A chat with no title
+  goes by its project. Ten rows show, and the list follows the one stepped to. Held for 180 ms, `⌘` swaps the handles of
   the rail's first nine chats for `⌘1` to `⌘9` at the row's right edge; at rest no row
   shows a number.
 - A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting

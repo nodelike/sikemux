@@ -1,0 +1,95 @@
+# Holding Ctrl over the recent tabs and over the projects: names, where each one lives and how it
+# stands keep to their columns, a workspace goes by its org, and a long list follows the row
+# stepped to, down to its end.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies switchers.json
+project design-system shop
+project docs-site shop
+project invoice-service shop
+project warehouse-sync shop
+project mobile-app shop
+project returns-portal shop
+project email-templates shop
+project infra shop
+project payments-api shop
+chat Juno
+title "Retry a declined card once before telling the shopper"
+say "Retry a declined card once"
+settle 3
+project storefront shop
+servers chief-header-servers.json
+published storefront srv_nodelike/org_1
+published payments-api srv_nodelike/org_2
+settle 3
+core setSpaces chief-header-spaces.json
+settle 2
+core openSpaceChief {"space":"nodelike"}
+front Chief space-home:nodelike
+settle 2
+core openSpaceChief {"space":"northwind"}
+front Chief space-home:northwind
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 2
+chat Wren
+title "Cache the product pages"
+say "Speed up the product page cache"
+settle 6
+open README.md
+settle 1
+open terminal
+settle 1
+chat Yuu
+settle 2
+chat Otter
+title "Check the refund totals"
+say "Check the refund totals"
+settle 4
+chat Mira
+title "Bundle the storefront"
+settle 3
+move 1400,880 0.2
+modifiers ctrl
+key ctrl-tab
+modifiers ctrl
+settle 2
+snap switcher-tabs-dark
+key escape
+modifiers none
+settle 1
+modifiers ctrl
+key ctrl-`
+modifiers ctrl
+settle 2
+snap switcher-projects-dark
+key ctrl-shift-`
+key ctrl-shift-`
+modifiers ctrl
+settle 2
+snap switcher-projects-end-dark
+key escape
+modifiers none
+prefer themeId aura-day
+settle 3
+modifiers ctrl
+key ctrl-tab
+modifiers ctrl
+settle 2
+snap switcher-tabs-light
+key escape
+modifiers none
+settle 1
+modifiers ctrl
+key ctrl-`
+modifiers ctrl
+settle 2
+snap switcher-projects-light
+key ctrl-shift-`
+key ctrl-shift-`
+modifiers ctrl
+settle 2
+snap switcher-projects-end-light

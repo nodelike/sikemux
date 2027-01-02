@@ -5,4 +5,5 @@ pub mod host_picker;
 pub(crate) mod picker;
 pub mod project_switcher;
 pub(crate) mod recent;
+pub(crate) mod switch_list;
 pub(crate) mod switcher;

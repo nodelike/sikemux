@@ -1,21 +1,20 @@
 //! ⌃`: holding ⌃ and pressing ` steps through the projects and the SSH hosts
 //! open beside them; letting go of ⌃ opens the one reached, and Esc stays put.
 
-use crate::rail::PlaceMark;
-use crate::ui::Clicks;
-use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    Modifiers, ModifiersChangedEvent, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
-};
+use gpui_kit::{AnyElement, App, Context, KeyDownEvent, Modifiers, ModifiersChangedEvent, Window};
 use sikemux_calls::call;
+use sikemux_calls::params::NoParams;
+use sikemux_wire::protocol::AgentStatus;
 
+use super::switch_list::{
+    self, Following, StateWords, SwitchList, SwitchMark, SwitchRow, SwitchState,
+};
+use crate::copies::{Folded, HostCopy};
+use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_2, SPACE_2H, SPACE_3, TEXT_SM};
+use crate::rail::{chief_of, standing, PlaceMark};
 use crate::ui;
 use crate::workbench::{Strip, Workbench};
-use sikemux_calls::params::NoParams;
 
 /// The modifier the person holds while stepping, which opens the place when let go.
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +61,7 @@ pub struct PlaceSwitcher {
     places: Vec<Strip>,
     at: usize,
     held: Held,
+    following: Following,
 }
 
 impl Workbench {
@@ -106,7 +106,12 @@ impl Workbench {
         match Held::of(&window.modifiers()) {
             Some(held) => {
                 self.overlays.recents = None;
-                self.overlays.switcher = Some(PlaceSwitcher { places, at, held });
+                self.overlays.switcher = Some(PlaceSwitcher {
+                    places,
+                    at,
+                    held,
+                    following: Following::default(),
+                });
                 self.parts.redraw(&self.parts.finder, cx);
                 cx.notify();
             }
@@ -159,120 +164,86 @@ impl Workbench {
     }
 }
 
-pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+pub fn overlay(
+    bench: &Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
     let switcher = bench.overlays.switcher.as_ref()?;
-    let t = Tokens::get(cx).clone();
-    let rows = switcher.places.iter().enumerate().map(|(place, strip)| {
-        type Place = (PlaceMark, SharedString, Option<SharedString>);
-        let (mark, name, line): Place = match strip {
-            Strip::Project(id) => match bench.projects().iter().find(|project| &project.id == id) {
-                Some(project) => (
-                    PlaceMark::of_project(bench, Some(project)),
-                    project.name.clone().into(),
-                    (!project.kept_by_sikemux()).then(|| {
-                        crate::ui::path::tilde(
-                            &project.path.to_string_lossy(),
-                            bench.home_at(&bench.place()).as_deref(),
-                        )
-                        .into()
-                    }),
-                ),
-                None => (PlaceMark::Folder, id.clone().into(), None),
-            },
-            Strip::Terminals => (
-                PlaceMark::Icon(Some(Icon::Terminal)),
-                t!("Terminals").into(),
-                Some("~".into()),
-            ),
+    let here = bench.place();
+    let home = bench.home_at(&here);
+    let folded = bench.folded_all();
+    let rows = (switcher.places.iter().enumerate()).map(|(place, strip)| {
+        let project = match strip {
+            Strip::Project(id) => bench.projects().iter().find(|project| project.id == *id),
+            Strip::Terminals => None,
         };
-        let chosen = place == switcher.at;
-        div()
-            .id(("switcher-place", place))
-            .flex()
-            .items_center()
-            .gap(SPACE_2H)
-            .h(px(40.))
-            .px(SPACE_2)
-            .rounded(theme::radius_2())
-            .when(chosen, |row| row.bg(t.surface_chosen))
-            .clicks(cx.listener(move |bench, _, _, cx| {
-                if let Some(switcher) = bench.overlays.switcher.as_mut() {
-                    switcher.at = place;
-                }
-                bench.end_switch(true, cx);
-            }))
-            .child(mark.draw(16., cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(crate::theme::ui_text(TEXT_SM))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if chosen {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            })
-                            .child(name),
-                    )
-                    .children(line.map(|line| ui::meta(line, cx).truncate())),
-            )
+        let Some(project) = project else {
+            let (icon, name) = match strip {
+                Strip::Project(id) => (Icon::Folder, id.clone().into()),
+                Strip::Terminals => (Icon::Terminal, t!("Terminals").into()),
+            };
+            return SwitchRow {
+                place,
+                mark: SwitchMark::Glyph(icon, None),
+                name,
+                detail: None,
+                state: None,
+            };
+        };
+        let (name, mark) = chief_of(bench, &here, project);
+        let mark = match mark {
+            PlaceMark::Org { .. } => SwitchMark::Drawn(mark.draw(SwitchMark::SIZE, cx)),
+            PlaceMark::Icon(icon) => SwitchMark::Glyph(icon.unwrap_or(Icon::Folder), None),
+            PlaceMark::Folder => SwitchMark::Glyph(Icon::Folder, None),
+        };
+        let its_own_folder = !project.space_home && !project.kept_by_sikemux();
+        SwitchRow {
+            place,
+            mark,
+            name,
+            detail: its_own_folder
+                .then(|| ui::path::tilde(&project.path.to_string_lossy(), home.as_deref()).into()),
+            state: state(bench, &folded, &here, &project.id, cx),
+        }
     });
-    let held = switcher.held.glyph();
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(theme::scrim())
-            .child(
-                ui::float(cx)
-                    .w(px(420.))
-                    .max_w(gpui_kit::relative(0.86))
-                    .max_h(gpui_kit::relative(0.7))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .px(px(2. * ui::FLOAT_INSET))
-                            .py(SPACE_2H)
-                            .border_b(crate::theme::border())
-                            .border_color(t.border)
-                            .child(ui::meta(t!("Switch project"), cx))
-                            .child(ui::meta(t!("release {held} to open", held = held), cx)),
-                    )
-                    .child(
-                        div()
-                            .id("switcher-places")
-                            .flex()
-                            .flex_col()
-                            .p(px(ui::FLOAT_INSET))
-                            .overflow_y_scroll()
-                            .children(rows),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(SPACE_3)
-                            .px(px(2. * ui::FLOAT_INSET))
-                            .py(SPACE_2)
-                            .border_t(crate::theme::border())
-                            .border_color(t.border)
-                            .child(ui::kbd(format!("{held}`"), cx))
-                            .child(ui::meta(t!("next"), cx))
-                            .child(ui::kbd("Esc", cx))
-                            .child(ui::meta(t!("stay"), cx)),
-                    ),
-            )
-            .into_any_element(),
-    )
+    let list = SwitchList {
+        id: "switcher-places",
+        title: t!("Projects").into(),
+        key: "`".into(),
+        held: switcher.held,
+        at: switcher.at,
+        following: &switcher.following,
+        rows: rows.collect(),
+    };
+    let pick = |bench: &mut Workbench, place, cx: &mut Context<Workbench>| {
+        if let Some(switcher) = bench.overlays.switcher.as_mut() {
+            switcher.at = place;
+        }
+        bench.end_switch(true, cx);
+    };
+    Some(switch_list::overlay(list, pick, window, cx))
+}
+
+/// How the agents of `project` on `here` stand with those of its copies on other hosts. Another
+/// clone on `here` has a row of its own.
+fn state(
+    bench: &Workbench,
+    folded: &[Folded],
+    here: &Place,
+    project: &str,
+    cx: &App,
+) -> Option<SwitchState> {
+    let is_it = |copy: &&HostCopy| copy.place == *here && copy.project == project;
+    let row = (folded.iter()).find(|row| row.copies.iter().any(|copy| is_it(&copy)))?;
+    let copies = (row.copies.iter()).filter(|copy| copy.place != *here || is_it(copy));
+    let status = standing(bench, copies)?;
+    Some(SwitchState {
+        words: match status {
+            AgentStatus::Blocked => Some(StateWords::NeedsYou),
+            AgentStatus::Done => Some(StateWords::New),
+            _ => None,
+        },
+        mark: ui::status_mark(&format!("switcher:{project}"), status, cx)?,
+    })
 }

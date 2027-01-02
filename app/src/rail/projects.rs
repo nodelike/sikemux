@@ -206,7 +206,10 @@ pub(super) fn project_tree(
         .map(|server| crate::servers::offline_ring(&key, server, cx));
     let status = sounding_desk(bench, folded, cx)
         .and_then(|desk| bench.sound_mark(format!("project-sound-{key}"), &desk, cx))
-        .or_else(|| rollup(bench, folded, cx));
+        .or_else(|| {
+            let status = standing(bench, folded.copies.iter())?;
+            ui::status_mark(&format!("project:{key}"), status, cx)
+        });
     let (offline, status) = match status {
         None => (None, offline),
         status => (offline, status),
@@ -802,32 +805,31 @@ fn sounding_desk(bench: &Workbench, folded: &Folded, cx: &App) -> Option<String>
     })
 }
 
-/// How a project's open agents stand together on every host that holds it: at work while any of
-/// them works, else amber while the core says it needs the person, else done; none while all idle.
-fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyElement> {
-    let key = format!("project:{}", folded.key());
-    let working = (folded.copies.iter()).any(|copy| {
-        bench.view_at(&copy.place).is_some_and(|view| {
-            (view.inbox.projects.get(&copy.project)).is_some_and(|rolled| rolled.working)
+/// How the open agents of a project's `copies` stand together: at work while any of them works,
+/// else blocked while the core says it needs the person, else done; none while all idle.
+pub(crate) fn standing<'a>(
+    bench: &Workbench,
+    copies: impl Iterator<Item = &'a HostCopy> + Clone,
+) -> Option<AgentStatus> {
+    let rolled = || {
+        (copies.clone()).filter_map(|copy| {
+            bench
+                .view_at(&copy.place)?
+                .inbox
+                .projects
+                .get(&copy.project)
         })
-    });
-    if working {
-        return ui::status_mark(&key, AgentStatus::Working, cx);
+    };
+    if rolled().any(|rolled| rolled.working) {
+        return Some(AgentStatus::Working);
     }
-    let needs_you = (folded.copies.iter())
+    let needs_you = (copies.clone())
         .filter_map(|copy| bench.project_on(&copy.place, &copy.project))
         .any(|project| project.standing == ProjectStanding::NeedsYou);
     if needs_you {
-        return ui::status_mark(&key, AgentStatus::Blocked, cx);
+        return Some(AgentStatus::Blocked);
     }
-    let done = (folded.copies.iter()).any(|copy| {
-        bench.view_at(&copy.place).is_some_and(|view| {
-            (view.inbox.projects.get(&copy.project))
-                .is_some_and(|rolled| rolled.group == AgentGroup::Done)
-        })
-    });
-    done.then(|| ui::status_mark(&key, AgentStatus::Done, cx))
-        .flatten()
+    (rolled().any(|rolled| rolled.group == AgentGroup::Done)).then_some(AgentStatus::Done)
 }
 
 /// The project's Work, its surfaces, Library and Playbook, hung off a spine with a tick to each,

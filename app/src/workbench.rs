@@ -1200,8 +1200,8 @@ impl Parts {
             ),
             finder: part(
                 |bench, window, cx| {
-                    crate::pickers::switcher::overlay(bench, cx)
-                        .or_else(|| crate::recents::overlay(bench, cx))
+                    crate::pickers::switcher::overlay(bench, window, cx)
+                        .or_else(|| crate::recents::overlay(bench, window, cx))
                         .or_else(|| crate::palette::overlay(bench, window, cx))
                         .or_else(|| crate::pickers::finder::overlay(bench, window, cx))
                         .unwrap_or_else(|| div().into_any_element())

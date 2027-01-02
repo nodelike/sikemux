@@ -12,14 +12,18 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::layout::{MovePane, SeparatePane, Side};
 use sikemux_view::layout::{Pane, PaneKind, SplitDir};
-use sikemux_view::turn::TurnPhase;
+use sikemux_view::turn::{TurnPhase, TurnState};
 
 use crate::agents::rows::AgentRow;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::pickers::switch_list::{
+    self, Following, StateWords, SwitchList, SwitchMark, SwitchRow, SwitchState,
+};
 use crate::pickers::switcher::Held;
+use crate::rail::chief_of;
 use crate::store::WindowScope;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, TEXT_SM, TEXT_XS};
+use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, TEXT_SM};
 use crate::toast;
 use crate::ui::{self, Clicks};
 use crate::visits::Visit;
@@ -33,6 +37,7 @@ pub struct RecentSwitcher {
     visits: Vec<Visit>,
     at: usize,
     held: Held,
+    following: Following,
 }
 
 /// How a recent tab reads in a list.
@@ -71,45 +76,67 @@ impl Recent {
         })
     }
 
-    /// How its turn stands: its mark alone, or in words before it.
-    fn state(&self, bench: &Workbench, worded: bool, cx: &App) -> Option<Div> {
+    /// The mark of how its turn stands, else of the sound its desk plays.
+    fn state(&self, bench: &Workbench, cx: &App) -> Option<AnyElement> {
         let agent = self.agent.as_ref()?;
-        let t = Tokens::get(cx);
-        let turn = agent.turn.as_ref().filter(|turn| !turn.seen);
-        let words = turn.and_then(|turn| match turn.state {
-            TurnPhase::NeedsYou => Some((t!("Needs you"), t.warn)),
-            TurnPhase::Done => Some((t!("New"), t.text_tertiary)),
-            _ => None,
-        });
-        let mark = ui::turn_mark(&format!("recent:{}", agent.id), turn).or_else(|| {
+        ui::turn_mark(&format!("recent:{}", agent.id), self.unseen()).or_else(|| {
             bench.desks.read(cx).audible_tab(&agent.id)?;
-            let speaker = ui::icon(Icon::Volume, 14.).text_color(t.text_tertiary);
-            Some(speaker.into_any_element())
-        })?;
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .children(words.filter(|_| worded).map(|(words, tint)| {
-                    ui::text(words, TEXT_XS, FontWeight::NORMAL).text_color(tint)
-                }))
-                .child(mark),
-        )
+            let speaker = ui::icon(Icon::Volume, 14.).text_color(Tokens::get(cx).text_tertiary);
+            Some(ui::mark_box(16., speaker).into_any_element())
+        })
     }
 
-    fn row(
-        &self,
-        id: impl Into<ElementId>,
-        wide: bool,
-        bench: &Workbench,
-        cx: &App,
-    ) -> Stateful<Div> {
-        let t = Tokens::get(cx);
-        let (height, radius, size, weight, state) = match wide {
-            true => (38., 8., 14., FontWeight::MEDIUM, 72.),
-            false => (32., 6., 13., FontWeight::NORMAL, 16.),
+    fn unseen(&self) -> Option<&TurnState> {
+        let turn = self.agent.as_ref()?.turn.as_ref();
+        turn.filter(|turn| !turn.seen)
+    }
+
+    /// Its row under ⌃Tab. A chat with no title yet goes by its project.
+    fn switched(self, place: usize, visit: &Visit, bench: &Workbench, cx: &App) -> SwitchRow {
+        let project = match &visit.strip {
+            Strip::Project(id) => bench.project_on(&visit.place, id),
+            Strip::Terminals => None,
         };
+        let project = project.map_or_else(
+            || self.project.clone(),
+            |project| chief_of(bench, &visit.place, project).0,
+        );
+        let state = self.state(bench, cx).map(|mark| SwitchState {
+            words: self.unseen().and_then(|turn| match turn.state {
+                TurnPhase::NeedsYou => Some(StateWords::NeedsYou),
+                TurnPhase::Done => Some(StateWords::New),
+                _ => None,
+            }),
+            mark,
+        });
+        let (name, detail) = match &self.agent {
+            Some(agent) if !agent.titled => (project, self.title),
+            Some(agent) => {
+                let detail = match agent.handle() {
+                    Some(name) => format!("@{name} · {project}").into(),
+                    None => project,
+                };
+                (self.title, detail)
+            }
+            None => (self.title, project),
+        };
+        let mark = match &self.agent {
+            // The chief's S keeps a margin inside its own box.
+            Some(agent) if agent.chief => SwitchMark::Drawn(ui::chief_mark(24.).into_any_element()),
+            Some(agent) => SwitchMark::Drawn(agent.mark(SwitchMark::SIZE, cx)),
+            None => SwitchMark::Glyph(self.mark.0, Some(self.mark.1)),
+        };
+        SwitchRow {
+            place,
+            mark,
+            name,
+            detail: Some(detail),
+            state,
+        }
+    }
+
+    fn row(&self, id: impl Into<ElementId>, bench: &Workbench, cx: &App) -> Stateful<Div> {
+        let t = Tokens::get(cx);
         let hover = t.surface_hover;
         div()
             .id(id)
@@ -117,10 +144,10 @@ impl Recent {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .h(px(height))
+            .h(px(32.))
             .pl(px(9.))
             .pr(px(12.))
-            .rounded(px(radius))
+            .rounded(px(6.))
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .child(ui::mark_box(
@@ -133,7 +160,7 @@ impl Recent {
                 },
             ))
             .child(
-                ui::text(self.title.clone(), size, weight)
+                ui::text(self.title.clone(), TEXT_SM, FontWeight::NORMAL)
                     .truncate()
                     .min_w_0()
                     .text_color(t.text_primary),
@@ -160,8 +187,8 @@ impl Recent {
                     .flex()
                     .flex_none()
                     .justify_end()
-                    .w(px(state))
-                    .children(self.state(bench, wide, cx)),
+                    .w(px(16.))
+                    .children(self.state(bench, cx)),
             )
     }
 }
@@ -183,7 +210,12 @@ impl Workbench {
         match Held::of(&window.modifiers()) {
             Some(held) => {
                 self.overlays.switcher = None;
-                self.overlays.recents = Some(RecentSwitcher { visits, at, held });
+                self.overlays.recents = Some(RecentSwitcher {
+                    visits,
+                    at,
+                    held,
+                    following: Following::default(),
+                });
                 self.parts.redraw(&self.parts.finder, cx);
                 cx.notify();
             }
@@ -412,72 +444,33 @@ fn place_beside(tree: &Pane, pane: &str) -> Option<(String, Side)> {
     Some((view.id.to_owned(), side))
 }
 
-pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+pub fn overlay(
+    bench: &Workbench,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
     let recents = bench.overlays.recents.as_ref()?;
-    let t = Tokens::get(cx).clone();
-    let rows: Vec<AnyElement> = recents
-        .visits
-        .iter()
-        .enumerate()
+    let rows = (recents.visits.iter().enumerate())
         .filter_map(|(place, visit)| {
-            let recent = Recent::of(bench, visit, cx)?;
-            Some(
-                recent
-                    .row(("recent-chat", place), true, bench, cx)
-                    .when(place == recents.at, |row| row.bg(t.surface_chosen))
-                    .clicks(cx.listener(move |bench, _, _, cx| {
-                        if let Some(recents) = bench.overlays.recents.as_mut() {
-                            recents.at = place;
-                        }
-                        bench.end_recents(true, cx);
-                    }))
-                    .into_any_element(),
-            )
+            Some(Recent::of(bench, visit, cx)?.switched(place, visit, bench, cx))
         })
         .collect();
-    let hint = |words: SharedString| {
-        ui::text(words, TEXT_XS, FontWeight::NORMAL).text_color(t.text_tertiary)
+    let list = SwitchList {
+        id: "recent-tabs",
+        title: t!("Recent tabs").into(),
+        key: "Tab".into(),
+        held: recents.held,
+        at: recents.at,
+        following: &recents.following,
+        rows,
     };
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(132.))
-            .child(
-                ui::float(cx)
-                    .occlude()
-                    .w(px(520.))
-                    .max_w(gpui_kit::relative(0.92))
-                    .rounded(px(14.))
-                    .p(px(8.))
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(16.))
-                            .mt(px(6.))
-                            .pt(px(8.))
-                            .px(px(10.))
-                            .pb(px(3.))
-                            .border_t(theme::border())
-                            .border_color(t.border)
-                            .child(hint(t!("⇥ next").into()))
-                            .child(hint(t!("⇧⇥ back").into()))
-                            .child(hint(
-                                t!("release {held} or ↵ to open", held = recents.held.glyph())
-                                    .into(),
-                            ))
-                            .child(div().flex_1())
-                            .child(hint("esc".into())),
-                    ),
-            )
-            .into_any_element(),
-    )
+    let pick = |bench: &mut Workbench, place, cx: &mut Context<Workbench>| {
+        if let Some(recents) = bench.overlays.recents.as_mut() {
+            recents.at = place;
+        }
+        bench.end_recents(true, cx);
+    };
+    Some(switch_list::overlay(list, pick, window, cx))
 }
 
 /// A chat's title, which lists the chats before it when clicked.
@@ -608,7 +601,7 @@ fn list(
         .map(|(place, (recent, visit))| {
             let (weak, close) = (weak.clone(), close.clone());
             recent
-                .row(("title-recent", place), false, bench, cx)
+                .row(("title-recent", place), bench, cx)
                 .clicks(move |_, window, cx| {
                     close(window, cx);
                     let _ = weak.update(cx, |bench, cx| bench.bring_forward(&visit, cx));
