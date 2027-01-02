@@ -9,17 +9,15 @@ use sikemux_remote::server::work_ledger::MockWorkLedgerServer;
 use sikemux_view::work::{WorkLifecycle, WorkState};
 
 use super::{
-    append_canonical_event, apply_work_request_call_answer, build_html_deliverable,
-    build_screenshot_deliverable, cancel_send, create_canonical_work, deliverable_page_id,
-    format_work_request_chief_prompt, parse_work_request_ledger_key, project_single_item,
-    project_single_item_with_core, project_single_item_with_identity, projected_items,
-    reconcile_synced_item_into_core, resolve_ledger_decision_ref, scope_ids_for_folder,
-    scope_matches_org, send_artifact, send_chat, send_html, send_screenshot,
-    should_wake_chief_for_decision, sync_item_and_events, sync_scope, update_canonical_work_cas,
-    ForwardedQuestionBinding, SyncedWorkEvent, SyncedWorkItem, WorkActor, WorkLedger,
-    WorkLedgerDecision, WorkLedgerEventBody, WorkLedgerEventKind, WorkLedgerItemBody,
-    WorkLedgerKeyProvider, WorkLedgerStatus, MAX_DELIVERABLE_HTML_BYTES,
-    MAX_DELIVERABLE_SCREENSHOT_BYTES, MAX_FILES,
+    append_canonical_event, apply_work_request_call_answer, create_canonical_work,
+    deliverable_page_id, format_work_request_chief_prompt, parse_work_request_ledger_key,
+    project_single_item, project_single_item_with_core, project_single_item_with_identity,
+    projected_items, reconcile_synced_item_into_core, resolve_ledger_decision_ref,
+    scope_ids_for_folder, scope_matches_org, should_wake_chief_for_decision, sync_item_and_events,
+    sync_scope, update_canonical_work_cas, ForwardedQuestionBinding, SyncedWorkEvent,
+    SyncedWorkItem, WorkActor, WorkLedger, WorkLedgerDecision, WorkLedgerDeliverable,
+    WorkLedgerEventBody, WorkLedgerEventKind, WorkLedgerItemBody, WorkLedgerKeyProvider,
+    WorkLedgerStatus, MAX_DELIVERABLE_HTML_BYTES, MAX_FILES,
 };
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -1052,84 +1050,6 @@ async fn p1_5_decision_options_send_back_and_reclaim_reconcile_cleanly() {
 }
 
 #[tokio::test]
-async fn p1_6_html_and_screenshot_deliverables_seal_payload_and_enforce_caps() {
-    use base64::Engine as _;
-
-    // 1) HTML payload preserved inside deliverable; empty or oversized rejected.
-    let html_ok = build_html_deliverable(
-        "Report".into(),
-        "<h1>Encrypted Q3 Report</h1>".into(),
-        Some("For review".into()),
-    )
-    .expect("valid HTML deliverable");
-    assert_eq!(
-        html_ok.html.as_deref(),
-        Some("<h1>Encrypted Q3 Report</h1>")
-    );
-    assert_eq!(html_ok.mime_type.as_deref(), Some("text/html"));
-    assert!(build_html_deliverable("Empty".into(), "   ".into(), None).is_err());
-    assert!(build_html_deliverable(
-        "Too big".into(),
-        "x".repeat(MAX_DELIVERABLE_HTML_BYTES + 1),
-        None,
-    )
-    .is_err());
-
-    // 2) Screenshot base64 payload preserved; over-cap or missing rejected.
-    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    let shot_ok = build_screenshot_deliverable(
-        "capture.png".into(),
-        None,
-        Some(encoded.clone()),
-        Some("Dashboard".into()),
-        &[],
-    )
-    .await
-    .expect("valid base64 screenshot");
-    assert_eq!(shot_ok.image_base64.as_deref(), Some(encoded.as_str()));
-    assert_eq!(shot_ok.mime_type.as_deref(), Some("image/png"));
-
-    // Screenshot from file path inside allowed root also preserved (real WebP magic bytes).
-    let tmp = tempfile::tempdir().unwrap();
-    let webp_bytes = b"RIFF\x12\x00\x00\x00WEBPVP8 ".to_vec();
-    let webp_b64 = base64::engine::general_purpose::STANDARD.encode(&webp_bytes);
-    let img_path = tmp.path().join("shot.webp");
-    tokio::fs::write(&img_path, &webp_bytes).await.unwrap();
-    let allowed_roots = vec![tmp.path().to_path_buf()];
-    let shot_file = build_screenshot_deliverable(
-        "shot.webp".into(),
-        Some(img_path.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .expect("valid file screenshot");
-    assert_eq!(shot_file.image_base64.as_deref(), Some(webp_b64.as_str()));
-    assert_eq!(shot_file.mime_type.as_deref(), Some("image/webp"));
-
-    // Missing payload or over-cap payload fails explicitly.
-    assert!(
-        build_screenshot_deliverable("none.png".into(), None, None, None, &allowed_roots)
-            .await
-            .is_err()
-    );
-    let oversized_b64 =
-        base64::engine::general_purpose::STANDARD
-            .encode(vec![0u8; MAX_DELIVERABLE_SCREENSHOT_BYTES + 1]);
-    assert!(build_screenshot_deliverable(
-        "huge.png".into(),
-        None,
-        Some(oversized_b64),
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-}
-
-#[tokio::test]
 async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
     use crate::server::parts::Parts;
@@ -1524,187 +1444,6 @@ async fn p0_b_receiver_story_deck_answer_strips_teammate_work_request_prefix() {
         alice_synced.body.decisions[0].answer_note.as_deref(),
         Some("Approved via Story Deck")
     );
-}
-
-#[tokio::test]
-async fn p0_c_screenshot_hardening_and_client_check() {
-    use crate::server::access::Peer as ClientPeer;
-    use crate::server::ServerCore;
-    use sikemux_calls::send_teammate::{
-        CancelSendParams, SendArtifactParams, SendChatParams, SendHtmlParams, SendScreenshotParams,
-    };
-    use sikemux_wire::protocol::BuildIdentity;
-
-    let allowed = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let allowed_roots = vec![allowed.path().to_path_buf()];
-    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
-
-    // 1) Secret path rejected even inside an allowed root (.env, .ssh/id_ed25519).
-    let env_path = allowed.path().join(".env");
-    tokio::fs::write(&env_path, &png_bytes).await.unwrap();
-    assert!(build_screenshot_deliverable(
-        "capture.png".into(),
-        Some(env_path.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-
-    let ssh_dir = allowed.path().join(".ssh");
-    tokio::fs::create_dir_all(&ssh_dir).await.unwrap();
-    let ssh_key = ssh_dir.join("id_ed25519");
-    tokio::fs::write(&ssh_key, &png_bytes).await.unwrap();
-    assert!(build_screenshot_deliverable(
-        "capture.png".into(),
-        Some(ssh_key.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-
-    // 2) Path outside allowed roots rejected.
-    let outside_png = outside.path().join("outside.png");
-    tokio::fs::write(&outside_png, &png_bytes).await.unwrap();
-    assert!(build_screenshot_deliverable(
-        "outside.png".into(),
-        Some(outside_png.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-
-    // 3) Symlink inside allowed root pointing outside (or anywhere) rejected.
-    #[cfg(unix)]
-    {
-        let link_path = allowed.path().join("escape.png");
-        std::os::unix::fs::symlink(&outside_png, &link_path).unwrap();
-        assert!(build_screenshot_deliverable(
-            "escape.png".into(),
-            Some(link_path.to_string_lossy().into_owned()),
-            None,
-            None,
-            &allowed_roots,
-        )
-        .await
-        .is_err());
-    }
-
-    // 4) Pre-decode base64 cap rejects oversized string BEFORE decoding.
-    let huge_non_b64 = "!".repeat(MAX_DELIVERABLE_SCREENSHOT_BYTES * 2);
-    let err = build_screenshot_deliverable(
-        "huge.png".into(),
-        None,
-        Some(huge_non_b64),
-        None,
-        &allowed_roots,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("exceeds maximum"),
-        "oversized base64 must fail on pre-decode length check, got: {err}"
-    );
-
-    // 5) Non-image magic bytes and mismatched extension rejected.
-    let plain_path = allowed.path().join("fake.png");
-    tokio::fs::write(&plain_path, b"SECRET_API_KEY=1234567890")
-        .await
-        .unwrap();
-    assert!(build_screenshot_deliverable(
-        "fake.png".into(),
-        Some(plain_path.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-
-    let mismatch_path = allowed.path().join("wrong.webp");
-    tokio::fs::write(&mismatch_path, &png_bytes).await.unwrap();
-    assert!(build_screenshot_deliverable(
-        "wrong.webp".into(),
-        Some(mismatch_path.to_string_lossy().into_owned()),
-        None,
-        None,
-        &allowed_roots,
-    )
-    .await
-    .is_err());
-
-    // 6) Non-app/local ClientPeer rejected on send_screenshot and sibling send_* / cancel_send RPCs.
-    use base64::Engine as _;
-    let core = Core::new(BuildIdentity::default(), Some(allowed.path())).expect("core");
-    let local_peer = ClientPeer::Local;
-    assert!(send_screenshot(
-        &core,
-        &local_peer,
-        SendScreenshotParams {
-            org: "org_acme".into(),
-            member: "mem_alice".into(),
-            name: "ok.png".into(),
-            path: None,
-            base64: Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes)),
-            note: None,
-            project: None,
-        },
-    )
-    .await
-    .is_err());
-    assert!(send_html(
-        &core,
-        &local_peer,
-        SendHtmlParams {
-            org: "org_acme".into(),
-            member: "mem_alice".into(),
-            title: "Doc".into(),
-            html: "<p>hi</p>".into(),
-            note: None,
-            project: None,
-        },
-    )
-    .await
-    .is_err());
-    assert!(send_artifact(
-        &core,
-        &local_peer,
-        SendArtifactParams {
-            org: "org_acme".into(),
-            member: "mem_alice".into(),
-            page_id: "page-1".into(),
-            note: None,
-        },
-    )
-    .await
-    .is_err());
-    assert!(send_chat(
-        &core,
-        &local_peer,
-        SendChatParams {
-            org: "org_acme".into(),
-            member: "mem_alice".into(),
-            agent_id: "agent-1".into(),
-            note: None,
-        },
-    )
-    .await
-    .is_err());
-    assert!(cancel_send(
-        &core,
-        &local_peer,
-        CancelSendParams {
-            item_id: "wk_1".into(),
-        },
-    )
-    .await
-    .is_err());
 }
 
 #[tokio::test]
@@ -3258,12 +2997,18 @@ async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_notes_
     });
 
     // 1) Inbound work request with an HTML deliverable materializes a real page in page_index.
-    let deliverable = build_html_deliverable(
-        "Checkout directions".into(),
-        "<html><body><h1>Checkout A vs B</h1></body></html>".into(),
-        None,
-    )
-    .expect("html deliverable");
+    let html = "<html><body><h1>Checkout A vs B</h1></body></html>".to_owned();
+    let deliverable = WorkLedgerDeliverable {
+        id: "html_test_1".into(),
+        kind: "html".into(),
+        title: "Checkout directions".into(),
+        summary: Some(format!("{} bytes HTML deliverable", html.len())),
+        note: None,
+        mime_type: Some("text/html".into()),
+        html: Some(html),
+        image_base64: None,
+        attached_at_ms: 1_700_000_009_000,
+    };
     let req_item = SyncedWorkItem {
         work_id: "wk_req_html_1".into(),
         server_id: "cloud".into(),

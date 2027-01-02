@@ -20,15 +20,13 @@ use crate::server::Core;
 use super::shares;
 
 pub(crate) use ask::with_teammates;
-#[cfg(test)]
-#[cfg(test)]
-use directory::shared_folder;
 pub(crate) use directory::{
-    batons, connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
-    is_member_online, member_teammate, online_members, org_member, registry_online_members,
-    registry_teammates, resolve_teammate, tasks, teammate_hint, teammate_of_host, teammates_of,
-    teammates_summary, TeammateLookup, TeammateStatus,
+    connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
+    is_member_online, member_teammate, online_members, org_member, resolve_teammate, tasks,
+    teammate_hint, teammate_of_host, teammates_of, teammates_summary, TeammateLookup,
 };
+#[cfg(test)]
+use directory::{shared_folder, TeammateStatus};
 
 pub(crate) struct Peer {
     changed: watch::Sender<u64>,
@@ -194,7 +192,6 @@ pub(crate) fn purge_org_project(
     if purged_ledger || purged_a2a {
         changed(core);
         core.changed(What::Read(Topic::Boards));
-        core.changed(What::Read(Topic::Batons));
     }
 }
 

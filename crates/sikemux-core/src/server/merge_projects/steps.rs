@@ -78,7 +78,6 @@ impl StoreItems {
             triggers: Items::look(),
             questions: Items::look(),
             calls: Items::look(),
-            batons: Items::look(),
             pins: Items::look(),
             now: Items::look(),
             mods: Items::look(),
@@ -90,7 +89,7 @@ impl StoreItems {
         &mut self,
         core: &Core,
         moving: &ProjectMove,
-        identity: Option<&str>,
+        _identity: Option<&str>,
     ) -> CoreResult<()> {
         let name_of = |agent: &str| core.names().name(agent);
         core.layouts().move_project(moving, &mut self.layouts);
@@ -98,8 +97,6 @@ impl StoreItems {
         core.triggers().move_project(moving, &mut self.triggers);
         (core.harness().questions).move_project(moving, &mut self.questions, name_of);
         core.person_calls().move_project(moving, &mut self.calls);
-        core.batons()
-            .move_project(moving, &mut self.batons, identity);
         now::move_project(core, moving, &mut self.now);
         core.mods().move_project(moving, &mut self.mods);
         core.hosts().team.move_project(moving, &mut self.team);
@@ -114,7 +111,6 @@ impl StoreItems {
             (&mut self.triggers, other.triggers),
             (&mut self.questions, other.questions),
             (&mut self.calls, other.calls),
-            (&mut self.batons, other.batons),
             (&mut self.pins, other.pins),
             (&mut self.now, other.now),
             (&mut self.mods, other.mods),

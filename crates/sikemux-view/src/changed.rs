@@ -40,7 +40,6 @@ pub enum Topic {
     HostStats,
     Vault,
     Catalog,
-    Batons,
     BugReports,
     SwarmSafety,
     Tailscale,

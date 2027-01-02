@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
-use sikemux_accounts::peer::SharedBaton;
 #[cfg(test)]
 use sikemux_git::remote::ChildRepo;
 use sikemux_process::sync::Locked;
@@ -565,43 +564,6 @@ pub(crate) fn is_member_online(core: &Core, org: &str, member: &str) -> bool {
         })
 }
 
-pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
-    let Some(registry) = core.peer().registry.locked().clone() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for list in &registry.orgs {
-        if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
-            continue;
-        }
-        let org_name = shares::org_name(core, &list.org).unwrap_or_default();
-        for member in list.members.iter().filter(|m| !m.you) {
-            let has_host = list
-                .shares
-                .iter()
-                .any(|s| s.member == member.id && !s.host.trim().is_empty())
-                || member
-                    .hosts
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(|h| !h.trim().is_empty());
-            out.push((
-                list.org.clone(),
-                org_name.clone(),
-                Teammate {
-                    member: member.id.clone(),
-                    name: member.name.clone(),
-                    picture: member.image_url.clone(),
-                    you: false,
-                },
-                has_host,
-            ));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 pub(crate) fn shared_folder(
     core: &Core,
@@ -628,10 +590,6 @@ pub(crate) fn shared_folder(
         }
     }
     None
-}
-
-pub(crate) fn batons(_core: &Core, _folder: &str) -> Vec<(Teammate, SharedBaton)> {
-    Vec::new()
 }
 
 pub(crate) struct FolderPeerSnapshot {

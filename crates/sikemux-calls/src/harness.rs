@@ -105,8 +105,6 @@ pub struct PagesParams {
 #[serde(rename_all = "camelCase")]
 pub enum ReceivedKind {
     Artifact,
-    Chat,
-    Screenshot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

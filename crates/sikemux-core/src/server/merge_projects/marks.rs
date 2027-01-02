@@ -33,7 +33,6 @@ pub(super) struct Marks {
     notes: BTreeSet<u64>,
     triggers: HashSet<String>,
     asks: HashSet<String>,
-    batons: HashSet<String>,
     pages: HashSet<String>,
     pins: HashSet<String>,
     agents: HashSet<String>,
@@ -62,7 +61,6 @@ impl Marks {
             asks: look(&|items| {
                 (core.harness().questions).move_project(&looking, items, |_| None);
             }),
-            batons: look(&|items| core.batons().move_project(&looking, items, None)),
             pages: pages.ids,
             pins: pinned.ids,
             agents: core
@@ -88,7 +86,6 @@ impl Marks {
             (!now.notes.is_subset(&self.notes), "a new note"),
             (added(&self.triggers, &now.triggers), "a new trigger"),
             (added(&self.asks, &now.asks), "a new ask"),
-            (added(&self.batons, &now.batons), "a new handover"),
             (added(&self.pages, &now.pages), "a new page"),
             (added(&self.pins, &now.pins), "a new pin"),
             (now.agents.difference(&self.agents).any(made), "a new chat"),

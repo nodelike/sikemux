@@ -65,7 +65,6 @@ pub(super) struct StoreItems {
     pub triggers: Items,
     pub questions: Items,
     pub calls: Items,
-    pub batons: Items,
     pub pins: Items,
     pub now: Items,
     pub mods: Items,

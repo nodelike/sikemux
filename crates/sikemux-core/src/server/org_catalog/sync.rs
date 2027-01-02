@@ -3521,11 +3521,6 @@ fn absorb_repo_into_project(core: &Core, absorbed: &AbsorbedRepo) -> CoreResult<
         .move_project(&moving, &mut Items::default(), name_of);
     core.person_calls()
         .move_project(&moving, &mut Items::default());
-    core.batons().move_project(
-        &moving,
-        &mut Items::default(),
-        Some(absorbed.target_identity.as_str()),
-    );
     now::move_project(core, &moving, &mut Items::default());
     core.mods().move_project(&moving, &mut Items::default());
     core.hosts()

@@ -12,13 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_accounts::live::parse_rfc3339;
@@ -29,13 +27,8 @@ use sikemux_accounts::work_ledger::{
     WorkLedgerListQuery, WorkLedgerStatus as WireStatus, WorkLedgerSyncReceipt,
 };
 use sikemux_accounts::{CanonicalOrgId, ServerId};
-use sikemux_calls::baton::BatonResumed;
 use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
-use sikemux_calls::send_teammate::{
-    CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
-    SendArtifactParams, SendBackAskParams, SendChatParams, SendDeliveryResult, SendHtmlParams,
-    SendScreenshotParams, SendTargetsParams, SendTeammateTarget,
-};
+use sikemux_calls::questions::{ReclaimAskParams, SendBackAskParams};
 use sikemux_crypto::work_ledger::{
     open_work_event, open_work_item, seal_work_event, seal_work_item, SealedWorkPayload,
     WorkLedgerKey,
@@ -49,7 +42,6 @@ use sikemux_remote::server::work_ledger::{
 use sikemux_view::calls::{CallOutcome, CallPage, CallResult, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::Teammate;
 use sikemux_view::work::{BatonHop, WorkLifecycle, WorkState, WorkStreamItem, WorkTrustTier};
-use tokio::io::AsyncReadExt as _;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::access::Peer as ClientPeer;
@@ -61,10 +53,9 @@ use crate::server::kept::Kept;
 use crate::server::memory::org_cloud_state;
 use crate::server::messages;
 use crate::server::parts::Parts;
-use crate::server::peer::{self, TeammateStatus};
+use crate::server::peer;
 use crate::server::person_calls::{self, TeammateShare, TeammateWorkRequest};
 use crate::server::remote_state::RemoteParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::shares;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
@@ -80,9 +71,6 @@ const MAX_TITLE_CHARS: usize = 160;
 const MAX_DETAILS_BYTES: usize = 16 * 1024;
 const MAX_DELIVERABLE_HTML_BYTES: usize = 128 * 1024;
 const MAX_MATERIALIZED_HTML_BYTES: usize = MAX_DELIVERABLE_HTML_BYTES + 16 * 1024;
-const MAX_DELIVERABLE_SCREENSHOT_BYTES: usize = 96 * 1024;
-const MAX_DELIVERABLE_SCREENSHOT_B64_CHARS: usize =
-    MAX_DELIVERABLE_SCREENSHOT_BYTES.div_ceil(3) * 4;
 const MAX_FILES: usize = 16;
 const AGENT_RATE_WINDOW_MS: u64 = 60 * 1000;
 const AGENT_RATE_MAX_PER_MIN: usize = 20;
@@ -972,6 +960,7 @@ pub(crate) async fn create_canonical_work(
 /// Updates a canonical E2EE Work item using optimistic CAS (`expectedVersion` + `If-Match`),
 /// fetching, decrypting, re-applying `mutate`, and retrying up to 4 times with bounded jittered
 /// backoff on 409 Conflict.
+#[cfg(test)]
 pub(crate) async fn update_canonical_work_cas<F>(
     api: &dyn WorkLedgerApi,
     keys: &dyn WorkLedgerKeyProvider,
@@ -3635,7 +3624,7 @@ pub(crate) async fn forward_ask_for_agent(
     note: Option<String>,
     agent_id: Option<&str>,
     question_id: Option<String>,
-) -> CoreResult<SendDeliveryResult> {
+) -> CoreResult<String> {
     let (api, keys, server_id) = live_client_for_org(core, &org)
         .await
         .ok_or_else(|| CoreError::from("Cloud State E2EE session is not unlocked for this org"))?;
@@ -3725,12 +3714,7 @@ pub(crate) async fn forward_ask_for_agent(
         core.peer().ledger.kept.save_soon(&*state);
     }
     core.changed(What::Read(Topic::Boards));
-    Ok(SendDeliveryResult {
-        delivered: true,
-        queued: false,
-        teammate_name: teammate.name,
-        item_id: Some(synced.work_id),
-    })
+    Ok(synced.work_id)
 }
 
 pub(crate) fn reply_forwarded_ask<'a>(
@@ -4039,92 +4023,8 @@ pub(crate) async fn send_a2a_message(
 }
 
 // ---------------------------------------------------------------------------
-// Released Call RPC handlers (backward-compatible with desktop & phone clients)
+// Released Call RPC handlers (reclaim / send-back for agent-forwarded asks)
 // ---------------------------------------------------------------------------
-
-pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTeammateTarget> {
-    let online = peer::registry_online_members(core);
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    if let Some(folder) = params.project.as_deref().filter(|s| !s.trim().is_empty()) {
-        for tm in peer::teammates_of(core, folder) {
-            if seen.insert((tm.org_id.clone(), tm.person.member.clone())) {
-                out.push(SendTeammateTarget {
-                    online: tm.org_online || tm.status == TeammateStatus::Online,
-                    connected: tm.has_host,
-                    person: tm.person,
-                    org: tm.org_id,
-                    org_name: tm.org_name,
-                    queued_count: 0,
-                });
-            }
-        }
-    }
-    for (org, org_name, person, has_host) in peer::registry_teammates(core) {
-        if seen.insert((org.clone(), person.member.clone())) {
-            let is_online = online.contains(&(org.clone(), person.member.clone()));
-            out.push(SendTeammateTarget {
-                online: is_online,
-                connected: has_host,
-                person,
-                org,
-                org_name,
-                queued_count: 0,
-            });
-        }
-    }
-    sikemux_base::sort::by(&mut out, |a, b| {
-        b.online.cmp(&a.online).then_with(|| {
-            a.person
-                .name
-                .to_lowercase()
-                .cmp(&b.person.name.to_lowercase())
-        })
-    });
-    out
-}
-
-pub(crate) async fn forward_ask(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: ForwardAskParams,
-) -> CoreResult<SendDeliveryResult> {
-    let call = person_calls::check_forwardable(core, peer, &params.id)?;
-    let question_id = core
-        .person_calls()
-        .questions_of(&call.id)
-        .into_iter()
-        .next();
-    let result = forward_ask_for_agent(
-        core,
-        call.clone(),
-        params.org.clone(),
-        params.member.clone(),
-        params.note.clone(),
-        None,
-        question_id,
-    )
-    .await?;
-    let teammate =
-        peer::member_teammate(core, &params.org, &params.member).unwrap_or_else(|| Teammate {
-            member: params.member.clone(),
-            name: result.teammate_name.clone(),
-            picture: None,
-            you: false,
-        });
-    let _ = person_calls::mark_forwarded(
-        core,
-        &call.id,
-        sikemux_view::calls::CallForwarded {
-            to: teammate,
-            org: params.org,
-            note: params.note,
-            at: epoch_ms(),
-            queued: false,
-        },
-    );
-    Ok(result)
-}
 
 pub(crate) async fn reclaim_ask(
     core: &Arc<Core>,
@@ -4220,502 +4120,6 @@ pub(crate) async fn send_back_ask(
     .map_err(CoreError::from)?;
     person_calls::settle_sent_back(core, &params.id);
     Ok(())
-}
-
-pub(crate) fn build_html_deliverable(
-    title: String,
-    html: String,
-    note: Option<String>,
-) -> CoreResult<WorkLedgerDeliverable> {
-    if html.trim().is_empty() {
-        return Err(CoreError::from("HTML payload cannot be empty"));
-    }
-    if html.len() > MAX_DELIVERABLE_HTML_BYTES {
-        return Err(CoreError::from(format!(
-            "HTML deliverable ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_HTML_BYTES} bytes)",
-            html.len()
-        )));
-    }
-    let byte_len = html.len();
-    Ok(WorkLedgerDeliverable {
-        id: format!("html_{}", uuid::Uuid::now_v7().simple()),
-        kind: "html".into(),
-        title,
-        summary: Some(format!("{byte_len} bytes HTML deliverable")),
-        note,
-        mime_type: Some("text/html".into()),
-        html: Some(html),
-        image_base64: None,
-        attached_at_ms: epoch_ms(),
-    })
-}
-
-fn is_secret_file_path(raw: &str) -> bool {
-    if may_hold_secret(raw) {
-        return true;
-    }
-    let path = Path::new(raw);
-    for component in path.components() {
-        let Some(seg) = component.as_os_str().to_str() else {
-            continue;
-        };
-        let lower = seg.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            ".ssh"
-                | ".aws"
-                | ".gnupg"
-                | ".kube"
-                | ".docker"
-                | ".env"
-                | ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | "credentials"
-                | "authorized_keys"
-                | "known_hosts"
-                | "id_rsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-                | "id_dsa"
-                | "secrets.json"
-                | "secrets.yaml"
-                | "secrets.yml"
-                | "secrets.toml"
-        ) || lower.starts_with(".env.")
-            || lower.starts_with("id_rsa.")
-            || lower.starts_with("id_ed25519.")
-            || lower.ends_with(".pem")
-            || lower.ends_with(".key")
-            || lower.ends_with(".p12")
-            || lower.ends_with(".pfx")
-            || lower.ends_with(".kdbx")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.get(..8) == Some(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.get(..3) == Some(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("image/webp")
-    } else if bytes.get(..6) == Some(b"GIF87a") || bytes.get(..6) == Some(b"GIF89a") {
-        Some("image/gif")
-    } else {
-        None
-    }
-}
-
-fn expected_image_mime_from_extension(
-    path: Option<&str>,
-    name: &str,
-) -> Option<Option<&'static str>> {
-    let ext = path
-        .and_then(|p| Path::new(p).extension())
-        .or_else(|| Path::new(name).extension())
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    let mapped = match ext.as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        _ => None,
-    };
-    Some(mapped)
-}
-
-fn allowed_screenshot_roots(core: &Core) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = core.data_dir() {
-        candidates.push(dir.to_path_buf());
-    }
-    if let Some(dir) = sikemux_process::paths::data_dir() {
-        candidates.push(dir);
-    }
-    candidates.push(std::env::temp_dir());
-    for project in core.workspaces().projects() {
-        candidates.push(project.path);
-    }
-    let mut out = Vec::new();
-    for root in candidates {
-        if let Ok(canon) = sikemux_process::files::real_path(&root) {
-            if !out.contains(&canon) {
-                out.push(canon);
-            }
-        }
-    }
-    out
-}
-
-async fn read_validated_screenshot_file(
-    file_path: &str,
-    allowed_roots: &[PathBuf],
-) -> CoreResult<Vec<u8>> {
-    if is_secret_file_path(file_path) {
-        return Err(CoreError::from(
-            "screenshot path points to a restricted secret or credential location",
-        ));
-    }
-    let raw_path = Path::new(file_path);
-    let sym_meta = tokio::fs::symlink_metadata(raw_path).await.map_err(|err| {
-        CoreError::from(format!("failed to inspect screenshot `{file_path}`: {err}"))
-    })?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(CoreError::from("screenshot path cannot be a symbolic link"));
-    }
-    if !sym_meta.file_type().is_file() {
-        return Err(CoreError::from("screenshot path must be a regular file"));
-    }
-    if sym_meta.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES as u64 {
-        return Err(CoreError::from(format!(
-            "screenshot file ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
-            sym_meta.len()
-        )));
-    }
-
-    let raw_owned = raw_path.to_path_buf();
-    let canon = tokio::task::spawn_blocking(move || sikemux_process::files::real_path(&raw_owned))
-        .await
-        .map_err(|err| {
-            CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
-        })?
-        .map_err(|err| {
-            CoreError::from(format!("failed to resolve screenshot `{file_path}`: {err}"))
-        })?;
-    if is_secret_file_path(&canon.to_string_lossy()) {
-        return Err(CoreError::from(
-            "screenshot path resolves to a restricted secret or credential location",
-        ));
-    }
-    let mut canon_roots = Vec::with_capacity(allowed_roots.len());
-    for root in allowed_roots {
-        if let Ok(r) = tokio::fs::canonicalize(root).await {
-            canon_roots.push(r);
-        } else {
-            canon_roots.push(root.clone());
-        }
-    }
-    if !canon_roots.iter().any(|root| canon.starts_with(root)) {
-        return Err(CoreError::from(
-            "screenshot path must reside inside an active project, temp, or Sikemux data directory",
-        ));
-    }
-
-    let mut open_opts = tokio::fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = open_opts.open(&canon).await.map_err(|err| {
-        CoreError::from(format!("failed to open screenshot `{file_path}`: {err}"))
-    })?;
-    let opened_meta = file.metadata().await.map_err(|err| {
-        CoreError::from(format!(
-            "failed to stat opened screenshot `{file_path}`: {err}"
-        ))
-    })?;
-    if !opened_meta.file_type().is_file() {
-        return Err(CoreError::from("screenshot path must be a regular file"));
-    }
-    if opened_meta.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES as u64 {
-        return Err(CoreError::from(format!(
-            "screenshot file ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
-            opened_meta.len()
-        )));
-    }
-    let mut buf = Vec::new();
-    file.take((MAX_DELIVERABLE_SCREENSHOT_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|err| {
-            CoreError::from(format!("failed to read screenshot `{file_path}`: {err}"))
-        })?;
-    if buf.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES {
-        return Err(CoreError::from(format!(
-            "screenshot payload ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
-            buf.len()
-        )));
-    }
-    Ok(buf)
-}
-
-pub(crate) async fn build_screenshot_deliverable(
-    name: String,
-    path: Option<String>,
-    base64: Option<String>,
-    note: Option<String>,
-    allowed_roots: &[PathBuf],
-) -> CoreResult<WorkLedgerDeliverable> {
-    let raw_bytes: Vec<u8> = if let Some(b64) =
-        base64.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        if b64.len() > MAX_DELIVERABLE_SCREENSHOT_B64_CHARS {
-            return Err(CoreError::from(format!(
-                    "screenshot base64 payload ({} chars) exceeds maximum encrypted payload limit ({MAX_DELIVERABLE_SCREENSHOT_B64_CHARS} chars)",
-                    b64.len()
-                )));
-        }
-        BASE64_STANDARD
-            .decode(b64)
-            .map_err(|err| CoreError::from(format!("invalid screenshot base64 payload: {err}")))?
-    } else if let Some(file_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        read_validated_screenshot_file(file_path, allowed_roots).await?
-    } else {
-        return Err(CoreError::from(
-            "screenshot deliverable requires either non-empty base64 data or a readable file path",
-        ));
-    };
-
-    if raw_bytes.is_empty() {
-        return Err(CoreError::from("screenshot payload is empty"));
-    }
-    if raw_bytes.len() > MAX_DELIVERABLE_SCREENSHOT_BYTES {
-        return Err(CoreError::from(format!(
-            "screenshot payload ({} bytes) exceeds maximum encrypted payload size ({MAX_DELIVERABLE_SCREENSHOT_BYTES} bytes)",
-            raw_bytes.len()
-        )));
-    }
-    let detected_mime = detect_image_mime(&raw_bytes).ok_or_else(|| {
-        CoreError::from("screenshot payload must be a valid PNG, JPEG, WebP, or GIF image")
-    })?;
-    if let Some(expected_opt) = expected_image_mime_from_extension(path.as_deref(), &name) {
-        if expected_opt != Some(detected_mime) {
-            return Err(CoreError::from(format!(
-                "screenshot content ({detected_mime}) does not match declared file extension"
-            )));
-        }
-    }
-    let encoded = BASE64_STANDARD.encode(&raw_bytes);
-    Ok(WorkLedgerDeliverable {
-        id: format!("shot_{}", uuid::Uuid::now_v7().simple()),
-        kind: "screenshot".into(),
-        title: name,
-        summary: note.clone().or_else(|| {
-            Some(format!(
-                "{} bytes {detected_mime} screenshot",
-                raw_bytes.len()
-            ))
-        }),
-        note,
-        mime_type: Some(detected_mime.to_owned()),
-        html: None,
-        image_base64: Some(encoded),
-        attached_at_ms: epoch_ms(),
-    })
-}
-
-pub(crate) async fn send_artifact(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: SendArtifactParams,
-) -> CoreResult<SendDeliveryResult> {
-    person_calls::check_reclaim_client(peer)?;
-    share_deliverable_to_ledger(
-        core,
-        &params.org,
-        &params.member,
-        None,
-        WorkLedgerDeliverable {
-            id: params.page_id.clone(),
-            kind: "artifact".into(),
-            title: core
-                .harness()
-                .page_index
-                .title_of(&params.page_id)
-                .unwrap_or_else(|| "Artifact".into()),
-            summary: params.note.clone(),
-            note: params.note,
-            mime_type: None,
-            html: None,
-            image_base64: None,
-            attached_at_ms: epoch_ms(),
-        },
-    )
-    .await
-}
-
-pub(crate) async fn send_html(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: SendHtmlParams,
-) -> CoreResult<SendDeliveryResult> {
-    person_calls::check_reclaim_client(peer)?;
-    let deliverable = build_html_deliverable(params.title, params.html, params.note)?;
-    share_deliverable_to_ledger(
-        core,
-        &params.org,
-        &params.member,
-        params.project.as_deref(),
-        deliverable,
-    )
-    .await
-}
-
-pub(crate) async fn send_chat(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: SendChatParams,
-) -> CoreResult<SendDeliveryResult> {
-    person_calls::check_reclaim_client(peer)?;
-    let title = core
-        .names()
-        .name(&params.agent_id)
-        .unwrap_or_else(|| "Chat snapshot".to_owned());
-    share_deliverable_to_ledger(
-        core,
-        &params.org,
-        &params.member,
-        None,
-        WorkLedgerDeliverable {
-            id: params.agent_id,
-            kind: "chat".into(),
-            title,
-            summary: params.note.clone(),
-            note: params.note,
-            mime_type: None,
-            html: None,
-            image_base64: None,
-            attached_at_ms: epoch_ms(),
-        },
-    )
-    .await
-}
-
-pub(crate) async fn send_screenshot(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: SendScreenshotParams,
-) -> CoreResult<SendDeliveryResult> {
-    person_calls::check_reclaim_client(peer)?;
-    let allowed_roots = allowed_screenshot_roots(core);
-    let deliverable = build_screenshot_deliverable(
-        params.name,
-        params.path,
-        params.base64,
-        params.note,
-        &allowed_roots,
-    )
-    .await?;
-    share_deliverable_to_ledger(
-        core,
-        &params.org,
-        &params.member,
-        params.project.as_deref(),
-        deliverable,
-    )
-    .await
-}
-
-pub(crate) async fn cancel_send(
-    core: &Arc<Core>,
-    peer: &ClientPeer,
-    params: CancelSendParams,
-) -> CoreResult<bool> {
-    person_calls::check_reclaim_client(peer)?;
-    let Some(item) = core.peer().ledger.get_item(&params.item_id) else {
-        return Ok(false);
-    };
-    let Some((api, keys, server_id)) = live_client_for_org(core, &item.body.org_id).await else {
-        return Ok(false);
-    };
-    let _ = update_canonical_work_cas(
-        api.as_ref(),
-        keys.as_ref(),
-        &core.peer().ledger,
-        &server_id,
-        &item.work_id,
-        |body| {
-            body.status = WorkLedgerStatus::Cancelled;
-        },
-    )
-    .await?;
-    core.changed(What::Read(Topic::Boards));
-    Ok(true)
-}
-
-pub(crate) async fn continue_received_chat(
-    _core: &Arc<Core>,
-    _params: ContinueReceivedChatParams,
-) -> CoreResult<BatonResumed> {
-    Err(CoreError::from(
-        "Continuing legacy P2P chat copies has been superseded by shared Work Ledger items.",
-    ))
-}
-
-async fn share_deliverable_to_ledger(
-    core: &Arc<Core>,
-    org: &str,
-    member: &str,
-    project: Option<&str>,
-    deliverable: WorkLedgerDeliverable,
-) -> CoreResult<SendDeliveryResult> {
-    let (api, keys, server_id) = live_client_for_org(core, org)
-        .await
-        .ok_or_else(|| CoreError::from("Cloud State E2EE session is not unlocked for this org"))?;
-    let scope_id = canonical_scope_for_project(core, project.unwrap_or(""), org)
-        .ok_or_else(|| CoreError::from("could not resolve org scope"))?;
-    let teammate = peer::member_teammate(core, org, member).unwrap_or_else(|| Teammate {
-        member: member.to_owned(),
-        name: member.to_owned(),
-        picture: None,
-        you: false,
-    });
-    let actor = local_actor(core, org, None);
-    let owner = actor_for_org_member(core, org, member, &teammate.name, None);
-    let now = epoch_ms();
-    let title = deliverable.title.clone();
-    let summary = deliverable
-        .note
-        .clone()
-        .or_else(|| deliverable.summary.clone())
-        .unwrap_or_default();
-    let body = WorkLedgerItemBody {
-        schema_version: BODY_SCHEMA_VERSION,
-        title,
-        summary,
-        status: WorkLedgerStatus::Open,
-        lifecycle: WorkLifecycle::Finite,
-        scope_id: scope_id.clone(),
-        org_id: org.to_owned(),
-        project_key: None,
-        project_name: project
-            .and_then(|p| Path::new(p).file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_owned),
-        created_by: actor.clone(),
-        owner: Some(owner.clone()),
-        participants: vec![actor, owner],
-        decisions: Vec::new(),
-        deliverables: vec![deliverable],
-        files: Vec::new(),
-        group: None,
-        stage: None,
-        created_at_ms: now,
-        updated_at_ms: now,
-    };
-    let synced = create_canonical_work(
-        api.as_ref(),
-        keys.as_ref(),
-        &core.peer().ledger,
-        &server_id,
-        &scope_id,
-        body,
-    )
-    .await?;
-    core.changed(What::Read(Topic::Boards));
-    Ok(SendDeliveryResult {
-        delivered: true,
-        queued: false,
-        teammate_name: teammate.name,
-        item_id: Some(synced.work_id),
-    })
 }
 
 // ---------------------------------------------------------------------------

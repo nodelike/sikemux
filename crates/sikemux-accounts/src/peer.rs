@@ -545,8 +545,6 @@ pub struct GiveItemPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chat_baton: Option<SharedBaton>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_transcript_tail: Option<String>,
 }
 
@@ -558,8 +556,6 @@ pub struct SharedBoard {
     pub decisions: Vec<SharedDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active: Vec<SharedAgentIntent>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub batons: Vec<SharedBaton>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,49 +570,6 @@ pub enum WorkRequestStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<u64>,
     },
-}
-
-/// A verification proof summary carried inside a shared baton packet.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedBatonVerification {
-    pub kind: String,
-    pub summary: String,
-    pub passed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    pub at: u64,
-}
-
-/// A secret-scrubbed baton packet shared with trusted teammates on a connected project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedBaton {
-    pub id: String,
-    pub title: String,
-    pub created_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_agent_name: Option<String>,
-    pub source_provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_commit: Option<String>,
-    #[serde(default)]
-    pub dirty: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goal: Option<String>,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub touched_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub next_steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub decisions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub verifications: Vec<SharedBatonVerification>,
 }
 
 /// One active agent's current intent and touched relative paths on a shared project.

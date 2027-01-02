@@ -2147,41 +2147,10 @@ pub fn without_attached(text: &str, paths: &[String]) -> String {
     text.replacen(&list, "", 1).trim().to_owned()
 }
 
-/// Checks that `peer` is a human client allowed to forward, reclaim, or send items.
+/// Checks that `peer` is a human client allowed to reclaim or send back asks.
 pub fn check_reclaim_client(peer: &Peer) -> CoreResult<()> {
     let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
     Ok(())
-}
-
-/// Validates that open call `id` may be forwarded to a teammate and returns a snapshot of it.
-/// Vault/secrets, db_connect, access, money, local browser tabId takeovers, and system-raised
-/// asks stay local-only.
-pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<PersonCall> {
-    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let book = core.person_calls().book.locked();
-    let kept = open(&book, id)?;
-    let call = &kept.call;
-    if call.tab.is_some() {
-        return Err("Browser tab takeover asks stay local".into());
-    }
-    if call.from_person.is_some() || matches!(kept.source, Source::Forwarded { .. }) {
-        return Err("Use Send back to return a teammate's ask".into());
-    }
-    if let Some(key) = &kept.key {
-        if key.starts_with(ACCOUNT_REFUSED)
-            || key.starts_with(ORG_WAITING)
-            || key.starts_with(TEAMMATE_TRUST)
-            || key.starts_with(TEAMMATE_SHARE)
-            || key.starts_with(ORG_PROJECT_REQUEST)
-            || super::desktop_holds::DesktopHolds::is_key(key)
-        {
-            return Err("System asks stay local".into());
-        }
-    }
-    if kept.source == Source::Raised && kept.yes.is_some() {
-        return Err("System approval asks stay local".into());
-    }
-    Ok(call.clone())
 }
 
 /// Marks open call `id` as forwarded to `forwarded`.

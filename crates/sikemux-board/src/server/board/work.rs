@@ -35,25 +35,12 @@ pub struct WorkExternalTrigger {
     pub card_id: Option<u64>,
 }
 
-/// Baton handoff signal supplied by core from local or shared baton packets.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkBatonSignal {
-    pub at: u64,
-    pub actor: String,
-    pub summary: String,
-    pub from_group: Option<String>,
-    pub to_group: Option<String>,
-    pub task_id: Option<u64>,
-    pub agent_id: Option<String>,
-}
-
 /// All non-board signals folded alongside a project's board cards.
 #[derive(Clone, Debug, Default)]
 pub struct WorkFoldContext {
     pub now_ms: u64,
     pub calls: Vec<PersonCall>,
     pub teammate_tasks: Vec<TeammateTask>,
-    pub batons: Vec<WorkBatonSignal>,
     pub external_triggers: Vec<WorkExternalTrigger>,
 }
 
@@ -291,7 +278,6 @@ pub(crate) fn fold_board_and_context(
                 board,
                 card,
                 &matched_calls,
-                &context.batons,
                 &context.external_triggers,
                 &chiefs,
                 &open_card_counts,
@@ -509,7 +495,6 @@ fn fold_card(
     board: &Board,
     card: &Card,
     matched_calls: &[&PersonCall],
-    batons: &[WorkBatonSignal],
     external_triggers: &[WorkExternalTrigger],
     chiefs: &HashSet<String>,
     open_card_counts: &HashMap<&str, usize>,
@@ -755,7 +740,6 @@ fn fold_card(
         card,
         requester.as_deref(),
         matched_call,
-        batons,
         state,
         updated_at,
         now_ms,
@@ -1138,7 +1122,6 @@ fn build_card_baton_history(
     card: &Card,
     requester: Option<&str>,
     matched_call: Option<&PersonCall>,
-    batons: &[WorkBatonSignal],
     state: WorkState,
     updated_at: u64,
     now_ms: u64,
@@ -1199,27 +1182,6 @@ fn build_card_baton_history(
                 kind: Some(BatonHopKind::HandedOff),
                 from_group: None,
                 to_group: card.group.clone(),
-            });
-        }
-    }
-
-    let agents = card_agent_ids(card);
-    for baton in batons {
-        let matches = baton.task_id == Some(card.id)
-            || baton
-                .agent_id
-                .as_deref()
-                .is_some_and(|agent| agents.contains(&agent));
-        if matches {
-            hops.push(BatonHop {
-                actor: baton.actor.clone(),
-                agent: baton.agent_id.is_some(),
-                through: None,
-                at: baton.at,
-                summary: one_line(&baton.summary),
-                kind: Some(BatonHopKind::HandedOff),
-                from_group: baton.from_group.clone(),
-                to_group: baton.to_group.clone(),
             });
         }
     }

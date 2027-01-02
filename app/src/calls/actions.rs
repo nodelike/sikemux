@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{App, Context, Task, Window};
 use sikemux_calls::call;
-use sikemux_calls::send_teammate::{ReclaimAskParams, SendBackAskParams};
+use sikemux_calls::questions::{ReclaimAskParams, SendBackAskParams};
 use sikemux_view::calls::{
     AnswerCallParams, BatchAnswerCallsParams, CallAnswer, CallClient, CallState, PersonCall,
     SnoozeCallParams,

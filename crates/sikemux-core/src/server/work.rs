@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sikemux_board::server::board::barriers::{
     self as board_barriers, AddWaitBarrierInput, WaitParticipantInput,
 };
-use sikemux_board::server::board::work::{self as board_work, WorkBatonSignal, WorkFoldContext};
+use sikemux_board::server::board::work::{self as board_work, WorkFoldContext};
 use sikemux_calls::board::BoardParams;
 use sikemux_calls::work::{
     DeviceHostSummary, WorkActivityRow, WorkCheckExternalParams, WorkCheckExternalResult,
@@ -477,7 +477,6 @@ pub(crate) fn build_context(
         now_ms,
         calls,
         teammate_tasks,
-        batons: baton_signals(core, folder),
         external_triggers: super::triggers::external_waits(core, folder),
     }
 }
@@ -791,50 +790,6 @@ pub(crate) async fn set_lifecycle(
     })
     .await
     .map_err(|error| error.to_string())
-}
-
-fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
-    let mut signals: Vec<WorkBatonSignal> = Vec::new();
-    for baton in core.batons().for_project(folder) {
-        let actor = baton
-            .from_teammate
-            .as_ref()
-            .map(|person| person.name.clone())
-            .or_else(|| baton.source_agent_name.clone())
-            .unwrap_or_else(|| "Handoff".to_owned());
-        let summary = if !baton.summary.trim().is_empty() {
-            baton.summary.clone()
-        } else {
-            format!("Handed off {}", baton.title)
-        };
-        signals.push(WorkBatonSignal {
-            at: baton.created_at,
-            actor,
-            summary,
-            from_group: None,
-            to_group: None,
-            task_id: None,
-            agent_id: baton.source_agent_id.clone(),
-        });
-        if let (Some(resumed_agent_id), Some(resumed_at)) =
-            (baton.resumed_agent_id.as_ref(), baton.resumed_at)
-        {
-            let resumed_actor = core
-                .names()
-                .name(resumed_agent_id)
-                .unwrap_or_else(|| "Agents".to_owned());
-            signals.push(WorkBatonSignal {
-                at: resumed_at,
-                actor: resumed_actor,
-                summary: "Resumed from baton".to_owned(),
-                from_group: None,
-                to_group: None,
-                task_id: None,
-                agent_id: Some(resumed_agent_id.clone()),
-            });
-        }
-    }
-    signals
 }
 
 fn stakeholder_label_for(core: &Core, folder: &str, participant_ref: &str) -> Option<String> {

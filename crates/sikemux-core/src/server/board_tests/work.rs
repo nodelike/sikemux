@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::json;
-use sikemux_board::server::board::work::{
-    work_stream, WorkBatonSignal, WorkExternalTrigger, WorkFoldContext,
-};
+use sikemux_board::server::board::work::{work_stream, WorkExternalTrigger, WorkFoldContext};
 use sikemux_board::server::board::{
     add_card, change_card, claim_card, Adding, AddingExt, By, CardStatus, Changes,
 };
@@ -311,28 +309,6 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
         },
     };
 
-    // Provide out-of-order baton signals to verify chronological sorting.
-    let batons = vec![
-        WorkBatonSignal {
-            at: DAY_100 - 12_000,
-            actor: "Member A".to_owned(),
-            summary: "Handed redline to Legal Desk".to_owned(),
-            from_group: Some("Deal Desk".to_owned()),
-            to_group: Some("Legal Desk".to_owned()),
-            task_id: Some(needs_you_id),
-            agent_id: None,
-        },
-        WorkBatonSignal {
-            at: 100,
-            actor: "Member A".to_owned(),
-            summary: "Initial contract intake".to_owned(),
-            from_group: None,
-            to_group: Some("Deal Desk".to_owned()),
-            task_id: Some(needs_you_id),
-            agent_id: None,
-        },
-    ];
-
     let trigger = WorkExternalTrigger {
         id: 77,
         title: "DNS check".to_owned(),
@@ -357,7 +333,6 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             now_ms: now_for_board,
             calls: vec![needs_you_call, forwarded_call],
             teammate_tasks: vec![active_teammate_task, old_done_teammate_task],
-            batons,
             external_triggers: vec![trigger],
         },
     );
@@ -380,13 +355,9 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
     assert_eq!(needs_you.trust_tier, WorkTrustTier::Production);
     assert!(view.find("call:call-contract").is_none());
 
-    // Baton hops are strictly ordered chronologically and preserve optional group strings.
+    // Baton hops are strictly ordered chronologically.
     let timestamps: Vec<u64> = needs_you.baton_history.iter().map(|hop| hop.at).collect();
     assert!(timestamps.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert!(needs_you.baton_history.iter().any(|hop| {
-        hop.from_group.as_deref() == Some("Deal Desk")
-            && hop.to_group.as_deref() == Some("Legal Desk")
-    }));
 
     // Running item.
     let running = view.find(&format!("task:{running_id}")).unwrap();
