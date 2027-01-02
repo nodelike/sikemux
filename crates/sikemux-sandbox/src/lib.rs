@@ -423,9 +423,12 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
             paths.push(path);
         }
     };
+    let lexical_root = lexically_normalize(workspace_root);
     let normalized_root = normalize_canonical_path(workspace_root);
-    push_unique(normalized_root.join(".git/hooks"));
-    push_unique(normalized_root.join(".git/config"));
+    for root in [&lexical_root, &normalized_root] {
+        push_unique(root.join(".git/hooks"));
+        push_unique(root.join(".git/config"));
+    }
 
     let deny_git_pointer = |dir: &Path, pointer_file: &Path, push: &mut dyn FnMut(PathBuf)| {
         let Ok(contents) = std::fs::read_to_string(pointer_file) else {
@@ -477,9 +480,14 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
             continue;
         };
         let canonical_dot_git_link = canonicalize_parent_plus_name(&dot_git);
+        let lexical_dot_git = (dir == normalized_root.as_path() && lexical_root != normalized_root)
+            .then(|| lexical_root.join(".git"));
         if meta.file_type().is_symlink() {
             // Deny modifying the `.git` symlink itself as well as its resolved target.
             push_unique(canonical_dot_git_link.clone());
+            if let Some(alias) = lexical_dot_git {
+                push_unique(alias);
+            }
             if let Ok(target_meta) = std::fs::metadata(&dot_git) {
                 let resolved_target = normalize_canonical_path(&dot_git);
                 if target_meta.is_file() {
@@ -507,6 +515,9 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
             // Deny modifying the `.git` worktree pointer file so sandboxed code cannot redirect
             // `gitdir:` to a writable directory with malicious hooks.
             push_unique(canonical_dot_git_link);
+            if let Some(alias) = lexical_dot_git {
+                push_unique(alias);
+            }
             deny_git_pointer(dir, &dot_git, &mut push_unique);
             break;
         }
