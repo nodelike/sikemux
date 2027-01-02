@@ -1054,15 +1054,6 @@ calls! { core, client, method, params;
     "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
     "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
     "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,
-    "thoughtDump" = ThoughtDump: Full, counted => {
-        super::intake::thought_dump(&core, &client.peer, params).await?
-    },
-    "thoughtReceiptAction" = ThoughtReceiptAction: Full, counted => {
-        super::intake::thought_receipt_action(&core, &client.peer, params).await?
-    },
-    "thoughtList" = ThoughtList: Watch, any_program => {
-        super::intake::thought_list(&core, params.unwrap_or_default())
-    },
     "actionMandatesList": Owner => answer(json!({ "orgRules": [], "projectRules": [], "retired": true })),
     "actionMandatesSet": Owner, signs("Change ActionMandate policy rules.") => answer(json!({ "retired": true, "rules": [] })),
     "actionMandateTest": Owner => answer(json!({ "retired": true, "effect": null })),

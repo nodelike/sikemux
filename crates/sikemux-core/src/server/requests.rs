@@ -24,7 +24,6 @@ use sikemux_pty::validate_pty_dimensions;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 use crate::server::changed::What;
-use sikemux_view::intake::THOUGHTS_OWNER;
 use sikemux_wire::protocol::{ask, encode_lines, Request, RequestId, SessionId};
 
 use super::access::{self, Peer, Rule};
@@ -1228,7 +1227,8 @@ impl Dispatcher<'_> {
                     let started_at = Instant::now();
                     let result = blocking(move || {
                         core.chats().running(&agent_id).map(drop).or_else(|error| {
-                            (agent_id == THOUGHTS_OWNER || core.open_agents().contains(&agent_id))
+                            core.open_agents()
+                                .contains(&agent_id)
                                 .then_some(())
                                 .ok_or(error)
                         })?;

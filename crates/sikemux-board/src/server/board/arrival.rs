@@ -5,7 +5,6 @@
 //! already holds is kept on that card instead, the newest few times, and
 //! whoever answers for the card hears.
 
-use serde::{Deserialize, Serialize};
 pub use sikemux_calls::board::Arrival;
 use sikemux_process::clock::epoch_ms;
 
@@ -118,7 +117,7 @@ fn pull_url_repo_and_number(url: &str, number: u64) -> Option<String> {
 }
 
 /// Derives all canonical subject keys for an existing card (explicit `subject_keys` plus
-/// structured fields: `pulls`, `commits`, `ticket`, `thought_dump`, `about`).
+/// structured fields: `pulls`, `commits`, `ticket`, `about`).
 pub fn keys_from_card(card: &Card) -> Vec<String> {
     let mut out = Vec::new();
     for key in &card.subject_keys {
@@ -140,12 +139,6 @@ pub fn keys_from_card(card: &Card) -> Vec<String> {
             Tracker::Linear => "linear",
         };
         push_unique_key(&mut out, &format!("{provider}:{}", ticket.key));
-    }
-    if let Some(dump) = card.thought_dump.as_ref() {
-        push_unique_key(
-            &mut out,
-            &format!("thought_dump:{}:{}", dump.dump_id, dump.part_idx),
-        );
     }
     if let Some(about) = card
         .about
@@ -183,12 +176,6 @@ pub fn keys_from_adding(adding: &Adding) -> Vec<String> {
             Tracker::Linear => "linear",
         };
         push_unique_key(&mut out, &format!("{provider}:{}", ticket.key));
-    }
-    if let Some(dump) = adding.thought_dump.as_ref() {
-        push_unique_key(
-            &mut out,
-            &format!("thought_dump:{}:{}", dump.dump_id, dump.part_idx),
-        );
     }
     if let Some(about) = adding
         .about
@@ -324,47 +311,25 @@ pub fn is_noop_outcome(text: &str) -> bool {
     })
 }
 
-/// Stored arrival identity for a routed part of a global thought dump.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThoughtDumpKey {
-    pub dump_id: String,
-    pub part_idx: u16,
-}
-
 pub enum Key<'a> {
     Ticket(&'a str),
     /// A trigger, by its id on the host it is on, and what its firing is about.
     Trigger(u64, Option<&'a str>, Option<&'a str>),
     /// Any of what CI failed on.
     Ci(&'a Broke),
-    /// A routed part of a global thought dump, idempotent across offline replays and reconnects.
-    ThoughtDump {
-        dump_id: String,
-        part_idx: u16,
-    },
 }
 
 impl<'a> Key<'a> {
     pub fn of(adding: &'a Adding) -> Option<Self> {
-        match (
-            &adding.ticket,
-            adding.trigger,
-            &adding.ci,
-            &adding.thought_dump,
-        ) {
-            (Some(ticket), _, _, _) => Some(Key::Ticket(&ticket.key)),
-            (None, Some(trigger), _, _) => Some(Key::Trigger(
+        match (&adding.ticket, adding.trigger, &adding.ci) {
+            (Some(ticket), _, _) => Some(Key::Ticket(&ticket.key)),
+            (None, Some(trigger), _) => Some(Key::Trigger(
                 trigger,
                 adding.fired_on.as_deref(),
                 adding.about.as_deref(),
             )),
-            (None, None, Some(broke), _) => Some(Key::Ci(broke)),
-            (None, None, None, Some(dump)) => Some(Key::ThoughtDump {
-                dump_id: dump.dump_id.clone(),
-                part_idx: dump.part_idx,
-            }),
-            (None, None, None, None) => None,
+            (None, None, Some(broke)) => Some(Key::Ci(broke)),
+            (None, None, None) => None,
         }
     }
 
@@ -380,10 +345,6 @@ impl<'a> Key<'a> {
                     && card.about.as_deref() == *about
             }
             Key::Ci(broke) => broke.held_by(&card.ci),
-            Key::ThoughtDump { dump_id, part_idx } => card
-                .thought_dump
-                .as_ref()
-                .is_some_and(|held| held.dump_id == *dump_id && held.part_idx == *part_idx),
         }
     }
 }
@@ -414,9 +375,6 @@ pub fn arrived_again(card: &mut Card, adding: &Adding) -> Option<Notice> {
         Some(Key::Ticket(key)) => format!("Ticket {key} was put on the board again"),
         Some(Key::Trigger(..)) => format!("The trigger \"{}\" fired again", adding.title),
         Some(Key::Ci(broke)) => broke.said(),
-        Some(Key::ThoughtDump { dump_id, part_idx }) => {
-            format!("Thought dump {dump_id} part {part_idx} arrived again")
-        }
         None => format!(
             "A follow-up event (\"{}\") arrived on the same subject",
             adding.title
@@ -473,10 +431,10 @@ mod tests {
     use super::*;
     use sikemux_view::work::{WorkLifecycle, WorkTrustTier};
 
-    fn card_with_dump(id: u64, dump_id: &str, part_idx: u16, status: CardStatus) -> Card {
+    fn card_fixture(id: u64, title: &str, status: CardStatus) -> Card {
         Card {
             id,
-            title: format!("Part {part_idx}"),
+            title: title.to_owned(),
             details: String::new(),
             acceptance: String::new(),
             status,
@@ -491,10 +449,6 @@ mod tests {
             fired_on: None,
             about: None,
             ci: Vec::new(),
-            thought_dump: Some(ThoughtDumpKey {
-                dump_id: dump_id.to_owned(),
-                part_idx,
-            }),
             arrivals: Vec::new(),
             recordings: Vec::new(),
             goal: super::super::goal::Goal::default(),
@@ -524,80 +478,31 @@ mod tests {
     }
 
     #[test]
-    fn thought_dump_key_dedupes_same_dump_and_part_only() {
-        let mut board = Board::default();
-        board
-            .cards
-            .push(card_with_dump(7, "dump-abc", 0, CardStatus::Open));
-        board
-            .cards
-            .push(card_with_dump(8, "dump-abc", 1, CardStatus::Done));
-
-        let same_part = Adding {
-            title: "Replay part 0".into(),
-            thought_dump: Some(ThoughtDumpKey {
-                dump_id: "dump-abc".into(),
-                part_idx: 0,
-            }),
-            ..Adding::default()
-        };
-        let key_same = Key::of(&same_part).expect("thought dump key");
-        assert_eq!(holder(&board, &key_same), Some(7));
-
-        let other_part = Adding {
-            title: "Part 2".into(),
-            thought_dump: Some(ThoughtDumpKey {
-                dump_id: "dump-abc".into(),
-                part_idx: 2,
-            }),
-            ..Adding::default()
-        };
-        let key_other = Key::of(&other_part).expect("thought dump key");
-        assert_eq!(holder(&board, &key_other), None);
-
-        // Done card no longer holds the key for future replays if reopened/new
-        let done_part = Adding {
-            title: "Done part 1".into(),
-            thought_dump: Some(ThoughtDumpKey {
-                dump_id: "dump-abc".into(),
-                part_idx: 1,
-            }),
-            ..Adding::default()
-        };
-        let key_done = Key::of(&done_part).expect("thought dump key");
-        assert_eq!(holder(&board, &key_done), None);
-    }
-
-    #[test]
     fn subject_keys_correlate_active_and_recent_finite_only_never_hijacking_standing() {
         let mut board = Board::default();
         let now = 10 * REOPEN_WINDOW_MS;
 
         // 1. Standing work with the same subject key must NEVER be hijacked.
-        let mut standing = card_with_dump(1, "stand", 0, CardStatus::Watching);
-        standing.thought_dump = None;
+        let mut standing = card_fixture(1, "stand", CardStatus::Watching);
         standing.lifecycle = WorkLifecycle::Standing;
         standing.subject_keys = vec!["stripe:invoice:in_123".into()];
         standing.updated_at = now - 1_000;
         board.cards.push(standing);
 
         // 2. Old closed Finite work beyond 7-day reopen window must NOT match.
-        let mut old_done = card_with_dump(2, "old", 0, CardStatus::Done);
-        old_done.thought_dump = None;
+        let mut old_done = card_fixture(2, "old", CardStatus::Done);
         old_done.subject_keys = vec!["sentry:issue:SIKEMUX-OLD".into()];
         old_done.updated_at = now - REOPEN_WINDOW_MS - 1;
         board.cards.push(old_done);
 
         // 3. Recently closed Finite work within 7-day reopen window matches when no active match exists.
-        let mut recent_done = card_with_dump(3, "recent", 0, CardStatus::Done);
-        recent_done.thought_dump = None;
+        let mut recent_done = card_fixture(3, "recent", CardStatus::Done);
         recent_done.subject_keys = vec!["sentry:issue:SIKEMUX-API-M".into()];
         recent_done.updated_at = now - 60_000;
         board.cards.push(recent_done);
 
         // 4. Active Finite work with structured PR pull metadata matches canonical GitHub key.
-        let mut active_pr = card_with_dump(4, "pr", 0, CardStatus::Progress);
-        active_pr.thought_dump = None;
+        let mut active_pr = card_fixture(4, "pr", CardStatus::Progress);
         active_pr.pulls.push(super::super::CardPull {
             number: 455,
             title: "Harden auth".into(),
@@ -631,8 +536,7 @@ mod tests {
         );
 
         // When an active Finite card also holds the same key, active wins over recently closed.
-        let mut active_sentry = card_with_dump(5, "active-sentry", 0, CardStatus::Open);
-        active_sentry.thought_dump = None;
+        let mut active_sentry = card_fixture(5, "active-sentry", CardStatus::Open);
         active_sentry.subject_keys = vec!["sentry:issue:SIKEMUX-API-M".into()];
         active_sentry.updated_at = now - 120_000;
         board.cards.push(active_sentry);

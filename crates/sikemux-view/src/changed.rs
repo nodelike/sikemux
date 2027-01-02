@@ -41,7 +41,6 @@ pub enum Topic {
     BugReports,
     SwarmSafety,
     Tailscale,
-    Thoughts,
     #[serde(other)]
     Unknown,
 }

@@ -100,7 +100,6 @@ pub mod host_mode;
 pub mod host_stats;
 pub mod hosts;
 pub mod inbox;
-pub(crate) mod intake;
 pub(crate) use sikemux_remote::server::join;
 pub use sikemux_repo::server::landing;
 pub(crate) use sikemux_serve::server::kept;
@@ -689,7 +688,6 @@ impl ServerCore for Core {
                     host_mode,
                     leases,
                     tool_wal,
-                    intake: intake::Intake::new(data_dir),
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                     org_catalog_sync: org_catalog::sync::CatalogSync::default(),

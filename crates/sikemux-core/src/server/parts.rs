@@ -19,11 +19,11 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, bug_reports, chief, device_view, egress_proxy, finished, git, goal_summary, goals,
-    harness, headless_browser, hooks, host_mode, host_stats, hosts, inbox, intake, layout,
-    lifecycle, line, m365, mail, mcp_discovery, mcp_export, memory, mods, notch, now, org_catalog,
-    org_ops, outside, pictures, pins, project_cards, project_mgmt, remote_image, saas_ingest,
-    session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools,
-    triggers, updates, voice, work_graph, Core,
+    harness, headless_browser, hooks, host_mode, host_stats, hosts, inbox, layout, lifecycle, line,
+    m365, mail, mcp_discovery, mcp_export, memory, mods, notch, now, org_catalog, org_ops, outside,
+    pictures, pins, project_cards, project_mgmt, remote_image, saas_ingest, session_watch,
+    settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers,
+    updates, voice, work_graph, Core,
 };
 
 pub(crate) struct Fields {
@@ -84,7 +84,6 @@ pub(crate) struct Fields {
     pub(super) host_mode: host_mode::HostModeState,
     pub(super) leases: hosts::lease::LeaseStore,
     pub(super) tool_wal: tool_wal::ToolWal,
-    pub(super) intake: intake::Intake,
     pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
     pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
     pub(super) org_catalog_sync: org_catalog::sync::CatalogSync,
@@ -147,7 +146,6 @@ pub(crate) trait Parts {
     fn host_mode(&self) -> &host_mode::HostModeState;
     fn leases(&self) -> &hosts::lease::LeaseStore;
     fn tool_wal(&self) -> &tool_wal::ToolWal;
-    fn intake(&self) -> &intake::Intake;
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
     fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync;
@@ -363,10 +361,6 @@ impl Parts for Core {
         &self.kept::<Fields>().tool_wal
     }
 
-    fn intake(&self) -> &intake::Intake {
-        &self.kept::<Fields>().intake
-    }
-
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate {
         &self.kept::<Fields>().exact_call_auth
     }
@@ -402,7 +396,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 60];
+    fn parts(&self) -> [&dyn Part; 59];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -418,7 +412,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 60] {
+    fn parts(&self) -> [&dyn Part; 59] {
         [
             self.harness(),
             self.headless_browser(),
@@ -439,7 +433,6 @@ impl PartCore for Core {
             self.voice(),
             self.leases(),
             self.tool_wal(),
-            self.intake(),
             self.waits(),
             self.inbox(),
             self.collisions(),

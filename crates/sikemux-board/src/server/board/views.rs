@@ -110,8 +110,6 @@ pub struct Adding {
     pub about: Option<String>,
     /// What CI kept failing on, on the project's branch.
     pub ci: Option<failing::Broke>,
-    /// Thought-dump arrival identity (`dump_id`, `part_idx`) for idempotent deduplication.
-    pub thought_dump: Option<arrival::ThoughtDumpKey>,
     /// Optional org-defined free-form group label.
     pub group: Option<String>,
     /// Optional org-defined free-form stage label.
