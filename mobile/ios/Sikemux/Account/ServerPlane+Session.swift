@@ -125,7 +125,6 @@ extension ServerPlane {
         live = LiveAccount(
             handlers: .init(
                 hostsChanged: { [weak self] in self?.readHosts() },
-                stashChanged: { StashStore.shared.changed() },
                 deviceAdded: { [weak self] key in Task { await self?.askAbout(key) } },
                 ready: { [weak self] in self?.retryHosts() },
                 lost: { [weak self] in self?.readHosts() },

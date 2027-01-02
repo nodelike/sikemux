@@ -230,6 +230,7 @@ targets:
       - path: Sikemux/Resources/Localizable.xcstrings
         buildPhase: resources
       - path: Shared/Stash
+      - path: Shared/Dictate/ChiefSnapshot.swift
       - path: Shared/Bytes.swift
       - path: Shared/Keychain.swift
       - path: Shared/Thumbnail.swift
@@ -286,7 +287,6 @@ targets:
       - path: Shared/Dictate
       - path: Shared/Glance
       - path: Shared/Notify
-      - path: Shared/Stash/StashShared.swift
       - path: Shared/Keychain.swift
       - path: Shared/ExtensionFonts.swift
       - path: Sikemux/UI/Theme.swift

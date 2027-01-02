@@ -135,7 +135,6 @@ struct RootView: View {
             guard signedIn else { return }
             ShareExtension.signIn()
             Glances.signIn()
-            StashStore.shared.start()
             try? await Notify.shared.syncPushToken()
         }
     }
@@ -212,8 +211,12 @@ struct ScreenFor: View {
         case .hostSignIn(let code, let serverOrigin):
             HostSignInScreen(code: code, serverOrigin: serverOrigin)
         case .deleteAccount: DeleteAccountScreen()
-        case .share(let id, let key, let serverOrigin):
-            ShareScreen(id: id, key: key, serverOrigin: serverOrigin)
+        case .share:
+            if Hub.shared.devices.count == 1, let only = Hub.shared.devices.first {
+                HostScoped(core: only.core) { SharedChatScreen() }
+            } else {
+                SharedChatScreen()
+            }
         case .servers: ServersScreen()
         case .signIn(let email): SignInScreen(email: email ?? "")
         }

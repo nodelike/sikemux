@@ -70,9 +70,6 @@ struct StoryDeckView: View {
                 cardBody(core: core, call: call, draft: draft, canAnswer: canAnswer)
                     .opensCallLinks(core: core) { failure = $0 }
                     .simultaneousGesture(edgeSwipeBack)
-                    .task(id: "\(item.id)|\(Hub.shared.live(core).isOpen)") {
-                        await calls.see(call)
-                    }
 
                 if !watchOnly {
                     if WorkCallRules.isWorkCall(call) {
@@ -93,7 +90,8 @@ struct StoryDeckView: View {
                             if hasComposer {
                                 StoryDeckComposerBar(
                                     core: core, call: call, draft: draft, canAnswer: canAnswer,
-                                    problem: draft.sending ? nil : refused, report: { refused = $0 },
+                                    problem: draft.sending ? nil : refused ?? calls.failed[call.id],
+                                    report: { refused = $0 },
                                     onEngagedChange: { writing = $0 }
                                 )
                             }

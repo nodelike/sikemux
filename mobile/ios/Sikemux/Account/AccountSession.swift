@@ -75,7 +75,6 @@ final class AccountSession {
         live = LiveAccount(
             handlers: .init(
                 hostsChanged: { AccountHosts.shared.read() },
-                stashChanged: { StashStore.shared.changed() },
                 deviceAdded: { key in Task { await AccountSession.shared.askAbout(key) } },
                 ready: { AccountHosts.shared.retry() },
                 lost: { AccountHosts.shared.read() },
@@ -348,7 +347,6 @@ enum Leave {
         await Notify.shared.forget()
         ShareExtension.signOut()
         Glances.signOut()
-        StashStore.shared.forget()
         await Lock.shared.turnOff()
     }
 

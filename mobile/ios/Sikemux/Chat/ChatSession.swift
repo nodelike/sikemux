@@ -135,6 +135,8 @@ final class ChatSession {
     var chosen: [String: String] = [:]
     /// Whether to summarise before the next message as this phone set it, until the host says.
     var summarise: Bool?
+    /// What the connected provider paying for the chat offers, read as its picker opens.
+    var paidRoute: ModelRoute?
 
     @ObservationIgnored let feed: Feed
     @ObservationIgnored private(set) var draft: ComposerDraft!

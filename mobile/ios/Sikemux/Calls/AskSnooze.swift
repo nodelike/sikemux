@@ -15,7 +15,7 @@ struct AskSnoozeSheet: View {
         var list: [SnoozePreset] = []
         let nowMs = Int(Date().timeIntervalSince1970 * 1000)
         if let nextDeckAtMs, nextDeckAtMs > nowMs {
-            list.append(SnoozePreset(label: String(localized: "Next deck"), until: nextDeckAtMs))
+            list.append(SnoozePreset(label: String(localized: "Next batch"), until: nextDeckAtMs))
         }
         for item in presets where !list.contains(where: { $0.label == item.label }) {
             list.append(item)

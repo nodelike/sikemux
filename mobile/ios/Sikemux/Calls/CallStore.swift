@@ -2,14 +2,25 @@ import Foundation
 import Observation
 
 extension PersonCall {
-    func isWaiting(at now: Date = Date()) -> Bool {
+    /// Open and not snoozed or handed on, so it is listed.
+    func isShown(at now: Date = Date()) -> Bool {
         let nowMs = Int(now.timeIntervalSince1970 * 1000)
         return state == .open && forwarded == nil && (snoozedUntil == nil || (snoozedUntil ?? 0) <= nowMs)
     }
 
+    /// Its agent is writing a new version, so there is nothing to answer yet.
+    var isUpdating: Bool { state == .open && updating?.state == .updating }
+
+    func isWaiting(at now: Date = Date()) -> Bool { isShown(at: now) && !isUpdating }
+
     func isSnoozed(at now: Date = Date()) -> Bool {
         let nowMs = Int(now.timeIntervalSince1970 * 1000)
         return state == .open && forwarded == nil && (snoozedUntil ?? 0) > nowMs
+    }
+
+    /// Newest first, with the ones being updated after those that wait on the person.
+    static func listedBefore(_ a: PersonCall, _ b: PersonCall) -> Bool {
+        a.isUpdating == b.isUpdating ? a.raisedAt > b.raisedAt : b.isUpdating
     }
 
     func shownInChat(_ agentId: String) -> Bool {
@@ -23,8 +34,7 @@ extension PersonCall {
     var snoozed: Bool { isSnoozed() }
 }
 
-/// What the person has done on a call's card while it waits: the options chosen, the note or their own words, and
-/// whether what runs shows.
+/// What the person has done on a call's card while it waits: the options chosen, and the note or their own words.
 @MainActor @Observable
 final class CallDraft {
     /// The options chosen; until the person touches the rows, the asker's pick.
@@ -40,7 +50,6 @@ final class CallDraft {
         get { composer.attachments }
         set { composer.attachments = newValue }
     }
-    var runsOpen = false
     var sending = false
 
     func chosen(in call: PersonCall) -> [String] {
@@ -108,9 +117,6 @@ final class HostCalls {
     let core: String
     /// What the person has done on each open card, kept out of observation: each draft is observed on its own.
     @ObservationIgnored private var drafts: [String: CallDraft] = [:]
-    /// The calls the core has taken word that this phone drew, which a production call needs before its answer counts.
-    private(set) var seen: Set<String> = []
-    @ObservationIgnored private var seeing: Set<String> = []
     /// Why an answer from a notification did not go, by call.
     private(set) var failed: [String: String] = [:]
 
@@ -120,11 +126,16 @@ final class HostCalls {
 
     private var view: DeviceView? { Hub.shared.live(core).view }
 
-    /// The calls waiting on the person, newest first, in `project` or in every project.
+    /// The calls listed for the person, those being updated among them, newest first, in `project` or in every project.
     func open(in project: ProjectInfo?, now: Date = Date()) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.isWaiting(at: now) && (project == nil || $0.project == project?.path) }
-            .sorted { $0.raisedAt > $1.raisedAt }
+            .filter { $0.isShown(at: now) && (project == nil || $0.project == project?.path) }
+            .sorted(by: PersonCall.listedBefore)
+    }
+
+    /// How many calls wait on the person, in `project` or in every project.
+    func waitingCount(in project: ProjectInfo?, now: Date = Date()) -> Int {
+        open(in: project, now: now).count { !$0.isUpdating }
     }
 
     /// The calls snoozed out of the asks, soonest back first, in `project` or in every project.
@@ -144,7 +155,7 @@ final class HostCalls {
     /// Every open call agent `agentId`'s chat lists, oldest first.
     func queue(for agentId: String, now: Date = Date()) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.isWaiting(at: now) && $0.shownInChat(agentId) }
+            .filter { $0.isShown(at: now) && $0.shownInChat(agentId) }
             .sorted { $0.raisedAt < $1.raisedAt }
     }
 
@@ -168,25 +179,6 @@ final class HostCalls {
 
     private static func settledAt(_ call: PersonCall) -> Int {
         call.outcome?.at ?? call.answer?.at ?? call.raisedAt
-    }
-
-    /// Tells the host this phone drew the call, until the core has taken it: a few tries a few seconds apart, and
-    /// again when the card sees a new connection.
-    func see(_ call: PersonCall) async {
-        guard !seen.contains(call.id), !seeing.contains(call.id) else { return }
-        seeing.insert(call.id)
-        defer { seeing.remove(call.id) }
-        for wait in [0, 2, 5, 10] {
-            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            guard !Task.isCancelled, let connection = Hub.shared.live(core).connection else { return }
-            do {
-                _ = try await connection.call(PhoneCall.CallSeen.self, CallParams(id: call.id))
-                seen.insert(call.id)
-                return
-            } catch {
-                print("sikemux: the host did not take that this phone drew a call: \(error)")
-            }
-        }
     }
 
     /// Answers a call optimistically: marks it answered locally so the screen pops and badges update on tap,

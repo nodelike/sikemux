@@ -26,14 +26,7 @@ struct NewChatBox: View {
 
     var body: some View {
         let composer = draft.composer
-        let stashable = draft.written && !starting
         VStack(spacing: 0) {
-            if let toast = draft.prompt.toast {
-                StashedToast(done: toast != .stashing, onUndo: draft.undoStash)
-            }
-            if let query = StashWords.query(in: composer.text) {
-                StashMenu(query: query) { draft.fromStash([$0], base: StashWords.withoutQuery(composer.text)) }
-            }
             ComposerBox(
                 draft: composer, focus: focus, target: .newChat(core: core, project: project?.id),
                 placeholder: Self.idle, onSend: { onStart() }, onAdd: { adding = true },
@@ -52,14 +45,12 @@ struct NewChatBox: View {
             } primary: {
                 SendButton(
                     label: String(localized: "Start"), busy: starting, dim: !sendable && !starting,
-                    enabled: sendable || stashable, action: onStart,
-                    onHold: stashable ? { draft.stashPrompt() } : nil)
+                    enabled: sendable, action: onStart)
             }
         }
         .attachSheet(
             shown: $adding, room: WireLimits.maxAttachments - composer.attachments.count,
-            onAttach: { draft.attach($0, at: focus.caret) }, onStash: { draft.fromStash($0) },
-            onStashPrompt: stashable ? { draft.stashPrompt() } : nil, onProblem: { draft.problem = $0 }
+            onAttach: { draft.attach($0, at: focus.caret) }, onProblem: { draft.problem = $0 }
         )
     }
 }

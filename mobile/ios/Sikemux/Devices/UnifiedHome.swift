@@ -778,7 +778,7 @@ private struct UnifiedCalls: View {
                 }
                 .map { StoryDeckItem(core: host.core, call: $0) }
         }
-        .sorted { $0.call.raisedAt > $1.call.raisedAt }
+        .sorted { PersonCall.listedBefore($0.call, $1.call) }
 
         let snoozed: [(core: String, call: PersonCall)] = targets.flatMap { host in
             let paths = selectedProject?.pathsByCore[host.core] ?? []
@@ -854,9 +854,9 @@ private struct UnifiedArtifacts: View {
                 .frame(maxWidth: .infinity)
                 .padding(.top, 48)
             } else if all.isEmpty {
-                let empty =
-                    words.isEmpty ? String(localized: "No artifacts yet.") : String(localized: "No artifacts match.")
-                EmptyState(icon: words.isEmpty ? Icons.presentation : Icons.search, text: empty)
+                EmptyState(
+                    icon: words.isEmpty ? Icons.presentation : Icons.search,
+                    text: ArtifactWords.empty(words: words, project: selectedProject != nil))
             } else {
                 if !pinned.isEmpty {
                     SectionLabel("Pinned", count: pinned.count)
@@ -892,7 +892,7 @@ private struct UnifiedArtifacts: View {
         HStack(spacing: 8) {
             IconView(icon: Icons.search, size: 15).foregroundStyle(palette.tertiary)
             TextField(
-                "", text: $query, prompt: Text("Search artifacts…").foregroundStyle(palette.tertiary)
+                "", text: $query, prompt: Text("Search library").foregroundStyle(palette.tertiary)
             )
             .font(Theme.ui(15))
             .foregroundStyle(palette.ink)

@@ -16,8 +16,6 @@ struct Attachment: Codable, Hashable, Identifiable, Sendable {
     var path: String?
     var upload: Upload?
     var problem: String?
-    /// The stash item it came from, which leaves the stash once the message is sent.
-    var stashId: String?
 
     /// Only the host has the file, as for one the host put in the draft.
     var onHostOnly: Bool { path != nil && uri.path == path }

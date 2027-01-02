@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// What the next message carries, in a row over the composer's field: links and text from the stash first, then
+/// What the next message carries, in a row over the composer's field: links and text first, then
 /// photos as thumbnails and files by name. A file that did not reach the host is edged red; a tap tries again.
 struct ComposerAttachments<Lead: View>: View {
     @Environment(\.palette) private var palette

@@ -37,37 +37,6 @@ extension ChatSession {
         }
     }
 
-    /// Has the host put stash items in this chat's draft: files beside it, links and text as chips, notes in its words.
-    func attachStash(_ ids: [String]) async throws {
-        let connection = try openConnection()
-        for id in ids {
-            _ = try await connection.call(PhoneCall.AttachStash.self, AttachStashParams(id: id, agentId: agentId))
-        }
-    }
-
-    /// Stashes the whole draft as one prompt, with the files picked here put on the host first, and empties it.
-    /// Answers the prompt's id.
-    func stashPrompt() async throws -> String {
-        let connection = try openConnection()
-        if draft.attachments.contains(where: { $0.path == nil }) {
-            draft.attachments = try await outbox.put(connection, draft.attachments) { id, change in
-                self.draft.patch(id, change)
-            }
-            draft.edited()
-        }
-        guard await draft.saveNow() else { throw ChatProblem(String(localized: "the draft did not reach the host")) }
-        let stashed = try await connection.call(PhoneCall.StashPrompt.self, StashPromptParams(agentId: agentId))
-        draft.clear()
-        return stashed.id
-    }
-
-    /// Puts a stashed prompt back in the draft and takes it out of the stash.
-    func unstashPrompt(_ id: String) async throws {
-        let connection = try openConnection()
-        _ = try await connection.call(PhoneCall.AttachStash.self, AttachStashParams(id: id, agentId: agentId))
-        _ = try await connection.call(PhoneCall.RemoveStash.self, StashItemParams(id: id))
-    }
-
     /// Shows the message at once, behind the running turn when there is one or into it when `steers`, and puts its
     /// files on the host before sending it. Answers whether the composer can let it go.
     func send(_ text: String, steers: Bool = false) -> Bool {
@@ -111,25 +80,6 @@ extension ChatSession {
         Task {
             await ask(String(localized: "Could not take it back")) { connection in
                 try await connection.call(PhoneCall.DropQueued.self, QueuedParams(agentId: self.agentId, ids: [id]))
-            }
-        }
-    }
-
-    /// Sends a share viewer's waiting message to the agent as the person's own.
-    func sendGuest(_ id: String) {
-        Task {
-            await ask(String(localized: "Could not send it")) { connection in
-                try await connection.call(
-                    PhoneCall.SendGuestMessage.self, GuestMessageParams(agentId: self.agentId, id: id))
-            }
-        }
-    }
-
-    func dismissGuest(_ id: String) {
-        Task {
-            await ask(String(localized: "Could not dismiss it")) { connection in
-                try await connection.call(
-                    PhoneCall.DismissGuestMessage.self, GuestMessageParams(agentId: self.agentId, id: id))
             }
         }
     }

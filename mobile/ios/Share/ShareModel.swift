@@ -32,7 +32,7 @@ final class ShareModel: ObservableObject {
     @Published var thumbnails: [UIImage] = []
     /// Called once the confirmation has shown, to close the sheet.
     var onFinish: (() -> Void)?
-    private(set) var chiefs: [ShareSnapshot.Chief] = []
+    private(set) var chiefs: [ChiefSnapshot.Chief] = []
     private var defaultApiUrl: String?
     private var defaultKeyHex: String?
     private var upload: StashUpload?
@@ -56,7 +56,7 @@ final class ShareModel: ObservableObject {
     }
 
     func load(_ inputs: [NSExtensionItem]) async {
-        guard let snapshot = StashShared.read(), let key = StashShared.key(),
+        guard let snapshot = ChiefSnapshots.read(), let key = StashShared.key(),
             let upload = StashUpload(api: snapshot.apiUrl, keyHex: key)
         else {
             phase = .signedOut
@@ -148,11 +148,11 @@ final class ShareModel: ObservableObject {
     }
 
     /// Whether two listed chiefs share this project name, so the host tells them apart.
-    func showHost(for chief: ShareSnapshot.Chief) -> Bool {
+    func showHost(for chief: ChiefSnapshot.Chief) -> Bool {
         chiefs.filter { $0.project == chief.project }.count > 1
     }
 
-    func toChief(_ chief: ShareSnapshot.Chief) {
+    func toChief(_ chief: ChiefSnapshot.Chief) {
         let detail =
             showHost(for: chief)
             ? String(localized: "Unsent, in \(chief.project) on \(chief.hostName)")

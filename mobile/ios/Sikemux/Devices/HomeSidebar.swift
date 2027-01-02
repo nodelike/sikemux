@@ -18,7 +18,7 @@ enum HomeSection: String, CaseIterable, Hashable {
         switch self {
         case .agents: String(localized: "Agents")
         case .asks: String(localized: "Asks")
-        case .artifacts: String(localized: "Artifacts")
+        case .artifacts: String(localized: "Library")
         }
     }
 
@@ -115,7 +115,7 @@ enum HomeSidebarBuilder {
                 }
                 let count = max(openAgents.count, max(0, project.agents ?? 0))
                 let asksCount =
-                    view.calls != nil ? calls.open(in: project).count : (project.calls ?? 0)
+                    view.calls != nil ? calls.waitingCount(in: project) : (project.calls ?? 0)
                 let artifactsCount = artifacts.filter { item in
                     guard let itemProject = item.project else { return false }
                     return itemProject == project.path || itemProject == project.id
@@ -198,9 +198,9 @@ enum HomeSidebarBuilder {
             let view = Hub.shared.live(activeCore).view
             let calls = HostCalls.of(activeCore)
             if let project = selectedProject?.primaryProject {
-                return view?.calls != nil ? calls.open(in: project, now: now).count : (project.calls ?? 0)
+                return view?.calls != nil ? calls.waitingCount(in: project, now: now) : (project.calls ?? 0)
             }
-            return calls.open(in: nil, now: now).count
+            return calls.waitingCount(in: nil, now: now)
         }
         let targets = asksDevices(devices)
         if let selectedProject {
@@ -208,11 +208,11 @@ enum HomeSidebarBuilder {
                 let paths = selectedProject.pathsByCore[device.core] ?? []
                 let ids = selectedProject.projectIdsByCore[device.core] ?? []
                 guard !paths.isEmpty || !ids.isEmpty else { return sum }
-                let open = HostCalls.of(device.core).open(in: nil, now: now)
+                let open = HostCalls.of(device.core).open(in: nil, now: now).filter { !$0.isUpdating }
                 return sum + open.filter { paths.contains($0.project) || ids.contains($0.project) }.count
             }
         }
-        return targets.reduce(0) { $0 + HostCalls.of($1.core).open(in: nil, now: now).count }
+        return targets.reduce(0) { $0 + HostCalls.of($1.core).waitingCount(in: nil, now: now) }
     }
 
     static func artifactsCount(devices: [PairedDevice], activeCore: String?) -> Int {
@@ -464,7 +464,7 @@ enum HomeSidebarBuilder {
                 let paths = group.pathsByCore[device.core] ?? []
                 let ids = group.projectIdsByCore[device.core] ?? []
                 guard !paths.isEmpty || !ids.isEmpty else { return sum }
-                let open = HostCalls.of(device.core).open(in: nil)
+                let open = HostCalls.of(device.core).open(in: nil).filter { !$0.isUpdating }
                 return sum + open.filter { paths.contains($0.project) || ids.contains($0.project) }.count
             }
             var artifactKeys = Set<String>()

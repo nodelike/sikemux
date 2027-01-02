@@ -3,7 +3,6 @@ import SwiftUI
 /// What the agent still has going besides the turn, and what waits to be sent.
 struct LiveWork: Equatable {
     var handoff: Handoff?
-    var guests: [GuestMessage]
     var subagents: [SubagentCard]
     var tasks: [(kind: String, tasks: [AsyncTask])]
     var queued: [QueuedMessage]
@@ -13,7 +12,6 @@ struct LiveWork: Equatable {
 
     init(_ rows: ChatRows) {
         handoff = rows.head.handoff
-        guests = rows.head.guests ?? []
         subagents = rows.head.runningSubagents
         var kinds: [String] = []
         var byKind: [String: [AsyncTask]] = [:]
@@ -29,7 +27,7 @@ struct LiveWork: Equatable {
     }
 
     static func == (a: LiveWork, b: LiveWork) -> Bool {
-        a.handoff == b.handoff && a.guests == b.guests && a.subagents == b.subagents && a.queued == b.queued
+        a.handoff == b.handoff && a.subagents == b.subagents && a.queued == b.queued
             && a.mail == b.mail
             && a.plan == b.plan
             && a.tasks.map(\.kind) == b.tasks.map(\.kind) && a.tasks.map(\.tasks) == b.tasks.map(\.tasks)
@@ -38,14 +36,13 @@ struct LiveWork: Equatable {
     /// Some step of the plan is still to do.
     var planOpen: Bool { plan.contains { $0.status != .completed } }
     var any: Bool {
-        handoff != nil || !guests.isEmpty || !subagents.isEmpty || !tasks.isEmpty || !queued.isEmpty || !mail.isEmpty
+        handoff != nil || !subagents.isEmpty || !tasks.isEmpty || !queued.isEmpty || !mail.isEmpty
             || planOpen
     }
 
     struct Piece: Equatable {
         enum Kind: Hashable {
             case handoff(String)
-            case guests
             case subagents
             case task(String)
             case queued
@@ -64,9 +61,6 @@ struct LiveWork: Equatable {
                 Piece(
                     kind: .handoff(handoff.from), count: "~\(Self.thousands(handoff.tokens))k",
                     word: String(localized: "handoff")))
-        }
-        if !guests.isEmpty {
-            pieces.append(Piece(kind: .guests, count: "\(guests.count)", word: String(localized: "from guests")))
         }
         if !subagents.isEmpty {
             pieces.append(
@@ -264,7 +258,6 @@ struct LiveStrip: View {
         case .task(let task): IconView(icon: taskIcon(task), size: 12).foregroundStyle(palette.inkDim)
         case .subagents: AgentMark(provider: provider, size: 12)
         case .handoff(let from): AgentMark(provider: from, size: 12)
-        case .guests: IconView(icon: Icons.link, size: 12).foregroundStyle(palette.inkDim)
         case .queued: IconView(icon: Icons.clock, size: 12).foregroundStyle(palette.inkDim)
         case .plan: IconView(icon: Icons.check, size: 12).foregroundStyle(palette.inkDim)
         }
@@ -349,30 +342,6 @@ struct LiveSheet: View {
                             case .failed: IconView(icon: Icons.close, size: 11).foregroundStyle(palette.danger)
                             default: EmptyView()
                             }
-                        }
-                    }
-                }
-            }
-            if !work.guests.isEmpty {
-                SectionLabel("from guests", count: work.guests.count)
-                ForEach(work.guests, id: \.id) { guest in
-                    Line(
-                        title: guest.name.map { String(localized: "\($0) · guest") } ?? String(localized: "Guest"),
-                        detail: guest.text
-                    ) {
-                        IconView(icon: Icons.link, size: 15).foregroundStyle(palette.inkDim)
-                    } end: {
-                        if canAct {
-                            SmallButton(label: "Send") { session.sendGuest(guest.id) }
-                                .accessibilityLabel("Send the guest's message to the agent")
-                            Button {
-                                session.dismissGuest(guest.id)
-                            } label: {
-                                IconView(icon: Icons.close, size: 11).foregroundStyle(palette.inkDim).frame(
-                                    width: 28, height: 28)
-                            }
-                            .buttonStyle(ActiveFill(radius: 8))
-                            .accessibilityLabel("Dismiss the guest's message")
                         }
                     }
                 }

@@ -19,7 +19,7 @@ struct DictateProjectEntity: AppEntity, Sendable {
         )
     }
 
-    init(chief: ShareSnapshot.Chief) {
+    init(chief: ChiefSnapshot.Chief) {
         id = chief.id
         host = chief.host
         projectId = chief.projectId
@@ -39,7 +39,7 @@ struct DictateProjectQuery: EntityQuery, Sendable {
     }
 
     private func allProjects() -> [DictateProjectEntity] {
-        guard let snapshot = StashShared.read(), !snapshot.locked else { return [] }
+        guard let snapshot = ChiefSnapshots.read(), !snapshot.locked else { return [] }
         return snapshot.chiefs.map(DictateProjectEntity.init(chief:))
     }
 }

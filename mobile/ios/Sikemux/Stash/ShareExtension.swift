@@ -11,7 +11,7 @@ enum ShareExtension {
     private static let settle: Duration = .seconds(1)
     private static let lastProjectKey = "sikemux.last-open-project"
 
-    private static var written: ShareSnapshot?
+    private static var written: ChiefSnapshot?
     private static var settling: Task<Void, Never>?
     private static var signedIn = false
     private static var lastOpen: (core: String, project: String)? = loadLastOpen()
@@ -57,7 +57,7 @@ enum ShareExtension {
         signedIn = false
         settling?.cancel()
         written = nil
-        StashShared.write(nil)
+        ChiefSnapshots.write(nil)
         StashShared.setKey(nil)
         for plane in ServerRegistry.shared.planes {
             StashShared.setKey(nil, serverId: plane.serverId.rawValue)
@@ -92,13 +92,13 @@ enum ShareExtension {
     private static func write() {
         let defaultApiUrl = ServerRegistry.shared.activePlane.origin.absoluteString
         if Lock.shared.on {
-            let next = ShareSnapshot(apiUrl: defaultApiUrl, chiefs: [], locked: true)
+            let next = ChiefSnapshot(apiUrl: defaultApiUrl, chiefs: [], locked: true)
             guard next != written else { return }
-            StashShared.write(next)
+            ChiefSnapshots.write(next)
             written = next
             return
         }
-        var found: [(chief: ShareSnapshot.Chief, at: Int, order: Int)] = []
+        var found: [(chief: ChiefSnapshot.Chief, at: Int, order: Int)] = []
         var order = 0
         for device in Hub.shared.devices where device.access == .full {
             guard let view = Hub.shared.live(device.core).view else { continue }
@@ -122,7 +122,7 @@ enum ShareExtension {
                 let at = shown?.activeAt ?? chat?.activeAt ?? recent?.activeAt ?? 0
                 found.append(
                     (
-                        ShareSnapshot.Chief(
+                        ChiefSnapshot.Chief(
                             host: device.core, hostName: device.displayName, projectId: project.id,
                             project: project.name, chatId: chatId, provider: provider,
                             serverId: serverId, apiUrl: serverApiUrl),
@@ -138,7 +138,7 @@ enum ShareExtension {
                 let projectName = view.project(id: projectId)?.name ?? shown.projectName ?? projectId
                 found.append(
                     (
-                        ShareSnapshot.Chief(
+                        ChiefSnapshot.Chief(
                             host: device.core, hostName: device.displayName, projectId: projectId,
                             project: projectName, chatId: shown.agentId, provider: shown.cli,
                             serverId: serverId, apiUrl: serverApiUrl),
@@ -149,7 +149,7 @@ enum ShareExtension {
             }
         }
         let last = lastOpenProject()
-        let isLast = { (chief: ShareSnapshot.Chief) in
+        let isLast = { (chief: ChiefSnapshot.Chief) in
             last != nil && chief.host == last?.core && chief.projectId == last?.project
         }
         found.sort { a, b in
@@ -161,9 +161,9 @@ enum ShareExtension {
         }
         // Hosts not reached yet since launch know no chiefs; the last ones written stay until one is.
         if found.isEmpty, let written, !written.locked { return }
-        let next = ShareSnapshot(apiUrl: defaultApiUrl, chiefs: found.map(\.chief), locked: false)
+        let next = ChiefSnapshot(apiUrl: defaultApiUrl, chiefs: found.map(\.chief), locked: false)
         guard next != written else { return }
-        StashShared.write(next)
+        ChiefSnapshots.write(next)
         written = next
     }
 }

@@ -242,12 +242,9 @@ enum CallWords {
 
     static let pick = String(localized: "pick")
     static let againstIt = String(localized: "Against it:")
-    static let about = String(localized: "about")
-    static let secretField = String(localized: "Type or paste it…")
     static let goWithThis = String(localized: "Go with this")
+    static let whatRuns = String(localized: "What runs")
     static let openChat = String(localized: "Open chat")
-    static let nextCall = String(localized: "Next ask")
-    static let whyItCameUp = String(localized: "Why it came up")
     static func hasAskerAgent(_ call: PersonCall) -> Bool {
         !call.asker.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -265,17 +262,16 @@ enum CallWords {
         return name.hasPrefix("@") ? name : "@\(name)"
     }
 
-    /// A call's page goes by its short title, or by who asks it.
-    static func pageTitle(_ call: PersonCall) -> String {
-        let title = call.title?.trimmingCharacters(in: .whitespaces) ?? ""
-        return title.isEmpty ? askerLabel(call) : title
-    }
-    static let whatRuns = String(localized: "What runs")
-    /// Go with this while the host has not yet taken that this phone drew the call.
-    static let connecting = String(localized: "Connecting…")
     static let filesNeedChoiceOrWords = String(localized: "Pick a choice or write a line to go with the files.")
     static let filesNeedWords = String(localized: "Write a line to go with the files.")
-    static func waiting(_ count: Int) -> String { String(localized: "\(count) asks") }
+    static let updating = String(localized: "updating")
+    /// How many of `calls` wait on the person, or how many are being updated when none does.
+    static func counted(_ calls: [PersonCall]) -> String {
+        let waiting = calls.count { !$0.isUpdating }
+        if waiting > 0 { return waiting == 1 ? String(localized: "1 ask") : String(localized: "\(waiting) asks") }
+        return calls.count == 1
+            ? String(localized: "1 ask being updated") : String(localized: "\(calls.count) asks being updated")
+    }
     static func newest(_ question: String) -> String { String(localized: "Newest: \(question)") }
     /// The agent whose chat shows `call`.
     static func desk(_ call: PersonCall) -> String { call.shownIn?.first ?? call.asker.agentId }
@@ -298,10 +294,10 @@ enum CallWords {
         let owner = call.about ?? call.asker
         if owner.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let who = (call.fromPerson?.name ?? owner.name).trimmingCharacters(in: .whitespacesAndNewlines)
-            return who.isEmpty ? String(localized: "In Artifacts") : String(localized: "Shared by \(who)")
+            return who.isEmpty ? String(localized: "In Library") : String(localized: "Shared by \(who)")
         }
         let name = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return String(localized: "In Artifacts") }
+        guard !name.isEmpty else { return String(localized: "In Library") }
         let handle = name.hasPrefix("@") ? name : "@\(name)"
         return String(localized: "\(handle)'s artifact")
     }
@@ -387,38 +383,6 @@ enum CallWords {
         }
         return stripped
     }
-    /// The line that says what a call asks, and the lines under it.
-    static func questionLines(_ call: PersonCall) -> (first: String, rest: [String]) {
-        let lines = call.question.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let first = (lines.first ?? "").replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
-        return (first, Array(lines.dropFirst()))
-    }
-    /// On the card when the answer sent from its notification did not go.
-    static func pushFailed(_ why: String) -> String {
-        String(localized: "Your answer from the notification didn't go: \(why)")
-    }
-    /// How much a hidden answer holds, so the person can see their typing and paste landed.
-    static func hidden(_ text: String) -> String {
-        let lines = (text.hasSuffix("\n") ? String(text.dropLast()) : text).components(separatedBy: "\n").count
-        let characters =
-            text.count == 1
-            ? String(localized: "1 character hidden") : String(localized: "\(text.count) characters hidden")
-        return lines > 1 ? String(localized: "\(lines) lines, \(characters)") : characters
-    }
-    /// The name on a picture's corner: an evidence item's own words, when they are short enough to be a name (Now,
-    /// New), else none.
-    static func pictureLabel(_ words: String) -> String? {
-        let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        let count = trimmed.split(whereSeparator: \.isWhitespace).count
-        return !trimmed.isEmpty && trimmed.count <= 20 && count <= 3 ? trimmed : nil
-    }
-
-    /// A weighty call's brief, which stands as its context.
-    static func context(_ call: PersonCall) -> String? {
-        call.brief.map { "\($0.tried) \($0.shows) \($0.cannotUndo)" } ?? call.context
-    }
 
     // MARK: The chief
 
@@ -427,10 +391,6 @@ enum CallWords {
     static let chiefRole = String(localized: "Chief of staff")
     /// The composer's words in the chief's own chat.
     static let tellChief = String(localized: "Tell @Chief what you want")
-    /// Under the chief's row when a tap cannot reach the host to open its chat.
-    static func chiefAway(_ host: String, since: String) -> String {
-        String(localized: "\(host) · out of reach since \(since)")
-    }
     static func chiefElsewhere(_ host: String) -> String {
         String(localized: "@Chief lives on \(host). Pair this phone with \(host) to open its chat.")
     }
@@ -527,32 +487,6 @@ enum CallWords {
     static let calls = String(localized: "Asks")
     static let answered = String(localized: "Answered")
     static let noCalls = String(localized: "Nothing waits on you.")
-
-    /// What came of an answered or closed call, as its row in the calls tab says it.
-    static func cameOf(_ call: PersonCall) -> String {
-        switch call.outcome?.result {
-        case .shipped:
-            switch call.outcome?.healthy {
-            case true?: return String(localized: "shipped · healthy")
-            case false?: return String(localized: "shipped · unhealthy")
-            case nil: return String(localized: "shipped")
-            }
-        case .notShipped: return String(localized: "not shipped")
-        case .failed: return String(localized: "it failed")
-        case .mayHaveRun: return String(localized: "may have run, Sikemux restarted")
-        case .handedBack: return String(localized: "handed back")
-        case .withdrawn:
-            return call.outcome?.why == .takenBack
-                ? String(localized: "took it back") : String(localized: "went on without you")
-        case .heard, .unknown, nil: break
-        }
-        guard let answer = call.answer else { return String(localized: "closed") }
-        let picked = answer.option.map { [$0] } ?? []
-        if answer.words != nil { return String(localized: "in your words") }
-        if !picked.isEmpty, picked == call.pick.map({ [$0] }) { return String(localized: "as picked") }
-        let labels = picked.compactMap { id in call.options.first { $0.id == id }?.label }
-        return labels.isEmpty ? String(localized: "answered") : labels.map { "“\($0)”" }.joined(separator: ", ")
-    }
 
     // The push's buttons say what `CallPush` in `Shared/Notify/Card.swift` holds, where the notification extension
     // reads them.

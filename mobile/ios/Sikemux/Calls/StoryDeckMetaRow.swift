@@ -36,10 +36,10 @@ struct StoryDeckMetaRow: View {
                 if hasAgent, let place = Hub.shared.live(core).view?.place(at: call.project) {
                     PlaceLabel(place: place, font: Theme.ui(12.5), color: palette.secondary)
                 }
-                Text(Format.age(Format.date(millis: call.raisedAt)))
+                Text(call.isUpdating ? CallWords.updating : Format.age(Format.date(millis: call.raisedAt)))
                     .font(Theme.ui(12.5))
                     .monospacedDigit()
-                    .foregroundStyle(palette.warn)
+                    .foregroundStyle(palette.tertiary)
                     .fixedSize()
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)

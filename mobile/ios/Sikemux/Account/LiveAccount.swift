@@ -7,7 +7,6 @@ final class LiveAccount {
     struct Handlers {
         /// A host joined, changed or left the account: the list of hosts is stale.
         var hostsChanged: () -> Void
-        var stashChanged: () -> Void
         var deviceAdded: (String) -> Void
         /// The server took the hello, so the account is reachable again.
         var ready: () -> Void
@@ -182,7 +181,6 @@ final class LiveAccount {
             if let gone { end(gone) }
         case .reset:
             handlers.hostsChanged()
-            handlers.stashChanged()
         case .ping:
             send(task, LivePong())
         case .bye(let bye):
@@ -199,7 +197,6 @@ final class LiveAccount {
         var newest = 0
         var handled = mark
         var hosts = false
-        var stash = false
         var added: [String] = []
         var gone: RevokeReason?
         for event in events.sorted(by: { $0.id < $1.id }) {
@@ -211,8 +208,6 @@ final class LiveAccount {
                 gone = .accountDeleted
             case .deviceRevoked where event.key == ownKey:
                 gone = gone ?? event.reason ?? .removed
-            case .stashAdded, .stashChanged, .stashRemoved, .stashSeen:
-                stash = true
             default:
                 if event.type == .deviceAdded, let key = event.key, key != ownKey,
                     let at = Format.date(iso: event.at), Date().timeIntervalSince(at) < Self.newsFor
@@ -230,7 +225,6 @@ final class LiveAccount {
             }
         }
         if hosts { handlers.hostsChanged() }
-        if stash { handlers.stashChanged() }
         added.forEach(handlers.deviceAdded)
         return (newest, gone)
     }

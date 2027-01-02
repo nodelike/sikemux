@@ -206,7 +206,7 @@ struct StoryAllClearView: View {
     private var subtitle: String {
         var parts = [recent.isEmpty ? CallWords.noCalls : String(localized: "\(recent.count) handled this session.")]
         if let nextDeckAtMs {
-            parts.append(String(localized: "Next deck at \(AwaySheet.clock(Format.date(millis: nextDeckAtMs)))."))
+            parts.append(String(localized: "Next batch at \(AwaySheet.clock(Format.date(millis: nextDeckAtMs)))."))
         }
         return parts.joined(separator: " ")
     }

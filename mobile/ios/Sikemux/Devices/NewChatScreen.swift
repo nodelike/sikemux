@@ -202,7 +202,7 @@ private struct NewChatContent: View {
                         chosenConfig = [:]
                         routed = nil
                     },
-                    model: picked(launcher.model), effort: picked(launcher.effort), speed: nil,
+                    model: picked(launcher.model.map(RoutedModels.own)), effort: picked(launcher.effort), speed: nil,
                     onPick: { picker, value in
                         chosenConfig[picker.id] = value
                         if picker.id == launcher.model?.id {
@@ -408,7 +408,6 @@ private struct NewChatContent: View {
         let since = Date()
         let held = draft.take()
         let shown = held.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let text = StashWords.withContext(shown, held.chips.map(StashWords.contextChip))
         let message = ChatMessage(
             id: "starting", role: .user, parts: shown.isEmpty ? [] : [.text(.init(id: "starting-text", text: shown))],
             attachments: held.attachments.isEmpty ? nil : held.attachments.map(\.uri.absoluteString),
@@ -446,7 +445,7 @@ private struct NewChatContent: View {
                 if worktree && !inWorktree {
                     step = String(localized: "Creating worktree")
                     let made = try await connection.call(
-                        PhoneCall.CreateAgentWorktree.self, AgentWorktreeParams(agentId: agentId, message: text))
+                        PhoneCall.CreateAgentWorktree.self, AgentWorktreeParams(agentId: agentId, message: shown))
                     inWorktree = true
                     if let setupError = made.setupError {
                         fail(
@@ -473,10 +472,8 @@ private struct NewChatContent: View {
                     fail(failure ?? String(localized: "Could not send every file to the host"), files: files)
                     return
                 }
-                ChatSession.of(core: core, agentId: agentId).sendWhenAttached(text, sent)
+                ChatSession.of(core: core, agentId: agentId).sendWhenAttached(shown, sent)
                 LastNewChatHost.remember(core)
-                let taken = sent.compactMap(\.stashId) + held.chips.map(\.id)
-                if !taken.isEmpty { Task { await StashStore.shared.take(taken) } }
                 draft.forget(core: core)
                 Router.shared.replace(.chat(core: core, agent: agentId))
             } catch {

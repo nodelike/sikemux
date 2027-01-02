@@ -1,23 +1,18 @@
 import Photos
 import SwiftUI
 
-/// Where a message's photos, files and stash items come from.
+/// Where a message's photos and files come from.
 struct AttachSheet: ViewModifier {
     @Environment(\.palette) private var palette
     @Binding var shown: Bool
     /// How many more files the message takes.
     let room: Int
     let onAttach: ([Attachment]) -> Void
-    let onStash: (([StashItem]) -> Void)?
-    /// Stashes what the composer holds as one prompt; absent while it holds nothing.
-    let onStashPrompt: (() -> Void)?
     let onProblem: (String) -> Void
 
     @State private var library = PhotoLibrary()
     @State private var full = false
     @State private var chosen: [PHAsset] = []
-    @State private var stashing = false
-    @State private var stashChosen: [StashItem] = []
     /// A system screen to show once the sheet has gone.
     @State private var outside: (@MainActor () async throws -> [Attachment])?
 
@@ -27,42 +22,13 @@ struct AttachSheet: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .liftedSheet(shown: $shown, tall: full || stashing, onDismiss: dismissed) {
-                if stashing, let onStash {
-                    StashPicker(
-                        chosen: stashChosen,
-                        onToggle: toggleStash,
-                        onAddNew: { items in
-                            onStash(Array(items.prefix(room)))
-                            shown = false
-                        },
-                        onStashPrompt: onStashPrompt.map { prompt in
-                            {
-                                shown = false
-                                prompt()
-                            }
-                        },
-                        onBack: { withAnimation(.snappy) { stashing = false } },
-                        onClose: { shown = false }
-                    )
-                    .overlay(alignment: .bottom) {
-                        if !stashChosen.isEmpty {
-                            ActionButton(String(localized: "Add \(stashChosen.count)"), kind: .primary) {
-                                onStash(stashChosen)
-                                shown = false
-                            }
-                        }
-                    }
-                } else {
-                    photos
-                }
+            .liftedSheet(shown: $shown, tall: full, onDismiss: dismissed) {
+                photos
             }
             .onChange(of: shown) { _, now in
                 if now {
                     full = false
                     chosen = []
-                    stashing = false
-                    stashChosen = []
                     library.open()
                 } else {
                     library.close()
@@ -93,7 +59,6 @@ struct AttachSheet: ViewModifier {
                 .padding(.bottom, 6)
             } else {
                 tiles
-                if onStash != nil { stashActions }
             }
             if library.access == .limited {
                 HStack {
@@ -161,58 +126,6 @@ struct AttachSheet: ViewModifier {
         }
         .padding(.horizontal, 4)
         .padding(.top, 2)
-        .padding(.bottom, 10)
-    }
-
-    private var stashActions: some View {
-        let fresh = StashStore.shared.new.count
-        return VStack(spacing: 0) {
-            Hairline(color: palette.border)
-            Button {
-                Haptics.select()
-                withAnimation(.snappy) { stashing = true }
-            } label: {
-                HStack(spacing: 10) {
-                    IconView(icon: Icons.stash, size: 17).foregroundStyle(palette.secondary)
-                    Text("From stash")
-                        .font(Theme.ui(15, .medium))
-                        .foregroundStyle(palette.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if fresh > 0 {
-                        Text("\(fresh)")
-                            .font(Theme.ui(12, .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.accent)
-                    }
-                    IconView(icon: Icons.chevron, size: 13).foregroundStyle(palette.tertiary)
-                }
-                .padding(.horizontal, 6)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(RowPressStyle())
-            if let onStashPrompt {
-                Hairline(color: palette.border)
-                Button {
-                    Haptics.select()
-                    shown = false
-                    onStashPrompt()
-                } label: {
-                    HStack(spacing: 10) {
-                        IconView(icon: Icons.stash, size: 17).foregroundStyle(palette.secondary)
-                        Text("Stash this prompt")
-                            .font(Theme.ui(15, .medium))
-                            .foregroundStyle(palette.ink)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(RowPressStyle())
-            }
-            Hairline(color: palette.border)
-        }
         .padding(.bottom, 10)
     }
 
@@ -298,14 +211,6 @@ struct AttachSheet: ViewModifier {
         }
     }
 
-    private func toggleStash(_ item: StashItem) {
-        if let at = stashChosen.firstIndex(where: { $0.id == item.id }) {
-            stashChosen.remove(at: at)
-        } else if stashChosen.count < room {
-            stashChosen.append(item)
-        }
-    }
-
     /// iOS shows a system screen only once the sheet over the app has gone.
     private func leave(_ pick: @escaping @MainActor () async throws -> [Attachment]) {
         outside = pick
@@ -359,8 +264,8 @@ private struct PhotoCell: View {
                         order > 0 ? palette.accent : .clear, lineWidth: 2))
                 if choosing {
                     ZStack {
-                        Circle().fill(order > 0 ? palette.accent : Color(hex: "rgba(9, 9, 11, 0.25)"))
-                        Circle().strokeBorder(order > 0 ? palette.accent : Color.white.opacity(0.9), lineWidth: 1.5)
+                        Circle().fill(order > 0 ? palette.accent : palette.ground.opacity(0.35))
+                        Circle().strokeBorder(order > 0 ? palette.accent : palette.ink, lineWidth: 1.5)
                         if order > 0 { Text("\(order)").font(Theme.ui(12, .semibold)).foregroundStyle(palette.ground) }
                     }
                     .frame(width: 22, height: 22)
@@ -401,13 +306,9 @@ extension View {
     /// The attach sheet over this view while `shown` holds.
     func attachSheet(
         shown: Binding<Bool>, room: Int, onAttach: @escaping ([Attachment]) -> Void,
-        onStash: (([StashItem]) -> Void)? = nil, onStashPrompt: (() -> Void)? = nil,
         onProblem: @escaping (String) -> Void
     ) -> some View {
         modifier(
-            AttachSheet(
-                shown: shown, room: room, onAttach: onAttach, onStash: onStash,
-                onStashPrompt: onStashPrompt, onProblem: onProblem
-            ))
+            AttachSheet(shown: shown, room: room, onAttach: onAttach, onProblem: onProblem))
     }
 }

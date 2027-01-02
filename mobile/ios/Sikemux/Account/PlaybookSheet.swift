@@ -6,6 +6,11 @@ struct PlaybookSheet: View {
     let projectPath: String?
     let onClose: () -> Void
 
+    private static let batchTimes = [9 * 60 + 30, 10 * 60 + 30, 11 * 60 + 30, 16 * 60 + 30, 17 * 60 + 30, 18 * 60 + 30]
+    private static let alwaysRings = [
+        String(localized: "Access"), String(localized: "Actions"), String(localized: "Money"),
+    ]
+
     @State private var state: AttentionStateView?
     @State private var playbook: PlaybookSnapshot?
     @State private var banner: String?
@@ -65,7 +70,7 @@ struct PlaybookSheet: View {
         let policy = current.snapshot.policy
         InsetSectionLabel("Attention", first: true)
         InsetCard {
-            decisionDecksRow(
+            questionBatchesRow(
                 windows: policy.deckWindowsMin ?? [],
                 queued: current.snapshot.deckQueued ?? 0
             )
@@ -92,53 +97,30 @@ struct PlaybookSheet: View {
             dailyCapRow(cap: policy.dailyTasteCap ?? 12, today: current.snapshot.tasteToday ?? 0)
         }
 
-        HStack(spacing: 6) {
-            Text("Always rings:").font(Theme.meta).foregroundStyle(palette.tertiary)
-            ForEach(["Money", "Access", "Production"], id: \.self) { tag in
-                Text(tag)
-                    .font(Theme.ui(11.5, .medium))
-                    .foregroundStyle(palette.warn)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(palette.warn.opacity(0.14)))
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 10)
-
-        let rules = current.outbound.rules ?? []
-        let bundled = current.outbound.bundled ?? []
-        if !rules.isEmpty || !bundled.isEmpty {
-            InsetSectionLabel("Outbound limits")
-            InsetCard {
-                ForEach(Array(rules.enumerated()), id: \.element.id) { index, rule in
-                    if index > 0 { InsetDivider() }
-                    outboundRuleRow(rule)
-                }
-                ForEach(bundled, id: \.id) { item in
-                    InsetDivider()
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.target).font(Theme.ui(14, .medium)).foregroundStyle(palette.ink)
-                            Text(item.summary).font(Theme.meta).foregroundStyle(palette.tertiary).lineLimit(1)
-                        }
-                        Spacer()
-                        Button("Release") {
-                            releaseBundle(id: item.id, target: item.target)
-                        }
-                        .font(Theme.ui(13, .semibold))
-                        .foregroundStyle(palette.accent)
-                        .buttonStyle(PressFade())
+        InsetCard {
+            VStack(alignment: .leading, spacing: 8) {
+                rowTitle("Always ring for", "These never wait for a batch or quiet hours.")
+                Wrap(spacing: 6) {
+                    ForEach(Self.alwaysRings, id: \.self) { kind in
+                        Text(kind)
+                            .font(Theme.ui(12.5, .medium))
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(chipShape.fill(palette.raised))
+                            .overlay(chipShape.strokeBorder(palette.border, lineWidth: 1))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
+        .padding(.top, 10)
 
         let candidates = playbook?.graduationCandidates ?? []
         if !candidates.isEmpty {
-            InsetSectionLabel("Trust graduation")
+            InsetSectionLabel("Suggested rules")
             InsetCard {
                 ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
                     if index > 0 { InsetDivider() }
@@ -148,10 +130,19 @@ struct PlaybookSheet: View {
         }
     }
 
-    private func decisionDecksRow(windows: [Int], queued: Int) -> some View {
+    private var chipShape: RoundedRectangle { RoundedRectangle(cornerRadius: 8, style: .continuous) }
+
+    private func rowTitle(_ title: LocalizedStringKey, _ detail: LocalizedStringKey) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+            Text(detail).font(Theme.meta).foregroundStyle(palette.tertiary)
+        }
+    }
+
+    private func questionBatchesRow(windows: [Int], queued: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Decision decks").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+            HStack(alignment: .top) {
+                rowTitle("Question batches", "Small choices wait for these times.")
                 Spacer()
                 if queued > 0 {
                     Button("Release \(queued) now") { releaseDeckNow() }
@@ -163,12 +154,11 @@ struct PlaybookSheet: View {
                         .buttonStyle(PressFade())
                 }
             }
-            HStack(spacing: 6) {
-                ForEach([9 * 60, 14 * 60, 18 * 60], id: \.self) { min in
+            Wrap(spacing: 6) {
+                ForEach(Set(Self.batchTimes + windows).sorted(), id: \.self) { min in
                     let active = windows.contains(min)
-                    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                     Button {
-                        updatePolicy(feedback: "Updated deck schedule") { policy in
+                        updatePolicy(feedback: String(localized: "Question batches updated")) { policy in
                             var now = policy.deckWindowsMin ?? []
                             if let idx = now.firstIndex(of: min) {
                                 now.remove(at: idx)
@@ -184,8 +174,8 @@ struct PlaybookSheet: View {
                             .foregroundStyle(active ? palette.accent : palette.secondary)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(shape.fill(active ? palette.accentSoft : palette.raised))
-                            .overlay(shape.strokeBorder(active ? palette.accent : palette.border, lineWidth: 1))
+                            .background(chipShape.fill(active ? palette.accentSoft : palette.raised))
+                            .overlay(chipShape.strokeBorder(active ? palette.accent : palette.border, lineWidth: 1))
                     }
                     .buttonStyle(PressFade())
                 }
@@ -198,45 +188,33 @@ struct PlaybookSheet: View {
     private func dailyCapRow(cap: Int, today: Int) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Daily taste cap").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                Text("\(today) of \(cap) today").font(Theme.meta).foregroundStyle(palette.tertiary)
+                Text("Small choices a day").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                Text("\(today) of \(cap) today. The rest roll over.").font(Theme.meta).foregroundStyle(palette.tertiary)
             }
             Spacer()
             Button("-") {
                 guard cap > 2 else { return }
-                updatePolicy(feedback: "Daily cap set to \(cap - 2)") { $0.dailyTasteCap = cap - 2 }
+                updatePolicy(feedback: String(localized: "\(cap - 2) small choices a day")) {
+                    $0.dailyTasteCap = cap - 2
+                }
             }
             .font(Theme.ui(15, .semibold))
+            .foregroundStyle(palette.ink)
             .frame(width: 30, height: 30)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.raised))
             .buttonStyle(PressFade())
             Text("\(cap)").font(Theme.mono(13.5)).foregroundStyle(palette.ink)
             Button("+") {
                 guard cap < 60 else { return }
-                updatePolicy(feedback: "Daily cap set to \(cap + 2)") { $0.dailyTasteCap = cap + 2 }
+                updatePolicy(feedback: String(localized: "\(cap + 2) small choices a day")) {
+                    $0.dailyTasteCap = cap + 2
+                }
             }
             .font(Theme.ui(15, .semibold))
+            .foregroundStyle(palette.ink)
             .frame(width: 30, height: 30)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.raised))
             .buttonStyle(PressFade())
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    private func outboundRuleRow(_ rule: OutboundBudgetRule) -> some View {
-        HStack(spacing: 10) {
-            IconView(icon: Self.outboundIcon(rule), size: 17).foregroundStyle(palette.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(rule.targetPattern)
-                    .font(Theme.ui(14.5, .medium))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                Text("Max \(rule.maxSends) per \(Self.formatWindow(rule.windowSecs))")
-                    .font(Theme.meta)
-                    .foregroundStyle(palette.tertiary)
-            }
-            Spacer()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -266,7 +244,12 @@ struct PlaybookSheet: View {
             if isUnsupportedHostCall(error) { unsupported = true } else { problemText = problem(error) }
         }
         if let activeProject {
-            playbook = try? await connection.call(PlaybookCalls.Read.self, PlaybookCallParams(project: activeProject))
+            do {
+                playbook = try await connection.call(
+                    PlaybookCalls.Read.self, PlaybookCallParams(project: activeProject))
+            } catch {
+                if !isUnsupportedHostCall(error) { problemText = problem(error) }
+            }
         }
     }
 
@@ -301,28 +284,14 @@ struct PlaybookSheet: View {
                     PhoneCall.FlushDecisionDeck.self,
                     FlushDeckParams(project: activeProject, acceptPicks: false)
                 )
-                banner = "Released \(res.released) asks from deck"
+                banner =
+                    res.released == 1
+                    ? String(localized: "Released 1 ask") : String(localized: "Released \(res.released) asks")
                 Haptics.success()
                 await refreshAll()
             } catch {
                 problemText = problem(error)
                 Haptics.failure()
-            }
-        }
-    }
-
-    private func releaseBundle(id: String, target: String) {
-        guard let connection = Hub.shared.live(core).connection else { return }
-        Task {
-            do {
-                _ = try await connection.call(
-                    PhoneCall.ReleaseOutboundBundle.self,
-                    ReleaseBundleParams(id: id, discard: false)
-                )
-                banner = "Released \(target)"
-                await refreshAll()
-            } catch {
-                problemText = problem(error)
             }
         }
     }
@@ -340,7 +309,7 @@ struct PlaybookSheet: View {
                             ruleText: candidate.proposedRule
                         )
                     )
-                    banner = "Graduated rule to Playbook"
+                    banner = String(localized: "Rule added to Playbook")
                     Haptics.success()
                 } else {
                     playbook = try await connection.call(
@@ -356,26 +325,9 @@ struct PlaybookSheet: View {
         }
     }
 
-    private static func outboundIcon(_ rule: OutboundBudgetRule) -> IconDef {
-        let lower = rule.targetPattern.lowercased()
-        if lower.contains("github") { return Icons.github }
-        if lower.contains("slack") { return Icons.slack }
-        if lower.contains("linear") { return Icons.linear }
-        if lower.contains("jira") { return Icons.jira }
-        if rule.scope == .release { return Icons.rocket }
-        if rule.scope == .channel { return Icons.message }
-        return Icons.inbox
-    }
-
     private static func formatMinutes(_ minutes: Int) -> String {
         let h = min(23, max(0, minutes / 60))
         let m = min(59, max(0, minutes % 60))
         return String(format: "%02d:%02d", h, m)
-    }
-
-    private static func formatWindow(_ secs: Int) -> String {
-        if secs >= 86400 { return "\(secs / 86400)d" }
-        if secs >= 3600 { return "\(secs / 3600)h" }
-        return "\(max(1, secs / 60))m"
     }
 }

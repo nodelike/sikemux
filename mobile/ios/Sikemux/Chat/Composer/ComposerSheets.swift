@@ -11,6 +11,8 @@ struct ConfigSheet: View {
     var agents: [String] = []
     var onAgent: (String) -> Void = { _ in }
     let model: ConfigPicker?
+    /// The connected provider the chat runs on, which then heads its models in place of their maker.
+    var payer: String?
     let effort: ConfigPicker?
     let speed: ConfigPicker?
     var usage: ContextUsage?
@@ -94,7 +96,7 @@ struct ConfigSheet: View {
                 SheetScrollBody {
                     VStack(alignment: .leading, spacing: 0) {
                         if let model {
-                            let heading = Catalog.entry(provider, core: core)?.maker ?? name
+                            let heading = payer ?? Catalog.entry(provider, core: core)?.maker ?? name
                             let routed = routes.map { ($0, Self.matching($0, typed: typed)) }.filter { !$0.1.isEmpty }
                             if typed.isEmpty { recentModels(model) }
                             models(model, typed: typed, heading: heading, others: !routed.isEmpty)
@@ -213,18 +215,7 @@ struct ConfigSheet: View {
     /// The route's models matched to the search, by their name, what is known of them and the provider's.
     private static func matching(_ route: ModelRoute, typed: String) -> [String] {
         guard !typed.isEmpty else { return route.models }
-        return route.models.filter { "\($0) \(facts(route, $0)) \(route.label)".lowercased().contains(typed) }
-    }
-
-    /// Context and price per million tokens, as the Mac's menu words them.
-    private static func facts(_ route: ModelRoute, _ model: String) -> String {
-        guard let facts = route.facts[model] else { return "" }
-        var words = [String(localized: "\(Format.tokens(facts.context)) context")]
-        if let input = facts.input, let output = facts.output {
-            let price = { (usd: Double) in usd.formatted(.number.precision(.fractionLength(0...2))) }
-            words.append(String(localized: "$\(price(input))/$\(price(output)) per 1M"))
-        }
-        return words.joined(separator: " · ")
+        return route.models.filter { "\($0) \(route.facts(of: $0)) \(route.label)".lowercased().contains(typed) }
     }
 
     private func section(_ route: ModelRoute, shown: [String]) -> some View {
@@ -245,10 +236,15 @@ struct ConfigSheet: View {
         } label: {
             HStack(spacing: 11) {
                 MakerMark(maker: choice.maker, provider: provider, size: 17)
-                Text(choice.label)
-                    .font(Theme.ui(15))
-                    .foregroundStyle(on ? palette.ink : palette.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(choice.label)
+                        .font(Theme.ui(15))
+                        .foregroundStyle(on ? palette.ink : palette.secondary)
+                        .lineLimit(1)
+                    if payer != nil, let facts = choice.description {
+                        Text(facts).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
+                    }
+                }
                 if choice.isDefault == true {
                     Text("Default").font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
                 }
@@ -256,7 +252,7 @@ struct ConfigSheet: View {
                 if on { IconView(icon: Icons.check, size: 15).foregroundStyle(palette.accent) }
             }
             .padding(.horizontal, 10)
-            .frame(height: 42)
+            .frame(minHeight: 42)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous).fill(on ? palette.active : .clear)
             )
@@ -269,7 +265,7 @@ struct ConfigSheet: View {
     @ViewBuilder private func routeRow(_ route: ModelRoute, _ model: String) -> some View {
         let pick = RoutePick(provider: route.id, model: model)
         let on = routed == pick
-        let facts = Self.facts(route, model)
+        let facts = route.facts(of: model)
         Button {
             onRoute(pick)
         } label: {

@@ -71,9 +71,7 @@ private struct PendingAsksPill: View {
 
     var body: some View {
         let idleBackground =
-            palette.isLight
-            ? blendColor(palette.raised, palette.warn, fraction: 0.14)
-            : Color(hex: "#1c1811")
+            blendColor(palette.raised, palette.warn, fraction: palette.isLight ? 0.14 : 0.08)
         let label = count == 1 ? String(localized: "1 ask") : String(localized: "\(count) asks")
 
         Button {

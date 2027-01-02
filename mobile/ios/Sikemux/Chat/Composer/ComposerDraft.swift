@@ -221,7 +221,7 @@ final class ComposerDraft {
         self.attachments = attachments
     }
 
-    /// Empties the draft once the host holds it elsewhere, such as in the stash.
+    /// Empties the draft once what it held is kept elsewhere.
     func clear() {
         text = ""
         attachments = []

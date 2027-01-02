@@ -99,7 +99,7 @@ struct ArtifactsTab: View {
         HStack(spacing: 8) {
             IconView(icon: Icons.search, size: 15).foregroundStyle(palette.tertiary)
             TextField(
-                "", text: $query, prompt: Text("Search artifacts…").foregroundStyle(palette.tertiary)
+                "", text: $query, prompt: Text("Search library").foregroundStyle(palette.tertiary)
             )
             .font(Theme.ui(15))
             .foregroundStyle(palette.ink)
@@ -140,9 +140,7 @@ struct ArtifactsTab: View {
     }
 
     private func emptyText(words: String) -> String {
-        if !words.isEmpty { return String(localized: "No artifacts match.") }
-        if let scope { return String(localized: "No artifacts in \(scope.name).") }
-        return String(localized: "No artifacts yet.")
+        ArtifactWords.empty(words: words, project: scope != nil)
     }
 }
 

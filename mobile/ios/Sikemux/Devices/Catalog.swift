@@ -11,21 +11,13 @@ extension HostLive {
 /// host, so where no host is in view any host's word for it does.
 @MainActor
 enum Catalog {
-    /// Catalogs read from somewhere other than a paired host, such as a shared chat, by where they came from.
-    private static var others: [String: [CatalogAgent]] = [:]
-
-    /// Keeps the catalog that came with something not on a paired host, such as a shared chat.
-    static func set(_ source: String, _ agents: [CatalogAgent]) {
-        others[source] = agents
-    }
-
     static func entry(_ type: String, core: String? = nil) -> CatalogAgent? {
         let hub = Hub.shared
         if let core, let found = hub.live(core).agent(type) { return found }
         for device in hub.devices {
             if let found = hub.live(device.core).agent(type) { return found }
         }
-        return others.values.lazy.compactMap { $0.first { $0.type == type } }.first
+        return nil
     }
 
     /// The agent's name; anything not in the catalog keeps the id it came with.
@@ -40,7 +32,7 @@ enum Catalog {
     /// The colour of the agent `maker` makes, such as Claude's for Anthropic.
     static func makerBrand(_ maker: String) -> Color? {
         let hub = Hub.shared
-        let catalogs = hub.devices.map { hub.live($0.core).catalog } + Array(others.values)
+        let catalogs = hub.devices.map { hub.live($0.core).catalog }
         let made = catalogs.lazy.compactMap { $0.first { $0.maker?.caseInsensitiveCompare(maker) == .orderedSame } }
             .first
         return made.map { Color(hex: $0.brand) }

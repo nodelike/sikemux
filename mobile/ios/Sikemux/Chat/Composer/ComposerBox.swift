@@ -45,7 +45,7 @@ struct ComposerBox<Middle: View, Primary: View>: View {
                         onRemove: { _ = draft.removeAttachment($0) }, onRetry: { onSend?() }
                     ) {
                         ForEach(draft.chips, id: \.uri) { chip in
-                            StashChip(chip: chip) { draft.removeChip(chip.uri) }
+                            ComposerChip(chip: chip) { draft.removeChip(chip.uri) }
                         }
                     }
                 }
@@ -87,7 +87,7 @@ struct ComposerBox<Middle: View, Primary: View>: View {
     }
 }
 
-/// Opens the sheet of photos, files and stash.
+/// Opens the sheet of photos and files.
 struct AddButton: View {
     @Environment(\.palette) private var palette
     let enabled: Bool
@@ -104,12 +104,12 @@ struct AddButton: View {
         .buttonStyle(ActiveFill(radius: 17))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
-        .accessibilityLabel("Add photos, files or stash")
+        .accessibilityLabel("Add photos or files")
         .fixedSize()
     }
 }
 
-/// Sends what the composer holds; held, it does `onHold` instead, such as stashing the prompt.
+/// Sends what the composer holds.
 struct SendButton: View {
     let label: String
     var busy = false
@@ -119,28 +119,14 @@ struct SendButton: View {
     var calls = false
     var live = false
     let action: () -> Void
-    var onHold: (() -> Void)?
-
-    /// The lift that ends a hold sends nothing.
-    @State private var held = false
 
     var body: some View {
-        Button {
-            if held { held = false } else { action() }
-        } label: {
+        Button(action: action) {
             SendCircle(busy: busy, dim: dim, calls: calls, live: live)
         }
         .buttonStyle(PressFade())
-        .simultaneousGesture(
-            LongPressGesture().onEnded { _ in
-                guard let onHold else { return }
-                held = true
-                onHold()
-            }
-        )
         .disabled(!enabled)
         .accessibilityLabel(label)
-        .accessibilityHint(onHold == nil ? "" : String(localized: "Hold to stash this prompt"))
         .fixedSize()
     }
 }

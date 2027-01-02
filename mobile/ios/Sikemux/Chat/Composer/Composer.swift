@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The bottom of a chat: what waits on the person docked above the composer, its calls folded to a line each, the menus over it, and the composer
-/// with its bar of attach, stash, YOLO, model and effort, context, and send or stop.
+/// with its bar of attach, YOLO, model and effort, context, and send or stop.
 struct Composer: View {
     @Environment(\.palette) private var palette
     let session: ChatSession
@@ -30,7 +30,6 @@ struct Composer: View {
     @State private var adding = false
     @State private var configuring = false
     @State private var mentions: MentionSearch?
-    @State private var prompt = PromptStash()
     @State private var snoozeTick = 0
 
     /// How far up an empty composer is pulled before it opens the recent prompts.
@@ -88,7 +87,7 @@ struct Composer: View {
         guard !queue.isEmpty else { return nil }
         let card = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         return AnyView(
-            CallRows(calls: queue, counted: CallWords.waiting, opens: true) { call in
+            CallRows(calls: queue, opens: true) { call in
                 Router.shared.push(.call(core: core, call: call.id))
             }
             .background(card.fill(palette.raised))
@@ -103,7 +102,6 @@ struct Composer: View {
         let draft = session.draft!
         let text = draft.text
         let matches = Self.matching(rows.commands, text)
-        let stashQuery = matches.isEmpty ? StashWords.query(in: text) : nil
         let typed = Mentions.typed(text, draft.tokens)
         let permissionDock = permissionDock
         let attachments = draft.attachments
@@ -119,9 +117,6 @@ struct Composer: View {
             callsDock
         }
         if !matches.isEmpty { commands(matches) }
-        if let stashQuery {
-            StashMenu(query: stashQuery) { item in fromStash([item], base: StashWords.withoutQuery(text)) }
-        }
         if let typed, let search = mentions {
             let found = search.rows(typed)
             MentionMenu(typed: typed, rows: found.rows, empty: found.empty) { trigger in
@@ -131,16 +126,11 @@ struct Composer: View {
             .onAppear { search.ask(typed) }
             .onChange(of: typed) { _, now in search.ask(now) }
         }
-        if let toast = prompt.toast {
-            StashedToast(done: toast != .stashing) {
-                prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
-            }
-        }
         ComposerBox(
             draft: draft, focus: focus, target: .chat(core: core, agentId: session.agentId),
             placeholder: placeholder, onSend: send, onAdd: { adding = true }, editable: !uploading,
             canAdd: !uploading, edge: PermissionChip.edge(session.permissionMode, palette), promises: true,
-            above: permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil ? strip : nil
+            above: permissionDock == nil && matches.isEmpty && typed == nil ? strip : nil
         ) {
             PermissionChip(
                 core: core, mode: session.permissionMode, provider: provider, locked: modeLocked,
@@ -163,32 +153,35 @@ struct Composer: View {
         .attachSheet(
             shown: $adding, room: room,
             onAttach: { session.attach($0, at: focus.caret) },
-            onStash: { fromStash($0) },
-            onStashPrompt: sendable && !uploading ? { stashPrompt() } : nil,
             onProblem: { session.report($0) }
         )
         .liftedSheet(shown: $configuring, scrolls: false) {
+            let model = session.offered(rows.model)
+            let recent = Self.recentModels(core: core, provider: provider)
             ConfigSheet(
                 provider: provider, agents: Self.agents(core: core),
                 onAgent: { agent in
                     configuring = false
                     session.handOff(to: agent)
                 },
-                model: rows.model, effort: rows.effort, speed: rows.speed, usage: rows.usage,
+                model: model, payer: session.paidBy.map { session.paidRoute?.label ?? $0 },
+                effort: rows.effort, speed: rows.speed, usage: rows.usage,
                 unread: rows.modelsUnread, hostName: hostName,
                 expiredCache: session.expiredCache, onSummarise: session.setSummarise,
                 onPick: { picker, value in
                     session.setConfig(picker.id, value)
-                    if picker.id == rows.model?.id { configuring = false }
+                    if picker.id == model?.id { configuring = false }
                 },
-                recent: Self.recentModels(core: core, provider: provider)
+                recent: session.paidBy.flatMap { paidBy in
+                    model.map { RoutedModels.recent(recent, paidBy: paidBy, in: $0) }
+                } ?? recent
             )
         }
     }
 
     private func modelChip(_ rows: ChatRows) -> some View {
         let model =
-            Self.label(rows.model)
+            Self.label(session.offered(rows.model))
             ?? rows.modelsUnread.map {
                 $0.kind == .signIn ? String(localized: "Signed out") : String(localized: "No models")
             }
@@ -196,6 +189,7 @@ struct Composer: View {
             ModelChip(provider: provider, model: model, effort: Self.label(rows.effort)) {
                 configuring = true
                 session.readModels()
+                session.readPaidRoute()
             }
         }
     }
@@ -204,8 +198,7 @@ struct Composer: View {
     private func sendOrStop(sendable: Bool, uploading: Bool) -> some View {
         if sendable {
             SendButton(
-                label: sendLabel(uploading: uploading), busy: uploading, enabled: !uploading, action: send,
-                onHold: { stashPrompt() })
+                label: sendLabel(uploading: uploading), busy: uploading, enabled: !uploading, action: send)
         } else if !running {
             let live = VoiceStore.shared.isLive(core: core, agentId: session.agentId)
             SendButton(
@@ -279,27 +272,6 @@ struct Composer: View {
         onSent()
     }
 
-    private func stashPrompt() {
-        prompt.stash(
-            {
-                let id = try await session.stashPrompt()
-                focus.clear()
-                return id
-            }, report: session.report)
-    }
-
-    private func fromStash(_ items: [StashItem], base: String? = nil) {
-        if let base, base != session.draftText { session.setDraft(base) }
-        Task {
-            do {
-                try await session.attachStash(items.map(\.id))
-            } catch {
-                session.report(String(localized: "could not attach it: \(problem(error))"))
-            }
-        }
-    }
-
-    /// The name of the value a picker holds, or the value itself when its choices do not list it.
     /// The agents the host can start, each once, in the order it lists them.
     static func agents(core: String) -> [String] {
         var seen = Set<String>()
@@ -312,6 +284,7 @@ struct Composer: View {
         Hub.shared.live(core).view?.workspace.launchers.first { $0.provider == provider }?.recentModels ?? []
     }
 
+    /// The name of the value a picker holds, or the value itself when its choices do not list it.
     static func label(_ picker: ConfigPicker?) -> String? {
         guard let picker else { return nil }
         if let found = picker.choices.first(where: { $0.value == picker.current }) { return found.label }

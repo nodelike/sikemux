@@ -260,7 +260,7 @@ struct PageCard: View {
 
     @ViewBuilder
     private func row(_ page: PageRef) -> some View {
-        let place = subtitle ?? String(localized: "In Artifacts")
+        let place = subtitle ?? String(localized: "In Library")
         let title = page.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let shownTitle = title.isEmpty ? String(localized: "Artifact") : title
         let rowBody = HStack(spacing: 10) {

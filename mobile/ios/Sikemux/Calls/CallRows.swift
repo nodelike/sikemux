@@ -3,7 +3,6 @@ import SwiftUI
 struct CallRows: View {
     @Environment(\.palette) private var palette
     let calls: [PersonCall]
-    let counted: (Int) -> String
     var opens = false
     let onPress: (PersonCall) -> Void
     @State private var open = false
@@ -11,7 +10,7 @@ struct CallRows: View {
     private static let row: CGFloat = 40
 
     var body: some View {
-        let ordered = calls.sorted { $0.raisedAt > $1.raisedAt }
+        let ordered = calls.sorted(by: PersonCall.listedBefore)
         VStack(spacing: 0) {
             if ordered.count == 1, let call = ordered.first {
                 callRow(call, leading: bell)
@@ -23,13 +22,13 @@ struct CallRows: View {
                     HStack(spacing: 8) {
                         bell
                         if open {
-                            Text(counted(ordered.count))
+                            Text(CallWords.counted(ordered))
                                 .font(Theme.ui(13.5, .medium))
                                 .foregroundStyle(palette.ink)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
                         } else {
-                            (Text(counted(ordered.count))
+                            (Text(CallWords.counted(ordered))
                                 .font(Theme.ui(13.5, .medium))
                                 .foregroundStyle(palette.ink)
                                 + Text(" · ")
@@ -97,21 +96,21 @@ struct CallRows: View {
 
     private var bell: some View {
         IconView(icon: Icons.bell, size: 13)
-            .foregroundStyle(palette.warn)
+            .foregroundStyle(calls.allSatisfy(\.isUpdating) ? palette.tertiary : palette.warn)
             .frame(width: 14, height: 14)
     }
 
     private func mark(_ call: PersonCall) -> some View {
         AskerMark(
             agentId: call.asker.agentId, provider: call.asker.cli, name: CallWords.askerName(call),
-            chief: call.asker.chief == true, asking: true, size: 14)
+            chief: call.asker.chief == true, asking: !call.isUpdating, size: 14)
     }
 
     private func age(_ call: PersonCall) -> some View {
-        Text(Format.age(Format.date(millis: call.raisedAt)))
+        Text(call.isUpdating ? CallWords.updating : Format.age(Format.date(millis: call.raisedAt)))
             .font(Theme.ui(12))
             .monospacedDigit()
-            .foregroundStyle(palette.tertiary)
+            .foregroundStyle(call.isUpdating ? palette.secondary : palette.tertiary)
             .lineLimit(1)
     }
 }

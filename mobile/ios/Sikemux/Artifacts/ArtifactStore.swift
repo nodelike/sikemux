@@ -521,10 +521,17 @@ final class HostArtifacts {
 }
 
 enum ArtifactWords {
-    static let artifacts = String(localized: "Artifacts")
+    static let artifacts = String(localized: "Library")
     static let loadingArtifact = String(localized: "Loading artifact…")
-    static let loadingArtifacts = String(localized: "Loading artifacts…")
+    static let loadingArtifacts = String(localized: "Loading library…")
     static let withAsk = String(localized: "with its ask")
+
+    static func empty(words: String, project: Bool) -> String {
+        if !words.isEmpty { return String(localized: "No item matches “\(words)”.") }
+        return project
+            ? String(localized: "What your agents make for this project shows up here.")
+            : String(localized: "What your agents make shows up here.")
+    }
 
     static func shortLeft(until millis: Int, now: Date = Date()) -> String {
         let leftMs = max(0, Double(millis) - now.timeIntervalSince1970 * 1000)

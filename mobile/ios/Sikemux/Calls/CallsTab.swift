@@ -17,7 +17,7 @@ struct AskListRow: View {
             HStack(alignment: .center, spacing: 10) {
                 AskerMark(
                     agentId: call.asker.agentId, provider: call.asker.cli, name: CallWords.askerName(call),
-                    chief: call.asker.chief == true, asking: true
+                    chief: call.asker.chief == true, asking: !call.isUpdating
                 )
                 .frame(width: 24, height: 24)
                 VStack(alignment: .leading, spacing: 2) {
@@ -36,10 +36,10 @@ struct AskListRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if call.work != nil { WorkCallTag(call: call, brief: true) }
-                Text(Format.age(Format.date(millis: call.raisedAt), now: now))
+                Text(call.isUpdating ? CallWords.updating : Format.age(Format.date(millis: call.raisedAt), now: now))
                     .font(Theme.ui(12.5))
                     .monospacedDigit()
-                    .foregroundStyle(palette.warn)
+                    .foregroundStyle(palette.tertiary)
                     .fixedSize()
             }
             .padding(.horizontal, 4)

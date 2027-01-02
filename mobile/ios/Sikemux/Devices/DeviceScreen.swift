@@ -30,7 +30,7 @@ private struct DeviceStandalone: View {
         let view = live.view
         let hostName = device?.displayName ?? String(localized: "Host")
         let scope = view?.project(id: device?.project)
-        let pendingAsks = scope.map { $0.calls ?? 0 } ?? HostCalls.of(core).open(in: nil).count
+        let pendingAsks = scope.map { $0.calls ?? 0 } ?? HostCalls.of(core).waitingCount(in: nil)
         let onNewChat: (() -> Void)? =
             device?.access == .full && !status.unpaired && view != nil
             ? { Router.shared.push(.newChat(core: core, project: scope?.id)) }
