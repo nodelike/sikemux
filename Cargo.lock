@@ -10516,6 +10516,7 @@ dependencies = [
  "sikemux-calls",
  "sikemux-corekit",
  "sikemux-fold",
+ "sikemux-pages",
  "sikemux-process",
  "sikemux-repo",
  "sikemux-view",

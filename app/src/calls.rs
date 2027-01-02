@@ -42,6 +42,7 @@ pub(crate) mod reply;
 mod updating;
 pub(crate) use actions::AskWanted;
 use card::*;
+pub(crate) use card::{artifact_by, page_row};
 pub(crate) use in_work::also_row;
 pub(crate) use page::{composer_column, project_of, takes_files, waiting_on_desk, Foot, Page};
 pub use popover::InChat;

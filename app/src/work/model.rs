@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use sikemux_calls::harness::ListedPage;
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::chat::ChatTrigger;
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
@@ -116,6 +117,17 @@ pub(crate) enum Lifecycle {
 pub(crate) struct Output {
     pub page: String,
     pub title: Option<String>,
+    pub version: Option<u64>,
+    /// The id of its newest version, its own while it is that one.
+    pub latest: String,
+    pub from: Option<OutputFrom>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFrom {
+    Agent(String),
+    /// A person who shared it, by name.
+    Shared(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,11 +509,17 @@ fn of_item(
         group: item.group.clone(),
         stage: item.stage.clone(),
         outputs: (item.artifact_ids.iter())
-            .map(|id| Output {
-                page: id.clone(),
-                title: (pages.iter().find(|page| &page.id == id))
-                    .map(|page| page.title.clone())
-                    .or_else(|| listed_pages.page(id).map(|page| page.title.clone())),
+            .map(|id| {
+                let listed = listed_pages.page(id);
+                Output {
+                    page: id.clone(),
+                    title: (pages.iter().find(|page| &page.id == id))
+                        .map(|page| page.title.clone())
+                        .or_else(|| listed.map(|page| page.title.clone())),
+                    version: listed.map(|page| page.version),
+                    latest: listed_pages.listed_as(id).to_owned(),
+                    from: listed.and_then(output_from),
+                }
             })
             .collect(),
         trail,
@@ -514,6 +532,13 @@ fn of_item(
         standing: item.standing.clone(),
         triggers: item.triggers.clone(),
         rules: item.rules.clone(),
+    }
+}
+
+fn output_from(page: &ListedPage) -> Option<OutputFrom> {
+    match &page.from_teammate {
+        Some(sender) => Some(OutputFrom::Shared(sender.person.name.clone())),
+        None => agent_name(&page.agent).map(OutputFrom::Agent),
     }
 }
 

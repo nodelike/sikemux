@@ -12,7 +12,8 @@ use gpui_kit::{
     StyledImage, WeakEntity, Window,
 };
 use sikemux_view::calls::{
-    CallAnswer, CallAsker, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
+    CallAnswer, CallAsker, CallClient, CallFront, CallPage, CallResult, CallTab, CallWhy,
+    PersonCall,
 };
 
 use super::answered::{self, Answered};
@@ -348,6 +349,42 @@ pub(super) fn front_row(
     Some(crate::chat::page::tab_frame(id, vec![row.render(cx)], cx))
 }
 
+/// Whose artifact it is, as the line under its title says.
+pub(crate) fn artifact_by(name: &str) -> SharedString {
+    t!("@{name}'s artifact", name = name).into()
+}
+
+/// An artifact as an ask and a Work both show it: its picture, read once from `target`, its title
+/// over `place`, and Open.
+pub(crate) fn page_row(
+    page: &CallPage,
+    place: SharedString,
+    below_another: bool,
+    open: crate::chat::page::Opens,
+    cards: &Entity<Cards>,
+    target: &Target,
+    cx: &mut App,
+) -> crate::chat::page::Row {
+    let (picture, load) = {
+        let cards = cards.read(cx);
+        (
+            cards.page_picture_cached(page),
+            cards.needs_page_picture(page),
+        )
+    };
+    if load {
+        let (cards, page, target) = (cards.clone(), page.clone(), target.clone());
+        cx.defer(move |cx| {
+            cards.update(cx, |cards, cx| cards.load_page_picture(&page, &target, cx));
+        });
+    }
+    let page = sikemux_view::chat::PageRef {
+        id: page.id.clone(),
+        title: page.title.clone(),
+    };
+    crate::chat::page::tab_row(&page, picture, place, below_another, open, cx)
+}
+
 /// The pages a call names, as the rows a chat shows for pages, framed under `id`: a click opens
 /// one on the desk in front and closes the popover that held the row, if `dismiss` is how.
 pub(super) fn linked_page(
@@ -368,19 +405,6 @@ pub(super) fn linked_page(
     let count = call.pages().count();
     let rows: Vec<AnyElement> = (call.pages().enumerate())
         .map(|(at, page)| {
-            let (picture, load) = {
-                let cards = cards.read(cx);
-                (
-                    cards.page_picture_cached(page),
-                    cards.needs_page_picture(page),
-                )
-            };
-            if load {
-                let (cards, page, target) = (cards.clone(), page.clone(), target.clone());
-                cx.defer(move |cx| {
-                    cards.update(cx, |cards, cx| cards.load_page_picture(&page, &target, cx));
-                });
-            }
             let place = if owner.agent_id.is_empty() {
                 if let Some(person) = &call.from_person {
                     t!("Shared by {who}", who = person.name).into()
@@ -388,7 +412,7 @@ pub(super) fn linked_page(
                     owner.name.clone().into()
                 }
             } else {
-                t!("@{name}'s artifact", name = owner.name).into()
+                artifact_by(&owner.name)
             };
             let open: crate::chat::page::Opens = {
                 let (bench, call, page) = (bench.clone(), call.id.clone(), page.id.clone());
@@ -404,11 +428,7 @@ pub(super) fn linked_page(
                 })
             };
             let mark = updating::page_mark(call, page, Tokens::get(cx));
-            let page = sikemux_view::chat::PageRef {
-                id: page.id.clone(),
-                title: page.title.clone(),
-            };
-            let mut row = crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx);
+            let mut row = page_row(page, place, at > 0, open, cards, target, cx);
             row.mark = mark;
             row.at_foot = at + 1 == count;
             if stale {

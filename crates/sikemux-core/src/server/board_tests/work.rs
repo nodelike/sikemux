@@ -5647,3 +5647,62 @@ async fn audit_delta_trigger_isolation_and_tidy_drop_untouched_chaser_cleanup() 
     assert!(tick.exhausted);
     assert_eq!(tick.reminders_sent, 0);
 }
+
+/// Work listed one artifact twice, once under its desk tab's id, which opened nothing.
+#[test]
+fn an_artifact_on_the_desk_and_in_the_ask_is_one_artifact_of_the_work() {
+    use sikemux_board::server::board::asked::{Asked, Holder};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::goals::DeskPage;
+
+    const SHOWN: &str = "caa94d955d1b41af97d9ce4ccf0daba9";
+    let tab = |id: &str, url: String| DeskPage {
+        id: id.to_owned(),
+        title: "Checkout p95 latency".to_owned(),
+        url,
+        artifact: true,
+    };
+    let core = Core::new(Default::default(), None).unwrap();
+    let card_id = core.boards().state.locked().made(PROJECT).ask(
+        "Make cart prices load faster".into(),
+        DAY_100,
+        Asked {
+            to: "lead".into(),
+            owners: vec![Holder {
+                agent: "helper".into(),
+                before: None,
+            }],
+            pages: vec![
+                tab(
+                    "tab-1",
+                    format!("http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/{SHOWN}.html"),
+                ),
+                DeskPage {
+                    artifact: false,
+                    ..tab("tab-2", "https://example.com/docs".to_owned())
+                },
+            ],
+            ..Asked::default()
+        },
+    );
+    let mut call = sample_call("call-cache", "lead", "Cart price cache", DAY_100);
+    call.task_id = Some(card_id);
+    call.page = Some(CallPage {
+        id: SHOWN.to_owned(),
+        title: "Checkout p95 latency".to_owned(),
+        version: None,
+        updated_at: None,
+    });
+
+    let view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            calls: vec![call],
+            ..WorkFoldContext::default()
+        },
+    );
+    let item = view.find(&format!("task:{card_id}")).unwrap();
+    assert_eq!(item.artifact_ids, vec![SHOWN]);
+}

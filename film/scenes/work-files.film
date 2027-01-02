@@ -1,0 +1,41 @@
+# What a Work made, under its ask: an artifact the open ask shows is not listed again, one made
+# since is, and with the ask answered both are. Each shot in Dark and in Light.
+stage 1440 1200
+window 1440 1200
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-files.json
+project storefront shop-site
+patch pages-notes.diff
+chat Rimuru
+title "Cart prices"
+say "Make cart prices load faster"
+settle 14
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click 420,191
+settle 4
+snap work-files-ask-dark
+prefer themeId aura-day
+settle 3
+snap work-files-ask-light
+settle 40
+snap work-files-extra-light
+prefer themeId aura-noir
+settle 3
+snap work-files-extra-dark
+click "Redis"
+settle 1
+click "Go with this"
+settle 8
+snap work-files-settled-dark
+prefer themeId aura-day
+settle 3
+snap work-files-settled-light

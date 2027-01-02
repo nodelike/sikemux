@@ -59,6 +59,16 @@ pub fn is_internal_page_url(url: &str) -> bool {
         .is_some_and(is_page_id)
 }
 
+/// The id of the page a desk tab at `url` shows, if it shows one.
+pub fn page_id_in_url(url: &str) -> Option<String> {
+    if !is_internal_page_url(url) {
+        return None;
+    }
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let name = parsed.path_segments()?.next_back()?;
+    page_id_of(Path::new(name)).map(str::to_owned)
+}
+
 pub fn page_id_of(file: &Path) -> Option<&str> {
     let name = file.file_name()?.to_str()?;
     let id = name

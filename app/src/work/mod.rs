@@ -439,8 +439,34 @@ impl Page {
             true => self.ask.focus(window, cx),
             false => self.focus.focus(window, cx),
         }
+        self.read_outputs(cx);
         self.with_bench(cx, |bench, cx| bench.parts.redraw_stage(cx));
         cx.notify();
+    }
+
+    /// Reads the titles and makers of the open Work's artifacts that no list holds yet.
+    fn read_outputs(&self, cx: &mut App) {
+        let pages: Vec<String> = (self.open.as_deref())
+            .and_then(|key| Some(self.board(cx).find(key)?.outputs.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|output| output.page)
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let agent = self.agent.clone();
+        self.with_bench(cx, |bench, cx| {
+            if let Some(folder) = crate::calls::project_of(bench, &agent) {
+                let target = bench.target();
+                bench.want_pages(&folder, target, cx);
+            }
+            for page in pages {
+                if bench.pages.page(&page).is_none() {
+                    bench.read_page_standing(&agent, &page, cx);
+                }
+            }
+        });
     }
 
     /// Shows only the hand-offs in Activity, and brings Activity into view.

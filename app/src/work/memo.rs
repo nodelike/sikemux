@@ -2,6 +2,8 @@
 //! now, what it made, and one Activity line of everything that happened, then the composer
 //! writing about it. No tabs; a block with nothing to say takes no room.
 
+use std::rc::Rc;
+
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -10,12 +12,14 @@ use gpui_kit::{
 };
 
 use super::list::{button, key_id};
+use sikemux_view::calls::CallPage;
 use sikemux_view::now::AskSaid;
 use sikemux_view::work::{RunOutcome, WorkRun};
 
-use super::model::{Event, Holder, Lifecycle, With, WorkItem, WorkState};
+use super::model::{Event, Holder, Lifecycle, Output, OutputFrom, With, WorkItem, WorkState};
 use super::parts::{self, Faces};
 use super::{Page, Source, EVENTS, FILES};
+use crate::chat::page::tab_frame;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
@@ -1146,63 +1150,59 @@ fn check_button(page: &Page, item: &WorkItem, this: &WeakEntity<Page>) -> ui::Bu
     })
 }
 
-/// What the Work made or points at, a few rows and the rest a click away.
-fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
-    if item.outputs.is_empty() {
+/// The artifacts the Work made or points at, a few rows and the rest a click away. One the ask
+/// above already shows is left out, and with none left there is no block.
+fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &mut App) -> Option<Div> {
+    let (outputs, cards, target) = {
+        let bench = page.bench.upgrade()?;
+        let bench = bench.read(cx);
+        let asked: Vec<&str> = (page.shown_ask(item))
+            .and_then(|id| bench.call_at(id))
+            .map(|(_, call)| call.pages().map(|page| page.id.as_str()).collect())
+            .unwrap_or_default();
+        let outputs: Vec<&Output> = (item.outputs.iter())
+            .filter(|output| {
+                !asked.contains(&output.page.as_str()) && !asked.contains(&output.latest.as_str())
+            })
+            .collect();
+        (outputs, bench.calls.clone(), bench.target())
+    };
+    if outputs.is_empty() {
         return None;
     }
-    let t = Tokens::get(cx);
     let shown = match page.files_all {
-        true => item.outputs.len(),
-        false => item.outputs.len().min(FILES),
+        true => outputs.len(),
+        false => outputs.len().min(FILES),
     };
-    let rows = (item.outputs.iter().take(shown).enumerate()).map(|(at, output)| {
-        let (this, page_id, work) = (this.clone(), output.page.clone(), item.clone());
-        let title = (output.title.clone()).unwrap_or_else(|| t!("Artifact").to_owned());
-        div()
-            .id(SharedString::from(format!("work-output-{at}")))
-            .role(Role::Button)
-            .aria_label(SharedString::from(title.clone()))
-            .test_support()
-            .h(px(44.))
-            .px(SPACE_3)
-            .flex()
-            .items_center()
-            .gap(SPACE_3)
-            .when(at > 0, |it| it.border_t_1().border_color(t.line_soft))
-            .cursor_pointer()
-            .hover(|it| it.bg(t.surface_hover))
-            .text_size(theme::ui_text(theme::TEXT_SM))
-            .child(
-                div()
-                    .size(px(26.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme::radius_2())
-                    .bg(t.surface_sunken)
-                    .child(ui::icon(Icon::FileText, 14.).text_color(t.text_secondary)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
-                    .child(title),
-            )
-            .child(ui::icon(Icon::Chevron, 13.).text_color(t.text_tertiary))
-            .clicks(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| page.open_output(&page_id, &work, cx));
-            })
-    });
-    let more = (item.outputs.len() > FILES).then(|| {
+    let rows = (outputs.iter().take(shown).enumerate())
+        .map(|(at, output)| {
+            let artifact = CallPage {
+                id: output.page.clone(),
+                title: (output.title.clone()).unwrap_or_else(|| t!("Artifact").to_owned()),
+                version: output.version,
+                updated_at: None,
+            };
+            let from = match &output.from {
+                Some(OutputFrom::Agent(name)) => crate::calls::artifact_by(name),
+                Some(OutputFrom::Shared(name)) => t!("Shared by {who}", who = name).into(),
+                None => SharedString::default(),
+            };
+            let (this, work) = (this.clone(), item.clone());
+            let id = output.page.clone();
+            let open = Rc::new(move |_: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |page, cx| page.open_output(&id, &work, cx));
+            });
+            let mut row =
+                crate::calls::page_row(&artifact, from, at > 0, open, &cards, &target, cx);
+            row.at_foot = at + 1 == shown;
+            row.render(cx)
+        })
+        .collect();
+    let more = (outputs.len() > FILES).then(|| {
         let this = this.clone();
         let words = match page.files_all {
             true => t!("Show fewer").to_owned(),
-            false => t!("View all {count}", count = item.outputs.len()),
+            false => t!("View all {count}", count = outputs.len()),
         };
         div().ml(px(-9.)).mt(SPACE_1).flex().child(
             button("work-files-all", words, ui::Variant::Ghost).on_click(move |_, _, cx| {
@@ -1217,17 +1217,13 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
         div()
             .child(parts::section_head(
                 t!("Files & links"),
-                Some(item.outputs.len()),
+                Some(outputs.len()),
                 cx,
             ))
             .child(
                 div()
                     .mt(SPACE_2)
-                    .rounded(theme::radius_3())
-                    .border_1()
-                    .border_color(t.line)
-                    .overflow_hidden()
-                    .children(rows),
+                    .child(tab_frame("work-files".into(), rows, cx)),
             )
             .children(more),
     )

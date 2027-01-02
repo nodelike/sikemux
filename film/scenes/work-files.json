@@ -1,0 +1,99 @@
+[
+  {
+    "when": "cart prices load faster",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__worker",
+        "call": "agent.spawn",
+        "input": {
+          "cli": "claude",
+          "title": "Faster cart prices",
+          "handOff": true,
+          "prompt": "You are the owner and long-term maintainer of this codebase, and its design is up to you.\n\nTime the cart page and find what slows its prices."
+        },
+        "ms": 800
+      },
+      {
+        "tool": "mcp__sikemux-tools__page_show",
+        "call": "page.show",
+        "input": {
+          "path": "notes/latency.html",
+          "title": "Checkout p95 latency"
+        },
+        "ms": 400
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Cart price cache",
+          "kind": "taste",
+          "page": "$page",
+          "question": "Where should the cart read prices from? Three app servers build the same cart today, and a price change takes a minute to show.",
+          "choices": [
+            {
+              "label": "Redis",
+              "detail": "Shared by all three servers and already running in staging."
+            },
+            {
+              "label": "SQLite",
+              "detail": "Nothing new to run, but each server's copy is cleared by hand."
+            }
+          ],
+          "pick": "Redis",
+          "work_id": 5
+        },
+        "ms": 400
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "npm run bench",
+          "description": "Time the cart page"
+        },
+        "result": "ok",
+        "ms": 60000
+      },
+      {
+        "tool": "mcp__sikemux-tools__page_show",
+        "call": "page.show",
+        "input": {
+          "path": "notes/cache-plan.html",
+          "title": "Product page cache"
+        },
+        "ms": 400
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "npm test",
+          "description": "Run the checks"
+        },
+        "result": "ok",
+        "ms": 300000
+      }
+    ]
+  },
+  {
+    "when": "find what slows its prices",
+    "steps": [
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "npm run bench",
+          "description": "Time the cart page"
+        },
+        "result": "ok",
+        "ms": 300000
+      }
+    ]
+  },
+  {
+    "when": "",
+    "steps": [
+      {
+        "say": "Nothing is stuck. Open asks sit on their Work, so answer them there."
+      }
+    ]
+  }
+]

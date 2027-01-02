@@ -531,8 +531,11 @@ fn fold_card(
 
     let mut artifact_ids = Vec::new();
     if let Some(asked) = card.asked.as_ref() {
+        // A desk page's own id names its browser tab, not the artifact in it.
         for page in &asked.pages {
-            push_unique(&mut artifact_ids, page.id.clone());
+            if let Some(id) = sikemux_pages::page_id_in_url(&page.url) {
+                push_unique(&mut artifact_ids, id);
+            }
         }
     }
     for call in matched_calls {

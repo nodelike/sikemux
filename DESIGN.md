@@ -43,6 +43,9 @@ made for other apps.
   row that opens on the desk in the Work's place, never a preview in it; a picture opens there too,
   in our own viewer, without choosing it. Other asks on that Work are rows under it, `Also on this
   work`.
+- `Files & links` on a Work draws an artifact as the ask does: picture, title, whose it is and
+  `Open`. It leaves out what the ask above already shows, its count too, and with nothing left
+  the whole block goes.
 - Evidence is a plain line behind a quiet tick, up to three of them. A longer list shows its first
   two and `Show 5 more`, so the choices stay in sight.
 - A settled ask leaves its Work at once. The Work goes back to `Running`, and a toast says what was
