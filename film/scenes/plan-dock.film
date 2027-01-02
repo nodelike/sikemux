@@ -1,0 +1,54 @@
+# The agent's plan in the composer's dock: folded and open over a running task, then on its own
+# with more steps than it has room for. By night and by day.
+stage 1440 900
+window 1440 900
+replies plan-dock.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Move checkout onto payment intents"
+say "Move checkout and refunds onto payment intents. Old receipts must still print."
+settle 5
+move 600,200 0.2
+settle 1
+snap plan-dock-running
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-running-light
+move 480,623 0.2
+click
+move 600,200 0.2
+settle 1.5
+snap plan-dock-running-open-light
+prefer themeId aura-noir
+settle 1.5
+snap plan-dock-running-open
+chat Wren
+title "Open the shop"
+say "Go through the launch checklist before we open."
+settle 5
+front Wren
+move 600,200 0.2
+settle 2
+snap plan-dock-alone
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-alone-light
+move 480,688 0.2
+click
+move 600,200 0.2
+settle 1.5
+snap plan-dock-alone-open-light
+prefer themeId aura-noir
+settle 1.5
+snap plan-dock-alone-open
+move 600,600 0.2
+scroll -900
+settle 1
+snap plan-dock-alone-end
+prefer themeId aura-day
+settle 1.5
+snap plan-dock-alone-end-light

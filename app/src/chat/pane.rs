@@ -261,7 +261,6 @@ pub fn pane(
         })
         .child(rows)
         .children(file_menu)
-        .children(status::plan(agent, chat, cx))
         .children(status::trouble(bench, agent, chat, cx))
         .children(notice)
         .children(dock)

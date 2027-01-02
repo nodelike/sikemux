@@ -1,5 +1,5 @@
 //! What is still going on under a chat's rows, stacked on its composer: the
-//! permissions and questions the agent waits on, its subagents at work, its
+//! permissions and questions the agent waits on, its plan, its subagents at work, its
 //! background tasks, the messages waiting their turn, and those share viewers wrote.
 
 use std::rc::Rc;
@@ -10,14 +10,15 @@ use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, px, AnyElement, App, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::QueuedParams;
 use sikemux_calls::share::GuestMessageParams;
 use sikemux_view::chat::{
-    AgentLetter, AsyncTask, ChatTrigger, QueuedMessage, SubagentCard, SubagentState, TaskState,
-    TriggerWhen, WorkflowAgent, WorkflowAgentState,
+    AgentLetter, AsyncTask, ChatTrigger, PlanEntry, PlanStatus, QueuedMessage, SubagentCard,
+    SubagentState, TaskState, TriggerWhen, WorkflowAgent, WorkflowAgentState,
 };
 
 use super::asked::{CardRoom, PEEK};
@@ -28,12 +29,13 @@ use crate::core::ChatAsk;
 use crate::icons::Icon;
 use crate::motion;
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
-    TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, SPACE_6,
+    TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui;
 use crate::ui::shimmer::shimmer;
 use crate::workbench::Workbench;
+use sikemux_wire::protocol::AgentStatus;
 
 /// The line that says what kind of work a group is and how much of it, which
 /// folds the group away; folded, it peeks at what the group holds.
@@ -213,10 +215,17 @@ fn elapsed(task: &AsyncTask) -> Option<String> {
     })
 }
 
+pub(super) const PLAN: &str = "plan";
 const RUNNING: &str = "dock";
 const QUEUED: &str = "queued";
 const GUESTS: &str = "guests";
 const HANDOFF: &str = "handoff";
+
+/// How tall the plan's steps stand before they scroll.
+const PLAN_MOST: Pixels = px(264.);
+
+/// A plan with more steps than this fades at the foot, over room kept under its last step.
+const PLAN_FITS: usize = 12;
 
 /// A group of the dock: what its header says, on its own or within the line the folded dock
 /// draws, the button it offers, and its rows.
@@ -229,9 +238,9 @@ struct Group {
 
 /// The sheet standing on the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
-/// turn, and what is running for it. Each group folds on its own; once all are folded they
-/// share one line. The permission `requests` are a half of their own, which alone gives way and
-/// scrolls in a short pane.
+/// turn, its plan, and what is running for it. Each group folds on its own; once all are folded
+/// they share one line. The permission `requests` are a half of their own, which alone gives way
+/// and scrolls in a short pane.
 pub fn dock(
     bench: &Workbench,
     agent: &AgentRow,
@@ -243,8 +252,9 @@ pub fn dock(
     let handoff = handoff(bench, agent, chat, cx);
     let guests = guests(&agent.id, chat, cx);
     let queued = queued(bench, &agent.id, chat, cx);
+    let plan = plan(&agent.id, chat, cx);
     let running = running(agent, chat, cx);
-    let groups: Vec<Group> = [handoff, guests, queued, running]
+    let groups: Vec<Group> = [handoff, guests, queued, plan, running]
         .into_iter()
         .flatten()
         .collect();
@@ -455,6 +465,94 @@ fn counted(icon: AnyElement, words: String, t: &Tokens) -> AnyElement {
         .gap(SPACE_1H)
         .child(icon)
         .child(ui::text(words, TEXT_XS, FontWeight::MEDIUM).text_color(t.text_secondary))
+        .into_any_element()
+}
+
+/// The plan the agent keeps for the turn, whatever agent it is, folded until the reader opens it.
+fn plan(agent: &str, chat: &Chat, cx: &App) -> Option<Group> {
+    let plan = chat.state.as_ref()?.plan.as_ref()?;
+    if plan.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx);
+    let done = (plan.iter())
+        .filter(|entry| entry.status == PlanStatus::Completed)
+        .count();
+    let count = div().font_features(theme::tabular()).child(t!(
+        "{done} of {total}",
+        done = done,
+        total = plan.len()
+    ));
+    let icon = ui::icon(Icon::ListTodo, 12.)
+        .text_color(t.text_tertiary)
+        .into_any_element();
+    let long = plan.len() > PLAN_FITS;
+    let steps = div()
+        .id("chat-plan-steps")
+        .max_h(PLAN_MOST)
+        .overflow_y_scroll()
+        .pl(SPACE_2H)
+        .pr(SPACE_2)
+        .pb(if long { SPACE_6 } else { SPACE_1 })
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .children(
+            plan.iter()
+                .enumerate()
+                .map(|(index, entry)| plan_step(agent, index, entry, cx)),
+        );
+    let steps = div()
+        .when(long, |steps| steps.fade_edges(px(0.), SPACE_6))
+        .child(steps);
+    Some(Group {
+        key: PLAN,
+        words: vec![
+            counted(icon, t!("Plan").into(), t),
+            count.into_any_element(),
+        ],
+        action: None,
+        rows: vec![steps.into_any_element()],
+    })
+}
+
+/// One step of a plan, with a mark for how it stands: ticked when done, working while under way,
+/// an empty ring until then.
+fn plan_step(agent: &str, index: usize, entry: &PlanEntry, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let mark = match entry.status {
+        PlanStatus::Completed => ui::icon(Icon::Check, 12.)
+            .text_color(t.text_tertiary)
+            .into_any_element(),
+        PlanStatus::InProgress => {
+            ui::status_mark(&format!("plan:{agent}:{index}"), AgentStatus::Working, cx)
+                .unwrap_or_else(|| div().into_any_element())
+        }
+        PlanStatus::Pending | PlanStatus::Unknown => div()
+            .size(px(7.))
+            .rounded_full()
+            .border(theme::border())
+            .border_color(t.text_disabled)
+            .into_any_element(),
+    };
+    let ink = match entry.status {
+        PlanStatus::Completed => t.text_tertiary,
+        PlanStatus::InProgress => t.text_primary,
+        PlanStatus::Pending | PlanStatus::Unknown => t.text_secondary,
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap(SPACE_2)
+        .child(ui::mark_box(16., mark))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(theme::ui_text(TEXT_XS))
+                .line_height(px(16.))
+                .text_color(ink)
+                .child(entry.content.clone()),
+        )
         .into_any_element()
 }
 
@@ -993,7 +1091,7 @@ fn handoff(
         .px(px(7.))
         .flex()
         .items_center()
-        .border(crate::theme::border())
+        .border(theme::border())
         .border_color(t.line)
         .rounded(theme::radius_1())
         .hover(|button| button.bg(t.surface_hover))
@@ -1155,7 +1253,7 @@ fn tinted_button(id: SharedString, label: &str, tint: Hsla, t: &Tokens) -> BaseB
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .border(crate::theme::border())
+        .border(theme::border())
         .border_color(t.line)
         .rounded(theme::radius_1())
         .bg(Hsla { a: 0.08, ..tint })

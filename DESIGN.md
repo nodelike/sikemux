@@ -447,6 +447,10 @@ made for other apps.
   written or spoken in, never the accent, YOLO included. Its one `+` adds
   files or a folder; typing `&` lists what was saved for later. The sheets `&`, `/` and `@` open
   are as wide as the box and run behind its top corners, so the chat never shows between them.
+- Everything that sits on the composer shares its one sheet, the dock, a hairline between parts:
+  asks, queued messages, the agent's plan, then what is running. Each part has the same 30 tall
+  header with its chevron at the right edge. The plan starts folded to `Plan 3 of 6`, and open
+  its steps scroll past 264, fading at the foot when there are more.
 - What a project can run is a Command, never a task or process: the desk's `+` lists them by name
   under Commands, one that runs with the live dot, whose click shows its terminal. The Playbook's
   Settings adds, changes and stops them.

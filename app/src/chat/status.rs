@@ -2,14 +2,13 @@
 //! runs, why the last turn failed and what can be done about it, and a session that
 //! dropped.
 
-use crate::ui::Clicks;
-use sikemux_view::chat::{ChatCapabilities, PlanEntry, PlanStatus, SignInMethod};
+use sikemux_view::chat::{ChatCapabilities, SignInMethod};
 use std::time::Instant;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    div, px, AnyElement, App, Context, Div, IntoElement, ParentElement, Render, SharedString,
+    Styled, WeakEntity, Window,
 };
 use sikemux_calls::agent_accounts::Authenticate;
 use sikemux_calls::agent_accounts::ChatAccountsParams;
@@ -20,7 +19,6 @@ use sikemux_view::chat::{
     ChatActivity, ChatConnection, FailureKind, ToolAction, ToolFamily, ToolIntent, ToolRow,
 };
 use sikemux_view::turn::{Remedy, TurnPhase, TurnState, TurnStep, TurnWaitKind};
-use sikemux_wire::protocol::AgentStatus;
 
 use super::team_thread::SessionMark;
 use super::Chat;
@@ -1409,116 +1407,4 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
-}
-
-/// The plan the agent keeps for the turn, folded behind its name until the reader opens it.
-pub(super) fn plan(
-    agent: &AgentRow,
-    chat: &Chat,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let plan = chat.state.as_ref()?.plan.as_ref()?;
-    let t = Tokens::get(cx).clone();
-    let open = chat.plan_open;
-    let this = cx.weak_entity();
-    let agent = agent.id.clone();
-    let done = (plan.iter())
-        .filter(|entry| entry.status == PlanStatus::Completed)
-        .count();
-    let summary = div()
-        .id("chat-plan")
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .text_size(crate::theme::ui_text(TEXT_2XS))
-        .text_color(t.text_disabled)
-        .cursor_pointer()
-        .child(motion::turn(
-            format!("plan-chevron:{agent}"),
-            motion::fold_angle(open),
-            motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 10.).text_color(t.text_disabled),
-        ))
-        .child(t!("Plan"))
-        .child(t!("{done} of {total}", done = done, total = plan.len()))
-        .clicks({
-            let agent = agent.clone();
-            move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    if let Some(chat) = bench.chats.open.get_mut(&agent) {
-                        chat.plan_open = !chat.plan_open;
-                    }
-                    bench.parts.redraw_stage(cx);
-                })
-                .ok();
-            }
-        });
-    let shown = open.then(|| {
-        div()
-            .id("chat-plan-steps")
-            .mt(SPACE_2)
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(SPACE_1H)
-            .children(
-                plan.iter()
-                    .enumerate()
-                    .map(|(index, entry)| plan_step(&agent, index, entry, cx)),
-            )
-    });
-    Some(
-        centred(
-            div()
-                .px(px(22.))
-                .py(SPACE_1H)
-                .flex()
-                .flex_col()
-                .child(summary)
-                .children(shown),
-            cx,
-        )
-        .into_any_element(),
-    )
-}
-
-/// One step of a plan, with a mark for how it stands: ticked when done, working while under way,
-/// an empty ring until then.
-fn plan_step(agent: &str, index: usize, entry: &PlanEntry, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    let mark = match entry.status {
-        PlanStatus::Completed => ui::icon(Icon::Check, 12.)
-            .text_color(t.text_tertiary)
-            .into_any_element(),
-        PlanStatus::InProgress => {
-            ui::status_mark(&format!("plan:{agent}:{index}"), AgentStatus::Working, cx)
-                .unwrap_or_else(|| div().into_any_element())
-        }
-        PlanStatus::Pending | PlanStatus::Unknown => div()
-            .size(px(7.))
-            .rounded_full()
-            .border(crate::theme::border())
-            .border_color(t.text_disabled)
-            .into_any_element(),
-    };
-    let ink = match entry.status {
-        PlanStatus::Completed => t.text_tertiary,
-        PlanStatus::InProgress => t.text_primary,
-        PlanStatus::Pending | PlanStatus::Unknown => t.text_secondary,
-    };
-    div()
-        .flex()
-        .items_start()
-        .gap(SPACE_2)
-        .child(ui::mark_box(16., mark))
-        .child(
-            div()
-                .min_w_0()
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .line_height(px(16.))
-                .text_color(ink)
-                .child(entry.content.clone()),
-        )
-        .into_any_element()
 }

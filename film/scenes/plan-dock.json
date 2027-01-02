@@ -1,0 +1,39 @@
+[
+  {
+    "when": "payment intents",
+    "steps": [
+      { "tool": "TodoWrite", "input": { "todos": [
+        { "content": "Find every call to the old charges API", "activeForm": "Finding the old calls", "status": "completed" },
+        { "content": "Move checkout onto payment intents", "activeForm": "Moving checkout", "status": "completed" },
+        { "content": "Move refunds onto payment intents", "activeForm": "Moving refunds", "status": "completed" },
+        { "content": "Keep old receipts printing", "activeForm": "Keeping old receipts", "status": "in_progress" },
+        { "content": "Run the checkout, refund and receipt tests", "activeForm": "Running the tests", "status": "pending" },
+        { "content": "Write up what changed for the release notes", "activeForm": "Writing it up", "status": "pending" }
+      ] }, "result": "", "ms": 200 },
+      { "send": { "type": "system", "subtype": "task_started", "task_id": "bash-receipts", "description": "Reprint last month's receipts", "task_type": "local_bash", "is_backgrounded": true }, "ms": 100 },
+      { "tool": "Read", "input": { "file_path": "src/receipts.ts" }, "result": "", "ms": 600000 }
+    ]
+  },
+  {
+    "when": "launch checklist",
+    "steps": [
+      { "tool": "TodoWrite", "input": { "todos": [
+        { "content": "Check every price against the sheet", "activeForm": "Checking prices", "status": "completed" },
+        { "content": "Check every photo loads", "activeForm": "Checking photos", "status": "completed" },
+        { "content": "Check stock counts for the new items", "activeForm": "Checking stock", "status": "completed" },
+        { "content": "Place a test order with a card", "activeForm": "Placing an order", "status": "in_progress" },
+        { "content": "Place a test order with a coupon", "activeForm": "Placing an order", "status": "pending" },
+        { "content": "Refund both test orders", "activeForm": "Refunding", "status": "pending" },
+        { "content": "Read the order email on a phone", "activeForm": "Reading the email", "status": "pending" },
+        { "content": "Check the returns page links", "activeForm": "Checking links", "status": "pending" },
+        { "content": "Check shipping costs for every region", "activeForm": "Checking shipping", "status": "pending" },
+        { "content": "Check tax on a large order", "activeForm": "Checking tax", "status": "pending" },
+        { "content": "Turn the sale banner on", "activeForm": "Turning it on", "status": "pending" },
+        { "content": "Clear the page cache", "activeForm": "Clearing the cache", "status": "pending" },
+        { "content": "Watch the error log for ten minutes", "activeForm": "Watching the log", "status": "pending" },
+        { "content": "Tell the support team the shop is live", "activeForm": "Telling support", "status": "pending" }
+      ] }, "result": "", "ms": 200 },
+      { "tool": "Read", "input": { "file_path": "src/checkout.ts" }, "result": "", "ms": 600000 }
+    ]
+  }
+]
