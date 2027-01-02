@@ -4,12 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use super::activity_log::{ActivityLog, AttentionMetric};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::attention::{
-    AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionWeekStats, BundledOutbound,
-    InboundFirewallSummary, OutboundBudgetSummary, OutboundHold, OutboundScope,
+    AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionWeekStats, InboundFirewallSummary,
+    OutboundBudgetSummary,
 };
 use sikemux_view::calls::PersonCall;
 use sikemux_view::proof::ProofState;
@@ -17,74 +16,13 @@ use sikemux_view::proof::ProofState;
 const FILE: &str = "attention-kernel.json";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const WEEK_MS: u64 = 7 * DAY_MS;
-const MAX_SENDS_KEPT: usize = 2000;
 const MAX_EVENTS_KEPT: usize = 2000;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutboundSendRecord {
-    pub at: u64,
-    pub plugin: String,
-    pub tool: String,
-    pub scope: OutboundScope,
-    pub target: String,
-    pub agent_id: String,
-    pub project: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredBundle {
-    pub shown: BundledOutbound,
-    pub arguments: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_agent: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct OutboundCandidate {
-    pub plugin: String,
-    pub tool: String,
-    pub scope: OutboundScope,
-    pub target: String,
-    pub display_target: String,
-    pub summary: String,
-    pub agent_id: String,
-    pub project: String,
-}
-
-#[derive(Clone, Debug)]
-pub enum OutboundDecision {
-    Allow,
-    Hold {
-        reason: String,
-        count: u32,
-        limit: u32,
-        retry_after_secs: u64,
-    },
-    Bundle {
-        release_at: u64,
-        reason: String,
-    },
-    Reject {
-        reason: String,
-        retry_after_secs: u64,
-    },
-}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
     #[serde(default)]
     policy: AttentionPolicy,
-    #[serde(default)]
-    sends: Vec<OutboundSendRecord>,
-    #[serde(default)]
-    holds: Vec<OutboundHold>,
-    #[serde(default)]
-    bundled: Vec<StoredBundle>,
-    #[serde(default)]
-    held_events: Vec<u64>,
     #[serde(default)]
     folded_events: Vec<u64>,
     #[serde(default)]
@@ -141,16 +79,6 @@ impl AttentionKernel {
 
     fn prune(stored: &mut Stored, now: u64) {
         let cutoff = now.saturating_sub(WEEK_MS);
-        stored.sends.retain(|send| send.at >= cutoff);
-        if stored.sends.len() > MAX_SENDS_KEPT {
-            let extra = stored.sends.len() - MAX_SENDS_KEPT;
-            stored.sends.drain(..extra);
-        }
-        stored.held_events.retain(|&at| at >= cutoff);
-        if stored.held_events.len() > MAX_EVENTS_KEPT {
-            let extra = stored.held_events.len() - MAX_EVENTS_KEPT;
-            stored.held_events.drain(..extra);
-        }
         stored.folded_events.retain(|&at| at >= cutoff);
         if stored.folded_events.len() > MAX_EVENTS_KEPT {
             let extra = stored.folded_events.len() - MAX_EVENTS_KEPT;
@@ -231,132 +159,15 @@ impl AttentionKernel {
             .attention_event(AttentionMetric::QuietHoursHeld);
     }
 
-    pub fn note_outbound_rejected(&self) {
-        self.activity
-            .attention_event(AttentionMetric::BudgetThrottled);
-    }
-
-    pub fn has_explicit_rule(&self, candidate: &OutboundCandidate) -> bool {
+    pub fn outbound_summary(&self) -> OutboundBudgetSummary {
         let stored = self.state.locked();
-        stored.policy.outbound_rules.iter().any(|rule| {
-            rule.scope == candidate.scope
-                && rule.target_pattern.trim() != "*"
-                && pattern_match_score(&rule.target_pattern, &candidate.plugin, &candidate.target)
-                    .is_some()
-        })
-    }
-
-    pub fn check_outbound(&self, _candidate: &OutboundCandidate, _now_ms: u64) -> OutboundDecision {
-        OutboundDecision::Allow
-    }
-
-    pub fn record_send(&self, record: OutboundSendRecord) {
-        let mut stored = self.state.locked();
-        let now = record.at;
-        stored.sends.push(record);
-        Self::prune(&mut stored, now);
-        self.save(&stored);
-    }
-
-    pub fn record_hold(&self, hold: OutboundHold) {
-        let mut stored = self.state.locked();
-        let now = hold.at;
-        stored.holds.retain(|existing| existing.id != hold.id);
-        stored.holds.push(hold);
-        stored.held_events.push(now);
-        Self::prune(&mut stored, now);
-        self.save(&stored);
-        self.activity
-            .attention_event(AttentionMetric::BudgetThrottled);
-    }
-
-    pub fn clear_hold(&self, id: &str) {
-        let mut stored = self.state.locked();
-        let before = stored.holds.len();
-        stored.holds.retain(|hold| hold.id != id);
-        if stored.holds.len() != before {
-            self.save(&stored);
-        }
-    }
-
-    pub fn is_hold(&self, id: &str) -> bool {
-        self.state.locked().holds.iter().any(|hold| hold.id == id)
-    }
-
-    pub fn queue_bundle(&self, bundle: StoredBundle) -> BundledOutbound {
-        let mut stored = self.state.locked();
-        let shown = bundle.shown.clone();
-        stored.bundled.push(bundle);
-        self.save(&stored);
-        self.activity.attention_event(AttentionMetric::Batched);
-        shown
-    }
-
-    pub fn get_bundle(&self, id: &str) -> Option<StoredBundle> {
-        let stored = self.state.locked();
-        stored
-            .bundled
-            .iter()
-            .find(|item| item.shown.id == id)
-            .cloned()
-    }
-
-    pub fn remove_bundle(&self, id: &str) -> Option<StoredBundle> {
-        let mut stored = self.state.locked();
-        let pos = stored.bundled.iter().position(|item| item.shown.id == id)?;
-        let bundle = stored.bundled.remove(pos);
-        self.save(&stored);
-        Some(bundle)
-    }
-
-    pub fn take_bundle(&self, id: &str) -> Option<StoredBundle> {
-        self.remove_bundle(id)
-    }
-
-    pub fn due_bundles(&self, now_ms: u64) -> Vec<StoredBundle> {
-        let stored = self.state.locked();
-        stored
-            .bundled
-            .iter()
-            .filter(|item| item.shown.release_at <= now_ms)
-            .cloned()
-            .collect()
-    }
-
-    pub fn next_bundle_release_at(&self) -> Option<u64> {
-        let stored = self.state.locked();
-        stored
-            .bundled
-            .iter()
-            .map(|item| item.shown.release_at)
-            .min()
-    }
-
-    pub fn defer_bundle(&self, id: &str, release_at: u64) {
-        let mut stored = self.state.locked();
-        if let Some(item) = stored.bundled.iter_mut().find(|item| item.shown.id == id) {
-            if release_at > item.shown.release_at {
-                item.shown.release_at = release_at;
-                self.save(&stored);
-            }
-        }
-    }
-
-    pub fn outbound_summary(&self, now_ms: u64) -> OutboundBudgetSummary {
-        let stored = self.state.locked();
-        let day_ago = now_ms.saturating_sub(DAY_MS);
-        let sends_24h = stored
-            .sends
-            .iter()
-            .filter(|send| send.at >= day_ago)
-            .count() as u32;
         OutboundBudgetSummary {
             rules: stored.policy.outbound_rules.clone(),
-            sends_24h,
-            held_count: stored.holds.len() as u32,
-            bundled_count: stored.bundled.len() as u32,
-            held: stored.holds.clone(),
-            bundled: stored.bundled.iter().map(|b| b.shown.clone()).collect(),
+            sends_24h: 0,
+            held_count: 0,
+            bundled_count: 0,
+            held: Vec::new(),
+            bundled: Vec::new(),
         }
     }
 
@@ -464,11 +275,6 @@ impl AttentionKernel {
         let quiet_now = is_quiet(&policy, now_ms);
         let day_ago = now_ms.saturating_sub(DAY_MS);
         let week_ago = now_ms.saturating_sub(WEEK_MS);
-        let sends_24h = stored
-            .sends
-            .iter()
-            .filter(|send| send.at >= day_ago)
-            .count() as u32;
         let auto_folded_24h = stored
             .folded_events
             .iter()
@@ -476,11 +282,6 @@ impl AttentionKernel {
             .count() as u32;
         let auto_folded_week = stored
             .folded_events
-            .iter()
-            .filter(|&&at| at >= week_ago)
-            .count() as u32;
-        let outbound_held_week = stored
-            .held_events
             .iter()
             .filter(|&&at| at >= week_ago)
             .count() as u32;
@@ -496,8 +297,6 @@ impl AttentionKernel {
         }
         let next_deck_at =
             next_deck_window_ms(&policy, now_ms, taste_today >= policy.daily_taste_cap);
-        let outbound_held = stored.holds.len() as u32;
-        let outbound_bundled = stored.bundled.len() as u32;
         drop(stored);
         let inbound = self.inbound_summary(now_ms, teammate_asks_held);
         AttentionSnapshot {
@@ -508,15 +307,15 @@ impl AttentionKernel {
             immediate_open,
             taste_today,
             auto_folded_24h,
-            outbound_sends_24h: sends_24h,
-            outbound_held,
-            outbound_bundled,
+            outbound_sends_24h: 0,
+            outbound_held: 0,
+            outbound_bundled: 0,
             week: AttentionWeekStats {
                 interrupts: week_stats.0,
                 taste_answered: week_stats.1,
                 first_pick_rate_pct: week_stats.2,
                 auto_folded: auto_folded_week,
-                outbound_held: outbound_held_week,
+                outbound_held: 0,
             },
             inbound,
         }
@@ -687,157 +486,6 @@ pub fn is_dev_or_ops_plugin(plugin: &str) -> bool {
             | "grafana"
             | "prometheus"
     )
-}
-
-pub fn is_default_outbound_plugin(plugin: &str) -> bool {
-    matches!(
-        plugin_slug(plugin).to_ascii_lowercase().as_str(),
-        "gmail"
-            | "email"
-            | "mail"
-            | "outlook"
-            | "resend"
-            | "sendgrid"
-            | "mailgun"
-            | "postmark"
-            | "slack"
-            | "discord"
-            | "telegram"
-            | "whatsapp"
-            | "teams"
-            | "sms"
-            | "twilio"
-            | "intercom"
-            | "hubspot"
-            | "zendesk"
-            | "freshdesk"
-            | "salesforce"
-            | "front"
-            | "helpscout"
-            | "crisp"
-            | "google_calendar"
-            | "microsoft_calendar"
-            | "calendar"
-            | "cal"
-            | "calendly"
-            | "stripe"
-            | "paypal"
-            | "paddle"
-            | "lemonsqueezy"
-            | "braintree"
-            | "square"
-            | "twitter"
-            | "x"
-            | "linkedin"
-            | "reddit"
-            | "mastodon"
-            | "bluesky"
-            | "hackernews"
-            | "medium"
-            | "substack"
-            | "ghost"
-            | "wordpress"
-            | "mailchimp"
-            | "convertkit"
-            | "beehiiv"
-            | "instagram"
-            | "facebook"
-            | "youtube"
-            | "tiktok"
-            | "googleplay"
-            | "appstore"
-    )
-}
-
-fn is_email_slug(slug: &str) -> bool {
-    matches!(
-        slug,
-        "gmail" | "email" | "mail" | "outlook" | "resend" | "sendgrid" | "mailgun" | "postmark"
-    )
-}
-
-fn extract_raw_target<'a>(plugin: &str, slug: &str, target: &'a str) -> Option<&'a str> {
-    let after_scope = target
-        .strip_prefix("channel:")
-        .or_else(|| target.strip_prefix("recipient:"))
-        .or_else(|| target.strip_prefix("release:"))
-        .or_else(|| target.strip_prefix("other:"))
-        .unwrap_or(target);
-    let lower = after_scope.to_ascii_lowercase();
-    let plugin_prefix = format!("{}:", plugin.to_ascii_lowercase());
-    if lower.starts_with(&plugin_prefix) {
-        return after_scope
-            .get(plugin_prefix.len()..)
-            .filter(|s| !s.is_empty());
-    }
-    let slug_prefix = format!("{slug}:");
-    if lower.starts_with(&slug_prefix) {
-        return after_scope
-            .get(slug_prefix.len()..)
-            .filter(|s| !s.is_empty());
-    }
-    after_scope
-        .split_once(':')
-        .map(|(_, rest)| rest)
-        .filter(|s| !s.is_empty())
-}
-
-fn pattern_match_score(pattern: &str, plugin: &str, target: &str) -> Option<usize> {
-    let pattern = pattern.trim();
-    if pattern == "*" {
-        return Some(1);
-    }
-    let slug_lower = plugin_slug(plugin).to_ascii_lowercase();
-    let plugin_lower = plugin.to_ascii_lowercase();
-    let target_lower = target.to_ascii_lowercase();
-    let full_lower = format!("{plugin_lower}:{target_lower}");
-    let raw_target = extract_raw_target(plugin, &slug_lower, target).map(str::to_ascii_lowercase);
-    let slug_target = raw_target
-        .as_deref()
-        .map(|raw| format!("{slug_lower}:{raw}"));
-    let plugin_target = raw_target
-        .as_deref()
-        .map(|raw| format!("{plugin_lower}:{raw}"));
-    let email_target = is_email_slug(&slug_lower)
-        .then(|| raw_target.as_deref().map(|raw| format!("email:{raw}")))
-        .flatten();
-    let pattern_lower = pattern.to_ascii_lowercase();
-
-    if pattern_lower == target_lower
-        || pattern_lower == full_lower
-        || raw_target.as_deref() == Some(pattern_lower.as_str())
-        || slug_target.as_deref() == Some(pattern_lower.as_str())
-        || plugin_target.as_deref() == Some(pattern_lower.as_str())
-        || email_target.as_deref() == Some(pattern_lower.as_str())
-    {
-        return Some(100 + pattern.len());
-    }
-    if let Some(prefix) = pattern_lower.strip_suffix('*') {
-        let slug_full = format!("{slug_lower}:{target_lower}");
-        let email_alias = prefix == "email:" && is_email_slug(&slug_lower);
-        if target_lower.starts_with(prefix)
-            || full_lower.starts_with(prefix)
-            || plugin_lower.starts_with(prefix)
-            || slug_full.starts_with(prefix)
-            || slug_lower.starts_with(prefix)
-            || raw_target
-                .as_deref()
-                .is_some_and(|raw| raw.starts_with(prefix))
-            || slug_target
-                .as_deref()
-                .is_some_and(|st| st.starts_with(prefix))
-            || plugin_target
-                .as_deref()
-                .is_some_and(|pt| pt.starts_with(prefix))
-            || email_target
-                .as_deref()
-                .is_some_and(|et| et.starts_with(prefix))
-            || email_alias
-        {
-            return Some(10 + prefix.len());
-        }
-    }
-    None
 }
 
 pub fn now_ms() -> u64 {

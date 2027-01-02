@@ -631,7 +631,3 @@ pub(crate) fn heed_asking_sync(core: &Core, orgs: &mut [SharedBy]) {
         }
     }
 }
-
-pub(crate) async fn heed_asking(core: &Core, orgs: &mut [SharedBy]) {
-    heed_asking_sync(core, orgs);
-}

@@ -174,46 +174,6 @@ pub struct ShareSuggestion {
     pub parent_shared: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TeammateTrustState {
-    Pending,
-    Allowed,
-    Revoked,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WorkIntakeMode {
-    /// Ask the person before handing incoming work requests to `@Chief`.
-    #[default]
-    AskFirst,
-    /// Wake `@Chief` directly under untrusted taint so it can inspect, route, or raise a dynamic ask.
-    AutoTriageChief,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TeammateTrust {
-    pub org: String,
-    pub org_name: String,
-    pub person: Teammate,
-    pub state: TeammateTrustState,
-    pub updated_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_question: Option<String>,
-    #[serde(default)]
-    pub ask_count: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_asked_at: Option<u64>,
-    #[serde(default)]
-    pub work_intake: WorkIntakeMode,
-    #[serde(default)]
-    pub org_auto_triage_allowed: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectAskSummary {
@@ -262,8 +222,6 @@ pub struct TeamSharing {
     pub approvals: Vec<PendingOrgApproval>,
     pub suggestions: Vec<ShareSuggestion>,
     pub projects: Vec<TeamProject>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub teammates: Vec<TeammateTrust>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

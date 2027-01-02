@@ -1072,9 +1072,6 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             _ => folder_display_name(&known.path),
         };
         let shared = project_shared_org(core, &folder);
-        let asks = shared
-            .as_ref()
-            .and_then(|_| super::teammate_asks::project_ask_summary(core, &folder));
         projects.push(TeamProject {
             project: folder.clone(),
             name,
@@ -1082,21 +1079,19 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             is_polyrepo: matches!(identities, Some(ProjectIdentities::Children(_))),
             shared: shared.map(|s| build_shared_with(core, registry.as_ref(), &folder, s)),
             children: Vec::new(),
-            asks,
+            asks: None,
             org_access: Vec::new(),
             no_repo,
         });
     }
 
     let approvals = super::memory::pending_org_approvals(core);
-    let teammates = super::teammate_asks::all_teammates(core);
 
     TeamSharing {
         orgs: team_orgs,
         approvals,
         suggestions: Vec::new(),
         projects,
-        teammates,
     }
 }
 

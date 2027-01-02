@@ -149,9 +149,6 @@ fn has_duplicate_open_approval(core: &Core, key: &ApprovalDedupKey) -> bool {
     })
 }
 
-/// No-op hook retained for callers; OutboundBudget holds have been retired.
-pub(crate) fn prune_dropped_holds(_core: &Core) {}
-
 /// A call waiting on the person, kept with its question; what it holds is kept apart.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

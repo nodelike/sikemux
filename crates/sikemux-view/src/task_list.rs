@@ -81,17 +81,12 @@ pub struct SharedBy {
 pub struct TeammateAsks {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<AskingOff>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stopped: Vec<Teammate>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub teammates: Vec<crate::teammates::TeammateTrust>,
     pub asks: Vec<TeammateAsk>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AskingOff {
-    Stopped,
     Unpaid,
 }
 

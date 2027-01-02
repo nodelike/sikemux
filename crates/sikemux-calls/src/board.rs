@@ -244,28 +244,6 @@ pub struct BoardTicketParams {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TeammateAskingParams {
-    pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member: Option<String>,
-    pub stop: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetTeammateAskTrustParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org: Option<String>,
-    pub member: String,
-    pub allow: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_intake: Option<sikemux_view::teammates::WorkIntakeMode>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BoardUpdateParams {
     pub project: String,
     pub id: u64,

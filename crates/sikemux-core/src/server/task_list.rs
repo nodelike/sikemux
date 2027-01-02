@@ -58,7 +58,7 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
         rows,
         teammates: peer.tasks,
         shared_by: peer.shared_by,
-        asked: super::teammate_asks::of_project(core, folder),
+        asked: None,
         work: Some(work),
     }
 }

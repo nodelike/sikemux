@@ -6,12 +6,11 @@ use sikemux_view::calls::CallState;
 use sikemux_view::task_list::TaskSection;
 use sikemux_view::teammates::{
     OrgOnline, PresenceState, PresenceWork, TeamPresence, TeamPresenceParams, TeammatePresence,
-    TeammateTrustState,
 };
 use sikemux_view::workspace::ProjectInfo;
 
 use super::repo_state::RepoParts;
-use super::{peer, shares, teammate_asks, Core};
+use super::{peer, shares, Core};
 use crate::server::workspace_state::WorkspaceParts;
 
 pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<TeamPresence> {
@@ -58,15 +57,6 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
         }
     }
 
-    let mut asking: HashMap<String, Option<String>> = (teammate_asks::all_teammates(core))
-        .into_iter()
-        .filter(|trust| {
-            trust.org == org
-                && trust.state == TeammateTrustState::Pending
-                && trust.call_id.is_some()
-        })
-        .map(|trust| (trust.person.member, trust.first_question))
-        .collect();
     let mut forwarded: HashMap<String, String> = HashMap::new();
     for call in core.person_calls().shown() {
         let Some(from) = call.from_person.filter(|_| call.state == CallState::Open) else {
@@ -84,9 +74,7 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
             let id = &member.id;
             let p2p_online = online.contains(&(org.clone(), id.clone()));
             let reachable = p2p_online || member.online.unwrap_or(false);
-            let (state, about) = if let Some(question) = asking.remove(id) {
-                (PresenceState::Asking, question)
-            } else if let Some(ask) = forwarded.remove(id) {
+            let (state, about) = if let Some(ask) = forwarded.remove(id) {
                 (PresenceState::Waiting, Some(ask))
             } else if reachable {
                 (PresenceState::Active, None)

@@ -1,6 +1,5 @@
 use super::*;
 use crate::git::remote::with_real_ssh_host;
-use crate::server::repo_state::RepoParts;
 use crate::server::ServerCore;
 
 fn failure(category: FailureCategory, status: Option<u16>) -> PluginFailure {
@@ -1024,16 +1023,12 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         );
     }
 
-    // 3. Defense-in-depth: downgrading contributor -> viewer after an approval/bundle was queued
-    //    blocks execution across `run_agent_tool`, `approvals::settle_with_edits` (both non-direct
-    //    and direct branches), `attention_calls::release_bundle`, and `flush_due_bundles` (which
-    //    discards refused bundles instead of deferring them in a 60s retry loop), even when
-    //    `caller_of` populates a display name ("@Hana") distinct from the raw `agent_id` and
-    //    the queued approval/bundle has an empty project hint.
-    use crate::server::{approvals, attention_calls};
-    use sikemux_calls::attention::ReleaseBundleParams;
-    use sikemux_repo::server::attention::StoredBundle;
-    use sikemux_view::attention::{BundledOutbound, OutboundScope};
+    // 3. Defense-in-depth: downgrading contributor -> viewer after an approval was queued
+    //    blocks execution across `run_agent_tool` and `approvals::settle_with_edits` (both
+    //    non-direct and direct branches), even when `caller_of` populates a display name
+    //    ("@Hana") distinct from the raw `agent_id` and the queued approval has an empty
+    //    project hint.
+    use crate::server::approvals;
 
     core.workspaces()
         .put_agent_draft(
@@ -1105,41 +1100,6 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         .approval_of(&direct_qid)
         .expect("queued github_enterprise_create_pull_request approval");
 
-    // Queue real outbound bundles using `real_caller.agent` ("@Hana") and an empty project hint so
-    // resolution MUST use raw `shown.agent_id` ("agent-downgraded"), never display `caller_agent`.
-    core.attention().queue_bundle(StoredBundle {
-        shown: BundledOutbound {
-            id: "bundle-release-downgraded".into(),
-            plugin: "sikemux.bitbucket".into(),
-            tool: "bitbucket_merge".into(),
-            scope: OutboundScope::Channel,
-            target: "pr:42".into(),
-            summary: "merge pr".into(),
-            agent_id: "agent-downgraded".into(),
-            project: String::new(),
-            at: 1,
-            release_at: u64::MAX,
-        },
-        arguments: json!({ "id": 42 }),
-        caller_agent: real_caller.agent.clone(),
-    });
-    core.attention().queue_bundle(StoredBundle {
-        shown: BundledOutbound {
-            id: "bundle-flush-downgraded".into(),
-            plugin: "mcp.github_enterprise".into(),
-            tool: "github_enterprise_create_pull_request".into(),
-            scope: OutboundScope::Channel,
-            target: "repo:acme/web".into(),
-            summary: "open pr".into(),
-            agent_id: "agent-downgraded".into(),
-            project: String::new(),
-            at: 1,
-            release_at: 1,
-        },
-        arguments: json!({ "title": "Ship fix" }),
-        caller_agent: real_caller.agent.clone(),
-    });
-
     // Initially contributor: passes viewer guard inside run_agent_tool.
     let before = as_caller(
         real_caller.clone(),
@@ -1203,32 +1163,5 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
     assert!(
         settle_direct_err.contains("read-only") && settle_direct_err.contains(work_hint),
         "unexpected settle_with_edits (direct) error: {settle_direct_err}"
-    );
-
-    // 3d. `attention_calls::release_bundle` uses raw `bundle.shown.agent_id` ahead of `@Hana`.
-    let release_err = attention_calls::release_bundle(
-        &core,
-        ReleaseBundleParams {
-            id: "bundle-release-downgraded".into(),
-            discard: false,
-        },
-    )
-    .await
-    .expect_err("downgraded viewer must be blocked in release_bundle")
-    .message;
-    assert!(
-        release_err.contains("read-only") && release_err.contains(work_hint),
-        "unexpected release_bundle error: {release_err}"
-    );
-
-    // 3e. `attention_calls::flush_due_bundles` discards RBAC-refused due bundles instead of
-    //     deferring them in an indefinite 60s retry loop.
-    let flushed = attention_calls::flush_due_bundles(&core).await;
-    assert_eq!(flushed, 0);
-    assert!(
-        core.attention()
-            .get_bundle("bundle-flush-downgraded")
-            .is_none(),
-        "RBAC-refused due bundle must be removed/discarded, not deferred for retry"
     );
 }

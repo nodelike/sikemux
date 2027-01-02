@@ -6,53 +6,9 @@ fn kernel() -> AttentionKernel {
 }
 
 #[test]
-fn pattern_match_score_matches_per_channel_and_per_recipient_rules() {
+fn dev_or_ops_plugin_matching_strips_prefixes() {
     assert!(is_dev_or_ops_plugin("mcp.confluence"));
     assert!(is_dev_or_ops_plugin("confluence"));
-
-    let slack_target = "channel:mcp.slack:#alerts-prod";
-    let wildcard = pattern_match_score("slack:*", "mcp.slack", slack_target).unwrap();
-    let prefix = pattern_match_score("slack:#alerts*", "mcp.slack", slack_target).unwrap();
-    let exact = pattern_match_score("slack:#alerts-prod", "mcp.slack", slack_target).unwrap();
-    assert!(exact > prefix && prefix > wildcard);
-    assert!(pattern_match_score("slack:#other", "mcp.slack", slack_target).is_none());
-
-    let gmail_target = "recipient:mcp.gmail:abc123def456";
-    let email_wild = pattern_match_score("email:*", "mcp.gmail", gmail_target).unwrap();
-    let email_exact = pattern_match_score("email:abc123def456", "mcp.gmail", gmail_target).unwrap();
-    let gmail_exact = pattern_match_score("gmail:abc123def456", "mcp.gmail", gmail_target).unwrap();
-    assert!(email_exact > email_wild);
-    assert!(gmail_exact > email_wild);
-}
-
-#[test]
-fn bundle_helpers_keep_until_removed_and_report_due() {
-    let attention = kernel();
-    let shown = BundledOutbound {
-        id: "b1".into(),
-        plugin: "mcp.slack".into(),
-        tool: "slack_send_message".into(),
-        scope: OutboundScope::Channel,
-        target: "channel:mcp.slack:#general".into(),
-        summary: "hello".into(),
-        agent_id: "a1".into(),
-        project: "/repo".into(),
-        at: 1000,
-        release_at: 2000,
-    };
-    attention.queue_bundle(StoredBundle {
-        shown,
-        arguments: serde_json::json!({ "channel": "#general", "text": "hello" }),
-        caller_agent: Some("@Agent".into()),
-    });
-    assert!(attention.get_bundle("b1").is_some());
-    assert!(attention.due_bundles(1500).is_empty());
-    assert_eq!(attention.due_bundles(2000).len(), 1);
-    attention.defer_bundle("b1", 5000);
-    assert!(attention.due_bundles(2000).is_empty());
-    assert_eq!(attention.next_bundle_release_at(), Some(5000));
-    assert!(attention.remove_bundle("b1").is_some());
-    assert!(attention.get_bundle("b1").is_none());
 }
 
 #[test]
@@ -94,39 +50,4 @@ fn taste_asks_deliver_immediately_until_daily_cap_or_batch_all_mode() {
     assert_eq!(lane_batched, AttentionLane::DecisionDeck);
     assert!(release_batched.is_some());
     assert!(!attention.allows_push(&call, 0, now));
-}
-
-#[test]
-fn outbound_budget_is_retired_and_allows_outbound_sends() {
-    let dir = tempfile::tempdir().unwrap();
-    let activity = Arc::new(ActivityLog::new(None));
-    let attention = AttentionKernel::new(Some(dir.path()), Arc::clone(&activity));
-    let now = 1_700_000_000_000u64;
-    let cand = OutboundCandidate {
-        plugin: "mcp.gmail".into(),
-        tool: "gmail_send_email".into(),
-        scope: OutboundScope::Recipient,
-        target: "recipient:mcp.gmail:abc123def456".into(),
-        display_target: "mcp.gmail recipient (example.com)".into(),
-        summary: "hello".into(),
-        agent_id: "a1".into(),
-        project: "/repo".into(),
-    };
-    assert!(!attention.policy().outbound_budget_enabled);
-    assert!(attention.policy().outbound_rules.is_empty());
-    for i in 0..5 {
-        attention.record_send(OutboundSendRecord {
-            at: now + i * 1000,
-            plugin: cand.plugin.clone(),
-            tool: cand.tool.clone(),
-            scope: cand.scope,
-            target: cand.target.clone(),
-            agent_id: cand.agent_id.clone(),
-            project: cand.project.clone(),
-        });
-    }
-    assert!(matches!(
-        attention.check_outbound(&cand, now + 10_000),
-        OutboundDecision::Allow
-    ));
 }

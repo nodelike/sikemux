@@ -286,8 +286,6 @@ pub(super) fn ended_unused() -> CallOutcome {
 pub const ACCOUNT_REFUSED: &str = "account-refused:";
 /// The start of the key of a call Sikemux raises for an entry waiting on an org's list.
 pub const ORG_WAITING: &str = "org-waiting:";
-/// The start of the key of a call Sikemux raises for a teammate's first ask request.
-pub const TEAMMATE_TRUST: &str = "teammate-trust:";
 /// The start of the key of a call Sikemux raises for an artifact, chat, or screenshot shared by a teammate.
 pub const TEAMMATE_SHARE: &str = "teammate-share:";
 /// The start of the key of a call Sikemux raises for a work request from a teammate.

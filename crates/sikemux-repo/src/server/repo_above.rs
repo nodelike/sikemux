@@ -164,8 +164,6 @@ pub struct RepoAbove {
     pub accounts_call_answered: for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str) -> Doing<'a, ()>,
     /// The person kept or dropped an entry waiting on an org's list, keyed `key`.
     pub memory_call_answered: fn(&Arc<Core>, &PersonCall, &str),
-    /// The person allowed or declined a teammate's first ask request, keyed `key`.
-    pub teammate_trust_call_answered: fn(&Arc<Core>, &PersonCall, &str),
     /// The person triaged a teammate's work request (Research / Build / Discard), keyed `key`.
     pub teammate_work_request_answered:
         for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str, Option<String>) -> Doing<'a, ()>,

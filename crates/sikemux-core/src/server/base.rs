@@ -751,7 +751,6 @@ pub(super) fn repo_above() -> RepoAbove {
             Box::pin(account_calls::answered(core, call, key))
         },
         memory_call_answered: super::memory::waiting_answered,
-        teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
         teammate_work_request_answered: |core, call, key, typed| {
             Box::pin(super::work_ledger::work_request_call_answered(
                 core, call, key, typed,

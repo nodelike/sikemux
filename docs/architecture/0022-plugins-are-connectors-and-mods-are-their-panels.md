@@ -16,12 +16,13 @@ background, and each had to be ported to GPUI.
 - **A plugin draws nothing in the app.** It is a connector: a sign-in in Settings →
   Connectors, the methods its manifest declares, and the agent tools it offers. The local
   Git pane stays, because it reads the repository rather than a code host.
-- **A panel for a service is a mod.** A mod is a web page in the person's mods folder. It
-  reads connector methods through the core's bridge (`crates/sikemux-core/src/server/mods/bridge.rs`),
-  and only those its `mod.json` declares. Writes are declared too and need the person's
-  approval. Credentials stay in the core, so a page only ever sees answers. The page is
-  closed to the network by a Content-Security-Policy the core adds, but for the origins its
-  `mod.json` lists in `connect`, which the person approves with its writes.
+- **A panel for a service was originally a mod** (user mods and their bridge were later
+  retired in the Work OS Final Reset; compiled-in connector plugins remain below). A mod was a
+  web page in the person's mods folder that read connector methods through the core's bridge,
+  and only those its `mod.json` declared. Writes were declared too and needed the person's
+  approval. Credentials stay in the core, so a page only ever saw answers. The page was
+  closed to the network by a Content-Security-Policy the core added, except for the origins its
+  `mod.json` listed in `connect`, which the person approved with its writes.
 - **There is no marketplace and no third-party plugin loading.** Every plugin is written in
   this repository, as a crate in `plugins/<name>` behind a Cargo feature of the same name on
   `sikemux-host`. People turn plugins off in the app.

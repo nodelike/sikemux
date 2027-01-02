@@ -380,8 +380,6 @@ pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    super::approvals::prune_dropped_holds(core);
-    super::attention_calls::maybe_spawn_due_flush(core);
     let params = &request.params;
     let name = params
         .get("tool")

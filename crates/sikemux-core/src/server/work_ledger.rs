@@ -467,55 +467,6 @@ impl WorkLedger {
             .collect()
     }
 
-    /// Returns all synced `A2aMessage` events for `thread_id` (ordered by `seq`) so
-    /// `peer_a2a::thread_feed` can render the canonical encrypted conversation history.
-    pub(crate) fn a2a_events_for_thread(
-        &self,
-        scope_id: &str,
-        work_id: Option<&str>,
-        thread_id: &str,
-    ) -> Vec<SyncedWorkEvent> {
-        let state = self.state.locked();
-        let mut events: Vec<SyncedWorkEvent> = Vec::new();
-        if let Some(wid) = work_id {
-            if let Some(item) = state.items.get(wid) {
-                for ev in &item.events {
-                    if ev.body.kind == WorkLedgerEventKind::A2aMessage
-                        && ev
-                            .body
-                            .a2a_thread_id
-                            .as_deref()
-                            .unwrap_or(item.work_id.as_str())
-                            == thread_id
-                    {
-                        events.push(ev.clone());
-                    }
-                }
-            }
-        }
-        if events.is_empty() {
-            for item in state.items.values() {
-                if !scope_id.is_empty() && item.scope_id != scope_id {
-                    continue;
-                }
-                for ev in &item.events {
-                    if ev.body.kind == WorkLedgerEventKind::A2aMessage
-                        && ev
-                            .body
-                            .a2a_thread_id
-                            .as_deref()
-                            .unwrap_or(item.work_id.as_str())
-                            == thread_id
-                    {
-                        events.push(ev.clone());
-                    }
-                }
-            }
-        }
-        events.sort_by_key(|ev| ev.seq);
-        events
-    }
-
     #[cfg(test)]
     pub(crate) fn last_reconciled_a2a_seq(&self, work_id: &str) -> u64 {
         self.state
@@ -1490,20 +1441,6 @@ fn active_scopes_for_server(core: &Core, server_id: &ServerId) -> Vec<String> {
     scopes
 }
 
-fn clamp_a2a_trust_level(
-    level: sikemux_view::peer_a2a::A2ATrustLevel,
-    ceiling: sikemux_drivers::policy::A2ATrustCeiling,
-) -> sikemux_view::peer_a2a::A2ATrustLevel {
-    use sikemux_drivers::policy::A2ATrustCeiling;
-    use sikemux_view::peer_a2a::A2ATrustLevel;
-    let max_level = match ceiling {
-        A2ATrustCeiling::PullOnly => A2ATrustLevel::PullOnly,
-        A2ATrustCeiling::DirectChief => A2ATrustLevel::DirectChief,
-        A2ATrustCeiling::DirectWorker => A2ATrustLevel::DirectWorker,
-    };
-    level.min(max_level)
-}
-
 fn call_option_id(label: &str, idx: usize) -> String {
     let mut slug = String::with_capacity(label.len());
     let mut prev_sep = false;
@@ -2085,9 +2022,10 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
     }
 
     // 3) Process unseen inbound same-org `A2aMessage` events addressed to us, enforcing
-    //    swarm safety, org policy, per-teammate trust posture, loop-breaker, and ExternalChatTaint.
+    //    swarm safety, org policy, loop-breaker, and ExternalChatTaint (same-org auto-trusted).
     if let Some(me) = my_member.as_deref() {
-        use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
+        use sikemux_drivers::policy::A2ATrustCeiling;
+        use sikemux_view::peer_a2a::A2ATrustLevel;
         if super::swarm_safety::is_a2a_blocked(core) {
             return;
         }
@@ -2105,6 +2043,11 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
             .as_ref()
             .map(sikemux_drivers::policy::OrgAutonomyPolicy::effective_a2a_max_trust)
             .unwrap_or_default();
+        let effective_level = match org_ceiling {
+            A2ATrustCeiling::PullOnly => A2ATrustLevel::PullOnly,
+            A2ATrustCeiling::DirectChief => A2ATrustLevel::DirectChief,
+            A2ATrustCeiling::DirectWorker => A2ATrustLevel::DirectWorker,
+        };
         let org_max_hops = org_policy.as_ref().and_then(|p| p.a2a_max_hops);
         let org_max_turns = org_policy.as_ref().and_then(|p| p.a2a_max_turns);
 
@@ -2119,23 +2062,16 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
         let mut ordered_events: Vec<&SyncedWorkEvent> = item.events.iter().collect();
         ordered_events.sort_by_key(|ev| ev.seq);
 
-        let mut has_deferred = false;
-        let mark_reconciled = |ev_seq: u64,
-                               has_deferred: bool,
-                               high_water: &mut u64,
-                               reconciled_above: &mut BTreeSet<u64>| {
-            if has_deferred {
-                reconciled_above.insert(ev_seq);
-            } else {
+        let mark_reconciled =
+            |ev_seq: u64, high_water: &mut u64, reconciled_above: &mut BTreeSet<u64>| {
                 *high_water = (*high_water).max(ev_seq);
                 reconciled_above.retain(|&seq| seq > *high_water);
-            }
-            core.peer().ledger.record_reconciled_a2a_progress(
-                &item.work_id,
-                *high_water,
-                reconciled_above,
-            );
-        };
+                core.peer().ledger.record_reconciled_a2a_progress(
+                    &item.work_id,
+                    *high_water,
+                    reconciled_above,
+                );
+            };
 
         for ev in ordered_events {
             // Never reconcile or advance past the highest contiguous synced sequence.
@@ -2146,13 +2082,11 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 continue;
             }
             if reconciled_above.contains(&ev.seq) {
-                if !has_deferred {
-                    mark_reconciled(ev.seq, false, &mut high_water, &mut reconciled_above);
-                }
+                mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                 continue;
             }
             if ev.body.kind != WorkLedgerEventKind::A2aMessage {
-                mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
+                mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                 continue;
             }
 
@@ -2163,25 +2097,20 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 ev.actor_device_id.as_deref(),
             ) {
                 Some(AuthenticatedEventActor::SelfActor) => {
-                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
+                    mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                     continue;
                 }
                 Some(AuthenticatedEventActor::Member(member)) => {
                     if member != ev.body.actor.member_id {
                         // Fail closed: ciphertext claimed a different OrgMemberId than the
                         // server-authenticated actor.
-                        mark_reconciled(
-                            ev.seq,
-                            has_deferred,
-                            &mut high_water,
-                            &mut reconciled_above,
-                        );
+                        mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                         continue;
                     }
                     member
                 }
                 None => {
-                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
+                    mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                     continue;
                 }
             };
@@ -2194,7 +2123,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                     .is_some_and(|owner| owner.member_id == me),
             };
             if !addressed_to_me {
-                mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
+                mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
                 continue;
             }
             let body_text = ev
@@ -2203,37 +2132,7 @@ pub(crate) async fn reconcile_synced_item_into_core(core: &Arc<Core>, item: &Syn
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&ev.body.summary);
-            let posture = core
-                .harness()
-                .mailbox
-                .asks
-                .teammates
-                .posture_for(&item.body.org_id, &auth_member);
-            let effective_level = match posture {
-                Some(A2ATrustPosture::Allowed { level }) => {
-                    clamp_a2a_trust_level(level, org_ceiling)
-                }
-                Some(A2ATrustPosture::Revoked) => {
-                    mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
-                    continue;
-                }
-                None => {
-                    super::teammate_asks::note_pending_a2a(
-                        core,
-                        &item.body.org_id,
-                        &auth_member,
-                        &ev.body.actor.name,
-                        body_text,
-                    );
-                    has_deferred = true;
-                    continue;
-                }
-                Some(A2ATrustPosture::Pending | A2ATrustPosture::Paused) => {
-                    has_deferred = true;
-                    continue;
-                }
-            };
-            mark_reconciled(ev.seq, has_deferred, &mut high_water, &mut reconciled_above);
+            mark_reconciled(ev.seq, &mut high_water, &mut reconciled_above);
             let thread_id = ev
                 .body
                 .a2a_thread_id
@@ -4357,30 +4256,6 @@ fn resolve_authenticated_event_actor(
         });
     }
     None
-}
-
-/// Classifies an A2A event for `peer_a2a::thread_feed`: returns `Some(true)` if authenticated as
-/// `expected_peer_member`, `Some(false)` if authenticated as self, or `None` if spoofed/foreign.
-pub(crate) fn authenticated_a2a_event_is_from_peer(
-    core: &Core,
-    org_id: &str,
-    expected_peer_member: &str,
-    ev: &SyncedWorkEvent,
-) -> Option<bool> {
-    match resolve_authenticated_event_actor(
-        core,
-        org_id,
-        &ev.actor_user_id,
-        ev.actor_device_id.as_deref(),
-    ) {
-        Some(AuthenticatedEventActor::SelfActor) => Some(false),
-        Some(AuthenticatedEventActor::Member(member))
-            if member == expected_peer_member && member == ev.body.actor.member_id =>
-        {
-            Some(true)
-        }
-        _ => None,
-    }
 }
 
 fn my_member_id_for_org(core: &Core, org_id: &str) -> Option<String> {

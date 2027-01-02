@@ -11,7 +11,7 @@ use sikemux_wire::protocol::{AgentStatus, ErrorKind};
 
 use super::{
     attached, client_of, gone, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
-    NOT_A_CLIENT, ORG_PROJECT_REQUEST, ORG_WAITING, TEAMMATE_TRUST, TEAMMATE_WORK_REQUEST,
+    NOT_A_CLIENT, ORG_PROJECT_REQUEST, ORG_WAITING, TEAMMATE_WORK_REQUEST,
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
@@ -335,12 +335,6 @@ pub(super) async fn deliver(
         {
             let key = key_of(core, &call.id).unwrap_or_default();
             (core.repo_above().memory_call_answered)(core, call, &key);
-        }
-        Source::Raised
-            if key_of(core, &call.id).is_some_and(|key| key.starts_with(TEAMMATE_TRUST)) =>
-        {
-            let key = key_of(core, &call.id).unwrap_or_default();
-            (core.repo_above().teammate_trust_call_answered)(core, call, &key);
         }
         Source::Raised
             if key_of(core, &call.id).is_some_and(|key| key.starts_with(TEAMMATE_WORK_REQUEST)) =>

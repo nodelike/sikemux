@@ -21,9 +21,9 @@ use super::shares;
 
 pub(crate) use ask::with_teammates;
 pub(crate) use directory::{
-    connected_org, folder_snapshot, heed_asking, heed_asking_sync, hosts_for_member,
-    is_member_online, member_teammate, online_members, org_member, resolve_teammate, tasks,
-    teammate_hint, teammate_of_host, teammates_of, teammates_summary, TeammateLookup,
+    connected_org, folder_snapshot, heed_asking_sync, hosts_for_member, is_member_online,
+    member_teammate, online_members, org_member, resolve_teammate, tasks, teammate_hint,
+    teammate_of_host, teammates_of, teammates_summary, TeammateLookup,
 };
 #[cfg(test)]
 use directory::{shared_folder, TeammateStatus};

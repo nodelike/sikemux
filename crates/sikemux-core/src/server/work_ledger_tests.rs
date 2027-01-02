@@ -729,14 +729,11 @@ async fn p1_4_sync_scope_paginates_over_100_items_and_holds_cursor_on_partial_fa
 }
 
 #[tokio::test]
-async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
+async fn p0_5_inbound_a2a_auto_trusts_same_org_and_records_thread() {
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
     use crate::server::parts::Parts;
     use crate::server::ServerCore;
-    use sikemux_calls::peer_a2a::{
-        A2AThreadFeedParams, A2AThreadsParams, SetTeammateA2ATrustParams,
-    };
-    use sikemux_view::peer_a2a::{A2AThreadState, A2ATrustLevel, A2ATrustPosture};
+    use sikemux_view::peer_a2a::A2AThreadState;
     use sikemux_wire::protocol::BuildIdentity;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -844,48 +841,17 @@ async fn p0_5_inbound_a2a_enforces_trust_and_projects_into_thread_feed() {
     .await
     .unwrap();
 
-    // 1) Before Alice is trusted, inbound A2A event MUST be blocked (no thread created).
-    reconcile_synced_item_into_core(&core, &bob_synced).await;
-    assert!(
-        crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default()).is_empty(),
-        "untrusted peer A2A message must not create a thread or deliver"
-    );
-
-    // 2) Grant Alice `Allowed { DirectChief }` posture and re-reconcile.
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_alice".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Alice".into()),
-        },
-    )
-    .await
-    .unwrap();
+    // Same-org teammates are auto-trusted: reconciling records the inbound thread directly.
     reconcile_synced_item_into_core(&core, &bob_synced).await;
 
-    let threads = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default());
-    assert_eq!(threads.len(), 1);
-    assert_eq!(threads[0].thread_id, "a2a-thread-1");
-    assert_eq!(threads[0].state, A2AThreadState::Active);
-    assert_eq!(threads[0].turns_seen, 1);
-
-    // 3) `peer_a2a::thread_feed` MUST project the synced `A2aMessage` into `rows`.
-    let feed = crate::server::peer_a2a::thread_feed(
-        &core,
-        A2AThreadFeedParams {
-            thread_id: "a2a-thread-1".into(),
-            before: None,
-            turns: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(feed.rows.len(), 1);
-    assert_eq!(feed.rows[0].id, "evt_a2a_1");
-    assert!(!feed.running);
+    let thread = core
+        .peer()
+        .a2a
+        .thread_record("a2a-thread-1")
+        .expect("same-org inbound A2A thread recorded");
+    assert_eq!(thread.thread_id, "a2a-thread-1");
+    assert_eq!(thread.state, A2AThreadState::Active);
+    assert_eq!(thread.turns_seen, 1);
 }
 
 #[tokio::test]
@@ -1054,10 +1020,6 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
     use crate::server::parts::Parts;
     use crate::server::ServerCore;
-    use sikemux_calls::peer_a2a::{
-        A2AThreadFeedParams, A2AThreadsParams, SetTeammateA2ATrustParams,
-    };
-    use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
     use sikemux_wire::protocol::BuildIdentity;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1097,32 +1059,6 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
             pending_repo_requests: None,
         }],
     });
-
-    // Trust Alice, deny Evil.
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_alice".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Alice".into()),
-        },
-    )
-    .await
-    .unwrap();
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_evil".into(),
-            posture: A2ATrustPosture::Revoked,
-            name: Some("Evil".into()),
-        },
-    )
-    .await
-    .unwrap();
 
     let scope = "org:org_acme";
     let server = MockWorkLedgerServer::new();
@@ -1191,11 +1127,11 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
     reconcile_synced_item_into_core(&core, &synced).await;
 
     assert!(
-        crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default()).is_empty(),
+        core.peer().a2a.thread_record("a2a-spoof-thread").is_none(),
         "spoofed actor_member_id mismatching server-authenticated actor MUST be dropped fail-closed"
     );
 
-    // 2) Legitimate Alice message succeeds, while Evil's earlier spoofed event is filtered from thread_feed.
+    // 2) Legitimate Alice message succeeds.
     let legit_ev = WorkLedgerEventBody {
         schema_version: 1,
         kind: WorkLedgerEventKind::A2aMessage,
@@ -1244,17 +1180,13 @@ async fn p0_a_spoofed_a2a_sender_org_mismatch_and_thread_hijack_fail_closed() {
     .unwrap();
     reconcile_synced_item_into_core(&core, &synced2).await;
 
-    let feed = crate::server::peer_a2a::thread_feed(
-        &core,
-        A2AThreadFeedParams {
-            thread_id: "a2a-spoof-thread".into(),
-            before: None,
-            turns: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(feed.rows.len(), 1);
-    assert_eq!(feed.rows[0].id, "evt_legit_alice");
+    let thread = core
+        .peer()
+        .a2a
+        .thread_record("a2a-spoof-thread")
+        .expect("legitimate Alice message creates thread");
+    assert_eq!(thread.peer_member, "mem_alice");
+    assert_eq!(thread.turns_seen, 1);
 
     // 3) Cross-scope / cross-peer `thread_id` hijack attempt in `record_inbound_received` fails.
     assert!(crate::server::peer_a2a::record_inbound_received(
@@ -1451,8 +1383,7 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
     use crate::server::parts::Parts;
     use crate::server::ServerCore;
-    use sikemux_calls::peer_a2a::{A2AThreadsParams, SetTeammateA2ATrustParams};
-    use sikemux_view::peer_a2a::{A2AThreadState, A2ATrustLevel, A2ATrustPosture};
+    use sikemux_view::peer_a2a::A2AThreadState;
     use sikemux_wire::protocol::BuildIdentity;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1540,9 +1471,10 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
         .is_err(),
         "inbound turn 256 MUST trip at DEFAULT_MAX_TURNS = 255"
     );
-    let paused = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
-        .into_iter()
-        .find(|t| t.thread_id == "a2a-255-cap")
+    let paused = core
+        .peer()
+        .a2a
+        .thread_record("a2a-255-cap")
         .expect("thread exists");
     assert_eq!(paused.state, A2AThreadState::Paused);
 
@@ -1606,20 +1538,6 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
     );
 
     // 3) Monotonic `last_reconciled_a2a_seq` prevents replay permanently and survives `upsert_item`.
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_alice".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Alice".into()),
-        },
-    )
-    .await
-    .unwrap();
-
     let scope = "org:org_acme";
     let server = MockWorkLedgerServer::new();
     server.grant_scope(scope, 1, &["user_alice", "user_bob"]);
@@ -1698,288 +1616,15 @@ async fn p1_b_loop_breaker_255_cap_policy_clamping_and_monotonic_a2a_seq() {
         hw
     );
     reconcile_synced_item_into_core(&core, &fresh_zero).await;
-    let mono_thread = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
-        .into_iter()
-        .find(|t| t.thread_id == "a2a-monotonic-1")
+    let mono_thread = core
+        .peer()
+        .a2a
+        .thread_record("a2a-monotonic-1")
         .expect("monotonic thread");
     assert_eq!(
         mono_thread.turns_seen, 1,
         "re-reconciling MUST NOT replay seq <= last_reconciled_a2a_seq"
     );
-}
-
-#[tokio::test]
-async fn p1_1_deferred_a2a_does_not_lose_events_or_double_deliver() {
-    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
-    use crate::server::parts::Parts;
-    use crate::server::ServerCore;
-    use sikemux_calls::peer_a2a::{A2AThreadsParams, SetTeammateA2ATrustParams};
-    use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
-    use sikemux_wire::protocol::BuildIdentity;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let core = Core::new(BuildIdentity::default(), Some(tmp.path())).expect("core");
-    core.peer().set_registry_for_test(ShareRegistry {
-        orgs: vec![OrgShareList {
-            org: "org_acme".into(),
-            members: vec![
-                ShareMember {
-                    id: "mem_bob".into(),
-                    name: "Bob".into(),
-                    image_url: None,
-                    you: true,
-                    online: Some(true),
-                    hosts: Some(vec!["dev_bob".into()]),
-                },
-                ShareMember {
-                    id: "mem_carol".into(),
-                    name: "Carol".into(),
-                    image_url: None,
-                    you: false,
-                    online: Some(true),
-                    hosts: Some(vec!["dev_carol".into()]),
-                },
-                ShareMember {
-                    id: "mem_alice".into(),
-                    name: "Alice".into(),
-                    image_url: None,
-                    you: false,
-                    online: Some(true),
-                    hosts: Some(vec!["dev_alice".into()]),
-                },
-            ],
-            shares: vec![],
-            mine: vec![],
-            allowed_repos: None,
-            pending_repo_requests: None,
-        }],
-    });
-
-    // Approve Alice, leave Carol Pending.
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_alice".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Alice".into()),
-        },
-    )
-    .await
-    .unwrap();
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_carol".into(),
-            posture: A2ATrustPosture::Pending,
-            name: Some("Carol".into()),
-        },
-    )
-    .await
-    .unwrap();
-
-    let scope = "org:org_acme";
-    let server = MockWorkLedgerServer::new();
-    server.grant_scope(scope, 1, &["user_alice", "user_bob", "user_carol"]);
-    let alice_api = server.client_for("user_alice", Some("dev_alice"));
-    let carol_api = server.client_for("user_carol", Some("dev_carol"));
-    let bob_api = server.client_for("user_bob", Some("dev_bob"));
-    let keys = TestScopeKeys::new(scope, 1, [0x55u8; 32]);
-    let peer_ledger = WorkLedger::new(None);
-
-    let mut body = sample_body(scope, "Deferred watermark check");
-    body.decisions.clear();
-    let created = create_canonical_work(&alice_api, &keys, &peer_ledger, "cloud", scope, body)
-        .await
-        .unwrap();
-
-    // seq = 2: Pending Carol sends A2aMessage to Bob.
-    let carol_ev = WorkLedgerEventBody {
-        schema_version: 1,
-        kind: WorkLedgerEventKind::A2aMessage,
-        actor: WorkActor {
-            member_id: "mem_carol".into(),
-            user_id: Some("user_carol".into()),
-            name: "Carol".into(),
-            agent: Some("Chief".into()),
-        },
-        summary: "From Pending Carol".into(),
-        text: Some("From Pending Carol".into()),
-        status: None,
-        decision_id: None,
-        answer_label: None,
-        answer_note: None,
-        deliverable: None,
-        a2a_thread_id: Some("a2a-carol-seq2".into()),
-        a2a_to_member: Some("mem_bob".into()),
-        a2a_to_agent: None,
-        a2a_hop: Some(1),
-        a2a_turn: Some(1),
-        a2a_max_hops: Some(10),
-        a2a_max_turns: Some(10),
-        created_at_ms: 1_700_000_400_000,
-    };
-    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
-        &carol_api,
-        &keys,
-        &peer_ledger,
-        "cloud",
-        &created.work_id,
-        Some("evt_carol_seq2".into()),
-        carol_ev,
-        None,
-    )
-    .await
-    .unwrap();
-
-    // seq = 3: Allowed Alice sends A2aMessage to Bob.
-    let alice_ev = WorkLedgerEventBody {
-        schema_version: 1,
-        kind: WorkLedgerEventKind::A2aMessage,
-        actor: WorkActor {
-            member_id: "mem_alice".into(),
-            user_id: Some("user_alice".into()),
-            name: "Alice".into(),
-            agent: Some("Chief".into()),
-        },
-        summary: "From Allowed Alice".into(),
-        text: Some("From Allowed Alice".into()),
-        status: None,
-        decision_id: None,
-        answer_label: None,
-        answer_note: None,
-        deliverable: None,
-        a2a_thread_id: Some("a2a-alice-seq3".into()),
-        a2a_to_member: Some("mem_bob".into()),
-        a2a_to_agent: None,
-        a2a_hop: Some(1),
-        a2a_turn: Some(1),
-        a2a_max_hops: Some(10),
-        a2a_max_turns: Some(10),
-        created_at_ms: 1_700_000_401_000,
-    };
-    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
-        &alice_api,
-        &keys,
-        &peer_ledger,
-        "cloud",
-        &created.work_id,
-        Some("evt_alice_seq3".into()),
-        alice_ev,
-        None,
-    )
-    .await
-    .unwrap();
-
-    // seq = 4: SelfActor (Bob) sends A2aMessage.
-    let bob_ev = WorkLedgerEventBody {
-        schema_version: 1,
-        kind: WorkLedgerEventKind::A2aMessage,
-        actor: WorkActor {
-            member_id: "mem_bob".into(),
-            user_id: Some("user_bob".into()),
-            name: "Bob".into(),
-            agent: Some("Chief".into()),
-        },
-        summary: "From Self Bob".into(),
-        text: Some("From Self Bob".into()),
-        status: None,
-        decision_id: None,
-        answer_label: None,
-        answer_note: None,
-        deliverable: None,
-        a2a_thread_id: Some("a2a-alice-seq3".into()),
-        a2a_to_member: Some("mem_alice".into()),
-        a2a_to_agent: None,
-        a2a_hop: Some(2),
-        a2a_turn: Some(2),
-        a2a_max_hops: Some(10),
-        a2a_max_turns: Some(10),
-        created_at_ms: 1_700_000_402_000,
-    };
-    append_canonical_event::<fn(&mut WorkLedgerItemBody)>(
-        &bob_api,
-        &keys,
-        &peer_ledger,
-        "cloud",
-        &created.work_id,
-        Some("evt_bob_seq4".into()),
-        bob_ev,
-        None,
-    )
-    .await
-    .unwrap();
-
-    let synced = sync_item_and_events(
-        &bob_api,
-        &keys,
-        &core.peer().ledger,
-        "cloud",
-        &created.work_id,
-    )
-    .await
-    .unwrap();
-
-    // Pass 1: Carol (seq 2) is Pending; Alice (seq 3) is delivered once; contiguous watermark stays at 1.
-    reconcile_synced_item_into_core(&core, &synced).await;
-    let (hw1, above1) = core.peer().ledger.reconciled_a2a_state(&created.work_id);
-    assert_eq!(hw1, 1, "watermark MUST NOT advance past deferred seq=2");
-    assert!(above1.contains(&3) && above1.contains(&4));
-
-    let threads1 = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default());
-    assert_eq!(threads1.len(), 1);
-    assert_eq!(threads1[0].thread_id, "a2a-alice-seq3");
-    assert_eq!(threads1[0].turns_seen, 1);
-
-    // Pass 2 (still before Carol approved): Alice's seq=3 MUST NOT double-deliver.
-    let synced_again = core.peer().ledger.get_item(&created.work_id).unwrap();
-    reconcile_synced_item_into_core(&core, &synced_again).await;
-    let alice_t = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
-        .into_iter()
-        .find(|t| t.thread_id == "a2a-alice-seq3")
-        .unwrap();
-    assert_eq!(
-        alice_t.turns_seen, 1,
-        "seq=3 MUST NOT double-deliver on repeated reconcile while seq=2 is deferred"
-    );
-
-    // Pass 3: Approve Carol -> Carol's seq=2 IS delivered, Alice's seq=3 is STILL turns_seen=1,
-    // and contiguous watermark advances cleanly to 4 with empty above_watermark set.
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_carol".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Carol".into()),
-        },
-    )
-    .await
-    .unwrap();
-    reconcile_synced_item_into_core(&core, &synced_again).await;
-
-    let threads3 = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default());
-    let carol_t = threads3
-        .iter()
-        .find(|t| t.thread_id == "a2a-carol-seq2")
-        .expect("deferred seq=2 MUST be delivered once Carol is approved");
-    assert_eq!(carol_t.turns_seen, 1);
-    let alice_t3 = threads3
-        .iter()
-        .find(|t| t.thread_id == "a2a-alice-seq3")
-        .unwrap();
-    assert_eq!(
-        alice_t3.turns_seen, 1,
-        "seq=3 MUST NOT double-deliver after seq=2 clears"
-    );
-    let (hw3, above3) = core.peer().ledger.reconciled_a2a_state(&created.work_id);
-    assert_eq!(hw3, 4);
-    assert!(above3.is_empty());
 }
 
 #[tokio::test]
@@ -1995,10 +1640,8 @@ async fn p1_2_concurrent_append_gap_keeps_contiguous_last_synced_seq_and_deliver
         WorkLedgerItem, WorkLedgerItemCreateRequest, WorkLedgerItemListResponse,
         WorkLedgerItemUpdateRequest, WorkLedgerListQuery,
     };
-    use sikemux_calls::peer_a2a::{A2AThreadsParams, SetTeammateA2ATrustParams};
     use sikemux_remote::server::work_ledger::client::WorkLedgerFuture;
     use sikemux_remote::server::work_ledger::{WorkLedgerApi, WorkLedgerClientError};
-    use sikemux_view::peer_a2a::{A2ATrustLevel, A2ATrustPosture};
     use sikemux_wire::protocol::BuildIdentity;
 
     struct FlakyListEventsApi<T> {
@@ -2083,19 +1726,6 @@ async fn p1_2_concurrent_append_gap_keeps_contiguous_last_synced_seq_and_deliver
             pending_repo_requests: None,
         }],
     });
-    crate::server::teammate_asks::set_a2a_trust_rpc(
-        &core,
-        SetTeammateA2ATrustParams {
-            org_id: "org_acme".into(),
-            member: "mem_alice".into(),
-            posture: A2ATrustPosture::Allowed {
-                level: A2ATrustLevel::DirectChief,
-            },
-            name: Some("Alice".into()),
-        },
-    )
-    .await
-    .unwrap();
 
     let scope = "org:org_acme";
     let server = MockWorkLedgerServer::new();
@@ -2233,9 +1863,10 @@ async fn p1_2_concurrent_append_gap_keeps_contiguous_last_synced_seq_and_deliver
     assert!(healed.events.iter().any(|e| e.seq == 2));
     reconcile_synced_item_into_core(&core, &healed).await;
 
-    let gap_thread = crate::server::peer_a2a::list_threads(&core, A2AThreadsParams::default())
-        .into_iter()
-        .find(|t| t.thread_id == "a2a-gap-thread")
+    let gap_thread = core
+        .peer()
+        .a2a
+        .thread_record("a2a-gap-thread")
         .expect("missing seq=2 A2A event MUST be delivered once synced");
     assert_eq!(gap_thread.turns_seen, 1);
     assert_eq!(
@@ -2948,13 +2579,12 @@ fn project_single_item_marks_teammate_via_agent_as_teammate_and_self_as_you() {
 }
 
 #[tokio::test]
-async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_notes_pending_a2a() {
+async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_auto_trusts_same_org_a2a()
+{
     use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
     use crate::server::parts::Parts;
-    use crate::server::{person_calls, teammate_asks, ServerCore};
-    use sikemux_calls::peer_a2a::A2ATrustListParams;
+    use crate::server::{person_calls, ServerCore};
     use sikemux_view::calls::{CallWork, WorkStage};
-    use sikemux_view::peer_a2a::A2ATrustPosture;
     use sikemux_wire::protocol::BuildIdentity;
     use std::collections::{BTreeSet, HashSet};
 
@@ -3307,26 +2937,20 @@ async fn reconcile_materializes_html_deliverable_dedups_status_notice_and_notes_
     };
     reconcile_synced_item_into_core(&core, &a2a_item).await;
 
-    let trust_entries = teammate_asks::list_a2a_trust(
-        &core,
-        A2ATrustListParams {
-            org_id: Some("org_acme".into()),
-        },
-    )
-    .await
-    .expect("list_a2a_trust");
-    let maya_trust = trust_entries
-        .iter()
-        .find(|entry| entry.member == "mem_maya")
-        .expect("pending A2A entry recorded for Maya");
-    assert_eq!(maya_trust.posture, A2ATrustPosture::Pending);
+    let maya_thread = core
+        .peer()
+        .a2a
+        .thread_record("a2a-pending-thread-1")
+        .expect("same-org A2A thread auto-trusted for Maya");
+    assert_eq!(maya_thread.peer_member, "mem_maya");
+    assert_eq!(maya_thread.turns_seen, 1);
     assert!(
-        maya_trust
-            .first_message_preview
+        maya_thread
+            .last_message
             .as_deref()
             .is_some_and(|p| p.contains("cache TTL")),
-        "pending posture should preserve first message preview: {:?}",
-        maya_trust.first_message_preview
+        "thread should preserve message preview: {:?}",
+        maya_thread.last_message
     );
 }
 
