@@ -375,7 +375,7 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
             continue;
         }
         let call = ask_of(item, &from.calls);
-        let mut shown = of_item(item, call, &holders, from.pages);
+        let mut shown = of_item(item, call, &from.calls, &holders, from.pages);
         shown.asks = asks_of(item, &from.calls);
         if answered {
             shown.state = WorkState::Running;
@@ -451,6 +451,7 @@ fn holders<'a>(from: &Sources<'a>) -> HashMap<u64, Option<&'a str>> {
 fn of_item(
     item: &WorkStreamItem,
     call: Option<&PersonCall>,
+    all_calls: &[&PersonCall],
     holders: &HashMap<u64, Option<&str>>,
     listed_pages: &crate::pages::Pages,
 ) -> WorkItem {
@@ -508,20 +509,42 @@ fn of_item(
         },
         group: item.group.clone(),
         stage: item.stage.clone(),
-        outputs: (item.artifact_ids.iter())
-            .map(|id| {
+        outputs: {
+            let mut outputs: Vec<Output> = Vec::with_capacity(item.artifact_ids.len());
+            for id in &item.artifact_ids {
                 let listed = listed_pages.page(id);
-                Output {
+                let output = Output {
                     page: id.clone(),
                     title: (pages.iter().find(|page| &page.id == id))
                         .map(|page| page.title.clone())
-                        .or_else(|| listed.map(|page| page.title.clone())),
+                        .or_else(|| listed.map(|page| page.title.clone()))
+                        .or_else(|| {
+                            all_calls
+                                .iter()
+                                .flat_map(|call| call.pages())
+                                .find(|page| &page.id == id)
+                                .map(|page| page.title.clone())
+                        }),
                     version: listed.map(|page| page.version),
                     latest: listed_pages.listed_as(id).to_owned(),
                     from: listed.and_then(output_from),
+                };
+                if let Some(existing) = outputs
+                    .iter_mut()
+                    .find(|kept| kept.page == output.page || kept.latest == output.latest)
+                {
+                    let replace = (output.page == output.latest
+                        && existing.page != existing.latest)
+                        || output.version > existing.version;
+                    if replace {
+                        *existing = output;
+                    }
+                } else {
+                    outputs.push(output);
                 }
-            })
-            .collect(),
+            }
+            outputs
+        },
         trail,
         blocker: item.external_blocker.clone(),
         can_check: item.can_check_external(),

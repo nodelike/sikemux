@@ -240,7 +240,8 @@ pub(crate) fn detail_sync(
         });
     let execution_lease = project_info.and_then(|project| project.execution_lease.clone());
 
-    let stream = of_folder_at(core, &folder, now_ms);
+    let folder_calls = calls_for_folder(core, &folder);
+    let stream = of_folder_with_calls(core, &folder, now_ms, folder_calls.clone());
     let work_key = format!("task:{}", params.work_id);
     let mut item = stream
         .items
@@ -286,7 +287,14 @@ pub(crate) fn detail_sync(
         })
         .collect();
 
-    let deliverables = resolve_deliverables(core, &item, pending_ask.as_ref(), &runs, &open_calls);
+    let deliverables = resolve_deliverables(
+        core,
+        &item,
+        pending_ask.as_ref(),
+        &folder_calls,
+        &runs,
+        &open_calls,
+    );
     let activity = fold_activity(&item.baton_history);
 
     let card = (board::project_view(core, &folder).cards.into_iter())
@@ -366,6 +374,7 @@ fn resolve_deliverables(
     core: &Core,
     item: &WorkStreamItem,
     pending_ask: Option<&PersonCall>,
+    folder_calls: &[PersonCall],
     runs: &[sikemux_view::work::WorkRun],
     open_calls: &HashMap<String, PersonCall>,
 ) -> Vec<WorkDeliverableView> {
@@ -383,6 +392,15 @@ fn resolve_deliverables(
             call_titles.insert(page.id.as_str(), page.title.as_str());
             if !page.id.trim().is_empty() && seen.insert(page.id.clone()) {
                 ordered_ids.push(page.id.clone());
+            }
+        }
+    }
+    for call in folder_calls {
+        for page in call.page.iter().chain(call.more_pages.iter()) {
+            if seen.contains(&page.id) && !page.title.trim().is_empty() {
+                call_titles
+                    .entry(page.id.as_str())
+                    .or_insert(page.title.as_str());
             }
         }
     }
@@ -481,16 +499,37 @@ pub(crate) fn build_context(
     }
 }
 
+pub(crate) fn calls_for_folder(core: &Core, folder: &str) -> Vec<PersonCall> {
+    let mut calls: Vec<PersonCall> = super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| call.project == folder)
+        .collect();
+    let mut seen: HashSet<String> = calls.iter().map(|call| call.id.clone()).collect();
+    if let Some(history) = super::person_calls::history(core, folder) {
+        for call in history {
+            if call.state != CallState::Open && seen.insert(call.id.clone()) {
+                calls.push(call);
+            }
+        }
+    }
+    calls
+}
+
 pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
     of_folder_at(core, folder, epoch_ms())
 }
 
 pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStreamView {
-    let calls = super::person_calls::shown(core)
-        .into_iter()
-        .filter(|call| call.state == CallState::Open && call.project == folder)
-        .collect();
+    let calls = calls_for_folder(core, folder);
+    of_folder_with_calls(core, folder, now_ms, calls)
+}
 
+fn of_folder_with_calls(
+    core: &Core,
+    folder: &str,
+    now_ms: u64,
+    calls: Vec<PersonCall>,
+) -> WorkStreamView {
     let teammate_tasks = super::peer::tasks(core, folder);
     let context = build_context(core, folder, now_ms, calls, teammate_tasks);
 

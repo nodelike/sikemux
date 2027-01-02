@@ -5663,6 +5663,7 @@ fn an_artifact_on_the_desk_and_in_the_ask_is_one_artifact_of_the_work() {
         artifact: true,
     };
     let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from(["helper".to_owned()]));
     let card_id = core.boards().state.locked().made(PROJECT).ask(
         "Make cart prices load faster".into(),
         DAY_100,
@@ -5705,4 +5706,360 @@ fn an_artifact_on_the_desk_and_in_the_ask_is_one_artifact_of_the_work() {
     );
     let item = view.find(&format!("task:{card_id}")).unwrap();
     assert_eq!(item.artifact_ids, vec![SHOWN]);
+}
+
+/// Artifacts attached only to an ask must stay on the Work after the ask settles (including once
+/// the Work is Done), without duplicating artifacts also saved on the Work's desk or retaining
+/// artifacts from withdrawn asks.
+#[test]
+fn settled_ask_artifacts_stay_in_work_without_duplicates_and_exclude_withdrawn() {
+    use sikemux_board::server::board::asked::{Asked, Holder};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::calls::{CallAnswer, CallClient, CallOutcome, CallResult};
+    use sikemux_view::goals::DeskPage;
+
+    const DESK_AND_ASK: &str = "caa94d955d1b41af97d9ce4ccf0daba9";
+    const ANSWERED_ONLY: &str = "11111111222222223333333344444444";
+    const HEARD_CLOSED_ONLY: &str = "55555555666666667777777788888888";
+    const WITHDRAWN_ONLY: &str = "99999999aaaaaaaabbbbbbbbcccccccc";
+
+    let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from(["helper".to_owned()]));
+    let card_id = core.boards().state.locked().made(PROJECT).ask(
+        "Ship checkout latency fix".into(),
+        DAY_100,
+        Asked {
+            to: "lead".into(),
+            owners: vec![Holder {
+                agent: "helper".into(),
+                before: None,
+            }],
+            pages: vec![DeskPage {
+                id: "tab-1".to_owned(),
+                title: "Checkout latency report".to_owned(),
+                url: format!(
+                    "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/{DESK_AND_ASK}.html"
+                ),
+                artifact: true,
+            }],
+            ..Asked::default()
+        },
+    );
+
+    let mut answered = sample_call("call-answered", "lead", "Approve cache rollout", DAY_100);
+    answered.task_id = Some(card_id);
+    answered.state = CallState::Answered;
+    answered.answer = Some(CallAnswer {
+        option: Some("approve".to_owned()),
+        options: Vec::new(),
+        note: None,
+        words: None,
+        edited_fields: Vec::new(),
+        by: CallClient::App,
+        at: DAY_100 + 5_000,
+        waited_ms: 5_000,
+    });
+    answered.outcome = Some(CallOutcome {
+        result: CallResult::Heard,
+        healthy: None,
+        roll_back: false,
+        why: None,
+        at: DAY_100 + 5_100,
+    });
+    answered.page = Some(CallPage {
+        id: DESK_AND_ASK.to_owned(),
+        title: "Checkout latency report".to_owned(),
+        version: None,
+        updated_at: None,
+    });
+    answered.more_pages.push(CallPage {
+        id: ANSWERED_ONLY.to_owned(),
+        title: "Cache rollout checklist".to_owned(),
+        version: None,
+        updated_at: None,
+    });
+
+    let mut closed_heard = sample_call(
+        "call-closed-heard",
+        "lead",
+        "Confirm benchmark signoff",
+        DAY_100 - 10_000,
+    );
+    closed_heard.task_id = Some(card_id);
+    closed_heard.state = CallState::Closed;
+    closed_heard.outcome = Some(CallOutcome {
+        result: CallResult::Heard,
+        healthy: None,
+        roll_back: false,
+        why: None,
+        at: DAY_100 - 5_000,
+    });
+    closed_heard.page = Some(CallPage {
+        id: HEARD_CLOSED_ONLY.to_owned(),
+        title: "Benchmark signoff".to_owned(),
+        version: None,
+        updated_at: None,
+    });
+
+    let mut withdrawn = sample_call(
+        "call-withdrawn",
+        "lead",
+        "Deprecated proposal",
+        DAY_100 + 1_000,
+    );
+    withdrawn.task_id = Some(card_id);
+    withdrawn.state = CallState::Closed;
+    withdrawn.outcome = Some(CallOutcome {
+        result: CallResult::Withdrawn,
+        healthy: None,
+        roll_back: false,
+        why: None,
+        at: DAY_100 + 2_000,
+    });
+    withdrawn.page = Some(CallPage {
+        id: WITHDRAWN_ONLY.to_owned(),
+        title: "Retracted draft".to_owned(),
+        version: None,
+        updated_at: None,
+    });
+
+    let view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: DAY_100 + 10_000,
+            calls: vec![answered.clone(), closed_heard.clone(), withdrawn.clone()],
+            ..WorkFoldContext::default()
+        },
+    );
+    let item = view.find(&format!("task:{card_id}")).unwrap();
+    assert_eq!(item.state, WorkState::Running);
+    assert!(item.ask_id.is_none());
+    assert!(item.linked_ask_ids.is_empty());
+    assert_eq!(
+        item.artifact_ids,
+        vec![DESK_AND_ASK, ANSWERED_ONLY, HEARD_CLOSED_ONLY]
+    );
+    assert!(!item.artifact_ids.iter().any(|id| id == WITHDRAWN_ONLY));
+    assert!(!item.artifact_ids.iter().any(|id| id == "tab-1"));
+
+    // Settled ask artifacts also stay attached after the Work is marked Done.
+    change_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Rolled out cache".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let done_view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: DAY_100 + 20_000,
+            calls: vec![answered, closed_heard, withdrawn],
+            ..WorkFoldContext::default()
+        },
+    );
+    let done_item = done_view.find(&format!("task:{card_id}")).unwrap();
+    assert_eq!(done_item.state, WorkState::Done);
+    assert_eq!(
+        done_item.artifact_ids,
+        vec![DESK_AND_ASK, ANSWERED_ONLY, HEARD_CLOSED_ONLY]
+    );
+}
+
+/// End-to-end check through `questions::ask`, `questions::answer_from_client`, `task_list`, and
+/// `work::detail_sync`: an artifact attached only to an ask stays in Work's `artifact_ids` and
+/// `deliverables` with its title after the ask settles, while withdrawn asks' artifacts drop out.
+#[tokio::test]
+async fn settled_ask_only_artifact_survives_answer_in_task_list_and_work_detail() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::names::Adopted;
+    use crate::server::questions::{self, AnswerParams, AnswersParams};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_calls::work::WorkDetailParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("settled-ask-artifacts");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let draft = serde_json::from_value(json!({
+        "id": "worker-1",
+        "project": project.id,
+        "title": "Worker",
+        "cwd": folder,
+        "provider": "claude",
+        "launcher": "claude",
+        "permissionMode": "auto",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.names().adopt(
+        Adopted {
+            agent_id: "worker-1",
+            name: "Worker",
+            project: folder.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        },
+        ["worker-1".to_owned()].into(),
+    );
+
+    let (card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Approve launch plan".into(),
+            ..Adding::default()
+        },
+        Some("worker-1"),
+    )
+    .unwrap();
+
+    let pages_dir = data.join(crate::pages::FOLDER);
+    let plan_src = project_dir.join("launch-plan.html");
+    std::fs::write(&plan_src, "<!doctype html><h1>Launch Plan</h1>").unwrap();
+    let plan_page = crate::pages::publish(&pages_dir, &plan_src, "Q3 Launch Plan").unwrap();
+
+    let draft_src = project_dir.join("retracted-draft.html");
+    std::fs::write(&draft_src, "<!doctype html><h1>Old Draft</h1>").unwrap();
+    let withdrawn_page = crate::pages::publish(&pages_dir, &draft_src, "Retracted Draft").unwrap();
+
+    let ask_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: folder.clone(),
+        agent_id: Some("worker-1".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+
+    let raised = questions::ask(
+        &core,
+        &ask_req(
+            "ask-plan",
+            json!({
+                "title": "Approve Q3 launch plan",
+                "question": "Ready to lock the launch plan?",
+                "choices": ["Approve", "Revise"],
+                "page": plan_page.id,
+                "task": card_id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let ask_id = raised["id"].as_str().unwrap().to_owned();
+    questions::settle(&core);
+
+    // While open: artifact is present and card needs you.
+    let open_detail = work::detail_sync(
+        &core,
+        WorkDetailParams {
+            project: folder.clone(),
+            work_id: card_id,
+            run_limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(open_detail.item.state, WorkState::NeedsYou);
+    assert_eq!(open_detail.item.artifact_ids, vec![plan_page.id.clone()]);
+    assert_eq!(open_detail.deliverables.len(), 1);
+    assert_eq!(open_detail.deliverables[0].id, plan_page.id);
+    assert_eq!(open_detail.deliverables[0].title, "Q3 Launch Plan");
+
+    // Settle the ask by answering it.
+    questions::answer_from_client(
+        &core,
+        &Peer::App,
+        AnswersParams {
+            answers: vec![AnswerParams {
+                id: ask_id.clone(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    questions::settle(&core);
+
+    // Raise and withdraw a second ask with its own artifact: withdrawn artifacts must not stick.
+    let retracted = questions::ask(
+        &core,
+        &ask_req(
+            "ask-retracted",
+            json!({
+                "title": "Draft rollback note",
+                "question": "Should we include the rollback note?",
+                "choices": ["Yes", "No"],
+                "page": withdrawn_page.id,
+                "task": card_id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let retracted_id = retracted["id"].as_str().unwrap().to_owned();
+    questions::settle(&core);
+    questions::ask(
+        &core,
+        &ask_req(
+            "ask-retracted-withdraw",
+            json!({
+                "edit": retracted_id,
+                "withdraw": true,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    questions::settle(&core);
+
+    // After settling: TaskList.rows has no open ForYou call, while ProjectTasks.work and
+    // WorkDetail keep the settled ask's artifact and its resolved title.
+    let tasks = task_list::of_folder(&core, &folder);
+    assert!(!tasks
+        .rows
+        .iter()
+        .any(|row| row.section == TaskSection::ForYou));
+    let work_item = tasks
+        .work
+        .as_ref()
+        .and_then(|stream| stream.find(&format!("task:{card_id}")))
+        .expect("work item in ProjectTasks.work");
+    assert_eq!(work_item.state, WorkState::Running);
+    assert!(work_item.ask_id.is_none());
+    assert_eq!(work_item.artifact_ids, vec![plan_page.id.clone()]);
+
+    let settled_detail = work::detail_sync(
+        &core,
+        WorkDetailParams {
+            project: folder.clone(),
+            work_id: card_id,
+            run_limit: None,
+        },
+    )
+    .unwrap();
+    assert!(settled_detail.pending_ask.is_none());
+    assert_eq!(settled_detail.item.artifact_ids, vec![plan_page.id.clone()]);
+    assert_eq!(settled_detail.deliverables.len(), 1);
+    assert_eq!(settled_detail.deliverables[0].id, plan_page.id);
+    assert_eq!(settled_detail.deliverables[0].title, "Q3 Launch Plan");
 }

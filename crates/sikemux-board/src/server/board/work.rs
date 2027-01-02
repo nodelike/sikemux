@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use sikemux_corekit::wall_clock::{calendar, Zone};
-use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::calls::{CallResult, CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskRow, TaskSection, TeammateTask};
 use sikemux_view::work::{
@@ -235,6 +235,18 @@ pub(crate) fn fold_board_and_context(
         .iter()
         .filter(|call| call.state == CallState::Open)
         .collect();
+    let mut settled_by_card: HashMap<u64, Vec<&PersonCall>> = HashMap::new();
+    let mut settled_unindexed: Vec<&PersonCall> = Vec::new();
+    for call in &context.calls {
+        if !call_settled_for_artifacts(call) {
+            continue;
+        }
+        if let Some(card_id) = call_task_id(call) {
+            settled_by_card.entry(card_id).or_default().push(call);
+        } else {
+            settled_unindexed.push(call);
+        }
+    }
     let mut consumed_calls: HashSet<String> = HashSet::new();
     let mut items: Vec<WorkStreamItem> = Vec::new();
 
@@ -273,11 +285,14 @@ pub(crate) fn fold_board_and_context(
             for call in &matched_calls {
                 consumed_calls.insert(call.id.clone());
             }
+            let settled_calls =
+                match_settled_calls_for_card(card, &settled_by_card, &settled_unindexed);
             items.push(fold_card(
                 core,
                 board,
                 card,
                 &matched_calls,
+                &settled_calls,
                 &context.external_triggers,
                 &chiefs,
                 &open_card_counts,
@@ -495,6 +510,7 @@ fn fold_card(
     board: &Board,
     card: &Card,
     matched_calls: &[&PersonCall],
+    settled_calls: &[&PersonCall],
     external_triggers: &[WorkExternalTrigger],
     chiefs: &HashSet<String>,
     open_card_counts: &HashMap<&str, usize>,
@@ -539,6 +555,9 @@ fn fold_card(
         }
     }
     for call in matched_calls {
+        collect_call_artifacts(call, &mut artifact_ids);
+    }
+    for call in settled_calls {
         collect_call_artifacts(call, &mut artifact_ids);
     }
 
@@ -2015,6 +2034,65 @@ fn call_summary(call: &PersonCall) -> String {
         return clipped(&question, 140);
     }
     "Needs your decision".to_owned()
+}
+
+fn call_task_id(call: &PersonCall) -> Option<u64> {
+    call.task_id.or_else(|| {
+        let raw = call.work_id.as_deref()?.trim();
+        raw.strip_prefix('#')
+            .or_else(|| raw.strip_prefix("work_"))
+            .and_then(|digits| digits.parse().ok())
+    })
+}
+
+fn call_settled_for_artifacts(call: &PersonCall) -> bool {
+    if call.page.is_none() && call.more_pages.is_empty() {
+        return false;
+    }
+    match call.state {
+        CallState::Answered => true,
+        CallState::Closed => call
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.result != CallResult::Withdrawn),
+        CallState::Open | CallState::Unknown => false,
+    }
+}
+
+fn match_settled_calls_for_card<'a>(
+    card: &Card,
+    settled_by_card: &HashMap<u64, Vec<&'a PersonCall>>,
+    settled_unindexed: &[&'a PersonCall],
+) -> Vec<&'a PersonCall> {
+    let mut matched: Vec<&'a PersonCall> =
+        settled_by_card.get(&card.id).cloned().unwrap_or_default();
+    if !card.wait_barriers.is_empty() && !settled_unindexed.is_empty() {
+        for &call in settled_unindexed {
+            let ask_ref = format!("ask:{}", call.id);
+            let linked = card.wait_barriers.iter().any(|barrier| {
+                barrier.participants.iter().any(|p| {
+                    p.status == WaitParticipantStatus::Settled && p.participant_ref == ask_ref
+                })
+            });
+            if linked {
+                matched.push(call);
+            }
+        }
+    }
+    sikemux_base::sort::by(&mut matched, |left, right| {
+        let settled_at = |call: &PersonCall| {
+            call.answer
+                .as_ref()
+                .map(|answer| answer.at)
+                .or_else(|| call.outcome.as_ref().map(|outcome| outcome.at))
+                .unwrap_or(call.raised_at)
+        };
+        settled_at(right)
+            .cmp(&settled_at(left))
+            .then_with(|| right.raised_at.cmp(&left.raised_at))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    matched
 }
 
 fn collect_call_artifacts(call: &PersonCall, out: &mut Vec<String>) {

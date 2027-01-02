@@ -25,13 +25,10 @@ pub(crate) async fn read(core: &Arc<Core>, params: BoardParams) -> Result<Projec
 }
 
 pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
-    let open_calls: Vec<PersonCall> = super::person_calls::shown(core)
-        .into_iter()
-        .filter(|call| call.state == CallState::Open && call.project == folder)
-        .collect();
-    let mut rows: Vec<TaskRow> = open_calls
+    let calls = super::work::calls_for_folder(core, folder);
+    let mut rows: Vec<TaskRow> = calls
         .iter()
-        .filter(|call| call.waits_on_person())
+        .filter(|call| call.state == CallState::Open && call.waits_on_person())
         .map(call_row)
         .collect();
     let peer = super::peer::folder_snapshot(core, folder);
@@ -39,7 +36,7 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
         core,
         folder,
         sikemux_process::clock::epoch_ms(),
-        open_calls,
+        calls,
         peer.tasks.clone(),
     );
     let (board_rows, work) = board::work::task_rows_and_work_stream(core, folder, work_context);
