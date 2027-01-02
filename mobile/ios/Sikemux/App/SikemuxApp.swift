@@ -173,6 +173,14 @@ struct RootView: View {
                         HomeScreen()
                             .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                     }
+                    .overlay {
+                        Color.clear
+                            .allowsHitTesting(false)
+                            .sheet(shown: $router.settingsShown, tall: true, scrolls: false, inset: 0) {
+                                SettingsPages(shown: $router.settingsShown)
+                            }
+                            .environment(\.palette, router.settingsLook)
+                    }
                 }
             }
         }

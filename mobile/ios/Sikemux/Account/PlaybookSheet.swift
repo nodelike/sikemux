@@ -1,10 +1,25 @@
 import SwiftUI
 
+/// Attention and Playbook in a sheet of its own, as the asks deck opens it.
 struct PlaybookSheet: View {
     @Environment(\.palette) private var palette
     let core: String
-    let projectPath: String?
-    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Attention and Playbook")
+                .font(Theme.ui(18, .semibold))
+                .tracking(-0.3)
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 4)
+            PlaybookSettings(core: core)
+        }
+    }
+}
+
+struct PlaybookSettings: View {
+    @Environment(\.palette) private var palette
+    let core: String
 
     private static let batchTimes = [9 * 60 + 30, 10 * 60 + 30, 11 * 60 + 30, 16 * 60 + 30, 17 * 60 + 30, 18 * 60 + 30]
     private static let alwaysRings = [
@@ -18,18 +33,11 @@ struct PlaybookSheet: View {
     @State private var unsupported = false
 
     private var activeProject: String? {
-        projectPath ?? Hub.shared.live(core).view?.workspace.projects.first?.path
+        Hub.shared.live(core).view?.workspace.projects.first?.path
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Attention and Playbook")
-                .font(Theme.ui(18, .semibold))
-                .tracking(-0.3)
-                .foregroundStyle(palette.ink)
-                .padding(.horizontal, 4)
-                .padding(.bottom, 6)
-
             if let banner {
                 Text(banner)
                     .font(Theme.meta)

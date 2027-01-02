@@ -10,6 +10,8 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
     var scrolls = true
     /// What the sheet holds would be lost, so only its own buttons close it.
     var held = false
+    /// The space at each side; none for content that slides its own pages across the sheet and scrolls to its bottom.
+    var inset: CGFloat = 16
     var onDismiss: (() -> Void)?
     @ViewBuilder var sheet: SheetContent
     @State private var drag: CGFloat = 0
@@ -75,8 +77,9 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
                         sheet
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, insets.bottom + 12)
+                .padding(.horizontal, inset)
+                .safeAreaPadding(.bottom, inset == 0 ? insets.bottom + 12 : 0)
+                .padding(.bottom, inset == 0 ? 0 : insets.bottom + 12)
                 .frame(maxWidth: .infinity)
                 .frame(
                     height: tall ? min(proxy.size.height * 0.82, max(0, proxy.size.height - insets.top - 24)) : nil,
@@ -126,11 +129,12 @@ extension View {
     /// Shows `content` in the app's sheet while `isPresented` holds.
     func sheet<Content: View>(
         shown isPresented: Binding<Bool>, tall: Bool = false, scrolls: Bool = true, held: Bool = false,
-        onDismiss: (() -> Void)? = nil, @ViewBuilder content: () -> Content
+        inset: CGFloat = 16, onDismiss: (() -> Void)? = nil, @ViewBuilder content: () -> Content
     ) -> some View {
         modifier(
             SheetModifier(
-                isPresented: isPresented, tall: tall, scrolls: scrolls, held: held, onDismiss: onDismiss, sheet: content
+                isPresented: isPresented, tall: tall, scrolls: scrolls, held: held, inset: inset,
+                onDismiss: onDismiss, sheet: content
             ))
     }
 }

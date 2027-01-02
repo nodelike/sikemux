@@ -6,7 +6,6 @@ struct EmptyHome: View {
     let unpaired: [WireDevice]
     let loaded: Bool
     let problem: String?
-    @State private var accountShown = false
     @State private var addingAt: Int?
     @State private var signingIn = false
 
@@ -37,7 +36,7 @@ struct EmptyHome: View {
                 }
                 IconButton(icon: Icons.settings, label: "Settings") {
                     Haptics.tap()
-                    accountShown = true
+                    Router.shared.openSettings(look: palette)
                 }
             }
             .padding(.leading, 16)
@@ -92,6 +91,5 @@ struct EmptyHome: View {
                 }
             }
         }
-        .accountSheet(shown: $accountShown)
     }
 }

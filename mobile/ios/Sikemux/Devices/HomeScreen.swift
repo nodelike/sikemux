@@ -15,7 +15,6 @@ struct HomeScreen: View {
     @State private var hostsShown = false
     @State private var limitsShown = false
     @State private var manageHost: PairedDevice?
-    @State private var accountShown = false
     @State private var snoozeTick = 0
 
     private func selectCore(_ core: String?) {
@@ -119,7 +118,8 @@ struct HomeScreen: View {
                 open: $drawerOpen,
                 section: section,
                 data: sidebarData,
-                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown && section != .asks,
+                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !Router.shared.settingsShown
+                    && section != .asks,
                 onSelectSection: { section = $0 },
                 onSelectProject: { key in
                     if let core = activePairedCore {
@@ -135,7 +135,7 @@ struct HomeScreen: View {
                     manageHost = nil
                     hostsShown = true
                 },
-                onOpenSettings: { accountShown = true }
+                onOpenSettings: { Router.shared.openSettings(look: activePalette) }
             ) {
                 ZStack {
                     if singleHost, let onlyCore = activeCore {
@@ -267,7 +267,6 @@ struct HomeScreen: View {
                     devices: devices, initialCoreFilter: activeCore,
                     onClose: { limitsShown = false })
             }
-            .accountSheet(shown: $accountShown)
             .environment(\.palette, activePalette)
         }
     }

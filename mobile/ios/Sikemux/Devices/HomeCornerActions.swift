@@ -96,7 +96,10 @@ private struct PendingAsksPill: View {
                     lineWidth: 1
                 )
             )
-            .shadow(color: .black.opacity(0.6), radius: 14, y: 8)
+            .shadow(
+                color: .black.opacity(palette.isLight ? 0.10 : 0.6), radius: palette.isLight ? 8 : 14,
+                y: palette.isLight ? 3 : 8
+            )
             .contentShape(Capsule())
         }
         .buttonStyle(PressFade())
@@ -136,8 +139,11 @@ private struct NewChatFab: View {
                         lineWidth: 1
                     )
                 )
-                .shadow(color: .black.opacity(0.75), radius: 14, y: 8)
-                .shadow(color: palette.accent.opacity(0.45), radius: 12, y: 6)
+                .shadow(
+                    color: .black.opacity(palette.isLight ? 0.12 : 0.75), radius: palette.isLight ? 8 : 14,
+                    y: palette.isLight ? 3 : 8
+                )
+                .shadow(color: palette.accent.opacity(palette.isLight ? 0.22 : 0.45), radius: 12, y: 6)
                 .contentShape(Circle())
         }
         .buttonStyle(PressFade())

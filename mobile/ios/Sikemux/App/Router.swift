@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 
 /// The stack of screens over Home.
 @MainActor @Observable
@@ -9,6 +10,9 @@ final class Router {
     var path: [Route] = []
     /// The stack over Welcome, before anyone is signed in.
     var entry: [Route] = []
+    /// Settings, over the whole stack of screens, in the look of the host it was opened from.
+    var settingsShown = false
+    private(set) var settingsLook = Palette.standard
     /// Links wait here while the app is locked, so one cannot open a chat or start anything behind the lock.
     var holding = false
     private var held: Route?
@@ -20,6 +24,11 @@ final class Router {
     /// Incremented whenever a `PendingDictationDraft` is queued so an open chat consumes it immediately.
     private(set) var dictationDraftVersion: UInt64 = 0
     private var pendingDictationDraft: PendingDictationDraft?
+
+    func openSettings(look: Palette) {
+        settingsLook = look
+        settingsShown = true
+    }
 
     func push(_ route: Route) {
         path.append(route)
@@ -117,6 +126,7 @@ final class Router {
             // Home isn't there yet, and would open with this over it once the person is in.
             if Account.shared.state == .signedOut, !ServerRegistry.shared.hasSignedInServer { return }
         }
+        settingsShown = false
         path = route.under + [route]
     }
 

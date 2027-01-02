@@ -168,7 +168,7 @@ struct StoryDeckView: View {
             tall: true
         ) {
             if let core = playbookCore {
-                PlaybookSheet(core: core, projectPath: nil) { playbookCore = nil }
+                PlaybookSheet(core: core)
             }
         }
         .fullScreenCover(

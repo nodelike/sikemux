@@ -58,7 +58,7 @@ struct Nav<Title: View, End: View>: View {
                 .frame(maxWidth: .infinity)
 
             HStack(spacing: 0) { end }
-                .frame(minWidth: End.self == EmptyView.self ? 76 : nil, alignment: .trailing)
+                .frame(minWidth: End.self == EmptyView.self ? (back == nil ? 44 : 76) : nil, alignment: .trailing)
         }
         .padding(.horizontal, 6)
         .frame(minHeight: 46)

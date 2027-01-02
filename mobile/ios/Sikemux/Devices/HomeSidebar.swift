@@ -794,14 +794,14 @@ struct HomeSidebarOverlay<Content: View>: View {
         }
         .frame(width: width, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(surface.ignoresSafeArea())
+        // The shadow is on the panel's own fill, so its rows and buttons cast none.
+        .background(
+            surface.shadow(color: .black.opacity(palette.isLight ? 0.2 : 0.55), radius: 28, x: 10).ignoresSafeArea()
+        )
         .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(palette.borderStrong.opacity(0.72))
-                .frame(width: 1)
+            palette.borderStrong.opacity(0.72).frame(width: 1)
                 .ignoresSafeArea()
         }
-        .shadow(color: .black.opacity(0.55), radius: 28, x: 10, y: 0)
     }
 
     @ViewBuilder

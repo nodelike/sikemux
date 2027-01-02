@@ -47,8 +47,35 @@ struct InsetDivider: View {
     }
 }
 
-struct InsetActionRow<End: View>: View {
+struct InsetRowLabel<End: View>: View {
     @Environment(\.palette) private var palette
+    let icon: IconDef
+    let title: String
+    var iconColor: Color?
+    var titleColor: Color?
+    @ViewBuilder var end: End
+
+    var body: some View {
+        HStack(spacing: 12) {
+            IconView(icon: icon, size: 18)
+                .foregroundStyle(iconColor ?? palette.secondary)
+                .frame(width: 18, height: 18)
+            Text(LocalizedStringKey(title))
+                .font(Theme.ui(14.5, .medium))
+                .tracking(-0.15)
+                .foregroundStyle(titleColor ?? palette.ink)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            end
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 46)
+        .contentShape(Rectangle())
+    }
+}
+
+struct InsetActionRow<End: View>: View {
     let icon: IconDef
     let title: String
     var iconColor: Color?
@@ -59,22 +86,7 @@ struct InsetActionRow<End: View>: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                IconView(icon: icon, size: 18)
-                    .foregroundStyle(iconColor ?? palette.secondary)
-                    .frame(width: 18, height: 18)
-                Text(LocalizedStringKey(title))
-                    .font(Theme.ui(14.5, .medium))
-                    .tracking(-0.15)
-                    .foregroundStyle(titleColor ?? palette.ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                end
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .frame(minHeight: 46)
-            .contentShape(Rectangle())
+            InsetRowLabel(icon: icon, title: title, iconColor: iconColor, titleColor: titleColor) { end }
         }
         .buttonStyle(InsetRowPressStyle())
         .disabled(disabled)
@@ -93,7 +105,7 @@ extension InsetActionRow where End == EmptyView {
     }
 }
 
-private struct InsetRowPressStyle: ButtonStyle {
+struct InsetRowPressStyle: ButtonStyle {
     @Environment(\.palette) private var palette
 
     func makeBody(configuration: Configuration) -> some View {

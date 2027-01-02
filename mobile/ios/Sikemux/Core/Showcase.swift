@@ -19,6 +19,9 @@
 
         static var opening: URL? { argument("-SikemuxShowcaseOpen").flatMap(URL.init(string:)) }
 
+        /// No file answers for the accounts server either, so the phone counts as already on its account.
+        static var standsAlone: Bool { current != nil && argument("-SikemuxShowcaseAccount") == nil }
+
         static let user = Clerk.User(
             id: "showcase", firstName: "Edon", lastName: nil, imageUrl: nil, hasImage: false,
             primaryEmailAddressId: nil, emailAddresses: [], externalAccounts: nil, passwordEnabled: nil)

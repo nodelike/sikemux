@@ -43,20 +43,83 @@ struct Avatar: View {
     }
 }
 
-extension View {
-    /// The account: who is signed in, this phone, the lock, signing out and deleting the account.
-    func accountSheet(shown: Binding<Bool>) -> some View {
-        sheet(shown: shown) { AccountSheet(shown: shown) }
+/// Settings in one sheet: the account in front, and each page behind it pushed in the same sheet.
+struct SettingsPages: View {
+    enum Page: Hashable {
+        case playbook(core: String)
+        case voice
+    }
+
+    @Binding var shown: Bool
+
+    var body: some View {
+        NavigationStack {
+            SettingsPage { AccountSheet(shown: $shown) }
+                .navigationDestination(for: Page.self) { page in
+                    switch page {
+                    case .playbook(let core):
+                        SettingsPage(title: "Attention and Playbook") { PlaybookSettings(core: core) }
+                    case .voice:
+                        SettingsPage(title: "Voice") { VoiceSettings() }
+                    }
+                }
+        }
     }
 }
 
+/// One page of Settings: its back bar when it was pushed, then content that scrolls.
+private struct SettingsPage<Content: View>: View {
+    @Environment(\.palette) private var palette
+    var title: String?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let title { Nav(title) }
+            ScrollView(showsIndicators: false) {
+                content
+                    .padding(.horizontal, 16)
+                    .padding(.top, title == nil ? 0 : 6)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(palette.overlay.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+/// A row of Settings that pushes a page.
+struct SettingsPageRow: View {
+    @Environment(\.palette) private var palette
+    let icon: IconDef
+    let title: String
+    var value: String?
+    let page: SettingsPages.Page
+
+    var body: some View {
+        NavigationLink(value: page) {
+            InsetRowLabel(icon: icon, title: title) {
+                HStack(spacing: 6) {
+                    if let value {
+                        Text(value).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary).lineLimit(1)
+                    }
+                    IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
+                }
+            }
+        }
+        .buttonStyle(InsetRowPressStyle())
+        .simultaneousGesture(TapGesture().onEnded { Haptics.select() })
+    }
+}
+
+/// The account: who is signed in, this phone, the lock, signing out and deleting the account.
 struct AccountSheet: View {
     @Environment(\.palette) private var palette
     @Binding var shown: Bool
     @State private var leaving = false
     @State private var unconfirmed: String?
     @State private var staff = false
-    @State private var playbookCore: String?
     private let account = Account.shared
     private let session = AccountSession.shared
 
@@ -72,12 +135,8 @@ struct AccountSheet: View {
                 NotificationsRow()
                 if let core = attentionCore {
                     InsetDivider()
-                    InsetActionRow(icon: Icons.settings, title: "Attention and Playbook") {
-                        Haptics.select()
-                        playbookCore = core
-                    } end: {
-                        IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
-                    }
+                    SettingsPageRow(
+                        icon: Icons.settings, title: "Attention and Playbook", page: .playbook(core: core))
                 }
                 InsetDivider()
                 ChatDetailRow()
@@ -131,14 +190,6 @@ struct AccountSheet: View {
         .onChange(of: shown) { _, now in
             if !now {
                 unconfirmed = nil
-            }
-        }
-        .sheet(
-            shown: Binding(get: { playbookCore != nil }, set: { if !$0 { playbookCore = nil } }),
-            tall: true
-        ) {
-            if let core = playbookCore {
-                PlaybookSheet(core: core, projectPath: nil) { playbookCore = nil }
             }
         }
     }

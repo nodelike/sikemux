@@ -64,8 +64,9 @@ final class AccountSession {
         HostJoins.shared.follow(userId)
         guard userId != nil else { return Fold.shared.follow(nil) }
         #if DEBUG
-            if let cloud = ShowcaseServers.current?.cloud {
-                status = AccountStatus(showcase: cloud.state)
+            let cloud = ShowcaseServers.current?.cloud
+            if cloud != nil || Showcase.standsAlone {
+                status = cloud.map { AccountStatus(showcase: $0.state) } ?? .registered
                 registered = true
                 AccountHosts.shared.pretend(Showcase.current?.paired ?? [])
                 Fold.shared.follow(userId)

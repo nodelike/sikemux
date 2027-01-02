@@ -1,53 +1,42 @@
 import SwiftUI
 
-/// Entry row inside `AccountSheet` (Preferences) that opens the shared Voice settings sheet.
+/// Entry row inside `AccountSheet` (Preferences) that pushes the Voice page.
 struct VoiceSettingsRow: View {
+    var body: some View {
+        SettingsPageRow(
+            icon: Icons.mic, title: "Voice", value: VoiceStore.shared.config.dictationProvider.label, page: .voice)
+    }
+}
+
+/// Voice settings in a sheet of their own, as a call or dictation opens them.
+struct VoiceSettingsSheet: View {
     @Environment(\.palette) private var palette
-    private let store = VoiceStore.shared
-    @State private var open = false
 
     var body: some View {
-        InsetActionRow(
-            icon: Icons.phone,
-            title: "Voice"
-        ) {
-            Haptics.select()
-            open = true
-        } end: {
-            HStack(spacing: 6) {
-                Text(store.config.dictationProvider.label)
-                    .font(Theme.ui(12.5))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
-                IconView(icon: Icons.chevron, size: 14)
-                    .foregroundStyle(palette.tertiary)
-            }
-        }
-        .sheet(shown: $open, tall: true) {
-            VoiceSettingsSheet()
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Voice")
+                .font(Theme.ui(18, .semibold))
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 2)
+            VoiceSettings()
         }
     }
 }
 
-/// Shared Voice settings sheet synced defensively with Core `voiceConfigGet` / `voiceConfigSet`.
-struct VoiceSettingsSheet: View {
+/// Voice settings synced defensively with Core `voiceConfigGet` / `voiceConfigSet`.
+struct VoiceSettings: View {
     @Environment(\.palette) private var palette
     private let store = VoiceStore.shared
 
     var body: some View {
         let cfg = store.config
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Voice")
-                    .font(Theme.ui(18, .semibold))
-                    .foregroundStyle(palette.ink)
-                Text("One voice setup for dictation and live calls across your hosts and phone.")
-                    .font(Theme.ui(13))
-                    .foregroundStyle(palette.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 2)
-            .padding(.bottom, 12)
+            Text("One voice setup for dictation and live calls across your hosts and phone.")
+                .font(Theme.ui(13))
+                .foregroundStyle(palette.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
+                .padding(.bottom, 12)
 
             InsetSectionLabel("Engine", first: true)
             InsetCard {
