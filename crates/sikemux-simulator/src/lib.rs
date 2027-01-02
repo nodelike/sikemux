@@ -1360,6 +1360,12 @@ impl SimulatorManager {
         }
     }
 
+    pub(crate) fn forget_all_launches(&self, agent_id: &str) {
+        if let Some(attachment) = self.shared.locked().attachments.get_mut(agent_id) {
+            attachment.launches.clear();
+        }
+    }
+
     pub(crate) fn log_generation(&self, agent_id: &str, process: Option<&str>) -> Option<i64> {
         self.shared
             .locked()

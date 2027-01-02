@@ -3808,6 +3808,182 @@ done
         assert_eq!(relaunched_c["pid"], json!(3003), "{relaunched_c}");
     }
 
+    #[test]
+    fn android_sim_launch_does_not_coalesce_dead_in_flight_launch_and_errors_on_early_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sdk = dir.path().join("sdk");
+        let mode = dir.path().join("mode");
+        let am_starts = dir.path().join("am-starts");
+        let pid_calls = dir.path().join("pid-calls");
+        std::fs::write(&mode, "crash-after-start").unwrap();
+        std::fs::write(&am_starts, "0").unwrap();
+        std::fs::write(&pid_calls, "0").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "devices" ]; then
+  echo "List of devices attached"
+  echo "pixel-1 device model:Pixel"
+  exit 0
+fi
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    echo "01-02 10:00:00.000  100  100 I Tag: ready"
+    sleep 30
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"getprop ro.build.version.release"*) echo "15" ;;
+      *"settings get system font_scale"*)
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        echo "---"
+        echo "1001"
+        echo "---"
+        echo "Service package: found"
+        echo "---"
+        echo "package:/system/framework/framework-res.apk"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        ;;
+      *"settings get system user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+        printf '/dev/block/dm-5   6082144 3000000   3082144  50%% /data\n'
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"resolve-activity"*"LAUNCHER"*) echo "com.nodelike.sikemux.mobile.dev/.app.MainActivity" ;;
+      *"am start"*)
+        s=$(cat '{am_starts}')
+        s=$((s + 1))
+        printf '%s' "$s" > '{am_starts}'
+        printf '0' > '{pid_calls}'
+        echo "Starting: Intent {{ cmp=com.nodelike.sikemux.mobile.dev/.app.MainActivity }}"
+        ;;
+      *"pidof"*)
+        m=$(cat '{mode}')
+        if [ "$m" = "crash-after-start" ]; then
+          c=$(cat '{pid_calls}')
+          c=$((c + 1))
+          printf '%s' "$c" > '{pid_calls}'
+          # First pidof after am start (which resets pid_calls to 0) sees PID 7070,
+          # then the process exits so subsequent pidof checks return empty.
+          if [ "$(cat '{am_starts}')" -ge 1 ] && [ "$c" -eq 1 ]; then
+            echo "7070"
+          fi
+        elif [ "$m" = "healthy-relaunch" ]; then
+          s=$(cat '{am_starts}')
+          if [ "$s" -ge 2 ]; then
+            echo "8080"
+          fi
+        fi
+        ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              m=$(cat '{mode}')
+              s=$(cat '{am_starts}')
+              if [ "$m" = "healthy-relaunch" ] && [ "$s" -ge 2 ]; then
+                echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.nodelike.sikemux.mobile.dev\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Welcome\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+              else
+                echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.google.android.apps.nexuslauncher\",\"bounds\":[0,0,1080,2400],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Search\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1080,\"height\":2400,\"density\":420,\"rotation\":0}}}}"
+              fi
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            mode = mode.display(),
+            am_starts = am_starts.display(),
+            pid_calls = pid_calls.display(),
+        );
+        let adb_path = sdk.join("platform-tools/adb");
+        std::fs::create_dir_all(adb_path.parent().unwrap()).unwrap();
+        std::fs::write(&adb_path, adb_script).unwrap();
+        std::fs::set_permissions(&adb_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ios_helper = dir.path().join("fake-ios");
+        std::fs::write(
+            &ios_helper,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  echo "{\"id\":$id,\"type\":\"result\",\"devices\":[]}"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ios_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let android = crate::android::Android::with_sdk(sdk);
+        let manager = crate::SimulatorManager::with_android(
+            ios_helper,
+            android,
+            crate::tools::Steps::STAND_IN,
+        );
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-android-launch", "/tmp", method, &params)
+        };
+
+        call("sim.attach", json!({ "device": "adb:pixel-1" })).expect("attach android");
+
+        // 1. App starts with PID 7070 then exits before reaching foreground -> must error and forget
+        // the launch instead of reporting "still launching" and blocking retries for 60s.
+        let crashed = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux.mobile.dev" }),
+        )
+        .expect_err("early-exit launch must return an error on Android");
+        assert!(
+            crashed.contains("did not open and is no longer running"),
+            "{crashed}"
+        );
+        assert_eq!(std::fs::read_to_string(&am_starts).unwrap(), "1");
+
+        // 2. Even if a stale in-flight launch entry exists with pid=None (or a dead PID), a repeat
+        // sim.launch with identical args must NOT silently coalesce when no process is running.
+        manager.note_launch(
+            "agent-android-launch",
+            "com.nodelike.sikemux.mobile.dev",
+            None,
+            None,
+            None,
+        );
+        std::fs::write(&mode, "healthy-relaunch").unwrap();
+        let launched = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux.mobile.dev" }),
+        )
+        .expect("repeat sim.launch must relaunch immediately when no Android process is alive");
+        assert!(
+            launched.get("launching").is_none(),
+            "must reach foreground: {launched}"
+        );
+        assert_eq!(launched["pid"], json!(8080), "{launched}");
+        assert_eq!(std::fs::read_to_string(&am_starts).unwrap(), "2");
+        manager.android().drain();
+    }
+
     /// An agent's whole round on a real simulator:
     /// `SIKEMUX_SIM_EXECUTABLE=… cargo test --lib simulator -- --ignored`.
     #[test]

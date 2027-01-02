@@ -40,6 +40,7 @@ pub(super) struct AttachProbe {
     pub(super) display: DisplayState,
     pub(super) boot_completed: Option<bool>,
     pub(super) system_server_pid: Option<i64>,
+    pub(super) package_ready: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,12 +49,16 @@ pub(super) struct RuntimeProbe {
     pub(super) window_missing: bool,
     pub(super) activity_missing: bool,
     pub(super) accessibility_missing: bool,
+    pub(super) package_missing: bool,
     pub(super) data_space: Option<DataSpace>,
 }
 
 impl RuntimeProbe {
     pub(super) fn services_missing(&self) -> bool {
-        self.window_missing || self.activity_missing || self.accessibility_missing
+        self.window_missing
+            || self.activity_missing
+            || self.accessibility_missing
+            || self.package_missing
     }
 }
 
@@ -249,16 +254,26 @@ pub(super) fn parse_attach_probe(output: &str) -> AttachProbe {
         .get(4)
         .and_then(|text| text.split_whitespace().next())
         .and_then(|pid| pid.parse().ok());
+    let package_ready = (sections.len() > 5).then(|| {
+        let svc_ok = sections.get(5).is_none_or(|text| !service_missing(text));
+        let pm_ok = sections
+            .get(6)
+            .is_none_or(|text| text.contains("package:") && !service_missing(text));
+        svc_ok && pm_ok
+    });
     AttachProbe {
         display,
         boot_completed,
         system_server_pid,
+        package_ready,
     }
 }
 
 pub(super) fn service_missing(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("not found") || lower.contains("can't find service")
+    lower.contains("not found")
+        || lower.contains("can't find service")
+        || lower.contains("could not access the package manager")
 }
 
 pub(super) fn parse_runtime_probe(output: &str) -> RuntimeProbe {
@@ -271,12 +286,142 @@ pub(super) fn parse_runtime_probe(output: &str) -> RuntimeProbe {
     let activity_missing = sections.get(2).is_some_and(|text| service_missing(text));
     let data_space = sections.get(3).and_then(|text| parse_df_k(text));
     let accessibility_missing = sections.get(4).is_some_and(|text| service_missing(text));
+    let package_missing = sections.get(5).is_some_and(|text| service_missing(text));
     RuntimeProbe {
         system_server_pid,
         window_missing,
         activity_missing,
         accessibility_missing,
+        package_missing,
         data_space,
+    }
+}
+
+pub(super) fn parse_boot_ready_probe(output: &str) -> bool {
+    let sections = split_probe_sections(output);
+    let [boot, pkg, activity, pm, ..] = sections.as_slice() else {
+        return output.trim() == "1";
+    };
+    boot.trim() == "1"
+        && !service_missing(pkg)
+        && !service_missing(activity)
+        && pm.contains("package:")
+        && !service_missing(pm)
+}
+
+pub(super) fn parse_package_ready_probe(output: &str) -> bool {
+    let sections = split_probe_sections(output);
+    let [boot, pkg, activity, pm, ..] = sections.as_slice() else {
+        return output.contains("package:") && !service_missing(output);
+    };
+    boot.trim() != "0"
+        && !service_missing(pkg)
+        && !service_missing(activity)
+        && pm.contains("package:")
+        && !service_missing(pm)
+}
+
+pub(super) fn combine_shell_output(stdout: &str, stderr: &str) -> String {
+    let stdout = stdout.trim_end();
+    let stderr = stderr.trim();
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (_, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
+}
+
+pub(super) fn combine_adb_error(stderr: &str, stdout: &str) -> String {
+    let stderr = stderr.trim();
+    let stdout = stdout.trim();
+    if stderr.is_empty() {
+        return stdout.to_owned();
+    }
+    if is_blank_install_error(stderr) && !stdout.is_empty() {
+        let extra: Vec<&str> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                !line.is_empty()
+                    && !line.eq_ignore_ascii_case("performing streamed install")
+                    && !line.eq_ignore_ascii_case("performing push install")
+            })
+            .collect();
+        if !extra.is_empty() {
+            return format!("{stderr} {}", extra.join("; "));
+        }
+    }
+    stderr.to_owned()
+}
+
+pub(super) fn is_blank_install_error(error: &str) -> bool {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut saw_blank_install_line = false;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        if lower == "performing streamed install" || lower == "performing push install" {
+            continue;
+        }
+        if let Some(pos) = lower.find("failed to install ") {
+            if let Some(tail) = lower.get(pos + "failed to install ".len()..) {
+                if let Some((_, reason)) = tail.rsplit_once(':') {
+                    if reason.trim().is_empty() {
+                        saw_blank_install_line = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    saw_blank_install_line
+}
+
+pub(super) fn is_package_manager_unavailable_error(error: &str) -> bool {
+    if is_runtime_restart_error(error) {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    lower.contains("could not access the package manager")
+        || lower.contains("is the system running")
+        || lower.contains("failed to create session")
+        || lower.contains("deadobject")
+        || lower.contains("binder has been finalized")
+}
+
+pub(super) fn is_retryable_install_error(error: &str) -> bool {
+    is_transient_adb_error(error)
+        || is_package_manager_unavailable_error(error)
+        || is_blank_install_error(error)
+}
+
+pub(super) fn install_unavailable_error(
+    serial: &str,
+    error: &str,
+    probe: Option<&RuntimeProbe>,
+) -> String {
+    let space = probe.and_then(|p| p.data_space);
+    let hint = low_data_restart_hint(space);
+    let detail = if error.trim().is_empty() {
+        "empty error from adb install"
+    } else {
+        error.trim()
+    };
+    if probe.is_some_and(RuntimeProbe::services_missing) {
+        format!(
+            "adb install failed while Android runtime (system_server / PackageManager) was starting or restarting on {serial} ({detail}); wait a moment and retry sim install.{hint}"
+        )
+    } else if is_blank_install_error(error) {
+        format!(
+            "adb install failed without a reason on {serial} ({detail}); PackageManager or system_server may have been starting or restarting. Retry sim install or check sim logs.{hint}"
+        )
+    } else {
+        format!(
+            "adb install failed because PackageManager was unavailable on {serial} ({detail}); wait a moment and retry sim install.{hint}"
+        )
     }
 }
 
@@ -396,11 +541,52 @@ pub(super) fn parse_am_start_error(output: &str) -> Option<String> {
             || line.starts_with("Error type ")
             || line.starts_with("Exception occurred")
             || line.contains("SecurityException:")
+            || line.contains("AndroidException:")
+            || line.contains("Permission Denial:")
+            || line.contains("Can't find service:")
+            || line.contains("DeadSystemException")
+            || line.contains("DeadObjectException")
+            || line.contains("ServiceNotFoundException")
         {
             errors.push(line);
         }
     }
     (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AmStartOutcome {
+    Started,
+    DeliveredToExisting,
+    Retryable(String),
+    Error(String),
+}
+
+pub(super) fn classify_am_start_output(output: &str) -> AmStartOutcome {
+    if is_runtime_restart_error(output) || is_package_manager_unavailable_error(output) {
+        let reason = parse_am_start_error(output).unwrap_or_else(|| output.trim().to_owned());
+        return AmStartOutcome::Retryable(reason);
+    }
+    if let Some(error) = parse_am_start_error(output) {
+        return AmStartOutcome::Error(error);
+    }
+    for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("Warning: Activity not started") {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("delivered to currently running")
+                || lower.contains("brought to the front")
+            {
+                return AmStartOutcome::DeliveredToExisting;
+            }
+            return AmStartOutcome::Retryable(line.to_owned());
+        }
+    }
+    AmStartOutcome::Started
+}
+
+pub(super) fn is_transient_post_install_am_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("does not exist") || lower.contains("unable to resolve intent")
 }
 
 pub(super) fn parse_launcher_activities(output: &str, package: &str) -> Vec<String> {
@@ -573,6 +759,7 @@ pub(super) fn is_runtime_restart_error(error: &str) -> bool {
         || lower.contains("service window: not found")
         || lower.contains("service activity: not found")
         || lower.contains("service accessibility: not found")
+        || lower.contains("service package: not found")
         || lower.contains("servicenotfoundexception")
         || lower.contains("deadsystem")
 }

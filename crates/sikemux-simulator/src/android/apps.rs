@@ -10,16 +10,19 @@ use crate::SimResult;
 
 use super::logcat::Logcat;
 use super::parse::{
-    install_args, insufficient_storage_error, is_insufficient_storage, is_transient_adb_error,
-    launch_command, low_storage_warning_for, parse_am_start_error, parse_df_k,
-    parse_launcher_activities, parse_package_sizes, pick_primary_launcher_activity, quoted,
-    reinstall_refused_storage_error, DataSpace, ReinstallSpaceCheck,
+    classify_am_start_output, install_args, install_unavailable_error, insufficient_storage_error,
+    is_blank_install_error, is_insufficient_storage, is_package_manager_unavailable_error,
+    is_retryable_install_error, is_runtime_restart_error, is_transient_adb_error,
+    is_transient_post_install_am_error, launch_command, low_storage_warning_for, parse_df_k,
+    parse_launcher_activities, parse_package_ready_probe, parse_package_sizes,
+    pick_primary_launcher_activity, quoted, reinstall_refused_storage_error,
+    runtime_restarting_error, AmStartOutcome, DataSpace, ReinstallSpaceCheck, RuntimeProbe,
 };
 use super::{
-    is_phone, Android, AVD_READY_WAIT, LOW_DATA_KB, LOW_WARNING_PACKAGES_TIMEOUT,
-    PACKAGE_SETTLE_STEP, PACKAGE_SETTLE_TRIES, PACKAGE_SIZES_CMD, PACKAGE_SIZES_TIMEOUT,
-    PHONE_READY_WAIT, PIDOF_TIMEOUT, SERIAL_PROBE_TIMEOUT, SERIAL_READY_STEP,
-    STORAGE_CHECK_TIMEOUT,
+    is_phone, Android, AVD_READY_WAIT, LAUNCH_ATTEMPTS, LOW_DATA_KB, LOW_WARNING_PACKAGES_TIMEOUT,
+    PACKAGE_READY_PROBE_CMD, PACKAGE_SETTLE_TRIES, PACKAGE_SIZES_CMD, PACKAGE_SIZES_TIMEOUT,
+    PHONE_READY_WAIT, PIDOF_TIMEOUT, RUNTIME_PROBE_TIMEOUT, SERIAL_PROBE_TIMEOUT,
+    SERIAL_READY_STEP, STORAGE_CHECK_TIMEOUT,
 };
 
 impl Android {
@@ -53,6 +56,48 @@ impl Android {
         }
     }
 
+    pub(super) async fn wait_for_package_manager_ready_on(
+        &self,
+        serial: &str,
+        limit: Duration,
+    ) -> (bool, Option<RuntimeProbe>) {
+        let wait = limit.min(self.runtime_restart_wait());
+        let deadline = Instant::now() + wait;
+        let step = self.runtime_restart_step();
+        loop {
+            let ready = self
+                .shell_combined_within(serial, PACKAGE_READY_PROBE_CMD, RUNTIME_PROBE_TIMEOUT)
+                .await
+                .is_ok_and(|out| parse_package_ready_probe(&out));
+            if ready {
+                return (true, None);
+            }
+            if Instant::now() >= deadline || crate::pause(step).await.is_err() {
+                let probe = self.probe_runtime(serial).await;
+                return (false, probe);
+            }
+        }
+    }
+
+    async fn enrich_install_error(
+        &self,
+        serial: &str,
+        error: &str,
+        probe: Option<RuntimeProbe>,
+    ) -> String {
+        if is_insufficient_storage(error) {
+            return error.to_owned();
+        }
+        if !is_blank_install_error(error) && !is_package_manager_unavailable_error(error) {
+            return error.to_owned();
+        }
+        let probe = match probe {
+            Some(probe) => Some(probe),
+            None => self.probe_runtime(serial).await,
+        };
+        install_unavailable_error(serial, error, probe.as_ref())
+    }
+
     async fn run_install_with_retry(
         &self,
         udid: &str,
@@ -63,28 +108,90 @@ impl Android {
         let args = install_args(serial, flags, path);
         match self.run_install(&args).await {
             Ok(output) => Ok(output),
-            Err(error) if is_transient_adb_error(&error) => {
-                crate::pause(SERIAL_READY_STEP).await?;
+            Err(error) if is_retryable_install_error(&error) => {
+                if is_blank_install_error(&error) || is_package_manager_unavailable_error(&error) {
+                    self.drain_session(serial);
+                    self.reset_session_caches(serial);
+                }
+                crate::pause(self.install_retry_step()).await?;
                 *serial = self.wait_for_transport_ready(udid).await?;
+                let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                let (pm_ready, probe) = self.wait_for_package_manager_ready_on(serial, wait).await;
+                if !pm_ready {
+                    return Err(self.enrich_install_error(serial, &error, probe).await);
+                }
                 let retry_args = install_args(serial, flags, path);
-                self.run_install(&retry_args).await
+                match self.run_install(&retry_args).await {
+                    Ok(output) => Ok(output),
+                    Err(retry_err)
+                        if is_blank_install_error(&retry_err)
+                            && !flags.contains(&"--no-streaming") =>
+                    {
+                        crate::pause(self.install_retry_step()).await?;
+                        let mut fallback_flags = Vec::with_capacity(flags.len() + 1);
+                        fallback_flags.push("--no-streaming");
+                        fallback_flags.extend_from_slice(flags);
+                        let fallback_args = install_args(serial, &fallback_flags, path);
+                        match self.run_install(&fallback_args).await {
+                            Ok(output) => Ok(output),
+                            Err(fallback_err) => {
+                                Err(self.enrich_install_error(serial, &fallback_err, None).await)
+                            }
+                        }
+                    }
+                    Err(retry_err) => {
+                        Err(self.enrich_install_error(serial, &retry_err, None).await)
+                    }
+                }
             }
             Err(error) => Err(error),
         }
     }
 
     async fn package_installed(&self, serial: &str, package: &str) -> bool {
-        self.shell(serial, &format!("pm path {}", quoted(package)))
+        self.shell_combined(serial, &format!("pm path {}", quoted(package)))
             .await
             .is_ok_and(|out| out.contains("package:"))
+    }
+
+    async fn package_installed_with_retry(&self, serial: &str, package: &str) -> SimResult<bool> {
+        let cmd = format!("pm path {}", quoted(package));
+        let check = self.shell_combined(serial, &cmd).await;
+        let unavailable = match &check {
+            Ok(out) => {
+                if out.contains("package:") {
+                    return Ok(true);
+                }
+                is_package_manager_unavailable_error(out) || is_transient_adb_error(out)
+            }
+            Err(error) => {
+                is_package_manager_unavailable_error(error) || is_transient_adb_error(error)
+            }
+        };
+        if !unavailable {
+            return Ok(false);
+        }
+        let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+        let (ready, probe) = self.wait_for_package_manager_ready_on(serial, wait).await;
+        if !ready {
+            return Err(runtime_restarting_error(
+                serial,
+                probe.and_then(|probe| probe.data_space),
+            ));
+        }
+        Ok(self
+            .shell_combined(serial, &cmd)
+            .await
+            .is_ok_and(|out| out.contains("package:")))
     }
 
     async fn wait_for_package(&self, serial: &str, package: &str) -> bool {
         if self.package_installed(serial, package).await {
             return true;
         }
+        let step = self.package_settle_step();
         for _ in 0..PACKAGE_SETTLE_TRIES {
-            tokio::time::sleep(PACKAGE_SETTLE_STEP).await;
+            tokio::time::sleep(step).await;
             if self.package_installed(serial, package).await {
                 return true;
             }
@@ -155,7 +262,8 @@ impl Android {
 
     async fn finish_install(
         &self,
-        serial: &str,
+        udid: &str,
+        serial: &mut String,
         path: &str,
         answer: String,
         package: Option<String>,
@@ -167,7 +275,7 @@ impl Android {
         };
         self.pids
             .locked()
-            .remove(&(serial.to_owned(), package.clone()));
+            .remove(&(serial.clone(), package.clone()));
         if self.wait_for_package(serial, &package).await {
             self.flush_emulator_disk(serial).await;
             return Ok(json!({ "installed": answer.trim(), "bundleId": package }));
@@ -184,7 +292,7 @@ impl Android {
             )
             .await;
         let fresh = self
-            .run_install(&["-s", serial, "install", "--no-streaming", "-t", "-g", path])
+            .run_install_with_retry(udid, serial, &["--no-streaming", "-t", "-g"], path)
             .await?;
         if !self.wait_for_package(serial, &package).await {
             return Err(format!(
@@ -213,7 +321,7 @@ impl Android {
         match overwrite {
             Ok(answer) => {
                 let package = apk_package(self.sdk().as_deref(), path).await;
-                self.finish_install(&serial, path, answer, package, true)
+                self.finish_install(udid, &mut serial, path, answer, package, true)
                     .await
             }
             Err(error) if is_insufficient_storage(&error) => {
@@ -225,7 +333,7 @@ impl Android {
                     Ok(answer) => {
                         let package = apk_package(self.sdk().as_deref(), path).await;
                         return self
-                            .finish_install(&serial, path, answer, package, true)
+                            .finish_install(udid, &mut serial, path, answer, package, true)
                             .await;
                     }
                     Err(retry_err) if !is_insufficient_storage(&retry_err) => {
@@ -303,7 +411,7 @@ impl Android {
         package: &str,
     ) -> SimResult<Option<String>> {
         let resolved = self
-            .shell(
+            .shell_combined(
                 serial,
                 &format!(
                     "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
@@ -311,6 +419,9 @@ impl Android {
                 ),
             )
             .await?;
+        if is_package_manager_unavailable_error(&resolved) {
+            return Err(resolved);
+        }
         let direct = parse_launcher_activities(&resolved, package);
         if let Some(activity) = pick_primary_launcher_activity(package, &direct) {
             return Ok(Some(activity));
@@ -326,7 +437,7 @@ impl Android {
             return Ok(None);
         }
         let queried = self
-            .shell(
+            .shell_combined(
                 serial,
                 &format!(
                     "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
@@ -334,8 +445,62 @@ impl Android {
                 ),
             )
             .await?;
+        if is_package_manager_unavailable_error(&queried) {
+            return Err(queried);
+        }
         let candidates = parse_launcher_activities(&queried, package);
         Ok(pick_primary_launcher_activity(package, &candidates))
+    }
+
+    async fn resolve_launcher_activity_ready(
+        &self,
+        serial: &str,
+        package: &str,
+    ) -> SimResult<String> {
+        let mut activity = match self.resolve_launcher_activity(serial, package).await {
+            Ok(activity) => activity,
+            Err(error)
+                if is_package_manager_unavailable_error(&error)
+                    || is_transient_adb_error(&error) =>
+            {
+                let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                let (ready, probe) = self.wait_for_package_manager_ready_on(serial, wait).await;
+                if !ready {
+                    return Err(runtime_restarting_error(
+                        serial,
+                        probe.and_then(|probe| probe.data_space),
+                    ));
+                }
+                self.resolve_launcher_activity(serial, package).await?
+            }
+            Err(error) => return Err(error),
+        };
+        if activity.is_none() {
+            if !self.package_installed_with_retry(serial, package).await? {
+                return Err(format!(
+                    "{package} is not installed; sim install its .apk first"
+                ));
+            }
+            let step = self.package_settle_step();
+            for _ in 0..PACKAGE_SETTLE_TRIES {
+                crate::pause(step).await?;
+                activity = match self.resolve_launcher_activity(serial, package).await {
+                    Ok(activity) => activity,
+                    Err(error)
+                        if is_package_manager_unavailable_error(&error)
+                            || is_transient_adb_error(&error) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                };
+                if activity.is_some() {
+                    break;
+                }
+            }
+        }
+        activity
+            .ok_or_else(|| format!("{package} is installed, but has no launcher activity to open"))
     }
 
     pub(super) async fn launch(
@@ -344,59 +509,174 @@ impl Android {
         package: &str,
         arguments: Option<&Value>,
     ) -> SimResult<Value> {
-        let mut activity = self.resolve_launcher_activity(serial, package).await?;
-        if activity.is_none() {
-            if !self.package_installed(serial, package).await {
-                return Err(format!(
-                    "{package} is not installed; sim install its .apk first"
-                ));
+        let mut activity = self
+            .resolve_launcher_activity_ready(serial, package)
+            .await?;
+        let initial_pids = self.pids_of(serial, package).await;
+        let mut last_issue: Option<String> = None;
+
+        for attempt in 0..LAUNCH_ATTEMPTS {
+            if attempt > 0 {
+                if last_issue.is_none() {
+                    let now = self.pids_of(serial, package).await;
+                    if let Some(fresh) = now.iter().copied().find(|pid| !initial_pids.contains(pid))
+                    {
+                        self.pids
+                            .locked()
+                            .insert((serial.to_owned(), package.to_owned()), fresh);
+                        return Ok(json!({ "pid": fresh }));
+                    }
+                }
+                if let Ok(Some(resolved)) = self.resolve_launcher_activity(serial, package).await {
+                    activity = resolved;
+                }
             }
-            for _ in 0..PACKAGE_SETTLE_TRIES {
-                tokio::time::sleep(PACKAGE_SETTLE_STEP).await;
-                activity = self.resolve_launcher_activity(serial, package).await?;
-                if activity.is_some() {
+
+            let previous = self.pids_of(serial, package).await;
+            self.pids
+                .locked()
+                .remove(&(serial.to_owned(), package.to_owned()));
+            let output = match self
+                .shell_combined(serial, &launch_command(&activity, arguments))
+                .await
+            {
+                Ok(output) => output,
+                Err(error)
+                    if is_runtime_restart_error(&error)
+                        || is_package_manager_unavailable_error(&error)
+                        || is_transient_adb_error(&error) =>
+                {
+                    last_issue = Some(error);
+                    let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                    let _ = self.wait_for_package_manager_ready_on(serial, wait).await;
+                    if attempt + 1 < LAUNCH_ATTEMPTS {
+                        crate::pause(self.launch_retry_step()).await?;
+                        continue;
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+
+            match classify_am_start_output(&output) {
+                AmStartOutcome::Error(error) => {
+                    if attempt + 1 < LAUNCH_ATTEMPTS
+                        && is_transient_post_install_am_error(&error)
+                        && self.package_installed(serial, package).await
+                    {
+                        last_issue = Some(error);
+                        crate::pause(self.launch_retry_step()).await?;
+                        continue;
+                    }
+                    return Err(format!("could not launch {package}: {error}"));
+                }
+                AmStartOutcome::Retryable(reason) => {
+                    let needs_runtime = is_runtime_restart_error(&reason)
+                        || is_package_manager_unavailable_error(&reason);
+                    last_issue = Some(reason);
+                    if needs_runtime {
+                        let wait =
+                            crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                        let _ = self.wait_for_package_manager_ready_on(serial, wait).await;
+                    }
+                    if attempt + 1 < LAUNCH_ATTEMPTS {
+                        crate::pause(self.launch_retry_step()).await?;
+                        continue;
+                    }
+                    break;
+                }
+                AmStartOutcome::DeliveredToExisting => {
+                    if let Some(pid) = self.pids_of(serial, package).await.into_iter().next() {
+                        self.pids
+                            .locked()
+                            .insert((serial.to_owned(), package.to_owned()), pid);
+                        return Ok(json!({ "pid": pid }));
+                    }
+                    last_issue = Some(
+                        "am start reported the activity was already running, but no running process was found"
+                            .to_owned(),
+                    );
+                    if attempt + 1 < LAUNCH_ATTEMPTS {
+                        crate::pause(self.launch_retry_step()).await?;
+                        continue;
+                    }
+                    break;
+                }
+                AmStartOutcome::Started => {
+                    last_issue = None;
+                    let base_wait = self.launch_pid_wait();
+                    let pid_wait = crate::remaining().map_or(base_wait, |left| {
+                        left.saturating_sub(Duration::from_secs(4)).min(base_wait)
+                    });
+                    let poll_step = self.launch_pid_poll_step();
+                    let deadline = Instant::now() + pid_wait;
+                    let pid = loop {
+                        let now = self.pids_of(serial, package).await;
+                        if let Some(fresh) = now.iter().copied().find(|pid| !previous.contains(pid))
+                        {
+                            break Some(fresh);
+                        }
+                        if Instant::now() >= deadline {
+                            break now.first().copied();
+                        }
+                        crate::pause(poll_step).await?;
+                    };
+                    if let Some(pid) = pid {
+                        self.pids
+                            .locked()
+                            .insert((serial.to_owned(), package.to_owned()), pid);
+                        return Ok(json!({ "pid": pid }));
+                    }
+                    if self
+                        .probe_runtime(serial)
+                        .await
+                        .is_some_and(|probe| probe.services_missing())
+                    {
+                        let wait =
+                            crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+                        let _ = self.wait_for_package_manager_ready_on(serial, wait).await;
+                    }
+                    let retry_step = self.launch_retry_step();
+                    let enough_budget = crate::remaining()
+                        .is_none_or(|left| left > retry_step + Duration::from_secs(4));
+                    if attempt + 1 < LAUNCH_ATTEMPTS && enough_budget {
+                        crate::pause(retry_step).await?;
+                        continue;
+                    }
                     break;
                 }
             }
         }
-        let activity = activity.ok_or_else(|| {
-            format!("{package} is installed, but has no launcher activity to open")
-        })?;
-        let previous = self.pids_of(serial, package).await;
-        self.pids
-            .locked()
-            .remove(&(serial.to_owned(), package.to_owned()));
-        let output = self
-            .shell(serial, &launch_command(&activity, arguments))
-            .await?;
-        if let Some(error) = parse_am_start_error(&output) {
-            return Err(format!("could not launch {package}: {error}"));
+
+        let probe = self.probe_runtime(serial).await;
+        if probe.as_ref().is_some_and(RuntimeProbe::services_missing) {
+            return Err(runtime_restarting_error(
+                serial,
+                probe.and_then(|p| p.data_space),
+            ));
         }
-        let pid = if output.contains("Warning: Activity not started") {
-            self.pids_of(serial, package).await.into_iter().next()
-        } else {
-            let pid_wait = crate::remaining().map_or(Duration::from_secs(8), |left| {
-                left.saturating_sub(Duration::from_secs(4))
-                    .min(Duration::from_secs(8))
-            });
-            let deadline = Instant::now() + pid_wait;
-            loop {
-                let now = self.pids_of(serial, package).await;
-                if let Some(fresh) = now.iter().copied().find(|pid| !previous.contains(pid)) {
-                    break Some(fresh);
-                }
-                if Instant::now() >= deadline {
-                    break now.first().copied();
-                }
-                crate::pause(Duration::from_millis(150)).await?;
-            }
+        if let Some(issue) = last_issue {
+            return Err(format!("could not launch {package}: {issue}"));
+        }
+        Err(format!(
+            "could not launch {package}: am start ({activity}) did not start a running process (the app may have crashed on startup or Android deferred the launch; check sim logs for {package})"
+        ))
+    }
+
+    pub(crate) async fn is_launch_alive(
+        &self,
+        udid: &str,
+        package: &str,
+        expected_pid: Option<i64>,
+    ) -> bool {
+        let Some(serial) = self.target(udid).serial else {
+            return false;
         };
-        if let Some(pid) = pid {
-            self.pids
-                .locked()
-                .insert((serial.to_owned(), package.to_owned()), pid);
+        let pids = self.pids_of(&serial, package).await;
+        match expected_pid {
+            Some(pid) => pids.contains(&pid),
+            None => !pids.is_empty(),
         }
-        Ok(json!({ "pid": pid }))
     }
 
     async fn pids_of(&self, serial: &str, package: &str) -> Vec<i64> {

@@ -33,9 +33,21 @@ pub(super) async fn launch(
         .ok_or("bundleId is required")?;
     let arguments = params.get("arguments");
     let environment = params.get("environment");
-    let reusable_in_flight = manager
+    let mut reusable_in_flight = manager
         .launch_in_flight(agent_id, bundle, arguments, environment, LAUNCH_IN_FLIGHT)
         .filter(|in_flight_pid| !read_shows_app(&before, *in_flight_pid, bundle, android));
+    if android {
+        if let Some(in_flight_pid) = reusable_in_flight {
+            if !manager
+                .android()
+                .is_launch_alive(&device.udid, bundle, in_flight_pid)
+                .await
+            {
+                manager.forget_launch(agent_id, bundle);
+                reusable_in_flight = None;
+            }
+        }
+    }
     let (mut pid, previous_pid) = match reusable_in_flight {
         Some(pid) => (pid, None),
         None => {
@@ -88,6 +100,19 @@ pub(super) async fn launch(
             pid = latest.pid;
         }
         manager.forget_launch(agent_id, bundle);
+    }
+    if !in_front
+        && android
+        && !manager
+            .android()
+            .is_launch_alive(&device.udid, bundle, pid)
+            .await
+    {
+        manager.forget_launch(agent_id, bundle);
+        return Err(format!(
+            "{bundle} did not open and is no longer running (still on {}); check sim logs for {bundle} and retry sim launch",
+            latest.app
+        ));
     }
     if let Some(state) = state.as_object_mut() {
         state.insert("pid".to_owned(), pid.into());

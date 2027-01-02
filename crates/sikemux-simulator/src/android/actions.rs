@@ -8,14 +8,15 @@ use sikemux_process::sync::Locked;
 use crate::SimResult;
 
 use super::parse::{
-    button_code, display_from_value, is_runtime_restart_error, key_code, orientation_name,
-    parse_attach_probe, parse_display_probe, quoted, rotation_of, runtime_restarting_error,
+    button_code, display_from_value, is_package_manager_unavailable_error,
+    is_runtime_restart_error, key_code, orientation_name, parse_attach_probe,
+    parse_boot_ready_probe, parse_display_probe, quoted, rotation_of, runtime_restarting_error,
     save_screenshot, tree, tree_has_elements, turned, DisplayState,
 };
 use super::{
     grpc, is_phone, sdk, terminate_emulator_pid, watch_emulator, Android, Display,
-    ATTACH_PROBE_CMD, BOOT_POLL, DISPLAY_PROBE_CMD, EMPTY_TREE_RETRIES, LOGCAT_READY_WAIT, NO_SDK,
-    SERIAL_PROBE_TIMEOUT, SWIPE_STEP, VIRTUAL,
+    ATTACH_PROBE_CMD, BOOT_READY_PROBE_CMD, DISPLAY_PROBE_CMD, EMPTY_TREE_RETRIES,
+    LOGCAT_READY_WAIT, NO_SDK, SERIAL_PROBE_TIMEOUT, SWIPE_STEP, VIRTUAL,
 };
 
 impl Android {
@@ -95,29 +96,49 @@ impl Android {
         reset_overrides: bool,
     ) -> SimResult<Option<String>> {
         let mut serial = self.serial(udid).await?;
-        let mut output = match self.shell(&serial, ATTACH_PROBE_CMD).await {
+        let mut output = match self.shell_combined(&serial, ATTACH_PROBE_CMD).await {
             Ok(output) => output,
-            Err(error) if is_runtime_restart_error(&error) => {
+            Err(error)
+                if is_runtime_restart_error(&error)
+                    || is_package_manager_unavailable_error(&error) =>
+            {
                 self.drain_session(&serial);
                 self.reset_session_caches(&serial);
                 let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
-                let (ready, probe) = self.wait_for_runtime_ready(&serial, wait, false).await;
+                let (ready, probe) = self.wait_for_package_manager_ready_on(&serial, wait).await;
                 if !ready {
                     return Err(runtime_restarting_error(
                         &serial,
                         probe.and_then(|probe| probe.data_space),
                     ));
                 }
-                self.shell(&serial, ATTACH_PROBE_CMD).await?
+                self.shell_combined(&serial, ATTACH_PROBE_CMD).await?
             }
             Err(error) => return Err(error),
         };
         let mut parsed = parse_attach_probe(&output);
-        if !is_phone(udid) && parsed.boot_completed.is_some_and(|done| !done) {
+        let needs_boot = !is_phone(udid) && parsed.boot_completed.is_some_and(|done| !done);
+        let needs_runtime = is_runtime_restart_error(&output)
+            || is_package_manager_unavailable_error(&output)
+            || parsed.package_ready == Some(false);
+        if needs_boot {
             let budget = crate::remaining().unwrap_or(Duration::from_secs(60));
             self.boot(udid, budget).await?;
             serial = self.serial(udid).await?;
-            output = self.shell(&serial, ATTACH_PROBE_CMD).await?;
+            output = self.shell_combined(&serial, ATTACH_PROBE_CMD).await?;
+            parsed = parse_attach_probe(&output);
+        } else if needs_runtime {
+            self.drain_session(&serial);
+            self.reset_session_caches(&serial);
+            let wait = crate::remaining().unwrap_or_else(|| self.runtime_restart_wait());
+            let (ready, probe) = self.wait_for_package_manager_ready_on(&serial, wait).await;
+            if !ready {
+                return Err(runtime_restarting_error(
+                    &serial,
+                    probe.and_then(|probe| probe.data_space),
+                ));
+            }
+            output = self.shell_combined(&serial, ATTACH_PROBE_CMD).await?;
             parsed = parse_attach_probe(&output);
         }
         self.record_system_server_pid(&serial, parsed.system_server_pid);
@@ -619,14 +640,14 @@ impl Android {
                     .is_ok_and(|state| state.trim() == "device");
                 let booted = ready
                     && self
-                        .shell(&serial, "getprop sys.boot_completed")
+                        .shell_combined(&serial, BOOT_READY_PROBE_CMD)
                         .await
-                        .is_ok_and(|text| text.trim() == "1");
+                        .is_ok_and(|text| parse_boot_ready_probe(&text));
                 if booted {
                     return Ok(json!({}));
                 }
             }
-            tokio::time::sleep(BOOT_POLL).await;
+            tokio::time::sleep(self.boot_poll()).await;
         }
     }
 

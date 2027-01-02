@@ -25,10 +25,10 @@ use crate::helper::{Program, SimManager};
 use crate::SimResult;
 use logcat::Logcat;
 use parse::{
-    android_version, classify_device_state, emulator_stopped_error, is_dead_session_error,
-    is_runtime_restart_error, low_data_restart_hint, not_ready_error, parse_runtime_probe,
-    runtime_restarted_error, runtime_restarted_warning, runtime_restarting_error, DataSpace,
-    DeviceState, RuntimeProbe,
+    android_version, classify_device_state, combine_adb_error, combine_shell_output,
+    emulator_stopped_error, is_dead_session_error, is_runtime_restart_error, low_data_restart_hint,
+    not_ready_error, parse_runtime_probe, runtime_restarted_error, runtime_restarted_warning,
+    runtime_restarting_error, DataSpace, DeviceState, RuntimeProbe,
 };
 #[cfg(all(test, unix))]
 use {parse::*, std::path::Path};
@@ -42,8 +42,12 @@ const SERIAL_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const SERIAL_READY_STEP: Duration = Duration::from_millis(250);
 const AVD_READY_WAIT: Duration = Duration::from_secs(6);
 const PHONE_READY_WAIT: Duration = Duration::from_secs(3);
-const PACKAGE_SETTLE_TRIES: usize = 8;
-const PACKAGE_SETTLE_STEP: Duration = Duration::from_millis(150);
+const PACKAGE_SETTLE_TRIES: usize = 20;
+const PACKAGE_SETTLE_STEP: Duration = Duration::from_millis(250);
+const LAUNCH_ATTEMPTS: usize = 3;
+const LAUNCH_PID_WAIT: Duration = Duration::from_secs(5);
+const LAUNCH_PID_POLL_STEP: Duration = Duration::from_millis(150);
+const LAUNCH_RETRY_STEP: Duration = Duration::from_secs(1);
 const EMPTY_TREE_RETRIES: usize = 4;
 const EMPTY_TREE_STEP: Duration = Duration::from_millis(150);
 const RUNTIME_RESTART_WAIT: Duration = Duration::from_secs(15);
@@ -61,8 +65,10 @@ const PACKAGE_SIZES_TIMEOUT: Duration = Duration::from_secs(10);
 const LOW_WARNING_PACKAGES_TIMEOUT: Duration = Duration::from_secs(4);
 const PACKAGE_SIZES_CMD: &str = r#"pm list packages -3 -f | while IFS= read -r line; do p=${line#package:}; [ "$p" = "$line" ] && continue; pkg=${p##*=}; apk=${p%=*}; dir=${apk%/*}; set -- $(du -sk "$dir" 2>/dev/null); kb=$1; if [ -z "$kb" ]; then set -- $(du -sk "$apk" 2>/dev/null); kb=$1; fi; printf '%s %s\n' "${kb:-0}" "$pkg"; done"#;
 const DISPLAY_PROBE_CMD: &str = "wm size; echo '---'; wm density";
-const ATTACH_PROBE_CMD: &str = "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server";
-const RUNTIME_PROBE_CMD: &str = "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data; echo '---'; service check accessibility";
+const ATTACH_PROBE_CMD: &str = "wm size; echo '---'; wm density; echo '---'; settings get system font_scale; echo '---'; getprop sys.boot_completed; echo '---'; pidof system_server; echo '---'; service check package; echo '---'; pm path android; true";
+const BOOT_READY_PROBE_CMD: &str = "getprop sys.boot_completed; echo '---'; service check package; echo '---'; service check activity; echo '---'; pm path android; true";
+const PACKAGE_READY_PROBE_CMD: &str = "getprop sys.boot_completed; echo '---'; service check package; echo '---'; service check activity; echo '---'; pm path android; true";
+const RUNTIME_PROBE_CMD: &str = "pidof system_server; echo '---'; service check window; echo '---'; service check activity; echo '---'; df -k /data; echo '---'; service check accessibility; echo '---'; service check package";
 const SWIPE_STEP: f64 = 1.0 / 60.0;
 
 /// Whether `udid` names an Android device rather than an iOS simulator.
@@ -179,6 +185,54 @@ impl Android {
         RUNTIME_RESTART_WAIT
     }
 
+    fn package_settle_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(10);
+        }
+        PACKAGE_SETTLE_STEP
+    }
+
+    fn install_retry_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(10);
+        }
+        SERIAL_READY_STEP
+    }
+
+    fn launch_pid_wait(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(150);
+        }
+        LAUNCH_PID_WAIT
+    }
+
+    fn launch_pid_poll_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(15);
+        }
+        LAUNCH_PID_POLL_STEP
+    }
+
+    fn launch_retry_step(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(20);
+        }
+        LAUNCH_RETRY_STEP
+    }
+
+    fn boot_poll(&self) -> Duration {
+        #[cfg(all(test, unix))]
+        if self.sdk_override.is_some() {
+            return Duration::from_millis(10);
+        }
+        BOOT_POLL
+    }
+
     fn list_running(&self) -> Vec<sdk::Running> {
         #[cfg(all(test, unix))]
         if let Some(running) = &self.running_override {
@@ -212,7 +266,7 @@ impl Android {
         })
     }
 
-    async fn adb(&self, args: &[&str], limit: Duration) -> SimResult<String> {
+    async fn adb_raw(&self, args: &[&str], limit: Duration) -> SimResult<std::process::Output> {
         let adb = self.adb_path()?;
         let mut command = sikemux_process::command::Command::into_async(
             sikemux_process::user_environment::command(adb),
@@ -223,24 +277,49 @@ impl Android {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(limit, command.output())
+        tokio::time::timeout(limit, command.output())
             .await
             .map_err(|_| format!("adb {} did not answer in time", args.join(" ")))?
-            .map_err(|error| format!("could not run adb: {error}"))?;
+            .map_err(|error| format!("could not run adb: {error}"))
+    }
+
+    async fn adb(&self, args: &[&str], limit: Duration) -> SimResult<String> {
+        let output = self.adb_raw(args, limit).await?;
         let text = String::from_utf8_lossy(&output.stdout).replace('\r', "");
         if !output.status.success() {
-            let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if error.is_empty() {
-                text.trim().to_owned()
-            } else {
-                error
-            });
+            let error = String::from_utf8_lossy(&output.stderr)
+                .replace('\r', "")
+                .trim()
+                .to_owned();
+            return Err(combine_adb_error(&error, &text));
         }
         Ok(text)
     }
 
     async fn shell(&self, serial: &str, command: &str) -> SimResult<String> {
         self.adb(&["-s", serial, "shell", command], Duration::from_secs(30))
+            .await
+    }
+
+    async fn shell_combined_within(
+        &self,
+        serial: &str,
+        command: &str,
+        limit: Duration,
+    ) -> SimResult<String> {
+        let output = self
+            .adb_raw(&["-s", serial, "shell", command], limit)
+            .await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+        if !output.status.success() {
+            return Err(combine_adb_error(stderr.trim(), &stdout));
+        }
+        Ok(combine_shell_output(&stdout, &stderr))
+    }
+
+    async fn shell_combined(&self, serial: &str, command: &str) -> SimResult<String> {
+        self.shell_combined_within(serial, command, Duration::from_secs(30))
             .await
     }
 

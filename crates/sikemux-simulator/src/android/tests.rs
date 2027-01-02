@@ -1991,3 +1991,491 @@ esac
         "must never launch Android's ResolverActivity: {ran}"
     );
 }
+
+#[test]
+fn install_error_classification_and_readiness_probes() {
+    assert!(is_blank_install_error(""));
+    assert!(is_blank_install_error(
+        "adb: failed to install /tmp/app-debug.apk:"
+    ));
+    assert!(is_blank_install_error(
+        "Performing Streamed Install\nadb: failed to install /tmp/app-debug.apk:   "
+    ));
+    assert!(!is_blank_install_error(
+        "adb: failed to install /tmp/app-debug.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"
+    ));
+    assert!(!is_blank_install_error(
+        "adb: failed to install /tmp/app-debug.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"
+    ));
+
+    assert_eq!(
+        combine_adb_error(
+            "adb: failed to install /tmp/app.apk:",
+            "Performing Streamed Install\nFailure [INSTALL_FAILED_VERSION_DOWNGRADE]\n"
+        ),
+        "adb: failed to install /tmp/app.apk: Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"
+    );
+    assert_eq!(
+        combine_adb_error(
+            "adb: failed to install /tmp/app.apk:",
+            "Performing Streamed Install\n"
+        ),
+        "adb: failed to install /tmp/app.apk:"
+    );
+
+    assert!(is_retryable_install_error(
+        "adb: failed to install /tmp/app-debug.apk:"
+    ));
+    assert!(is_retryable_install_error(
+        "cmd: Can't find service: package"
+    ));
+    assert!(is_retryable_install_error(
+        "Error: Could not access the Package Manager. Is the system running?"
+    ));
+    assert!(!is_retryable_install_error(
+        "adb: failed to install /tmp/app-debug.apk: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"
+    ));
+    assert!(!is_retryable_install_error(
+        "adb: failed to install /tmp/app-debug.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]"
+    ));
+
+    assert!(parse_boot_ready_probe(
+        "1\n---\nService package: found\n---\nService activity: found\n---\npackage:/system/framework/framework-res.apk"
+    ));
+    assert!(!parse_boot_ready_probe(
+        "1\n---\nService package: not found\n---\nService activity: found\n---\n"
+    ));
+    assert!(!parse_boot_ready_probe(
+        "1\n---\nService package: found\n---\nService activity: found\n---\ncmd: Can't find service: package"
+    ));
+    assert!(parse_package_ready_probe(
+        "1\n---\nService package: found\n---\nService activity: found\n---\npackage:/system/framework/framework-res.apk"
+    ));
+    assert!(!parse_package_ready_probe(
+        "0\n---\nService package: found\n---\nService activity: found\n---\npackage:/system/framework/framework-res.apk"
+    ));
+    assert!(!parse_package_ready_probe(
+        "1\n---\nService package: not found\n---\nService activity: found\n---\n"
+    ));
+
+    let attach_not_ready = parse_attach_probe(
+        "Physical size: 1080x2400\n---\nPhysical density: 420\n---\n1.0\n---\n1\n---\n1234\n---\nService package: not found\n---\n",
+    );
+    assert_eq!(attach_not_ready.package_ready, Some(false));
+    let attach_ready = parse_attach_probe(
+        "Physical size: 1080x2400\n---\nPhysical density: 420\n---\n1.0\n---\n1\n---\n1234\n---\nService package: found\n---\npackage:/system/framework/framework-res.apk",
+    );
+    assert_eq!(attach_ready.package_ready, Some(true));
+
+    assert_eq!(
+        classify_am_start_output("Starting: Intent { cmp=com.example/.MainActivity }"),
+        AmStartOutcome::Started
+    );
+    assert_eq!(
+        classify_am_start_output(
+            "Starting: Intent { cmp=com.example/.MainActivity }\nWarning: Activity not started, intent has been delivered to currently running top-most instance."
+        ),
+        AmStartOutcome::DeliveredToExisting
+    );
+    assert_eq!(
+        classify_am_start_output(
+            "Starting: Intent { cmp=com.example/.MainActivity }\nWarning: Activity not started, its current task has been brought to the front."
+        ),
+        AmStartOutcome::DeliveredToExisting
+    );
+    assert!(matches!(
+        classify_am_start_output(
+            "Starting: Intent { cmp=com.example/.MainActivity }\nWarning: Activity not started because the current activity is being kept for the user."
+        ),
+        AmStartOutcome::Retryable(msg) if msg.contains("kept for the user")
+    ));
+    assert!(matches!(
+        classify_am_start_output("cmd: Can't find service: activity"),
+        AmStartOutcome::Retryable(msg) if msg.contains("Can't find service: activity")
+    ));
+    assert!(matches!(
+        classify_am_start_output(
+            "Starting: Intent { cmp=com.example/.MainActivity }\nError type 3\nError: Activity class {com.example/.MainActivity} does not exist."
+        ),
+        AmStartOutcome::Error(msg) if msg.contains("does not exist")
+    ));
+}
+
+#[tokio::test]
+async fn install_retries_blank_install_error_after_package_manager_becomes_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = dir.path().join("mode");
+    let install_tries = dir.path().join("install-tries");
+    let pm_checks = dir.path().join("pm-checks");
+    let log = dir.path().join("adb.log");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  shell)
+    shift
+    case "$*" in
+      "true") ;;
+      *"service check package"*"pm path android"*)
+        m=$(cat '{mode}')
+        c=$(cat '{pm_checks}')
+        c=$((c + 1))
+        printf '%s' "$c" > '{pm_checks}'
+        if [ "$m" = "pm-stuck" ]; then
+          echo "1"
+          echo "---"
+          echo "Service package: not found"
+          echo "---"
+          echo "Service activity: not found"
+          echo "---"
+          echo ""
+        elif [ "$m" = "pm-restarting" ] && [ "$c" -le 2 ]; then
+          echo "1"
+          echo "---"
+          echo "Service package: not found"
+          echo "---"
+          echo "Service activity: found"
+          echo "---"
+          echo ""
+        else
+          echo "1"
+          echo "---"
+          echo "Service package: found"
+          echo "---"
+          echo "Service activity: found"
+          echo "---"
+          echo "package:/system/framework/framework-res.apk"
+        fi
+        ;;
+      *"service check window"*)
+        echo ""
+        echo "---"
+        echo "Service window: not found"
+        echo "---"
+        echo "Service activity: not found"
+        echo "---"
+        printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+        printf '/dev/block/dm-5   6082144 3000000   3082144  50%% /data\n'
+        echo "---"
+        echo "Service accessibility: not found"
+        echo "---"
+        echo "Service package: not found"
+        ;;
+      *"pm path"*) echo "package:/data/app/com.example.academy/base.apk" ;;
+      sync) ;;
+    esac
+    ;;
+  install)
+    m=$(cat '{mode}')
+    t=$(cat '{install_tries}')
+    t=$((t + 1))
+    printf '%s' "$t" > '{install_tries}'
+    if [ "$m" = "pm-restarting" ] && [ "$t" -eq 1 ]; then
+      echo "Performing Streamed Install"
+      echo "adb: failed to install /tmp/app-debug.apk:" >&2
+      exit 1
+    elif [ "$m" = "stream-blank-needs-no-streaming" ]; then
+      case "$*" in
+        *"--no-streaming"*) echo "Success" ;;
+        *)
+          echo "Performing Streamed Install"
+          echo "adb: failed to install /tmp/app-debug.apk:" >&2
+          exit 1
+          ;;
+      esac
+    elif [ "$m" = "pm-stuck" ]; then
+      echo "Performing Streamed Install"
+      echo "adb: failed to install /tmp/app-debug.apk:" >&2
+      exit 1
+    else
+      echo "Success"
+    fi
+    ;;
+esac
+"#,
+        log = log.display(),
+        mode = mode.display(),
+        install_tries = install_tries.display(),
+        pm_checks = pm_checks.display(),
+    );
+    let (_sdk, android) = fake_sdk(&script);
+
+    // Case 1: first install fails with blank reason while PackageManager is starting/restarting ->
+    // waits for PackageManager readiness, retries, and succeeds cleanly.
+    std::fs::write(&mode, "pm-restarting").unwrap();
+    std::fs::write(&install_tries, "0").unwrap();
+    std::fs::write(&pm_checks, "0").unwrap();
+    let installed = android
+        .request(
+            "install",
+            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("install should wait for PackageManager and succeed on retry");
+    assert_eq!(installed["bundleId"], json!("com.example.academy"));
+    assert_eq!(std::fs::read_to_string(&install_tries).unwrap(), "2");
+    assert!(
+        std::fs::read_to_string(&pm_checks)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap()
+            >= 3,
+        "must poll PackageManager until ready before retrying"
+    );
+
+    // Case 2: streamed install keeps failing with blank reason even when PackageManager is up ->
+    // falls back to --no-streaming and succeeds.
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&mode, "stream-blank-needs-no-streaming").unwrap();
+    std::fs::write(&install_tries, "0").unwrap();
+    std::fs::write(&pm_checks, "0").unwrap();
+    let fallback = android
+        .request(
+            "install",
+            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("install should fall back to --no-streaming after repeated blank streamed failure");
+    assert_eq!(fallback["bundleId"], json!("com.example.academy"));
+    assert!(
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("install --no-streaming -r -t -g"),
+        "{}",
+        std::fs::read_to_string(&log).unwrap()
+    );
+
+    // Case 3: PackageManager stays down -> surfaces a clear diagnostic instead of a blank error.
+    std::fs::write(&mode, "pm-stuck").unwrap();
+    std::fs::write(&install_tries, "0").unwrap();
+    std::fs::write(&pm_checks, "0").unwrap();
+    let err = android
+        .request(
+            "install",
+            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("PackageManager") && err.contains("starting or restarting"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_attach_waits_for_package_manager_readiness_after_boot_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let attach_calls = dir.path().join("attach-calls");
+    let ready_checks = dir.path().join("ready-checks");
+    std::fs::write(&attach_calls, "0").unwrap();
+    std::fs::write(&ready_checks, "0").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        a=$(cat '{attach_calls}')
+        a=$((a + 1))
+        printf '%s' "$a" > '{attach_calls}'
+        echo "Physical size: 1080x2400"
+        echo "---"
+        echo "Physical density: 420"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        echo "---"
+        echo "1001"
+        echo "---"
+        if [ "$a" -eq 1 ]; then
+          echo "Service package: not found"
+          echo "---"
+          echo ""
+        else
+          echo "Service package: found"
+          echo "---"
+          echo "package:/system/framework/framework-res.apk"
+        fi
+        ;;
+      *"service check package"*"pm path android"*)
+        c=$(cat '{ready_checks}')
+        c=$((c + 1))
+        printf '%s' "$c" > '{ready_checks}'
+        if [ "$c" -le 2 ]; then
+          echo "1"
+          echo "---"
+          echo "Service package: not found"
+          echo "---"
+          echo "Service activity: found"
+          echo "---"
+          echo ""
+        else
+          echo "1"
+          echo "---"
+          echo "Service package: found"
+          echo "---"
+          echo "Service activity: found"
+          echo "---"
+          echo "package:/system/framework/framework-res.apk"
+        fi
+        ;;
+    esac
+    ;;
+esac
+"#,
+        attach_calls = attach_calls.display(),
+        ready_checks = ready_checks.display(),
+    );
+    let (_sdk, android) = fake_sdk(&script);
+
+    android
+        .prepare_attach("adb:pixel", true)
+        .await
+        .expect("prepare_attach should wait for PackageManager");
+    assert_eq!(std::fs::read_to_string(&attach_calls).unwrap(), "2");
+    assert_eq!(std::fs::read_to_string(&ready_checks).unwrap(), "3");
+}
+
+#[tokio::test]
+async fn launch_captures_stderr_retries_deferred_launch_and_errors_when_no_process_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = dir.path().join("mode");
+    let starts = dir.path().join("starts");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  shell)
+    shift
+    case "$*" in
+      *"resolve-activity"*"LAUNCHER"*) echo "com.example.academy/.MainActivity" ;;
+      *"service check window"*)
+        echo "1001"
+        echo "---"
+        echo "Service window: found"
+        echo "---"
+        echo "Service activity: found"
+        echo "---"
+        printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+        printf '/dev/block/dm-5   6082144 3000000   3082144  50%% /data\n'
+        echo "---"
+        echo "Service accessibility: found"
+        echo "---"
+        echo "Service package: found"
+        ;;
+      *"am start"*)
+        s=$(cat '{starts}')
+        s=$((s + 1))
+        printf '%s' "$s" > '{starts}'
+        m=$(cat '{mode}')
+        case "$m" in
+          stderr-error)
+            echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+            echo "Error type 3" >&2
+            echo "Error: Activity class {{com.example.academy/.MainActivity}} does not exist." >&2
+            ;;
+          kept-for-user-once)
+            echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+            if [ "$s" -eq 1 ]; then
+              echo "Warning: Activity not started because the current activity is being kept for the user." >&2
+            fi
+            ;;
+          silent-drop-once)
+            echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+            ;;
+          never-starts)
+            echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+            ;;
+        esac
+        ;;
+      *"pidof"*)
+        s=$(cat '{starts}')
+        m=$(cat '{mode}')
+        case "$m" in
+          kept-for-user-once|silent-drop-once)
+            if [ "$s" -ge 2 ]; then
+              echo "6060"
+            fi
+            ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+"#,
+        mode = mode.display(),
+        starts = starts.display(),
+    );
+    let (_sdk, android) = fake_sdk(&script);
+
+    // Case 1: am start writes Error to stderr while exiting 0 -> must surface error instead of succeeding.
+    std::fs::write(&mode, "stderr-error").unwrap();
+    std::fs::write(&starts, "0").unwrap();
+    let stderr_err = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("am start stderr Error with exit 0 must fail launch");
+    assert!(
+        stderr_err.contains("Activity class") && stderr_err.contains("does not exist"),
+        "{stderr_err}"
+    );
+
+    // Case 2: am start prints START_SWITCHES_CANCELED warning to stderr on attempt 1 -> retries and starts.
+    std::fs::write(&mode, "kept-for-user-once").unwrap();
+    std::fs::write(&starts, "0").unwrap();
+    let retried_warning = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("launch should retry after kept-for-user warning");
+    assert_eq!(retried_warning["pid"], json!(6060));
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "2");
+
+    // Case 3: am start silently drops attempt 1 (no process starts) -> retries and starts on attempt 2.
+    std::fs::write(&mode, "silent-drop-once").unwrap();
+    std::fs::write(&starts, "0").unwrap();
+    let retried_drop = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("launch should retry when no process started on attempt 1");
+    assert_eq!(retried_drop["pid"], json!(6060));
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "2");
+
+    // Case 4: am start never starts a process -> returns clear error instead of silent Ok(pid: null).
+    std::fs::write(&mode, "never-starts").unwrap();
+    std::fs::write(&starts, "0").unwrap();
+    let never = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("launch must error when am start never starts a process");
+    assert!(
+        never.contains("did not start a running process") && never.contains("sim logs"),
+        "{never}"
+    );
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "3");
+}
