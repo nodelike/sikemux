@@ -1594,7 +1594,21 @@ pub(crate) fn match_exit_wall(
         "submit_order",
         "billing.update",
     ];
-    if PAYMENT_MARKERS.iter().any(|m| combined.contains(m)) {
+    let payment_hit = if matches!(action, "sim.openUrl" | "sim_open_url") {
+        let open_url = params
+            .and_then(|p| p.get("url"))
+            .and_then(Value::as_str)
+            .or((!target.is_empty()).then_some(target));
+        match open_url {
+            Some(url) => {
+                is_payment_url(url) || non_url_params_match_payment(params, PAYMENT_MARKERS)
+            }
+            None => PAYMENT_MARKERS.iter().any(|m| combined.contains(m)),
+        }
+    } else {
+        PAYMENT_MARKERS.iter().any(|m| combined.contains(m))
+    };
+    if payment_hit {
         return Some((
             "payment_gate",
             "Payments, billing mutations, and financial transfers require human approval."
@@ -1649,6 +1663,362 @@ fn shell_is_any_force_push(text: &str) -> bool {
             }
         }
     }
+    false
+}
+
+fn non_url_params_match_payment(params: Option<&Value>, markers: &[&str]) -> bool {
+    let Some(map) = params.and_then(Value::as_object) else {
+        return false;
+    };
+    map.iter()
+        .filter(|(k, _)| k.as_str() != "url")
+        .any(|(k, v)| {
+            let text = format!(
+                "{} {}",
+                k.to_ascii_lowercase(),
+                v.to_string().to_ascii_lowercase()
+            );
+            markers.iter().any(|m| text.contains(m))
+        })
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(hi), Some(lo)) = (hex_val(hi), hex_val(lo)) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const URL_PAYMENT_MARKERS: &[&str] = &[
+    "checkout",
+    "payment",
+    "stripe",
+    "paypal",
+    "charge_card",
+    "create_charge",
+    "wire_transfer",
+    "bank_transfer",
+    "invoice.pay",
+    "pay_invoice",
+    "refund",
+    "purchase",
+    "place_order",
+    "submit_order",
+    "billing.update",
+];
+
+const EXPLICIT_PAYMENT_SUBSTRINGS: &[&str] = &[
+    "stripe",
+    "paypal",
+    "venmo",
+    "charge_card",
+    "charge-card",
+    "create_charge",
+    "create-charge",
+    "wire_transfer",
+    "wire-transfer",
+    "bank_transfer",
+    "bank-transfer",
+    "invoice.pay",
+    "pay_invoice",
+    "pay-invoice",
+    "place_order",
+    "place-order",
+    "submit_order",
+    "submit-order",
+    "billing.update",
+    "billing-update",
+];
+
+const PAYMENT_SCHEMES: &[&str] = &[
+    "itms-apps",
+    "itms-appss",
+    "itms-services",
+    "market",
+    "macappstore",
+    "venmo",
+    "upi",
+    "stripe",
+    "paypal",
+    "cashapp",
+    "squarecash",
+    "zelle",
+    "gpay",
+    "tez",
+    "phonepe",
+    "paytm",
+    "paytmmp",
+    "razorpay",
+    "alipay",
+    "alipays",
+    "weixin",
+    "wechat",
+    "applepay",
+    "shoebox",
+    "wallet",
+    "klarna",
+    "afterpay",
+    "affirm",
+    "wise",
+    "revolut",
+    "monzo",
+    "chime",
+    "bitcoin",
+    "bitcoincash",
+    "ethereum",
+    "solana",
+    "lightning",
+    "payto",
+    "sepa",
+];
+
+const PAYMENT_WEB_HOSTS: &[&str] = &[
+    "apps.apple.com",
+    "itunes.apple.com",
+    "venmo.com",
+    "cash.app",
+    "zellepay.com",
+    "pay.google.com",
+    "razorpay.com",
+    "checkout.shopify.com",
+    "shop.app",
+    "square.link",
+    "squareup.com",
+    "adyen.com",
+    "braintreepayments.com",
+    "paddle.com",
+    "lemonsqueezy.com",
+    "stripe.com",
+    "paypal.com",
+    "paypal.me",
+];
+
+const PAYMENT_ACTION_SEGMENTS: &[&str] = &[
+    "pay",
+    "payment",
+    "payments",
+    "checkout",
+    "checkouts",
+    "refund",
+    "refunds",
+    "purchase",
+    "purchases",
+    "billing",
+    "subscribe",
+    "subscription",
+    "subscriptions",
+    "wallet",
+    "charge",
+    "charges",
+];
+
+const NON_PAYMENT_RESOURCE_SEGMENTS: &[&str] = &[
+    "chat",
+    "chats",
+    "thread",
+    "threads",
+    "conversation",
+    "conversations",
+    "message",
+    "messages",
+    "work",
+    "task",
+    "tasks",
+    "issue",
+    "issues",
+    "artifact",
+    "artifacts",
+    "page",
+    "pages",
+    "doc",
+    "docs",
+    "note",
+    "notes",
+    "agent",
+    "agents",
+    "session",
+    "sessions",
+    "room",
+    "rooms",
+    "channel",
+    "channels",
+    "scene",
+    "scenes",
+    "showcase",
+];
+
+fn contains_explicit_payment_marker(lower: &str) -> bool {
+    EXPLICIT_PAYMENT_SUBSTRINGS
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
+fn is_non_payment_resource_segment(lower: &str) -> bool {
+    NON_PAYMENT_RESOURCE_SEGMENTS.contains(&lower)
+}
+
+fn is_payment_action_segment(lower: &str) -> bool {
+    let normalized = lower.replace('_', "-");
+    PAYMENT_ACTION_SEGMENTS
+        .iter()
+        .any(|action| normalized == *action || normalized.starts_with(&format!("{action}-")))
+}
+
+fn is_payment_segment(lower: &str, after_content_container: bool) -> bool {
+    if contains_explicit_payment_marker(lower) {
+        return true;
+    }
+    let normalized = lower.replace('_', "-");
+    if PAYMENT_ACTION_SEGMENTS.contains(&normalized.as_str()) {
+        return true;
+    }
+    if after_content_container {
+        return false;
+    }
+    is_payment_action_segment(lower)
+        || URL_PAYMENT_MARKERS.iter().any(|m| lower.contains(m))
+        || lower.contains("billing")
+        || lower.split(['-', '_', '.']).any(|tok| tok == "pay")
+}
+
+/// URL-aware payment classification for `sim.openUrl`.
+/// Keeps strict protection on web/store/payment-app URLs and payment deep-link routes, while
+/// avoiding false positives on benign internal app identifiers like `.../chat/chat-refunds`.
+fn is_payment_url(raw: &str) -> bool {
+    is_payment_url_depth(raw, 0)
+}
+
+fn is_payment_url_depth(raw: &str, depth: u8) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower_raw = trimmed.to_ascii_lowercase();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return URL_PAYMENT_MARKERS.iter().any(|m| lower_raw.contains(m));
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+
+    if matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        let lower_decoded = percent_decode_lossy(trimmed).to_ascii_lowercase();
+        if URL_PAYMENT_MARKERS
+            .iter()
+            .any(|m| lower_raw.contains(m) || lower_decoded.contains(m))
+        {
+            return true;
+        }
+        if let Some(host) = parsed.host_str() {
+            let host = host.to_ascii_lowercase();
+            if PAYMENT_WEB_HOSTS
+                .iter()
+                .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+            {
+                return true;
+            }
+            if host == "play.google.com" && parsed.path().to_ascii_lowercase().starts_with("/store")
+            {
+                return true;
+            }
+        }
+        if parsed.path_segments().is_some_and(|mut segs| {
+            segs.any(|seg| {
+                let s = percent_decode_lossy(seg).to_ascii_lowercase();
+                matches!(s.as_str(), "pay" | "billing")
+            })
+        }) {
+            return true;
+        }
+        return false;
+    }
+
+    if PAYMENT_SCHEMES.contains(&scheme.as_str())
+        || URL_PAYMENT_MARKERS.iter().any(|m| scheme.contains(m))
+        || scheme
+            .split(['-', '.', '+'])
+            .any(|tok| matches!(tok, "pay" | "billing" | "wallet" | "store"))
+    {
+        return true;
+    }
+
+    for (key, value) in parsed.query_pairs() {
+        let k_low = key.to_ascii_lowercase();
+        let v_low = value.to_ascii_lowercase();
+        if depth < 2 && value.contains("://") && is_payment_url_depth(&value, depth + 1) {
+            return true;
+        }
+        if is_payment_segment(&k_low, false) {
+            return true;
+        }
+        if contains_explicit_payment_marker(&v_low) || is_payment_action_segment(&v_low) {
+            return true;
+        }
+        if !is_non_payment_resource_segment(&k_low)
+            && URL_PAYMENT_MARKERS.iter().any(|m| v_low.contains(m))
+        {
+            return true;
+        }
+    }
+
+    if let Some(fragment) = parsed.fragment() {
+        let decoded = percent_decode_lossy(fragment);
+        let f_low = decoded.to_ascii_lowercase();
+        if depth < 2 && decoded.contains("://") && is_payment_url_depth(&decoded, depth + 1) {
+            return true;
+        }
+        if contains_explicit_payment_marker(&f_low) || is_payment_action_segment(&f_low) {
+            return true;
+        }
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(host) = parsed.host_str() {
+        if !host.is_empty() {
+            segments.push(percent_decode_lossy(host).to_ascii_lowercase());
+        }
+    }
+    if let Some(path_segs) = parsed.path_segments() {
+        for seg in path_segs.filter(|s| !s.is_empty()) {
+            segments.push(percent_decode_lossy(seg).to_ascii_lowercase());
+        }
+    } else {
+        for seg in parsed.path().split('/').filter(|s| !s.is_empty()) {
+            segments.push(percent_decode_lossy(seg).to_ascii_lowercase());
+        }
+    }
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let prev = idx
+            .checked_sub(1)
+            .and_then(|i| segments.get(i))
+            .map(String::as_str);
+        let after_content_container = prev.is_some_and(is_non_payment_resource_segment);
+        if is_payment_segment(seg, after_content_container) {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -2987,6 +3357,96 @@ mod tests {
             eval("shell", push_cmd, Some(push_cmd), ""),
             CheckOutcome::HardDeny {
                 category: "force_push_main",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sim_open_url_payment_gate_allows_internal_chat_ids_and_blocks_real_payment_urls() {
+        let open_url = |url: &str| {
+            let params = json!({ "url": url });
+            let summary = serde_json::to_string(&params).unwrap();
+            evaluate_action(
+                "sim.openUrl",
+                url,
+                None,
+                &summary,
+                EvalContext {
+                    params: Some(&params),
+                    ..EvalContext::default()
+                },
+            )
+        };
+
+        // Benign internal app deep links whose resource ID happens to contain "refunds"/"checkout".
+        for allowed in [
+            "sikemux://device/studio-core/chat/chat-refunds",
+            "sikemux-dev://device/studio-core/chat/chat-refunds",
+            "sikemux://chat/chat-refunds",
+            "sikemux://device/studio-core/chat/chat-checkout-ui",
+            "sikemux://open?chat=chat-refunds",
+            "myapp://conversations/refund-policy-notes",
+            "sikemux://artifact/7003c4fd",
+        ] {
+            assert_eq!(
+                open_url(allowed),
+                CheckOutcome::Allow,
+                "expected Allow for internal deep link `{allowed}`"
+            );
+        }
+
+        // Real web, store, payment-app, and payment-route URLs MUST remain gated.
+        for blocked in [
+            "https://checkout.stripe.com/c/pay/cs_live_123",
+            "https://www.paypal.com/checkoutnow?token=EC-123",
+            "https://shop.example.com/checkout",
+            "https://api.example.com/v1/refunds/re_123",
+            "https://app.example.com/billing",
+            "https://app.example.com/pay/inv_123",
+            "https://apps.apple.com/us/app/sikemux/id123456789",
+            "https://play.google.com/store/apps/details?id=com.nodelike.sikemux",
+            "venmo://pay?recipients=bob&amount=50",
+            "upi://pay?pa=merchant@upi&am=100",
+            "stripe://terminal/collect",
+            "paypal://checkout",
+            "cashapp://pay",
+            "itms-apps://itunes.apple.com/app/id123456789",
+            "market://details?id=com.nodelike.sikemux",
+            "wallet://pass/123",
+            "sikemux://checkout",
+            "sikemux://checkout-now",
+            "sikemux://refund/inv_123",
+            "sikemux://device/studio-core/chat/pay",
+            "sikemux://device/studio-core/chat/refund",
+            "sikemux://device/studio-core/chat/stripe-session",
+            "sikemux://server?url=https%3A%2F%2Fcheckout.stripe.com%2Fc%2Fpay",
+            "myapp://api/issue-refund",
+            "myapp://open?action=process-payment",
+        ] {
+            assert!(
+                matches!(
+                    open_url(blocked),
+                    CheckOutcome::AlwaysHuman {
+                        category: "payment_gate",
+                        ..
+                    }
+                ),
+                "expected payment_gate for `{blocked}`, got {:?}",
+                open_url(blocked)
+            );
+        }
+
+        // Non-sim.openUrl tools keep strict payment_gate behavior unchanged.
+        assert!(matches!(
+            eval(
+                "browser.navigate",
+                "https://example.com/chat-refunds",
+                None,
+                "{\"url\":\"https://example.com/chat-refunds\"}"
+            ),
+            CheckOutcome::AlwaysHuman {
+                category: "payment_gate",
                 ..
             }
         ));
