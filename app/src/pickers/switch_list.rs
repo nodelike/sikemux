@@ -1,4 +1,5 @@
-//! The list ⌃Tab and ⌃` step through while ⌃ is held: one panel, its columns in line on every row.
+//! The list ⌃Tab and ⌃` step through while ⌃ is held: one panel, where a row lives
+//! right after its name and its state at the right edge.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -6,8 +7,8 @@ use std::rc::Rc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, linear_color_stop, linear_gradient, point, px, AnyElement, ClickEvent, Context, Div,
-    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::switcher::Held;
@@ -22,14 +23,10 @@ const EDGE: f32 = 42.;
 const ROW: f32 = 36.;
 const CAP: f32 = 19.;
 const SHOWN: f32 = 10.;
-const NAME_MOST: f32 = 260.;
-/// A long name narrows to this to leave room for where it lives.
-const NAME_LEAST: f32 = 200.;
-/// What a row's name, where it lives and state share, with the panel's side borders.
-const WORDS: f32 = 440.;
+/// A long name gives way to where it lives until it is this narrow.
+const NAME_LEAST: f32 = 160.;
 const MARK: f32 = 20.;
 const STATE_GAP: f32 = 8.;
-const STATE_MARK: f32 = 16.;
 const FADE: f32 = 22.;
 
 pub(crate) enum SwitchMark {
@@ -112,28 +109,6 @@ pub(crate) struct SwitchList<'a> {
     pub rows: Vec<SwitchRow>,
 }
 
-/// How wide the name column is on every row.
-fn name_width(rows: &[SwitchRow], window: &mut Window, cx: &mut Context<Workbench>) -> f32 {
-    let (mut name, mut rest): (f32, f32) = (0., 0.);
-    for row in rows {
-        let mut wide = |said: &SharedString, size, weight| {
-            f32::from(ui::text_width(said, size, weight, window, cx)).ceil()
-        };
-        name = name.max(wide(&row.name, TEXT_MD, FontWeight::MEDIUM));
-        let detail = row.detail.as_ref().map_or(0., |said| {
-            wide(said, TEXT_XS_H, FontWeight::NORMAL) + f32::from(SPACE_2)
-        });
-        let state = row.state.as_ref().map_or(0., |state| {
-            let words = state.words.map_or(0., |words| {
-                wide(&words.said(), TEXT_XS, FontWeight::MEDIUM) + STATE_GAP
-            });
-            f32::from(SPACE_3) + words + STATE_MARK
-        });
-        rest = rest.max(detail + state);
-    }
-    name.min((WORDS - 2. * f32::from(theme::border()) - rest).clamp(NAME_LEAST, NAME_MOST))
-}
-
 /// The panel over the dimmed window. `pick` opens the row clicked.
 pub(crate) fn overlay(
     list: SwitchList,
@@ -156,14 +131,15 @@ pub(crate) fn overlay(
     let down = list.following.offset(at, count, room);
     let over = list_height(count) - room;
 
-    let name = name_width(&list.rows, window, cx);
     let rows: Vec<AnyElement> = (list.rows.into_iter())
         .map(|row| {
             let (place, pick) = (row.place, pick.clone());
             let pick = cx.listener(move |bench, _: &ClickEvent, _, cx| pick(bench, place, cx));
             let pick = Rc::new(pick);
             let held_pick = pick.clone();
-            self::row((list.id, place), row, place == list.at, name, &t)
+            let name = ui::text_width(&row.name, TEXT_MD, FontWeight::MEDIUM, window, cx).ceil();
+            let least = name.min(px(NAME_LEAST));
+            self::row((list.id, place), row, place == list.at, least, &t)
                 .debug_selector(|| format!("switch-row-{place}"))
                 .clicks(move |event, window, cx| pick(event, window, cx))
                 // macOS makes a click with ⌃ held a right click.
@@ -260,7 +236,7 @@ fn row(
     id: impl Into<ElementId>,
     row: SwitchRow,
     chosen: bool,
-    name: f32,
+    name_least: Pixels,
     t: &Tokens,
 ) -> gpui_kit::Stateful<Div> {
     let (hover, quiet) = match chosen {
@@ -281,23 +257,26 @@ fn row(
         .hover(move |style| style.bg(hover))
         .child(mark(row.mark, chosen, t))
         .child(
-            ui::text(row.name, TEXT_MD, FontWeight::MEDIUM)
-                .flex_none()
-                .w(px(name))
-                .truncate()
-                .text_color(t.text_primary),
-        )
-        .child(
-            ui::text(
-                row.detail.unwrap_or_default(),
-                TEXT_XS_H,
-                FontWeight::NORMAL,
-            )
-            .flex_1()
-            .min_w_0()
-            .pl(SPACE_2)
-            .truncate()
-            .text_color(quiet),
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(SPACE_2)
+                .child(
+                    ui::text(row.name, TEXT_MD, FontWeight::MEDIUM)
+                        // All the giving way is the name's until it reaches its least.
+                        .flex_shrink(1000.)
+                        .min_w(name_least)
+                        .truncate()
+                        .text_color(t.text_primary),
+                )
+                .children(row.detail.map(|detail| {
+                    ui::text(detail, TEXT_XS_H, FontWeight::NORMAL)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(quiet)
+                })),
         )
         .children(row.state.map(|state| {
             let words = state.words.map(|words| {

@@ -1,6 +1,6 @@
-# Holding Ctrl over the recent tabs and over the projects: names, where each one lives and how it
-# stands keep to their columns, a workspace goes by its org, and a long list follows the row
-# stepped to, down to its end.
+# Holding Ctrl over the recent tabs and over the projects: where each one lives follows its name
+# and how it stands keeps to the right edge, a workspace goes by its org, and a long list follows
+# the row stepped to, down to its end.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
