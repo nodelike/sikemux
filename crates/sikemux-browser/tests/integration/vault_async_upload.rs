@@ -99,39 +99,44 @@ pub fn run() {
 </html>"#;
 
         while let Ok((mut stream, _)) = listener.accept() {
-            let Some((method, path, body)) = read_request(&mut stream) else {
-                continue;
-            };
-            let reply = if method == "GET" && path == "/" {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    html.len(),
-                    html
-                )
-            } else if method == "GET" && path == "/next" {
-                let next = "<!doctype html><html><body><h1>Done</h1></body></html>";
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    next.len(),
-                    next
-                )
-            } else if method == "GET" && path.starts_with("/presign?kind=") {
-                let kind = path.trim_start_matches("/presign?kind=");
-                let payload = format!(r#"{{"url":"/upload/{kind}"}}"#);
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                )
-            } else if method == "PUT" && path.starts_with("/upload/") {
-                let kind = path.trim_start_matches("/upload/").to_owned();
-                uploaded_server.lock().expect("lock").insert(kind, body);
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
-            } else {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_owned()
-            };
-            let _ = stream.write_all(reply.as_bytes());
+            let uploaded_server = Arc::clone(&uploaded_server);
+            // Handle each socket concurrently so idle WebKit preconnect sockets cannot stall requests.
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Some((method, path, body)) = read_request(&mut stream) else {
+                    return;
+                };
+                let reply = if method == "GET" && path == "/" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        html.len(),
+                        html
+                    )
+                } else if method == "GET" && path == "/next" {
+                    let next = "<!doctype html><html><body><h1>Done</h1></body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        next.len(),
+                        next
+                    )
+                } else if method == "GET" && path.starts_with("/presign?kind=") {
+                    let kind = path.trim_start_matches("/presign?kind=");
+                    let payload = format!(r#"{{"url":"/upload/{kind}"}}"#);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else if method == "PUT" && path.starts_with("/upload/") {
+                    let kind = path.trim_start_matches("/upload/").to_owned();
+                    uploaded_server.lock().expect("lock").insert(kind, body);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            });
         }
     });
 

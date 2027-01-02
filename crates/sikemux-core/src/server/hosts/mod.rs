@@ -1903,6 +1903,18 @@ impl crate::server::part::Part for Hosts {
 }
 
 #[cfg(test)]
+pub(crate) async fn loopback_link_endpoint() -> iroh::Endpoint {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .expect("loopback link addr")
+        .alpns(vec![LINK_ALPN.to_vec()])
+        .bind()
+        .await
+        .expect("loopback link endpoint")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::ServerCore;
@@ -2210,14 +2222,7 @@ mod tests {
             .add_or_update(ee_entry, false)
             .expect("add ee server");
 
-        let peer_ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")
-            .expect("peer loopback addr")
-            .alpns(vec![LINK_ALPN.to_vec()])
-            .bind()
-            .await
-            .expect("peer endpoint");
+        let peer_ep = loopback_link_endpoint().await;
         let shared_host = peer_ep.id().to_string();
         let ee_only_host = iroh::SecretKey::from_bytes(&[73u8; 32])
             .public()

@@ -3,7 +3,7 @@ use crate::server::access::Peer;
 use crate::server::connection::ClientConn;
 use crate::server::harness;
 use crate::server::hosts::machine;
-use crate::server::hosts::{adopt, LINK_ALPN};
+use crate::server::hosts::{adopt, loopback_link_endpoint, LINK_ALPN};
 use crate::server::remote::StoredLink;
 use crate::server::ServerCore;
 use sikemux_calls::remote::AdmittedBy;
@@ -57,16 +57,8 @@ async fn link_headless_and_browser_home(
     u64,
     tokio::sync::mpsc::UnboundedReceiver<Arc<[u8]>>,
 ) {
-    let ep_temple = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("temple endpoint");
-    let ep_sanctum = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("sanctum endpoint");
+    let ep_temple = loopback_link_endpoint().await;
+    let ep_sanctum = loopback_link_endpoint().await;
     let temple = remote_core(temple_dir, ep_temple.secret_key());
     let sanctum = remote_core(sanctum_dir, ep_sanctum.secret_key());
     let id_temple = ep_temple.id().to_string();
@@ -533,11 +525,7 @@ async fn remote_browser_prefers_spawning_lead_host_over_idle_secondary_mac() {
 
     // Link a second Browser Home (`throne`, the spawning lead's host) with elevated pressure
     // and more active agents than idle `sanctum`.
-    let ep_throne = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("throne endpoint");
+    let ep_throne = loopback_link_endpoint().await;
     let throne = remote_core(&dir.path().join("throne"), ep_throne.secret_key());
     let id_throne = ep_throne.id().to_string();
 
@@ -1228,16 +1216,8 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
     let shed_dir = dir.path().join("shed");
     let throne_dir = dir.path().join("throne");
 
-    let ep_shed = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("shed endpoint");
-    let ep_throne = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("throne endpoint");
+    let ep_shed = loopback_link_endpoint().await;
+    let ep_throne = loopback_link_endpoint().await;
 
     sikemux_process::user_environment::stand_ins_only_from_now();
     let shed = Core::built(
@@ -1485,16 +1465,8 @@ async fn headless_linux_peer_fallback_serves_remote_browser_and_takeover_pin() {
     let temple_dir = dir.path().join("temple");
     let monolith_dir = dir.path().join("monolith");
 
-    let ep_temple = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("temple ep");
-    let ep_monolith = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("monolith ep");
+    let ep_temple = loopback_link_endpoint().await;
+    let ep_monolith = loopback_link_endpoint().await;
 
     let temple = remote_core(&temple_dir, ep_temple.secret_key());
     let monolith = remote_core(&monolith_dir, ep_monolith.secret_key());

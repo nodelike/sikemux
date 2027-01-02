@@ -2,7 +2,7 @@ use super::*;
 use crate::cli::protocol::HarnessRequest;
 use crate::server::harness::pages::{library, read_page};
 use crate::server::hosts::team::{Foreign, Role};
-use crate::server::hosts::{adopt, LINK_ALPN};
+use crate::server::hosts::{adopt, loopback_link_endpoint, LINK_ALPN};
 use crate::server::names::Adopted;
 use crate::server::remote::StoredLink;
 use crate::server::serving::ServeCore;
@@ -68,16 +68,8 @@ async fn link_cores(
     String,
     String,
 ) {
-    let ep_a = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("endpoint a");
-    let ep_b = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
-        .alpns(vec![LINK_ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("endpoint b");
+    let ep_a = loopback_link_endpoint().await;
+    let ep_b = loopback_link_endpoint().await;
     let a = remote_core(a_dir, ep_a.secret_key());
     let b = remote_core(b_dir, ep_b.secret_key());
     let id_a = ep_a.id().to_string();

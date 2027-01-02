@@ -202,10 +202,18 @@ pub fn run() {
     assert!(box_scroll > 0.0, "inner scroll container did not scroll");
 
     run_helper(&format!("{}; return '';", end_script(10)));
-    assert_eq!(run("CSS.highlights.has('sikemux-find')"), "false");
+    // Check in the helper world: WebKit's per-world `CSS.highlights` maplike wrapper in
+    // World::Page can retain stale keys after World::Helper deletes them until GC.
+    assert_eq!(
+        run_helper("return String(CSS.highlights.has('sikemux-find'));"),
+        "false"
+    );
     assert_eq!(run("document.adoptedStyleSheets.length"), "0");
     assert_eq!(find_token("apple", false, false, Step::Again, 9), None);
-    assert_eq!(run("CSS.highlights.has('sikemux-find')"), "false");
+    assert_eq!(
+        run_helper("return String(CSS.highlights.has('sikemux-find'));"),
+        "false"
+    );
 
     forget(&tab_id);
     println!("test {TEST} ... ok");
