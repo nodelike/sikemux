@@ -72,6 +72,17 @@ struct StoryDeckView: View {
                     .simultaneousGesture(edgeSwipeBack)
 
                 if !watchOnly {
+                    // The composer shows its own; an ask without one still says why its answer failed.
+                    if WorkCallRules.isWorkCall(call) || !hasComposer, !draft.sending,
+                        let failed = calls.failed[call.id]
+                    {
+                        Text(failed)
+                            .font(Theme.ui(12.5))
+                            .foregroundStyle(palette.danger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 6)
+                    }
                     if WorkCallRules.isWorkCall(call) {
                         WorkCallDock(
                             core: core, call: call, draft: draft, canAnswer: canAnswer,
