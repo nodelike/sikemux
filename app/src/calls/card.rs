@@ -1084,15 +1084,6 @@ pub(super) fn option_row(
         .children(pick)
 }
 
-/// The surface an ask's card stands on where a page holds it.
-pub(super) fn ask_frame(t: &Tokens) -> gpui_kit::Div {
-    div()
-        .rounded(theme::radius_3())
-        .border(theme::border())
-        .border_color(t.border)
-        .bg(t.surface_card)
-}
-
 /// The options as one bordered block of rows, with the note field as its last.
 pub(super) fn answers(
     rows: impl Iterator<Item = BaseButton>,

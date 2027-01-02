@@ -8,9 +8,6 @@ use super::opened::opened_by;
 use super::HERO_PREVIEW_HEIGHT;
 use crate::ui::selectable;
 
-/// The room between the card's edge and its words, as Work's own ask card has it.
-const INSET: f32 = 18.;
-
 /// The chat whose desk holds the page, and whether it is drawn beside it.
 #[derive(Clone, Copy)]
 pub(super) struct Chat<'a> {
@@ -18,8 +15,8 @@ pub(super) struct Chat<'a> {
     pub beside: bool,
 }
 
-/// The card of `call` as its own page draws it: the shared choices and foot, under a bigger preview
-/// and all of its context, with a teammate's note over it.
+/// `call` as its own page draws it, with no card around it: the shared choices and foot, under a
+/// bigger preview and all of its context, with a teammate's note over it.
 pub(super) fn story_card(
     call: &PersonCall,
     chat: Chat<'_>,
@@ -71,7 +68,8 @@ pub(super) fn story_card(
         .then(|| through.bench.upgrade())
         .flatten()
         .map(|bench| bench.read(cx).call_place(through.target.place(), call));
-    let who = who(call, through, place.as_ref(), tail, cx);
+    // No card hides the pill's padding here, so it keeps to the column's edge.
+    let who = who(call, through, place.as_ref(), tail, cx).ml(px(0.));
     let has_options = !call.options.is_empty();
     let question = match has_options {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
@@ -93,9 +91,13 @@ pub(super) fn story_card(
         cx,
     );
     let context = context_block(call, has_options, through, prose, window, &t, cx);
-    let answers =
-        answer_block(call, in_pick, through, window, cx).map(|answers| answers.mt(px(14.)));
-    let foot = foot(call, None, through, cx).pb(px(INSET));
+    let answers = answer_block(call, in_pick, through, window, cx).map(|answers| {
+        answers
+            .mt(px(14.))
+            .bg(t.surface_card)
+            .border_color(t.border)
+    });
+    let foot = foot(call, None, through, cx);
     let banner = forwarded_ask_banner(call, through, &t, cx);
 
     let head = div()
@@ -113,14 +115,7 @@ pub(super) fn story_card(
         .flex()
         .flex_col()
         .children(banner)
-        .child(
-            ask_frame(&t)
-                .px(px(INSET))
-                .pt(px(INSET - 4.))
-                .flex()
-                .flex_col()
-                .child(ui::pinned_foot(head, foot)),
-        )
+        .child(ui::pinned_foot(head, foot))
 }
 
 fn forwarded_ask_banner(

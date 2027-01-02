@@ -29,10 +29,11 @@ made for other apps.
   the choices. Its options are bordered boxes that show their whole reason under the label. Only
   the filled radio marks the chosen one; the asker's own says `pick` beside its label in quiet
   text, never a filled tag. The button that settles it shows `⌘↩`, and no other key is drawn.
-- An ask is one card over a chat, under the bell and on its own page: the choices, `Or answer in
-  your own words…` and `Go with this`. It sits on the card surface (`surface_card`: white in a
-  light theme, the raised step in a dark one) with one hairline, never a tint of warn or accent.
-  Its own page only gives it more room: a banner, a bigger question and the whole context.
+- An ask is one card over a chat and under the bell: the choices, `Or answer in your own words…`
+  and `Go with this`. It sits on the card surface (`surface_card`: white in a light theme, the
+  raised step in a dark one) with one hairline, never a tint of warn or accent.
+- On its own page an ask has no card around it. Its words stand on the page's surface, and only
+  what is attached and the choices are on `surface_card`, so no card ever holds another.
 - Inside its Work an ask has no card. It is the top of the page's one column, its words before
   what is attached: who, the question, the context, the evidence, what would be sent, the rows,
   what would run, then the choices, each in its own hairline. An artifact, link or live tab is a
