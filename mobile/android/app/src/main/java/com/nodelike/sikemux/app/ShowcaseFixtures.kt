@@ -5,6 +5,7 @@ import com.nodelike.sikemux.app.ShowcaseHarness.CALL_PROD_SECRET
 import com.nodelike.sikemux.app.ShowcaseHarness.CHAT_ADAPTER_HUNT
 import com.nodelike.sikemux.app.ShowcaseHarness.CHAT_CHIEF
 import com.nodelike.sikemux.app.ShowcaseHarness.CHAT_PAGE_SHOWN
+import com.nodelike.sikemux.app.ShowcaseHarness.CHAT_PAID
 import com.nodelike.sikemux.app.ShowcaseHarness.PAGE_DIFF_AUDIT
 import com.nodelike.sikemux.app.ShowcaseHarness.PAGE_PERF_REPORT
 
@@ -16,6 +17,7 @@ internal object ShowcaseFixtures {
           "sessions": ${studioSessionsJson(now)},
           "chats": ${studioChatsJson(now)},
           "attentions": [],
+          "attention": ${ShowcaseProviders.ATTENTION_SNAPSHOT},
           "recent": [],
           "calls": ${studioCallsJson(now)},
           "inbox": ${studioInboxJson(now)},
@@ -197,10 +199,12 @@ internal object ShowcaseFixtures {
               "pinned": true, "chief": "$CHAT_CHIEF", "agents": 3
             }
           ],
+          "agents": [${ShowcaseProviders.paidBy("omlx", CHAT_PAID)}],
           "launchers": [
             {
               "id": "claude", "label": "Claude", "provider": "claude",
-              "permissionMode": "workspace-write", "configOptions": []
+              "permissionMode": "workspace-write", "configOptions": [],
+              "model": ${ShowcaseProviders.CLAUDE_MODELS}, "effort": ${ShowcaseProviders.CLAUDE_EFFORT}
             },
             {
               "id": "codex", "label": "Codex", "provider": "codex",

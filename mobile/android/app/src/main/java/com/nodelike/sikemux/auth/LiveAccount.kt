@@ -27,8 +27,6 @@ class LiveAccount(
     interface Listener {
         fun hostsChanged()
 
-        fun stashChanged()
-
         fun deviceAdded(key: String)
 
         fun ready()
@@ -204,10 +202,7 @@ class LiveAccount(
                 listener.ready()
             }
             is LiveServerMessage.Events -> if (read(socket, message.value.events)) return Step.Stop
-            is LiveServerMessage.Reset -> {
-                listener.hostsChanged()
-                listener.stashChanged()
-            }
+            is LiveServerMessage.Reset -> listener.hostsChanged()
             is LiveServerMessage.Ping -> socket.send(LIVE_PONG)
             is LiveServerMessage.Bye -> byeAfterMs = message.value.reconnectAfterMs
             is LiveServerMessage.Revoked -> {
@@ -268,7 +263,6 @@ class LiveAccount(
         if (news.mark > mark) secrets.write(cursorKey, news.mark.toString())
         events.maxOfOrNull { it.id }?.takeIf { it > 0 }?.let { socket.send(liveAck(it)) }
         if (news.hostsChanged) listener.hostsChanged()
-        if (news.stashChanged) listener.stashChanged()
         news.added.forEach(listener::deviceAdded)
         val gone = news.gone ?: return false
         end(gone)

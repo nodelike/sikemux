@@ -142,7 +142,7 @@ class HttpMainThreadTest {
         }
 
     @Test
-    fun stashApiDownloadReadsAndClosesResponseOffMainThread(
+    fun stashApiUploadReadsAndClosesResponseOffMainThread(
         @TempDir tempDir: Path,
     ) = withMainDispatcher { mainThread ->
         val readThread = AtomicReference<Thread>()
@@ -150,16 +150,15 @@ class HttpMainThreadTest {
         val http =
             threadCheckingClient(
                 mainThread = mainThread,
-                payload = "stashed-bytes",
-                contentType = "application/octet-stream",
+                payload = """{"id":"item-1","kind":"file","createdAt":"2026-01-01T00:00:00Z"}""",
                 readThread = readThread,
                 closeThread = closeThread,
             )
         val api = AccountApi(testConfig, http) { "jwt-token" }
         val stashApi = StashApi(api, testConfig.apiUrl, http) { "jwt-token" }
-        val destination = File(tempDir.toFile(), "item.bin")
-        val downloaded = stashApi.download("item-1", destination)
-        assertEquals("stashed-bytes", downloaded.readText())
+        val source = File(tempDir.toFile(), "item.bin").apply { writeText("stashed-bytes") }
+        val stashed = stashApi.upload(source, name = "item.bin", mime = "application/octet-stream")
+        assertEquals("item-1", stashed.id)
         assertNotNull(readThread.get())
         assertNotNull(closeThread.get())
         assertNotEquals(mainThread, readThread.get())

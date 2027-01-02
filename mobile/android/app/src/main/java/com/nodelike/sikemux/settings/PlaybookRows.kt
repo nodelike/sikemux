@@ -17,16 +17,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.core.OutboundBudgetRule
-import com.nodelike.sikemux.core.OutboundScope
 import com.nodelike.sikemux.core.PlaybookGraduationCandidate
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -103,33 +97,6 @@ internal fun DailyCapRow(
 }
 
 @Composable
-internal fun OutboundRuleRow(rule: OutboundBudgetRule) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
-        modifier = Modifier.fillMaxWidth().padding(SikemuxSpace.s3),
-    ) {
-        BrandMark(vector = outboundIcon(rule), size = 18.dp, tint = palette.secondary)
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = rule.targetPattern,
-                style = typography.ui(14.5f, FontWeight.Medium),
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "Max ${rule.maxSends} per ${formatWindowSecs(rule.windowSecs)}",
-                style = typography.meta,
-                color = palette.tertiary,
-            )
-        }
-    }
-}
-
-@Composable
 internal fun GraduationCandidateRow(
     candidate: PlaybookGraduationCandidate,
     onApprove: () -> Unit,
@@ -154,29 +121,8 @@ internal fun GraduationCandidateRow(
     }
 }
 
-private fun outboundIcon(rule: OutboundBudgetRule): ImageVector {
-    val target = rule.targetPattern.lowercase()
-    return when {
-        "github" in target -> PhoneIcons.Github
-        "slack" in target -> PhoneIcons.Slack
-        "linear" in target -> PhoneIcons.Linear
-        "jira" in target -> PhoneIcons.Jira
-        "mail" in target || "email" in target -> PhoneIcons.Mail
-        rule.scope == OutboundScope.RELEASE -> PhoneIcons.Rocket
-        rule.scope == OutboundScope.CHANNEL -> PhoneIcons.Message
-        else -> PhoneIcons.Mail
-    }
-}
-
 internal fun formatMinutesOfDay(minutes: Long): String {
     val h = (minutes / 60).coerceIn(0, 23)
     val m = (minutes % 60).coerceIn(0, 59)
     return "%02d:%02d".format(h, m)
 }
-
-private fun formatWindowSecs(secs: Long): String =
-    when {
-        secs >= 86_400L -> "${secs / 86_400L}d"
-        secs >= 3_600L -> "${secs / 3_600L}h"
-        else -> "${(secs / 60L).coerceAtLeast(1L)}m"
-    }

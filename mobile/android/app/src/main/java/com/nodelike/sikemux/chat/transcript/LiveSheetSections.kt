@@ -12,18 +12,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentLetter
-import com.nodelike.sikemux.core.GuestMessage
 import com.nodelike.sikemux.core.PlanEntry
 import com.nodelike.sikemux.core.PlanStatus
 import com.nodelike.sikemux.core.QueuedMessage
@@ -42,16 +41,20 @@ internal fun LiveSubagentsSection(
     provider: String,
     canAct: Boolean,
     stoppingTasks: Set<String>,
+    onOpen: (String) -> Unit,
     onStopTask: (String) -> Unit,
 ) {
     if (subagents.isEmpty()) return
-    val palette = SikemuxTheme.palette
     SectionLabel(text = LiveWork.kindWord("subagent", subagents.size), count = subagents.size)
     subagents.forEach { sub ->
         LiveItemRow(
             title = sub.name,
             detail = sub.activityText(),
             cost = sub.costLabel(),
+            onClick = {
+                Haptics.tabSwitch()
+                onOpen(sub.sessionId)
+            },
             mark = { AgentMarkIcon(provider = provider, chief = false, sizeDp = 16f) },
             end = {
                 if (canAct && sub.canStop == true) {
@@ -60,11 +63,7 @@ internal fun LiveSubagentsSection(
                         onStopTask(sub.sessionId)
                     }
                 } else {
-                    CircularProgressIndicator(
-                        color = palette.accent,
-                        strokeWidth = 1.5.dp,
-                        modifier = Modifier.size(14.dp),
-                    )
+                    LivingMatrix()
                 }
             },
         )
@@ -102,36 +101,6 @@ internal fun LiveTasksSection(
                 },
             )
         }
-    }
-}
-
-@Composable
-internal fun LiveGuestsSection(
-    guests: List<GuestMessage>,
-    canAct: Boolean,
-    onSendGuest: (String) -> Unit,
-    onDismissGuest: (String) -> Unit,
-) {
-    if (guests.isEmpty()) return
-    val palette = SikemuxTheme.palette
-    SectionLabel(text = "from guests", count = guests.size)
-    guests.forEach { guest ->
-        LiveItemRow(
-            title = guest.name?.let { "$it · guest" } ?: "Guest",
-            detail = guest.text,
-            mark = { BrandMark(vector = PhoneIcons.Link, size = 15.dp, tint = palette.inkDim) },
-            end = {
-                if (canAct) {
-                    SmallSheetAction("Send") { onSendGuest(guest.id) }
-                    BrandMark(
-                        vector = PhoneIcons.Close,
-                        size = 13.dp,
-                        tint = palette.inkDim,
-                        modifier = Modifier.clickable { onDismissGuest(guest.id) }.padding(6.dp),
-                    )
-                }
-            },
-        )
     }
 }
 
@@ -222,12 +191,7 @@ internal fun LivePlanSection(plan: List<PlanEntry>) {
                             size = 14.dp,
                             tint = palette.live.mixedWith(palette.inkDim, 0.5f),
                         )
-                    PlanStatus.IN_PROGRESS ->
-                        CircularProgressIndicator(
-                            color = palette.accent,
-                            strokeWidth = 1.5.dp,
-                            modifier = Modifier.size(13.dp),
-                        )
+                    PlanStatus.IN_PROGRESS -> LivingMatrix()
                     else -> Box(modifier = Modifier.size(8.dp).border(1.5.dp, palette.rest, CircleShape))
                 }
             }
@@ -251,6 +215,7 @@ internal fun LiveItemRow(
     title: String,
     detail: String?,
     cost: String? = null,
+    onClick: (() -> Unit)? = null,
     mark: @Composable () -> Unit,
     end: @Composable () -> Unit,
 ) {
@@ -262,6 +227,7 @@ internal fun LiveItemRow(
         modifier =
             Modifier
                 .fillMaxWidth()
+                .then(if (onClick == null) Modifier else Modifier.clickable(role = Role.Button, onClick = onClick))
                 .defaultMinSize(minHeight = 48.dp)
                 .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
@@ -321,7 +287,7 @@ internal fun SmallSheetAction(
                 .padding(horizontal = 10.dp),
     ) {
         if (busy) {
-            CircularProgressIndicator(color = palette.ink, strokeWidth = 1.5.dp, modifier = Modifier.size(13.dp))
+            LivingMatrix()
         } else {
             Text(text = label, style = SikemuxTheme.typography.ui(12.5f, FontWeight.Medium), color = palette.ink)
         }

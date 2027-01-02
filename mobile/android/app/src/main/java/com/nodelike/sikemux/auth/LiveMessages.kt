@@ -9,13 +9,6 @@ import kotlin.math.pow
 
 const val DEFAULT_LIVE_HEARTBEAT_MS = 25_000L
 
-val AccountEventType.isStash: Boolean
-    get() =
-        this == AccountEventType.StashAdded ||
-            this == AccountEventType.StashChanged ||
-            this == AccountEventType.StashRemoved ||
-            this == AccountEventType.StashSeen
-
 fun parseLiveServerMessage(text: String): LiveServerMessage =
     try {
         accountJson.decodeFromString(LiveServerMessage.serializer(), text)
@@ -28,7 +21,6 @@ fun parseLiveServerMessage(text: String): LiveServerMessage =
 data class LiveNews(
     val gone: RevokeReason? = null,
     val hostsChanged: Boolean = false,
-    val stashChanged: Boolean = false,
     val added: List<String> = emptyList(),
     val mark: Long,
 )
@@ -47,7 +39,6 @@ fun readLiveEvents(
                 event.type == AccountEventType.AccountDeleted -> news.copy(gone = RevokeReason.ACCOUNT_DELETED)
                 event.type == AccountEventType.DeviceRevoked && event.key == ownKey ->
                     news.copy(gone = event.reason ?: RevokeReason.REMOVED)
-                event.type.isStash -> news.copy(stashChanged = true)
                 event.type == AccountEventType.DeviceAdded && event.key != null && event.key != ownKey &&
                     isRecent(event.at, nowMillis) -> news.copy(added = news.added + event.key)
                 else -> news

@@ -6,7 +6,6 @@ import com.nodelike.sikemux.core.Hub
 interface StashGraph {
     val hub: Hub
     val stashApi: StashApi
-    val stashStore: StashStore
 
     fun stashApiForHost(hostKey: String?): StashApi = stashApi
 }

@@ -31,9 +31,6 @@ internal class Router(
     private val _notifySheetOpen = MutableStateFlow(false)
     val notifySheetOpen: StateFlow<Boolean> = _notifySheetOpen.asStateFlow()
 
-    private val _stashSheetOpen = MutableStateFlow(false)
-    val stashSheetOpen: StateFlow<Boolean> = _stashSheetOpen.asStateFlow()
-
     private val _playbookSheetCore = MutableStateFlow<String?>(null)
     val playbookSheetCore: StateFlow<String?> = _playbookSheetCore.asStateFlow()
 
@@ -77,10 +74,6 @@ internal class Router(
             _accountSheetOpen.value = false
             return true
         }
-        if (_stashSheetOpen.value) {
-            _stashSheetOpen.value = false
-            return true
-        }
         if (_stack.value.size <= 1) return false
         _stack.update { it.dropLast(1) }
         return true
@@ -95,7 +88,6 @@ internal class Router(
     private fun closeSheets() {
         _accountSheetOpen.value = false
         _notifySheetOpen.value = false
-        _stashSheetOpen.value = false
         _playbookSheetCore.value = null
     }
 
@@ -129,15 +121,7 @@ internal class Router(
         _notifySheetOpen.value = false
     }
 
-    fun openStashSheet() {
-        _stashSheetOpen.value = true
-    }
-
-    fun closeStashSheet() {
-        _stashSheetOpen.value = false
-    }
-
-    fun stashFirstSend(
+    fun holdFirstSend(
         core: String,
         agentId: String,
         first: NewChatStarted,
@@ -225,11 +209,6 @@ internal class Router(
 
     private fun applyTarget(target: DeepLinkTarget) {
         when (target) {
-            DeepLinkTarget.OpenStash -> {
-                _accountSheetOpen.value = false
-                _notifySheetOpen.value = false
-                _stashSheetOpen.value = true
-            }
             is DeepLinkTarget.OpenServerInvite -> onServerInvite(target.invite)
             is DeepLinkTarget.OpenDictate -> {
                 closeSheets()

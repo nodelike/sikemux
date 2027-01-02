@@ -54,7 +54,6 @@ import com.nodelike.sikemux.settings.AccountActions
 import com.nodelike.sikemux.settings.CrashReports
 import com.nodelike.sikemux.settings.HapticsPref
 import com.nodelike.sikemux.stash.StashApi
-import com.nodelike.sikemux.stash.StashStore
 import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
 import com.nodelike.sikemux.updates.createUpdateBackend
@@ -68,6 +67,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.File
 import java.lang.ref.WeakReference
@@ -233,14 +233,6 @@ internal class AppContainer(
 
     val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, serverAttachments::syncAllPushTokens)
 
-    val stashStore =
-        StashStore(
-            server = ActiveStash { stashApi },
-            file = File(context.filesDir, "stash/kept.json"),
-            downloads = File(context.cacheDir, "stash"),
-            scope = appScope,
-        )
-
     val hostJoins =
         HostJoins(
             heldFile = File(context.filesDir, "held-hosts.json"),
@@ -275,10 +267,13 @@ internal class AppContainer(
         notifySwitch.adoptSystemPermissionIfUnset()
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
-        appScope.followActiveStash(serverRegistry, stashStore, showing = { !_showcaseMode.value })
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
+            // Older versions kept the stash's list and files here.
+            withContext(Dispatchers.IO) {
+                listOf(context.filesDir, context.cacheDir).forEach { File(it, "stash").deleteRecursively() }
+            }
             serverRegistry.planes.forEach { runCatching { (it.deviceSigner as? CoreDeviceSigner)?.prime() } }
             serverRegistry.loadAll()
             hub.reloadDevices()
@@ -379,7 +374,6 @@ internal class AppContainer(
         forgetServer(serverId)
         val remaining = serverRegistry.signedInAccountsByServer - serverId
         if (remaining.isEmpty()) {
-            stashStore.forget()
             pushTokens.forget()
             answerFailures.clearAll()
             hostFiles.trimMemory()

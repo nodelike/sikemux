@@ -90,7 +90,6 @@ fun StoryDeckView(
     }
     DisposableEffect(store) { onDispose { store.deck.flushPending() } }
     LaunchedEffect(currentAsk?.key) {
-        currentAsk?.let { store.see(it.core, it.call) }
         snoozeOpen = false
         takeoverOpen = false
         frontTab = null

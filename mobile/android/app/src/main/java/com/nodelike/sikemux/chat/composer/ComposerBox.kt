@@ -129,7 +129,7 @@ internal fun AddButton(
             haptics.select()
             onAdd()
         },
-        contentDescription = "Add photos, files or stash",
+        contentDescription = "Add photos or files",
         enabled = enabled,
         tint = SikemuxTheme.palette.inkDim,
         modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (enabled) 1f else 0.4f),

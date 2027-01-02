@@ -156,7 +156,7 @@ internal fun DefaultSingleHostAsksTab(
 ) {
     val openCalls =
         remember(view, scope) {
-            openCallsOf(view)
+            shownCallsOf(view)
                 .filter { call -> scope == null || call.project == scope.path || call.project == scope.id }
                 .sortedByDescending { it.raisedAt }
         }

@@ -218,6 +218,7 @@ internal fun ChatScreenSheets(
     onOpenFind: () -> Unit,
     onOpenRecent: () -> Unit,
     onDismissLive: () -> Unit,
+    onOpenSubagent: (String) -> Unit,
     onDismissRecent: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -247,8 +248,7 @@ internal fun ChatScreenSheets(
             onDismiss = onDismissLive,
             onDropHandoff = session::dropHandoff,
             onStopTask = session::stopTask,
-            onSendGuest = session::sendGuest,
-            onDismissGuest = session::dismissGuest,
+            onOpenSubagent = onOpenSubagent,
             onSteerQueued = session::steerQueued,
             onDropQueued = session::dropQueued,
         )

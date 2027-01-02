@@ -25,6 +25,7 @@ import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.SubagentState
 import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.DialogBarIcons
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
@@ -60,6 +61,7 @@ internal fun SubagentChat(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        DialogBarIcons()
         Column(
             modifier = Modifier.fillMaxSize().background(palette.ground).statusBarsPadding().navigationBarsPadding(),
         ) {

@@ -67,9 +67,6 @@ class ServerRegistry(
     private val _pendingInvite = MutableStateFlow<ServerInvite?>(null)
     val pendingInvite: StateFlow<ServerInvite?> = _pendingInvite.asStateFlow()
 
-    private val _stashChanges = MutableSharedFlow<ServerId>(extraBufferCapacity = 4)
-    val stashChanges: SharedFlow<ServerId> = _stashChanges.asSharedFlow()
-
     private val _newDevices = MutableSharedFlow<Pair<ServerId, WireDevice>>(extraBufferCapacity = 8)
     val newDevices: SharedFlow<Pair<ServerId, WireDevice>> = _newDevices.asSharedFlow()
 
@@ -98,7 +95,7 @@ class ServerRegistry(
                 planesMap[plane.serverId] = plane
                 onPlaneAdded(plane)
                 planeJobs[plane.serverId] =
-                    subscribePlane(plane, scope, _stashChanges, _newDevices, _phoneRegistered) {
+                    subscribePlane(plane, scope, _newDevices, _phoneRegistered) {
                         _servers.value = planes.map { it.toSummary() }
                     }
             }
@@ -173,7 +170,7 @@ class ServerRegistry(
             planesMap[created.serverId] = created
             onPlaneAdded(created)
             planeJobs[created.serverId] =
-                subscribePlane(created, scope, _stashChanges, _newDevices, _phoneRegistered) {
+                subscribePlane(created, scope, _newDevices, _phoneRegistered) {
                     _servers.value = planes.map { it.toSummary() }
                 }
         }
@@ -300,14 +297,12 @@ fun ServerRegistry.planeForOrigin(origin: String?): ServerPlane? =
 private fun subscribePlane(
     plane: ServerPlane,
     scope: CoroutineScope,
-    stashChanges: MutableSharedFlow<ServerId>,
     newDevices: MutableSharedFlow<Pair<ServerId, WireDevice>>,
     phoneRegistered: MutableSharedFlow<Pair<ServerId, Long>>,
     onStateChanged: () -> Unit,
 ): List<Job> =
     listOf(
         scope.launch { plane.accountStore.state.collect { onStateChanged() } },
-        scope.launch { plane.accountStore.stashChanges.collect { stashChanges.tryEmit(plane.serverId) } },
         scope.launch { plane.accountStore.newDevices.collect { newDevices.tryEmit(plane.serverId to it) } },
         scope.launch { plane.accountStore.phoneRegistered.collect { phoneRegistered.tryEmit(plane.serverId to it) } },
     )

@@ -32,17 +32,11 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.hosts
 import com.nodelike.sikemux.chat.composer.AttachSheet
-import com.nodelike.sikemux.chat.composer.Attachment
-import com.nodelike.sikemux.chat.composer.AttachmentKind
-import com.nodelike.sikemux.chat.composer.NewChatKept
 import com.nodelike.sikemux.chat.composer.NewChatState
-import com.nodelike.sikemux.core.ChatContext
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.PairedDevice
-import com.nodelike.sikemux.core.URIS
-import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.core.summarizeHostStatus
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
@@ -55,13 +49,6 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.home.DeviceKindIcon
 import com.nodelike.sikemux.home.resolveHostKind
-import com.nodelike.sikemux.stash.StashItem
-import com.nodelike.sikemux.stash.StashPicker
-import com.nodelike.sikemux.stash.carriesFile
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
-import java.io.File
-import java.util.UUID
 
 @Immutable
 internal data class NewChatHostOption(
@@ -101,20 +88,14 @@ internal fun buildNewChatHostOptions(
 
 @Composable
 internal fun NewChatHostSheets(
-    container: AppContainer,
     state: NewChatState,
     hosts: List<NewChatHostOption>,
     selectedCore: String,
     hostSheetOpen: Boolean,
     attachOpen: Boolean,
-    stashOpen: Boolean,
     onPickHost: (String) -> Unit,
     onCloseHost: () -> Unit,
     onCloseAttach: () -> Unit,
-    onOpenStash: () -> Unit,
-    onCloseStash: () -> Unit,
-    onApplyStash: (StashItem) -> Unit,
-    onStashPrompt: (NewChatKept) -> Unit,
 ) {
     if (hostSheetOpen) {
         NewChatHostPickerSheet(
@@ -133,41 +114,7 @@ internal fun NewChatHostSheets(
             state.attach(picked)
         },
         onProblem = { state.problem = it },
-        onPickFromStash = onOpenStash,
-        onStashPrompt =
-            if (state.stashable) {
-                {
-                    onCloseAttach()
-                    onStashPrompt(state.takeForStash())
-                }
-            } else {
-                null
-            },
     )
-    if (stashOpen) {
-        StashPicker(
-            store = container.stashStore,
-            chosen = emptyList(),
-            onToggle = { item ->
-                onCloseStash()
-                onApplyStash(item)
-            },
-            onAddNew = { items ->
-                onCloseStash()
-                items.forEach(onApplyStash)
-            },
-            onClose = onCloseStash,
-            onStashPrompt =
-                if (state.stashable) {
-                    {
-                        onCloseStash()
-                        onStashPrompt(state.takeForStash())
-                    }
-                } else {
-                    null
-                },
-        )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -267,31 +214,5 @@ private fun NewChatHostPickerSheet(
             }
             Spacer(modifier = Modifier.height(SikemuxSpace.s1))
         }
-    }
-}
-
-internal fun applyStashItem(
-    scope: CoroutineScope,
-    container: AppContainer,
-    state: NewChatState,
-    item: StashItem,
-) {
-    if (!item.kind.carriesFile) {
-        val label = item.preview?.title ?: item.text?.take(48) ?: item.url ?: "Stashed item"
-        state.draft.addChips(listOf(ChatContext(URIS.STASH_URI + item.id, label, item.text.orEmpty())))
-        return
-    }
-    scope.launch {
-        runCatching {
-            val folder = container.stashStore.downloadFolder(item.id)
-            val name = item.name ?: "file"
-            val dest = File(folder, name)
-            container.stashApi.download(item.id, dest)
-            val mime = item.mime ?: "application/octet-stream"
-            val kind = if (mime.startsWith("image/")) AttachmentKind.Image else AttachmentKind.File
-            val attached =
-                Attachment(UUID.randomUUID().toString(), kind, name, mime, dest.absolutePath, dest.length())
-            state.attach(listOf(attached))
-        }.onFailure { state.problem = problemOf(it) }
     }
 }

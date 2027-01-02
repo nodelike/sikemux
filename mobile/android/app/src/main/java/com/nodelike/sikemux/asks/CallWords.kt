@@ -19,7 +19,6 @@ object CallWords {
     const val NEXT_ASK = "Next ask"
     const val WHY_IT_CAME_UP = "Why it came up"
     const val WHAT_RUNS = "What runs"
-    const val CONNECTING = "Connecting…"
     const val BACK = "Back"
     const val SEND = "Send"
     const val NOT_CONNECTED = "The host is not connected."

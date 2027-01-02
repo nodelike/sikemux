@@ -5,7 +5,6 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +39,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.voice.VoiceGlyph
 
 // The composer's send arrow on its round button, a spinner while what it sends is on its way.
@@ -52,10 +50,8 @@ fun SendCircle(
     modifier: Modifier = Modifier,
     talks: Boolean = false,
     onCall: Boolean = false,
-    onLongClick: (() -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
-    val haptics = LocalHaptics.current
     val label = if (talks) "Talk live" else "Send"
     Box(
         contentAlignment = Alignment.Center,
@@ -65,16 +61,9 @@ fun SendCircle(
                 .alpha(if (dim) 0.28f else 1f)
                 .clip(CircleShape)
                 .background(if (talks && onCall) palette.live else palette.ink)
-                .combinedClickable(
+                .clickable(
                     role = Role.Button,
                     onClickLabel = label,
-                    onLongClick =
-                        onLongClick?.let { long ->
-                            {
-                                haptics.longPressMenu()
-                                long()
-                            }
-                        },
                     onClick = onClick,
                 ).semantics { contentDescription = label },
     ) {

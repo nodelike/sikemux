@@ -279,7 +279,7 @@ private fun DefaultUnifiedAsksTab(
             hosts.flatMap { host ->
                 val paths = selectedProject?.pathsByCore?.get(host.core).orEmpty()
                 val ids = selectedProject?.projectIdsByCore?.get(host.core).orEmpty()
-                openCallsOf(host.view)
+                shownCallsOf(host.view)
                     .filter { call -> selectedProject == null || call.project in paths || call.project in ids }
                     .map { call -> host to call }
             }.sortedByDescending { it.second.raisedAt }

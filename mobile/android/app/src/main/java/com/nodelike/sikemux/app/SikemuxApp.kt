@@ -13,7 +13,6 @@ import com.nodelike.sikemux.notify.NotifyGraph
 import com.nodelike.sikemux.notify.PushTokens
 import com.nodelike.sikemux.stash.StashApi
 import com.nodelike.sikemux.stash.StashGraph
-import com.nodelike.sikemux.stash.StashStore
 
 class SikemuxApp : Application(), NotifyGraph, StashGraph, DictateGraph {
     internal lateinit var container: AppContainer
@@ -27,7 +26,6 @@ class SikemuxApp : Application(), NotifyGraph, StashGraph, DictateGraph {
     override val pushTokens: PushTokens get() = container.pushTokens
     override val answerFailures: AnswerFailures get() = container.answerFailures
     override val stashApi: StashApi get() = container.stashApi
-    override val stashStore: StashStore get() = container.stashStore
 
     override fun stashApiForHost(hostKey: String?): StashApi = container.stashApiForHost(hostKey)
 

@@ -2,7 +2,6 @@ package com.nodelike.sikemux.auth
 
 import com.nodelike.sikemux.core.RevokeReason
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -25,7 +24,6 @@ class LiveMessagesTest {
     fun eventsAtOrBelowTheMarkAreNotReadTwice() {
         val news =
             readLiveEvents(listOf(event(4, AccountEventType.StashAdded)), mark = 4, ownKey = own, nowMillis = now)
-        assertFalse(news.stashChanged)
         assertEquals(4, news.mark)
     }
 
@@ -44,7 +42,6 @@ class LiveMessagesTest {
             )
         val news = readLiveEvents(events, mark = 0, ownKey = own, nowMillis = now)
         assertEquals(RevokeReason.REMOVED, news.gone)
-        assertFalse(news.stashChanged)
         assertEquals(1, news.mark)
     }
 

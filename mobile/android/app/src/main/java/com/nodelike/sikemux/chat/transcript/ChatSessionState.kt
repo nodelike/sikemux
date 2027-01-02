@@ -21,7 +21,6 @@ import com.nodelike.sikemux.core.FindAnswer
 import com.nodelike.sikemux.core.FindAt
 import com.nodelike.sikemux.core.FindDirection
 import com.nodelike.sikemux.core.FindParams
-import com.nodelike.sikemux.core.GuestMessageParams
 import com.nodelike.sikemux.core.HandOffParams
 import com.nodelike.sikemux.core.HostCallError
 import com.nodelike.sikemux.core.ImageDecoders
@@ -281,22 +280,6 @@ fun ChatSession.dropQueued(id: String) {
     launchMain {
         runHostAction("Could not drop the queued message") { conn ->
             conn.call(PhoneCall.DropQueued, QueuedParams(agentId = agentId, ids = listOf(id)))
-        }
-    }
-}
-
-fun ChatSession.sendGuest(id: String) {
-    launchMain {
-        runHostAction("Could not send the guest message") { conn ->
-            conn.call(PhoneCall.SendGuestMessage, GuestMessageParams(agentId = agentId, id = id))
-        }
-    }
-}
-
-fun ChatSession.dismissGuest(id: String) {
-    launchMain {
-        runHostAction("Could not dismiss the guest message") { conn ->
-            conn.call(PhoneCall.DismissGuestMessage, GuestMessageParams(agentId = agentId, id = id))
         }
     }
 }

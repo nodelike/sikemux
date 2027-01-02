@@ -132,26 +132,12 @@ const ANDROID_LIVE = [
   "LivePong",
   "LiveServerMessage",
 ];
-const ANDROID_SHARE = [
-  "ShareClientMessage",
-  "ShareCloseCode",
-  "ShareServerMessage",
-];
-const ANDROID_STASH = [
-  "StashAdd",
-  "StashItem",
-  "StashList",
-  "StashSeen",
-  "StashTarget",
-  "StashUpdate",
-];
+const ANDROID_STASH = ["StashAdd", "StashItem", "StashTarget"];
 const ANDROID_RENAMED = {
   Account: "WireAccount",
   Channel: "ReleaseChannel",
   Device: "WireDevice",
   Platform: "DevicePlatform",
-  ShareAsk: "WireShareAsk",
-  ShareFrame: "WireShareFrame",
 };
 const ANDROID_GEN =
   "mobile/android/app/src/generated/java/com/nodelike/sikemux";
@@ -246,16 +232,6 @@ try {
           "RevokeReason",
         ]),
         imports: ["com.nodelike.sikemux.core.RevokeReason"],
-      },
-    ),
-    [join(repo, ANDROID_GEN, "share/ShareProtocol.generated.kt")]: kotlin(
-      definitions,
-      {
-        packageName: "com.nodelike.sikemux.share",
-        roots: ANDROID_SHARE,
-        renamed: ANDROID_RENAMED,
-        provided: new Set(["DeviceKey"]),
-        imports: ["com.nodelike.sikemux.auth.DeviceKey"],
       },
     ),
     [join(repo, ANDROID_GEN, "stash/StashProtocol.generated.kt")]: kotlin(

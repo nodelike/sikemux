@@ -228,7 +228,7 @@ internal fun OverlayRoute(
                     )
                 is Route.HostSignIn -> HostSignInOverlayRoute(currentRoute, container, goBack)
                 Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
-                is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+                is Route.ShareChat -> ShareChatRoute(container)
                 is Route.SignIn -> SignInRoute(currentRoute, container, goBack)
                 Route.Servers -> ServersRoute(container, goBack)
                 Route.Home -> Unit

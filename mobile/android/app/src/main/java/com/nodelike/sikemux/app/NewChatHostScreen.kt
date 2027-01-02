@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.app
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -13,18 +12,17 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.chat.composer.ConfigSheet
 import com.nodelike.sikemux.chat.composer.NewChatKept
 import com.nodelike.sikemux.chat.composer.NewChatParts
 import com.nodelike.sikemux.chat.composer.NewChatScreen
+import com.nodelike.sikemux.chat.composer.RouteOffers
+import com.nodelike.sikemux.chat.composer.ownModels
 import com.nodelike.sikemux.chat.composer.rememberNewChatState
 import com.nodelike.sikemux.chat.transcript.AccountMoveRow
 import com.nodelike.sikemux.chat.transcript.ActivityStatusLine
@@ -34,18 +32,10 @@ import com.nodelike.sikemux.core.HostKind
 import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.LastNewChatHostStore
 import com.nodelike.sikemux.core.NewChatHostCandidate
-import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.core.resolveDefaultNewChatCore
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.home.hostKindIcon
-import com.nodelike.sikemux.stash.StashAdd
-import com.nodelike.sikemux.stash.StashAddPrompt
-import com.nodelike.sikemux.stash.StashedToast
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-
-private const val NEW_CHAT_TOAST_MS = 5_000L
 
 private data class NewChatHostMeta(
     val name: String,
@@ -123,11 +113,8 @@ private fun NewChatHostContent(
     onSwitchCore: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     var hostSheetOpen by remember { mutableStateOf(false) }
     var attachOpen by remember { mutableStateOf(false) }
-    var stashOpen by remember { mutableStateOf(false) }
-    var stashedPrompt by remember { mutableStateOf<Pair<String?, NewChatKept>?>(null) }
     var carried by remember { mutableStateOf<NewChatKept?>(null) }
 
     val watchedCores =
@@ -155,80 +142,39 @@ private fun NewChatHostContent(
         state.putBack(held)
         carried = null
     }
-    LaunchedEffect(stashedPrompt?.first) {
-        if (stashedPrompt?.first != null) {
-            delay(NEW_CHAT_TOAST_MS)
-            stashedPrompt = null
-        }
-    }
-
-    val stashPrompt: (NewChatKept) -> Unit = { kept ->
-        stashedPrompt = null to kept
-        scope.launch {
-            runCatching {
-                val created = container.stashApi.add(StashAdd.Prompt(StashAddPrompt(text = kept.text)))
-                container.stashStore.changed()
-                stashedPrompt = created.id to kept
-            }.onFailure { error ->
-                stashedPrompt = null
-                state.putBack(kept)
-                state.problem = problemOf(error)
-            }
-        }
-    }
-
     val parts = rememberNewChatParts(core, snapshot, hostMeta.name)
 
     HostScopedTheme(container, core) {
-        Box {
-            NewChatScreen(
-                live = live,
-                hostName = hostMeta.name,
-                hostIcon = hostMeta.icon,
-                hostOnline = hostMeta.online,
-                hostConnecting = hostMeta.connecting,
-                state = state,
-                parts = parts,
-                hostFiles = container.hostFiles,
-                onSessionCreated = { hostId, sessionId, first ->
-                    lastHostStore.set(hostId)
-                    if (first.taken.isNotEmpty()) scope.launch { container.stashStore.take(first.taken) }
-                    container.router.stashFirstSend(hostId, sessionId, first)
-                    container.router.replaceTop(Route.Chat(core = hostId, agentId = sessionId))
-                },
-                onAttach = { attachOpen = true },
-                onStashPrompt = stashPrompt,
-                onBack = onBack,
-                onPickHost = if (hostOptions.size > 1) ({ hostSheetOpen = true }) else null,
-            )
-
-            stashedPrompt?.let { (id, kept) ->
-                Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 120.dp)) {
-                    StashedToast(
-                        stashed = id,
-                        onUndo = { undoId ->
-                            stashedPrompt = null
-                            state.putBack(kept)
-                            scope.launch { runCatching { container.stashStore.remove(undoId) } }
-                        },
-                    )
-                }
-            }
-        }
+        NewChatScreen(
+            live = live,
+            hostName = hostMeta.name,
+            hostIcon = hostMeta.icon,
+            hostOnline = hostMeta.online,
+            hostConnecting = hostMeta.connecting,
+            state = state,
+            parts = parts,
+            hostFiles = container.hostFiles,
+            onSessionCreated = { hostId, sessionId, first ->
+                lastHostStore.set(hostId)
+                container.router.holdFirstSend(hostId, sessionId, first)
+                container.router.replaceTop(Route.Chat(core = hostId, agentId = sessionId))
+            },
+            onAttach = { attachOpen = true },
+            onBack = onBack,
+            onPickHost = if (hostOptions.size > 1) ({ hostSheetOpen = true }) else null,
+        )
 
         NewChatHostSheets(
-            container = container,
             state = state,
             hosts = hostOptions,
             selectedCore = core,
             hostSheetOpen = hostSheetOpen,
             attachOpen = attachOpen,
-            stashOpen = stashOpen,
             onPickHost = { nextCore ->
                 hostSheetOpen = false
                 if (nextCore != core) {
                     if (state.written) {
-                        carried = state.takeForStash()
+                        carried = state.takeWritten()
                         state.keep()
                     }
                     lastHostStore.set(nextCore)
@@ -237,13 +183,6 @@ private fun NewChatHostContent(
             },
             onCloseHost = { hostSheetOpen = false },
             onCloseAttach = { attachOpen = false },
-            onOpenStash = {
-                attachOpen = false
-                stashOpen = true
-            },
-            onCloseStash = { stashOpen = false },
-            onApplyStash = { item -> applyStashItem(scope, container, state, item) },
-            onStashPrompt = stashPrompt,
         )
     }
 }
@@ -261,7 +200,7 @@ private fun rememberNewChatParts(
                 ConfigSheet(
                     provider = launcher.provider,
                     catalog = snapshot.catalog,
-                    model = chatState.picked(launcher.model),
+                    model = chatState.picked(launcher.model)?.let(::ownModels),
                     effort = chatState.picked(launcher.effort),
                     speed = null,
                     onPick = { picker, value -> if (chatState.pick(launcher, picker.id, value)) onDismiss() },
@@ -270,6 +209,11 @@ private fun rememberNewChatParts(
                     onAgent = { nextProvider -> chatState.pickAgent(snapshot.view?.workspace, nextProvider) },
                     hostName = hostName,
                     recent = launcher.recentModels.orEmpty(),
+                    offers =
+                        RouteOffers(chatState.routes, chatState.routed) {
+                            chatState.route(it)
+                            onDismiss()
+                        },
                 )
             },
             sending = { sending, _, step ->

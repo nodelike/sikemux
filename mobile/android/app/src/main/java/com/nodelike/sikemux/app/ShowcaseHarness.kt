@@ -42,6 +42,8 @@ internal object ShowcaseHarness {
     const val CHAT_LOGIN_FIX = "showcase-login-fix"
     const val CHAT_SIGNUP_CHECK = "showcase-signup-check"
     const val CHAT_ASK_ANSWERED = "showcase-ask-answered"
+    const val CHAT_PAID = "showcase-paid"
+    const val CHAT_BETWEEN_STEPS = "showcase-between-steps"
     const val CALL_DB_MIGRATION = "showcase-call-1"
     const val CALL_PROD_SECRET = "showcase-call-2"
     const val PAGE_PERF_REPORT = "showcase-page-1"
@@ -115,6 +117,8 @@ internal object ShowcaseHarness {
             "chat" -> Triple(Route.Chat(core = core, agentId = CHAT_ADAPTER_HUNT), HomeTab.Agents, false)
             "quiet_stretch" -> Triple(Route.Chat(core = core, agentId = CHAT_QUIET_STRETCH), HomeTab.Agents, false)
             "settled_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
+            "paid_chat" -> Triple(Route.Chat(core = core, agentId = CHAT_PAID), HomeTab.Agents, false)
+            "between_steps" -> Triple(Route.Chat(core = core, agentId = CHAT_BETWEEN_STEPS), HomeTab.Agents, false)
             "live_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_SIGNUP_CHECK), HomeTab.Agents, false)
             "dictation", "voice_call", "voice_call_minimized" ->
                 Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
@@ -153,7 +157,11 @@ internal object ShowcaseHarness {
         val pageChat = readAsset(context, "showcase/page-shown.json") ?: ShowcaseFixtures.fallbackChatJson()
         val sceneChats =
             sceneAssets.mapNotNull { (chat, asset) -> readAsset(context, asset)?.let { chat to it } }.toMap()
-        return buildWorld(adapterChat, pageChat, System.currentTimeMillis(), sceneChats)
+        val paidChat = sceneChats[CHAT_LOGIN_FIX]?.let { mapOf(CHAT_PAID to ShowcaseProviders.withSavedModels(it)) }
+        val betweenSteps =
+            sceneChats[CHAT_SIGNUP_CHECK]?.let { mapOf(CHAT_BETWEEN_STEPS to ShowcaseProviders.betweenSteps(it)) }
+        val madeChats = paidChat.orEmpty() + betweenSteps.orEmpty()
+        return buildWorld(adapterChat, pageChat, System.currentTimeMillis(), sceneChats + madeChats)
     }
 
     internal fun buildWorld(
@@ -179,12 +187,14 @@ internal object ShowcaseHarness {
             calls =
                 mapOf(
                     "agentCatalog" to ShowcaseFixtures.CATALOG_JSON,
+                    "modelRoutes" to ShowcaseProviders.ROUTES,
+                    "attentionState" to ShowcaseProviders.ATTENTION,
+                    "playbook" to ShowcaseProviders.playbookJson(now),
                     "pages" to ShowcaseFixtures.pagesJson(now),
                     "page" to ShowcaseFixtures.pageHtmlJson(now),
                     "pageVersions" to ShowcaseFixtures.pageVersionsJson(now),
                     "answerCall" to "null",
                     "askSnoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
-                    "callSeen" to "null",
                     "pinPage" to "null",
                     "steerQueued" to "null",
                     "snoozeCall" to "null",

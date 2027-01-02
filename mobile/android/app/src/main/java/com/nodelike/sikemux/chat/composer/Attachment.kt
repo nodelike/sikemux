@@ -26,7 +26,6 @@ data class Attachment(
     val path: String? = null,
     val upload: Upload? = null,
     val problem: String? = null,
-    val stashId: String? = null,
 ) {
     val onHostOnly: Boolean get() = path != null && uri == path
 

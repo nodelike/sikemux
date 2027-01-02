@@ -34,6 +34,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.BrowserStreamInput
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.design.DialogBarIcons
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -98,6 +99,7 @@ fun BrowserTakeoverSheet(
         onDismissRequest = ::close,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        DialogBarIcons()
         val palette = SikemuxTheme.palette
         Box(
             modifier =

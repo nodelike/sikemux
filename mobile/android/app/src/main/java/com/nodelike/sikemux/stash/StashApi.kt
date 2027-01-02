@@ -6,7 +6,6 @@ import com.nodelike.sikemux.auth.await
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonElement
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,43 +14,16 @@ import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 
-/** The account server's stash: the list, taking and removing items, and the bytes of stashed files. */
+/** The account server's stash: what the share screen adds to it. */
 class StashApi(
     private val api: AccountApi,
     private val apiUrl: String,
     private val http: OkHttpClient,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val token: suspend () -> String?,
-) : StashServer {
-    override suspend fun list(cursor: String?): StashList =
-        api.send(
-            "GET",
-            "/v1/stash?taken=false" + cursor?.let { "&cursor=${encoded(it)}" }.orEmpty(),
-            StashList.serializer(),
-        )
-
+) {
     suspend fun add(add: StashAdd): StashItem =
         api.send("POST", "/v1/stash", StashItem.serializer(), AccountApi.encode(StashAdd.serializer(), add))
-
-    override suspend fun take(id: String) {
-        api.send(
-            "PATCH",
-            "/v1/stash/${encoded(id)}",
-            AccountApi.encode(StashUpdate.serializer(), StashUpdate(taken = true)),
-        )
-    }
-
-    override suspend fun remove(id: String) {
-        api.send("DELETE", "/v1/stash/${encoded(id)}", JsonElement.serializer())
-    }
-
-    override suspend fun see(at: String): String =
-        api.send(
-            "PUT",
-            "/v1/stash/seen",
-            StashSeen.serializer(),
-            AccountApi.encode(StashSeen.serializer(), StashSeen(at)),
-        ).at
 
     /** Stashes a file as its bytes, with the note and target the person gave it. */
     suspend fun upload(
@@ -81,27 +53,6 @@ class StashApi(
                     .build()
             val (status, text) = exchange(request) { it.code to it.body?.string().orEmpty() }
             AccountApi.readAnswer(status, text, StashItem.serializer())
-        }
-    }
-
-    /** Brings a stashed file down into `destination`, unless it is already there. */
-    suspend fun download(
-        id: String,
-        destination: File,
-    ): File {
-        if (withContext(ioDispatcher) { destination.exists() }) return destination
-        val request = authorized("/v1/stash/${encoded(id)}/file").get().build()
-        return withContext(ioDispatcher) {
-            val status =
-                exchange(request) { response ->
-                    if (response.isSuccessful) {
-                        destination.parentFile?.mkdirs()
-                        response.body?.byteStream()?.use { source -> destination.outputStream().use(source::copyTo) }
-                    }
-                    response.code
-                }
-            if (!destination.exists()) throw AccountApi.apiProblem(status, "")
-            destination
         }
     }
 

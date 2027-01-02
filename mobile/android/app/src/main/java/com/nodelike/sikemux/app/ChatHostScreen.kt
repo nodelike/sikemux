@@ -42,8 +42,6 @@ import com.nodelike.sikemux.voice.joinDictated
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 
-private const val STASH_TOAST_MS = 5_000L
-
 @Composable
 internal fun ChatHostScreen(
     route: Route.Chat,
@@ -58,7 +56,6 @@ internal fun ChatHostScreen(
     val live = remember(container.hub, core) { container.hub.live(core) }
     val hostSnap by live.state.collectAsState()
     val phoneOffline by container.hub.phoneOffline.collectAsState()
-    val stash by container.stashStore.stash.collectAsState()
     val chatDetail by container.chatDetailStore.detail.collectAsState()
     val dictationDraftTick by container.router.dictationDraftTick.collectAsState()
     val focus = remember(core, agentId) { ComposerFocus() }
@@ -97,8 +94,6 @@ internal fun ChatHostScreen(
             MentionSearch(agentId, draft, scope, { live.connection }, { live.currentSnapshot.view })
         }
 
-    var stashPickerOpen by remember { mutableStateOf(false) }
-    var stashedPromptId by remember { mutableStateOf<String?>(null) }
     var awaySheetOpen by remember { mutableStateOf(false) }
     var wasRunning by remember { mutableStateOf(false) }
     var scrollToLatestTick by remember { mutableIntStateOf(0) }
@@ -141,13 +136,6 @@ internal fun ChatHostScreen(
         draft = draft,
         focus = focus,
     )
-    LaunchedEffect(stashedPromptId) {
-        if (stashedPromptId != null) {
-            delay(STASH_TOAST_MS)
-            stashedPromptId = null
-        }
-    }
-
     val view = hostSnap.view
     val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
@@ -185,6 +173,7 @@ internal fun ChatHostScreen(
             chatState.rows.head.capabilities,
         ) {
             val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
+            val saved = view?.workspace?.agents?.firstOrNull { it.id == agentId }
             val placeholder = offlineComposerPlaceholder(hostSnap.isOpen, phoneOffline)
             ComposerChat(
                 provider = provider,
@@ -196,6 +185,8 @@ internal fun ChatHostScreen(
                 offline = !hostSnap.isOpen,
                 agents = view?.workspace?.launchers.orEmpty().map { it.provider }.distinct(),
                 recent = launcher?.recentModels.orEmpty(),
+                project = saved?.project,
+                paidBy = saved?.modelProvider,
             )
         }
     val outboxOverlay = rememberOutboxOverlay(outbox)
@@ -232,19 +223,13 @@ internal fun ChatHostScreen(
             ChatComposerArea(
                 core = core,
                 container = container,
-                draft = draft,
                 composerSession = composerSession,
                 mentions = mentions,
                 composerChat = composerChat,
                 focus = focus,
-                stash = stash,
                 openCalls = openCalls,
                 askerFaceOf = askerFaceOf,
                 liveStrip = liveStrip,
-                stashedPromptId = stashedPromptId,
-                onClearStashed = { stashedPromptId = null },
-                onOpenStashPicker = { stashPickerOpen = true },
-                onStashed = { stashedPromptId = it },
                 onSent = { scrollToLatestTick += 1 },
                 onRecent = if (hasRecent) ({ openRecentTick += 1 }) else null,
             )
@@ -254,14 +239,9 @@ internal fun ChatHostScreen(
     ChatHostOverlays(
         core = core,
         container = container,
-        draft = draft,
-        composerSession = composerSession,
         shownAgent = shownAgent,
-        stashPickerOpen = stashPickerOpen,
         awaySheetOpen = awaySheetOpen,
         awayToast = awayToast,
-        onDismissStash = { stashPickerOpen = false },
-        onStashed = { stashedPromptId = it },
         onDismissAway = { awaySheetOpen = false },
     )
 }

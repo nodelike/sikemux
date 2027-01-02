@@ -59,7 +59,7 @@ private val tileShape = RoundedCornerShape(9.dp)
 private val dim = Color(0x8C09090B)
 private const val THUMBNAIL_PIXELS = 240
 
-// What the next message carries, in a row over the composer's field: chips from the stash and earlier chats first,
+// What the next message carries, in a row over the composer's field: chips from earlier chats first,
 // then pictures as thumbnails and files by name. A file that did not reach the host is edged red; a tap tries again.
 @Composable
 fun ComposerAttachments(

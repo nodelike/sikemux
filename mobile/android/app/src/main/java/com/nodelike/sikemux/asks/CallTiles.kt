@@ -33,13 +33,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CallLink
-import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.ArtifactPageItem
 import com.nodelike.sikemux.design.ArtifactPagesCard
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -47,67 +45,6 @@ import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-
-@Composable
-fun CallOptionTile(
-    core: String,
-    option: CallOption,
-    chosen: Boolean,
-    picked: Boolean,
-    multi: Boolean,
-    enabled: Boolean,
-    onChoose: () -> Unit,
-    crew: AskCrew = AskCrew.Empty,
-    onOpenLink: (String) -> Unit = {},
-    onOpenAgent: (String) -> Unit = {},
-    hostFiles: HostFiles? = null,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.row)
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
-        verticalAlignment = Alignment.Top,
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(if (chosen) palette.selected else palette.overlay)
-                .border(1.dp, if (chosen) palette.borderSelected else palette.border, shape)
-                .clickable(enabled = enabled, role = if (multi) Role.Checkbox else Role.RadioButton, onClick = onChoose)
-                .padding(horizontal = SikemuxSpace.s3h, vertical = SikemuxSpace.s3),
-    ) {
-        CallChoiceMark(chosen = chosen, multi = multi, modifier = Modifier.padding(top = 2.dp))
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1)) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = option.label,
-                    style = typography.ui(15.5f, FontWeight.Medium),
-                    color = palette.ink,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (picked) PickTag()
-            }
-            option.detail?.takeIf { it.isNotBlank() }?.let {
-                CallMarkdownText(
-                    raw = it,
-                    strong = palette.secondary,
-                    style = typography.ui(13.5f),
-                    color = palette.tertiary,
-                    crew = crew,
-                    onOpenUrl = onOpenLink,
-                    onOpenAgent = onOpenAgent,
-                )
-            }
-            option.picture?.takeIf { it.isNotBlank() }?.let { path ->
-                CallHostPicture(core = core, path = path, description = option.label, hostFiles = hostFiles)
-            }
-        }
-    }
-}
 
 @Composable
 fun CallHostPicture(
@@ -133,23 +70,6 @@ fun CallHostPicture(
                 .clip(RoundedCornerShape(SikemuxRadius.control))
                 .background(SikemuxTheme.palette.sunken),
     )
-}
-
-@Composable
-private fun PickTag() {
-    val palette = SikemuxTheme.palette
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier =
-            Modifier
-                .clip(RoundedCornerShape(SikemuxRadius.chip))
-                .background(palette.accentSoft)
-                .padding(horizontal = SikemuxSpace.s1h, vertical = SikemuxSpace.s0),
-    ) {
-        SikemuxMark(size = 10.dp, tint = palette.accent)
-        Text(text = CallWords.PICK, style = SikemuxTheme.typography.chip, color = palette.accent)
-    }
 }
 
 @Composable

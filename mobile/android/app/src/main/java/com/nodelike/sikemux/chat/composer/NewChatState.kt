@@ -47,7 +47,7 @@ data class NewChatSending(
     val since: Long,
 )
 
-// What a new chat has written before it starts, put back when stashing it fails.
+// What a new chat has written before it starts, carried over when it moves to another host.
 data class NewChatKept(
     val text: String,
     val attachments: List<Attachment>,
@@ -60,7 +60,6 @@ data class NewChatStarted(
     val agentId: String,
     val text: String,
     val sent: List<Attachment>,
-    val taken: List<String>,
 )
 
 // A new chat before it starts: the agent and project it starts with, and its first message.
@@ -96,8 +95,6 @@ class NewChatState(
     val starting: Boolean get() = sending != null
 
     val written: Boolean get() = draft.text.isNotBlank() || draft.attachments.isNotEmpty() || draft.chips.isNotEmpty()
-
-    val stashable: Boolean get() = written && sending == null
 
     val room: Int get() = LIMITS.MAX_ATTACHMENTS.toInt() - draft.attachments.size
 
@@ -165,8 +162,8 @@ class NewChatState(
         if (!starting) draft.removeAttachment(id)
     }
 
-    // Empties the composer for its prompt to be stashed, answering what it held.
-    fun takeForStash(): NewChatKept {
+    // Empties the composer, answering what it held.
+    fun takeWritten(): NewChatKept {
         val held = NewChatKept(draft.text, draft.attachments, draft.chips, draft.tokens)
         draft.clear()
         return held
@@ -281,10 +278,9 @@ class NewChatState(
                 mark = { id, change -> files = files.map { if (it.id == id) change(it) else it } },
             )
         val sent = uploaded.sent ?: return fail(uploaded.problem ?: "Could not send every file to the host", files)
-        val taken = sent.mapNotNull { it.stashId } + draft.chips.map { it.uri }
         draft.clear()
         drafts.clear(keptKey)
-        return NewChatStarted(agentId, text, sent, taken)
+        return NewChatStarted(agentId, text, sent)
     }
 
     private suspend fun begin(

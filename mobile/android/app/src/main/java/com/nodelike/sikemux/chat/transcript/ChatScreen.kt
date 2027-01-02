@@ -197,6 +197,10 @@ fun ChatScreen(
         onOpenFind = { findOpen = true },
         onOpenRecent = { recentSheetOpen = true },
         onDismissLive = { liveSheetOpen = false },
+        onOpenSubagent = { id ->
+            liveSheetOpen = false
+            openSubagent = id
+        },
         onDismissRecent = { recentSheetOpen = false },
     )
     openSubagent?.let { id ->

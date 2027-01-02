@@ -5,7 +5,6 @@ import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.ProjectPlace
-import com.nodelike.sikemux.core.ProjectStanding
 import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.foldKey
 import com.nodelike.sikemux.core.places
@@ -53,13 +52,6 @@ data class UnifiedTreeResult(
     val multiProject: Boolean = false,
 )
 
-fun projectStandingRank(project: ProjectInfo): Int =
-    when (project.standing) {
-        ProjectStanding.NEEDS_YOU -> 0
-        ProjectStanding.AT_WORK -> 1
-        ProjectStanding.AT_REST, ProjectStanding.UNKNOWN, null -> 2
-    }
-
 fun byStarter(items: List<UnifiedItem>): StarterSplit {
     if (items.isEmpty()) return StarterSplit(emptyList(), emptyList())
     val byId = items.associateBy { it.id }
@@ -103,17 +95,12 @@ fun buildUnifiedTeams(hosts: List<UnifiedHostEntry>): UnifiedTreeResult {
 
 private data class ProjectCopy(
     val host: UnifiedHostEntry,
-    val hostIndex: Int,
     val project: ProjectInfo,
-    val projectIndex: Int,
 )
 
 private data class FoldedGroup(
     val key: String,
     val copies: MutableList<ProjectCopy>,
-    var rank: Int,
-    val firstHostIndex: Int,
-    val firstProjectIndex: Int,
 )
 
 private data class FoldedGroupsState(
@@ -152,46 +139,31 @@ private fun collectHostIndexes(
     return openByHost
 }
 
+private fun shownCopies(
+    host: UnifiedHostEntry,
+    openProjects: Set<String>,
+): List<ProjectCopy> =
+    host.view?.workspace?.shownProjects.orEmpty()
+        .filter { project ->
+            project.chief != null ||
+                project.chiefHome != null ||
+                (project.agents ?: 0L) > 0L ||
+                project.id in openProjects
+        }.map { ProjectCopy(host, it) }
+
 private fun foldProjectGroups(
     hosts: List<UnifiedHostEntry>,
     openProjectsByHost: Map<String, Set<String>>,
 ): FoldedGroupsState {
-    val groups = mutableListOf<FoldedGroup>()
-    val byFoldKey = HashMap<String, FoldedGroup>()
+    val groups = LinkedHashMap<String, FoldedGroup>()
     val copyToGroupKey = HashMap<String, String>()
-
-    hosts.forEachIndexed { hostIndex, host ->
-        val view = host.view ?: return@forEachIndexed
-        val openProjects = openProjectsByHost[host.core].orEmpty()
-        view.workspace.shownProjects.forEachIndexed { projectIndex, project ->
-            val shown =
-                project.chief != null ||
-                    project.chiefHome != null ||
-                    (project.agents ?: 0L) > 0L ||
-                    project.id in openProjects
-            if (!shown) return@forEachIndexed
-
-            val copy = ProjectCopy(host, hostIndex, project, projectIndex)
-            val rank = projectStandingRank(project)
-            val foldKey = project.foldKey
-            val existing = foldKey?.let(byFoldKey::get)
-            val copyKey = "${host.core}:${project.id}"
-            if (existing != null) {
-                existing.copies.add(copy)
-                if (rank < existing.rank) existing.rank = rank
-                copyToGroupKey[copyKey] = existing.key
-            } else {
-                val key = foldKey ?: copyKey
-                val group = FoldedGroup(key, mutableListOf(copy), rank, hostIndex, projectIndex)
-                groups.add(group)
-                if (foldKey != null) byFoldKey[foldKey] = group
-                copyToGroupKey[copyKey] = key
-            }
-        }
+    for (copy in hosts.flatMap { shownCopies(it, openProjectsByHost[it.core].orEmpty()) }) {
+        val copyKey = "${copy.host.core}:${copy.project.id}"
+        val key = copy.project.foldKey ?: copyKey
+        groups.getOrPut(key) { FoldedGroup(key, mutableListOf()) }.copies.add(copy)
+        copyToGroupKey[copyKey] = key
     }
-
-    groups.sortWith(compareBy<FoldedGroup>({ it.rank }, { it.firstHostIndex }, { it.firstProjectIndex }))
-    return FoldedGroupsState(groups = groups, copyToGroupKey = copyToGroupKey)
+    return FoldedGroupsState(groups = groups.values.toList(), copyToGroupKey = copyToGroupKey)
 }
 
 private fun pickPrimaryCopy(group: FoldedGroup): ProjectCopy {

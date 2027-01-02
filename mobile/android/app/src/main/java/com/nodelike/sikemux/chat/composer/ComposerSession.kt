@@ -8,7 +8,6 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.nodelike.sikemux.core.AgentParams
-import com.nodelike.sikemux.core.AttachStashParams
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatHead
 import com.nodelike.sikemux.core.ConfigPicker
@@ -16,13 +15,13 @@ import com.nodelike.sikemux.core.ExpiredCache
 import com.nodelike.sikemux.core.HandOffParams
 import com.nodelike.sikemux.core.HostCallError
 import com.nodelike.sikemux.core.KeepHistoryParams
+import com.nodelike.sikemux.core.ModelRoute
 import com.nodelike.sikemux.core.PermissionAsk
 import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.QueuedParams
+import com.nodelike.sikemux.core.RoutesParams
 import com.nodelike.sikemux.core.SideChatParams
-import com.nodelike.sikemux.core.StashItemParams
-import com.nodelike.sikemux.core.StashPromptParams
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.core.problemOf
 import kotlinx.coroutines.CancellationException
@@ -52,6 +51,10 @@ class ComposerSession(
     var stoppingTurn by mutableStateOf(false)
         private set
     var answering by mutableStateOf(emptySet<String>())
+        private set
+
+    // The connected provider paying for the chat, with the models it lists now.
+    var route by mutableStateOf<ModelRoute?>(null)
         private set
     private var mode by mutableStateOf<PermissionMode?>(null)
     private var summarise by mutableStateOf<Boolean?>(null)
@@ -144,33 +147,6 @@ class ComposerSession(
         draft.removeAttachment(id)
     }
 
-    // Has the host put stash items in this chat's draft: files beside it, links and text as chips, notes in its words.
-    fun attachStash(ids: List<String>) =
-        ask("Could not add it from the stash") { open ->
-            ids.forEach { open.call(PhoneCall.AttachStash, AttachStashParams(it, agentId)) }
-        }
-
-    // Stashes the whole draft as one prompt, its files put on the host first, and empties it. Answers the prompt's id.
-    suspend fun stashPrompt(): String {
-        val open = connection() ?: throw HostCallError.NotConnected(core)
-        if (draft.attachments.any { it.path == null }) {
-            draft.attachments =
-                outbox.put(ConnectionLink(open, agentId), draft.attachments) { id, change -> draft.patch(id, change) }
-            draft.edited()
-        }
-        if (!draft.saveNow()) throw ComposerProblem("the draft did not reach the host")
-        val stashed = open.call(PhoneCall.StashPrompt, StashPromptParams(agentId))
-        draft.clear()
-        return stashed.id
-    }
-
-    // Puts a stashed prompt back in the draft and takes it out of the stash.
-    suspend fun unstashPrompt(id: String) {
-        val open = connection() ?: throw HostCallError.NotConnected(core)
-        open.call(PhoneCall.AttachStash, AttachStashParams(id, agentId))
-        open.call(PhoneCall.RemoveStash, StashItemParams(id))
-    }
-
     // Puts waiting messages into the running turn now, as one, instead of after it.
     fun steer(ids: List<String>) {
         val onHost = outbox.onHostQueue(ids)
@@ -245,6 +221,15 @@ class ComposerSession(
     fun readModels() {
         if (head?.connection == ChatConnection.READY) return
         ask(null) { it.call(PhoneCall.ReadModels, AgentParams(agentId)) }
+    }
+
+    fun readRoute(
+        agent: String,
+        paidBy: String,
+        project: String?,
+    ) = ask(null) { open ->
+        val routes = open.call(PhoneCall.ModelRoutes, RoutesParams(agent, current = paidBy, project = project))
+        routes.firstOrNull { it.id == paidBy }?.let { route = it }
     }
 
     // Whether the chat is summarised before its next message, while its prompt cache has expired.

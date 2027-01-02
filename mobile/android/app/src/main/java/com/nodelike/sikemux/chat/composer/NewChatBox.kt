@@ -28,7 +28,6 @@ internal fun NewChatBox(
     onAttach: () -> Unit,
     onModel: () -> Unit,
     onStart: () -> Unit,
-    onHoldStart: () -> Unit,
 ) {
     val haptics = LocalHaptics.current
     val focus = remember(state) { ComposerFocus() }
@@ -64,7 +63,7 @@ internal fun NewChatBox(
                     provider = launcher.provider,
                     agentLabel = agent?.label ?: launcher.provider,
                     model = state.routed?.model ?: label(state.picked(launcher.model)),
-                    effort = label(state.picked(launcher.effort)),
+                    effort = if (state.routed == null) label(state.picked(launcher.effort)) else null,
                     onClick = {
                         if (state.started == null) {
                             haptics.select()
@@ -74,7 +73,7 @@ internal fun NewChatBox(
                 )
             }
         },
-        primary = { NewChatStartButton(sendable, state.starting, state.stashable, onStart, onHoldStart) },
+        primary = { NewChatStartButton(sendable, state.starting, onStart) },
         modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = SikemuxSpace.s2),
     )
 }

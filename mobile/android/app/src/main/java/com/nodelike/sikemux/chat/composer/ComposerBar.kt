@@ -57,7 +57,6 @@ internal fun ChatPrimary(
     chat: ComposerChat,
     sendable: Boolean,
     onSend: () -> Unit,
-    onStashPrompt: () -> Unit,
 ) {
     val haptics = LocalHaptics.current
     val voice = LocalVoiceStore.current
@@ -88,7 +87,6 @@ internal fun ChatPrimary(
         },
         talks = talks,
         onCall = voice?.shown()?.call?.isIn(session.core, session.agentId) == true,
-        onLongClick = if (sendable && !uploading) onStashPrompt else null,
     )
 }
 

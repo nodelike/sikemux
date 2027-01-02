@@ -4,7 +4,6 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
 import com.nodelike.sikemux.core.AgentLetter
 import com.nodelike.sikemux.core.AsyncTask
-import com.nodelike.sikemux.core.GuestMessage
 import com.nodelike.sikemux.core.Handoff
 import com.nodelike.sikemux.core.PlanEntry
 import com.nodelike.sikemux.core.PlanStatus
@@ -31,7 +30,6 @@ data class LivePiece(
 @Immutable
 data class LiveWork(
     val handoff: Handoff?,
-    val guests: List<GuestMessage>,
     val subagents: List<SubagentCard>,
     val tasks: List<LiveTaskGroup>,
     val queued: List<QueuedMessage>,
@@ -42,8 +40,8 @@ data class LiveWork(
 
     val any: Boolean
         get() =
-            handoff != null || guests.isNotEmpty() || subagents.isNotEmpty() ||
-                tasks.isNotEmpty() || queued.isNotEmpty() || mail.isNotEmpty() || planOpen
+            handoff != null || subagents.isNotEmpty() || tasks.isNotEmpty() ||
+                queued.isNotEmpty() || mail.isNotEmpty() || planOpen
 
     val runningTasks: List<AsyncTask>
         get() = tasks.flatMap { grp -> grp.tasks.filter { it.state == TaskState.RUNNING } }
@@ -69,7 +67,6 @@ data class LiveWork(
             handoff?.let { h ->
                 out.add(LivePiece("handoff", "~${(h.tokens + 999L) / 1_000L}k", "handoff", "handoff:${h.from}"))
             }
-            if (guests.isNotEmpty()) out.add(LivePiece("guests", guests.size.toString(), "from guests", "guests"))
             if (subagents.isNotEmpty()) {
                 out.add(
                     LivePiece(
@@ -108,7 +105,6 @@ data class LiveWork(
             }
             return LiveWork(
                 handoff = rows.head.handoff,
-                guests = rows.head.guests.orEmpty(),
                 subagents = rows.head.runningSubagents,
                 tasks = grouped.map { (k, v) -> LiveTaskGroup(k, v) },
                 queued = rows.head.queued,

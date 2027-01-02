@@ -73,8 +73,6 @@ class AuthRefreshAnd401Test {
 
         override fun hostsChanged() = Unit
 
-        override fun stashChanged() = Unit
-
         override fun deviceAdded(key: String) = Unit
 
         override fun ready() {

@@ -1,9 +1,7 @@
 package com.nodelike.sikemux.chat.composer
 
 import androidx.compose.runtime.Stable
-import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.haptics.HapticEngine
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -11,13 +9,11 @@ import kotlinx.coroutines.launch
 @Stable
 internal class ComposerSender(
     private val session: ComposerSession,
-    private val focus: ComposerFocus,
     private val scope: CoroutineScope,
     private val haptics: HapticEngine,
 ) {
     lateinit var chat: ComposerChat
     var onSent: () -> Unit = {}
-    var onStashed: (String) -> Unit = {}
 
     private val draft get() = session.draft
 
@@ -58,21 +54,5 @@ internal class ComposerSender(
     private fun sent() {
         draft.write("")
         onSent()
-    }
-
-    fun stashPrompt() {
-        scope.launch {
-            try {
-                val id = session.stashPrompt()
-                haptics.askApprove()
-                focus.clear()
-                onStashed(id)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                haptics.errorReject()
-                session.notice = "Could not stash the prompt: ${problemOf(error)}"
-            }
-        }
     }
 }

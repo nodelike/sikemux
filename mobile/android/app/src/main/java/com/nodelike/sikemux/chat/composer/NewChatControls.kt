@@ -4,7 +4,6 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -209,12 +208,9 @@ private fun Choices(
 internal fun NewChatStartButton(
     sendable: Boolean,
     starting: Boolean,
-    stashable: Boolean,
     onStart: () -> Unit,
-    onHold: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
-    val haptics = LocalHaptics.current
     val shown by animateFloatAsState(if (sendable) 1f else 0.28f, label = "start")
     Box(
         contentAlignment = Alignment.Center,
@@ -224,17 +220,11 @@ internal fun NewChatStartButton(
                 .alpha(shown)
                 .clip(CircleShape)
                 .background(palette.ink)
-                .combinedClickable(
-                    enabled = sendable || stashable,
+                .clickable(
+                    enabled = sendable,
                     role = Role.Button,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onLongClick = {
-                        if (stashable) {
-                            haptics.longPressMenu()
-                            onHold()
-                        }
-                    },
                     onClick = onStart,
                 )
                 .semantics { contentDescription = "Start" },

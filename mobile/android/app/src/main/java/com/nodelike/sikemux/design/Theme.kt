@@ -38,9 +38,12 @@ fun SikemuxTheme(
     val colorScheme = remember(palette) { palette.toMaterialColorScheme() }
     val materialTypography = remember(typography) { typography.toMaterialTypography() }
     val pillSizer = rememberInlinePillSizer(typography)
+    val bars = LocalBarIcons.current ?: remember { BarIcons() }
+    FollowBarIcons(bars, palette.isLight)
 
     CompositionLocalProvider(
         LocalSikemuxPalette provides palette,
+        LocalBarIcons provides bars,
         LocalSikemuxTypography provides typography,
         LocalInlinePillSizer provides pillSizer,
         LocalReducedMotion provides reducedMotion,

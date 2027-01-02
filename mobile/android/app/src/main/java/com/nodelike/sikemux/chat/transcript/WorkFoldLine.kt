@@ -186,7 +186,7 @@ private fun LiveWords(
         modifier = modifier,
     ) {
         ShimmerText(
-            text = doing?.verb ?: if (live.sinceMs == null) "Working" else "Working for",
+            text = doing?.verb ?: "Working",
             style = style,
             baseColor = ink,
             highlightColor = SikemuxTheme.palette.ink,
@@ -202,7 +202,7 @@ private fun LiveWords(
             )
         }
         live.sinceMs?.let { since ->
-            if (doing != null) Text(text = "·", style = style, color = ink)
+            Text(text = "·", style = style, color = ink)
             // Even digits, so the chevron after them stands still as they count.
             LiveElapsedSeconds(sinceMs = since, color = ink, style = style.copy(fontFeatureSettings = "tnum"))
         }

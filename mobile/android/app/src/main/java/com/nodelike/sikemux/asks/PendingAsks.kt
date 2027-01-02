@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.core.CallUpdateState
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.HostSnapshot
@@ -15,10 +16,16 @@ val PersonCall.waiting: Boolean get() = isWaiting()
 
 val PersonCall.snoozed: Boolean get() = isSnoozed()
 
-fun PersonCall.isWaiting(nowMs: Long = System.currentTimeMillis()): Boolean =
+val PersonCall.isUpdating: Boolean
+    get() = state == CallState.OPEN && updating?.state == CallUpdateState.UPDATING
+
+/** Stays on screen here, which an ask being updated does even while it waits on nobody. */
+fun PersonCall.isShown(nowMs: Long = System.currentTimeMillis()): Boolean =
     state == CallState.OPEN &&
         forwarded == null &&
         (snoozedUntil == null || snoozedUntil <= nowMs)
+
+fun PersonCall.isWaiting(nowMs: Long = System.currentTimeMillis()): Boolean = isShown(nowMs) && !isUpdating
 
 fun PersonCall.isSnoozed(nowMs: Long = System.currentTimeMillis()): Boolean =
     state == CallState.OPEN &&
@@ -37,7 +44,7 @@ fun chatOpenCalls(
     nowMs: Long = System.currentTimeMillis(),
 ): List<PersonCall> =
     view?.calls.orEmpty()
-        .filter { call -> call.isWaiting(nowMs) && call.shownInChat(agentId) }
+        .filter { call -> call.isShown(nowMs) && call.shownInChat(agentId) }
         .sortedByDescending { it.raisedAt }
 
 fun nextChatSnoozeExpiryMs(
@@ -158,7 +165,7 @@ fun pendingAsks(
     val loaded = scopedHosts.isEmpty() || scopedHosts.any { snapshots[it.core]?.view != null }
     return PendingAsks(
         asks =
-            open.filter { it.call.isWaiting(nowMs) }
+            open.filter { it.call.isShown(nowMs) }
                 .sortedWith(compareByDescending<PendingAsk> { it.call.raisedAt }.thenBy { it.key }),
         snoozed =
             open.filter { it.call.isSnoozed(nowMs) }

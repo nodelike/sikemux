@@ -89,22 +89,26 @@ private fun WakeBlock(
     val folds = detail == ChatDetail.COMPACT
     val open = !folds || ctx.isFoldOpen(foldKey, false)
     val entries = wake.entries.orEmpty()
+    // Work nothing is said to have started lists its rows straight on the rail; Compact still needs a line to press.
+    val headed = folds || wake.causes.orEmpty().any { it.kind != WakeCauseKind.UNKNOWN }
     Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.fillMaxWidth()) {
-        WakeHeader(
-            wake = wake,
-            crew = ctx.crew,
-            rail = rail,
-            open = open,
-            onToggle =
-                if (folds && entries.isNotEmpty()) {
-                    {
-                        Haptics.treeFold(!open)
-                        ctx.setFold(foldKey, !open)
-                    }
-                } else {
-                    null
-                },
-        )
+        if (headed) {
+            WakeHeader(
+                wake = wake,
+                crew = ctx.crew,
+                rail = rail,
+                open = open,
+                onToggle =
+                    if (folds && entries.isNotEmpty()) {
+                        {
+                            Haptics.treeFold(!open)
+                            ctx.setFold(foldKey, !open)
+                        }
+                    } else {
+                        null
+                    },
+            )
+        }
         if (open && entries.isNotEmpty()) {
             WakeBody(
                 entries = entries,

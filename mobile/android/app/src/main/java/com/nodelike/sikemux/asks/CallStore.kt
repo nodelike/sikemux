@@ -5,7 +5,6 @@ import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.chat.composer.Attachment
 import com.nodelike.sikemux.chat.composer.uploadAttachments
 import com.nodelike.sikemux.core.AnswerCallParams
-import com.nodelike.sikemux.core.CallParams
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
@@ -41,7 +40,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.Closeable
-import java.util.Collections
 
 @Immutable
 data class CallDraft(
@@ -97,17 +95,6 @@ data class CallDraft(
             else -> AnswerCallParams(id = call.id, option = now.first(), note = words, paths = attached)
         }
     }
-
-    fun ready(
-        call: PersonCall,
-        canAnswer: Boolean,
-        seen: Boolean,
-    ): Boolean {
-        if (sending || !canAnswer) return false
-        val now = chosen(call)
-        val answered = typed.isNotBlank() || now.isNotEmpty()
-        return answered && seen
-    }
 }
 
 @Stable
@@ -116,15 +103,11 @@ class CallStore(
     private val scope: CoroutineScope,
     val answerFailures: StateFlow<Map<String, String>> = MutableStateFlow(emptyMap()),
     private val clearAnswerFailure: (core: String, callId: String) -> Unit = { _, _ -> },
-    private val seenWaitsMs: List<Long> = listOf(0L, 2_000L, 5_000L, 10_000L),
     defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val _drafts = MutableStateFlow<Map<String, CallDraft>>(emptyMap())
     val drafts: StateFlow<Map<String, CallDraft>> = _drafts.asStateFlow()
 
-    private val _seen = MutableStateFlow<Set<String>>(emptySet())
-    val seen: StateFlow<Set<String>> = _seen.asStateFlow()
-    private val seeing = Collections.synchronizedSet(HashSet<String>())
     private val snoozeTick = MutableStateFlow(0L)
     private var snoozeWakeJob: Job? = null
 
@@ -174,28 +157,6 @@ class CallStore(
         callId: String,
         change: (CallDraft) -> CallDraft,
     ) = _drafts.update { drafts -> drafts + (callId to change(drafts[callId] ?: CallDraft())) }
-
-    fun see(
-        core: String,
-        call: PersonCall,
-    ) {
-        if (call.id in _seen.value || !seeing.add(call.id)) return
-        scope.launch {
-            try {
-                for (wait in seenWaitsMs) {
-                    delay(wait)
-                    val connection = hub.live(core).connection ?: continue
-                    val sent = runCatching { connection.call(PhoneCall.CallSeen, CallParams(call.id)) }
-                    if (sent.isSuccess) {
-                        _seen.update { it + call.id }
-                        return@launch
-                    }
-                }
-            } finally {
-                seeing.remove(call.id)
-            }
-        }
-    }
 
     fun clearFailure(
         core: String,

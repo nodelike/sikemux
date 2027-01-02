@@ -93,7 +93,6 @@ fun NewChatScreen(
     parts: NewChatParts,
     onSessionCreated: (hostId: String, sessionId: String, first: NewChatStarted) -> Unit,
     onAttach: () -> Unit,
-    onStashPrompt: (NewChatKept) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     hostFiles: HostFiles? = null,
@@ -166,7 +165,6 @@ fun NewChatScreen(
             onAttach = onAttach,
             onModel = { sheet = NewChatSheet.Model },
             onStart = ::start,
-            onHoldStart = { if (state.stashable) onStashPrompt(state.takeForStash()) },
         )
         NewChatFooter(project = project, state = state)
     }

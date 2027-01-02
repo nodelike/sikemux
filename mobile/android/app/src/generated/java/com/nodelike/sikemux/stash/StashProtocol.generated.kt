@@ -233,23 +233,6 @@ data class StashLink(
     val preview: StashPreview? = null,
 )
 
-/** A page of the stash, newest first. */
-@Immutable
-@Serializable
-data class StashList(
-    val items: List<StashItem>,
-    /** Send as cursor for the next page. Absent on the last page. */
-    val cursor: StashListCursor? = null,
-    /**
-     * When the person last looked at the stash on any device; items created after it are new. Null until they first
-     * do.
-     */
-    val seenAt: String? = null,
-)
-
-/** Where the next page of a list starts. Opaque to apps. */
-typealias StashListCursor = String
-
 /** What the person wrote beside the item when they shared it. */
 typealias StashNote = String
 
@@ -267,16 +250,6 @@ data class StashPreview(
 )
 
 /**
- * When the person last looked at the stash. Setting it only ever moves it forward, and never past the server's
- * clock.
- */
-@Immutable
-@Serializable
-data class StashSeen(
-    val at: String,
-)
-
-/**
  * Where the person sent the item from the share sheet: a chat on a host (chatId), or a new chat in a project on it
  * (projectPath with newChat true). That host puts it in the chat's draft and marks it taken.
  */
@@ -287,14 +260,6 @@ data class StashTarget(
     val chatId: String? = null,
     val projectPath: String? = null,
     val newChat: Boolean? = null,
-)
-
-/** A change to an item: a new note, or taken true once it is used. A taken item cannot be untaken. */
-@Immutable
-@Serializable
-data class StashUpdate(
-    val note: StashNote? = null,
-    val taken: Boolean? = null,
 )
 
 private fun <T> encodeUnionMember(

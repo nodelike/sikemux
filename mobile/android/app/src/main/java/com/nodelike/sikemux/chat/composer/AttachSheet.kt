@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SheetMenuItem
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -58,7 +57,7 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-// Where a message's photos and files come from: the camera, the system's photo picker, the Files app, or the stash.
+// Where a message's photos and files come from: the camera, the system's photo picker or the Files app.
 // Stays composed while hidden, so what the system screens answer still lands after the sheet has gone.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,8 +67,6 @@ fun AttachSheet(
     onDismissRequest: () -> Unit,
     onAttach: (List<Attachment>) -> Unit,
     onProblem: (String) -> Unit,
-    onPickFromStash: (() -> Unit)? = null,
-    onStashPrompt: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -134,34 +131,7 @@ fun AttachSheet(
             }
             PickTile(PhoneIcons.File, "Files", full) { leave { files.launch(arrayOf("*/*")) } }
         }
-        Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-            if (onPickFromStash != null) {
-                SheetMenuItem(
-                    label = "From stash",
-                    onClick = {
-                        onDismissRequest()
-                        onPickFromStash()
-                    },
-                    leadingIcon = { StashMark() },
-                )
-            }
-            if (onStashPrompt != null) {
-                SheetMenuItem(
-                    label = "Stash this prompt",
-                    onClick = {
-                        onDismissRequest()
-                        onStashPrompt()
-                    },
-                    leadingIcon = { StashMark() },
-                )
-            }
-        }
     }
-}
-
-@Composable
-private fun StashMark() {
-    Icon(PhoneIcons.Stash, contentDescription = null, modifier = Modifier.size(18.dp))
 }
 
 @Composable

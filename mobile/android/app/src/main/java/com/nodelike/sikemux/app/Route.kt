@@ -79,8 +79,6 @@ internal sealed interface DeepLinkTarget {
         val selectTab: HomeTab? = null,
     ) : DeepLinkTarget
 
-    data object OpenStash : DeepLinkTarget
-
     data class OpenServerInvite(
         val invite: ServerInvite,
     ) : DeepLinkTarget
@@ -231,7 +229,6 @@ internal object DeepLinkParser {
         val segments = safePathSegments(uri.rawPath) ?: return null
         val params = parseQueryPairs(uri.rawQuery) ?: return null
         return when (host) {
-            "stash" -> DeepLinkTarget.OpenStash
             "dictate" ->
                 DeepLinkTarget.OpenDictate(
                     DictateRequest(

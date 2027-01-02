@@ -14,7 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.nodelike.sikemux.artifacts.ArtifactHosts
 import com.nodelike.sikemux.artifacts.ArtifactsTab
@@ -22,7 +21,6 @@ import com.nodelike.sikemux.asks.CallsTab
 import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.WireDevice
 import com.nodelike.sikemux.auth.anySignedIn
-import com.nodelike.sikemux.auth.planeForOrigin
 import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -37,11 +35,6 @@ import com.nodelike.sikemux.home.SidebarArtifactRef
 import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
 import com.nodelike.sikemux.settings.PlaybookSheet
-import com.nodelike.sikemux.share.ShareChatScreen
-import com.nodelike.sikemux.stash.StashAdd
-import com.nodelike.sikemux.stash.StashAddLink
-import com.nodelike.sikemux.stash.StashAddText
-import com.nodelike.sikemux.stash.StashPicker
 import com.nodelike.sikemux.updates.UpdateState
 import com.nodelike.sikemux.voice.LocalVoiceStore
 import com.nodelike.sikemux.voice.VoiceDockedHost
@@ -69,7 +62,7 @@ internal fun RootScreen(
                     UpdateRequiredScreen(updateRequired!!, updateState) {
                         container.updateController.startDownloadOrInstall(activity)
                     }
-                currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+                currentRoute is Route.ShareChat -> ShareChatRoute(container)
                 !servers.anySignedIn() -> AccountGate(servers, currentRoute, container)
                 else ->
                     LockCover(store = container.lockStore) {
@@ -91,30 +84,9 @@ internal fun RootScreen(
 }
 
 @Composable
-internal fun ShareChatRoute(
-    route: Route.ShareChat,
-    container: AppContainer,
-) {
-    val context = LocalContext.current
-    val plane = remember(route.serverOrigin) { container.serverRegistry.planeForOrigin(route.serverOrigin) }
-    val unregistered =
-        remember(plane, route.serverOrigin) {
-            if (plane == null) unregisteredServerProblem(route.serverOrigin) else null
-        }
+internal fun ShareChatRoute(container: AppContainer) {
     BackHandler { container.router.pop() }
-    ShareChatScreen(
-        shareId = route.shareId,
-        key = route.key,
-        tokenProvider = { fresh -> plane?.accountStore?.token(fresh) },
-        onBack = { container.router.pop() },
-        onOpenUrl = { url -> openExternalUrl(context, url) },
-        onSaveImage = { img, name -> saveImageToGallery(context, img, name) },
-        onShareImage = { img, name -> shareImageBitmap(context, img, name) },
-        httpClient = container.httpClient,
-        apiUrl = plane?.accountStore?.config?.apiUrl.orEmpty(),
-        chatDetail = container.chatDetailStore,
-        unregisteredProblem = unregistered,
-    )
+    SharedChatGoneScreen(onBack = { container.router.pop() })
 }
 
 @Composable
@@ -130,10 +102,9 @@ private fun AuthenticatedApp(
     val activeTab by container.router.activeTab.collectAsState()
     val accountSheetOpen by container.router.accountSheetOpen.collectAsState()
     val notifySheetOpen by container.router.notifySheetOpen.collectAsState()
-    val stashSheetOpen by container.router.stashSheetOpen.collectAsState()
     val playbookCore by container.router.playbookSheetCore.collectAsState()
 
-    val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen || playbookCore != null
+    val anySheetOpen = accountSheetOpen || notifySheetOpen || playbookCore != null
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
     OpenDictateRequests(container.router)
     VoiceDockedHost(container.voiceStore, hostThemes(container)) {
@@ -162,7 +133,6 @@ private fun AuthenticatedApp(
         activity = activity,
         accountSheetOpen = accountSheetOpen,
         notifySheetOpen = notifySheetOpen,
-        stashSheetOpen = stashSheetOpen,
         playbookCore = playbookCore,
     )
 }
@@ -214,7 +184,6 @@ private fun AppOverlays(
     activity: Activity,
     accountSheetOpen: Boolean,
     notifySheetOpen: Boolean,
-    stashSheetOpen: Boolean,
     playbookCore: String?,
 ) {
     val scope = rememberCoroutineScope()
@@ -239,25 +208,6 @@ private fun AppOverlays(
             switch = container.notifySwitch,
             agentName = container::agentNameFor,
             onClose = container.router::closeNotifySheet,
-        )
-    }
-    if (stashSheetOpen) {
-        val context = LocalContext.current
-        StashPicker(
-            store = container.stashStore,
-            chosen = emptyList(),
-            onToggle = {},
-            onAddNew = null,
-            onClose = container.router::closeStashSheet,
-            manageOnly = true,
-            onOpenUrl = { url -> openExternalUrl(context, url) },
-            onAddQuickText = { entry ->
-                val link = entry.startsWith("http://", true) || entry.startsWith("https://", true)
-                val add =
-                    if (link) StashAdd.Link(StashAddLink(entry)) else StashAdd.Text(StashAddText(entry))
-                container.stashApi.add(add)
-                container.stashStore.refresh()
-            },
         )
     }
     pendingNewDevice?.let { device ->

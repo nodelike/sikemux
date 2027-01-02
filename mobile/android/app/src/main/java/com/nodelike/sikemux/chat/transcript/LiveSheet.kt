@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -111,7 +110,7 @@ fun LiveStripBar(
                 .padding(start = 12.dp, end = 10.dp),
     ) {
         if (work.working) {
-            CircularProgressIndicator(color = palette.accent, strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
+            LivingMatrix()
         }
         if (lines.isNotEmpty()) {
             ShimmerText(
@@ -169,7 +168,6 @@ private fun PieceIcon(
         kind == "subagents" -> AgentMarkIcon(provider = provider, chief = false, sizeDp = 12f)
         kind.startsWith("handoff:") ->
             AgentMarkIcon(provider = kind.removePrefix("handoff:"), chief = false, sizeDp = 12f)
-        kind == "guests" -> BrandMark(vector = PhoneIcons.Link, size = 12.dp, tint = palette.inkDim)
         kind == "queued" -> BrandMark(vector = PhoneIcons.Clock, size = 12.dp, tint = palette.inkDim)
         else -> BrandMark(vector = PhoneIcons.Check, size = 12.dp, tint = palette.inkDim)
     }
@@ -186,8 +184,7 @@ fun LiveSheetDialog(
     onDismiss: () -> Unit,
     onDropHandoff: () -> Unit,
     onStopTask: (String) -> Unit,
-    onSendGuest: (String) -> Unit,
-    onDismissGuest: (String) -> Unit,
+    onOpenSubagent: (String) -> Unit,
     onSteerQueued: (List<String>) -> Unit,
     onDropQueued: (String) -> Unit,
 ) {
@@ -204,9 +201,8 @@ fun LiveSheetDialog(
                     end = { if (canAct) SmallSheetAction("Leave out", onClick = onDropHandoff) },
                 )
             }
-            LiveSubagentsSection(work.subagents, provider, canAct, stoppingTasks, onStopTask)
+            LiveSubagentsSection(work.subagents, provider, canAct, stoppingTasks, onOpenSubagent, onStopTask)
             LiveTasksSection(work.tasks, canAct, stoppingTasks, onStopTask)
-            LiveGuestsSection(work.guests, canAct, onSendGuest, onDismissGuest)
             LiveQueuedSection(work.queued, work.mail, steerable, onSteerQueued, onDropQueued)
             LivePlanSection(work.plan)
         }

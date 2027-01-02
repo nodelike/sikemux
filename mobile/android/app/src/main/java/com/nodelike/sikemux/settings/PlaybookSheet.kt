@@ -14,7 +14,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -22,35 +21,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AttentionPolicy
 import com.nodelike.sikemux.core.AttentionStateView
-import com.nodelike.sikemux.core.DismissGraduationCallParams
-import com.nodelike.sikemux.core.FlushDeckParams
-import com.nodelike.sikemux.core.GraduateRuleCallParams
 import com.nodelike.sikemux.core.Hub
-import com.nodelike.sikemux.core.PhoneCall
-import com.nodelike.sikemux.core.PlaybookCallParams
-import com.nodelike.sikemux.core.PlaybookCalls
 import com.nodelike.sikemux.core.PlaybookGraduationCandidate
-import com.nodelike.sikemux.core.PlaybookSnapshot
-import com.nodelike.sikemux.core.ReleaseBundleParams
-import com.nodelike.sikemux.core.call
-import com.nodelike.sikemux.core.isUnsupportedHostCall
-import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.InsetCard
 import com.nodelike.sikemux.design.InsetDivider
 import com.nodelike.sikemux.design.InsetSectionLabel
 import com.nodelike.sikemux.design.InsetSwitchRow
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -62,56 +47,12 @@ fun PlaybookSheet(
     onClose: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var state by remember(core) { mutableStateOf<AttentionStateView?>(null) }
-    var playbook by remember(core, projectPath) { mutableStateOf<PlaybookSnapshot?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-    var problem by remember { mutableStateOf<String?>(null) }
-    var unsupported by remember { mutableStateOf(false) }
-
-    val activeProject =
+    val project =
         remember(hub, core, projectPath) {
             projectPath ?: hub.snapshots.value[core]?.view?.workspace?.projects?.firstOrNull()?.path
         }
-
-    suspend fun refreshAll() {
-        val connection = hub.live(core).connection ?: return
-        runCatching { connection.call(PhoneCall.AttentionState) }
-            .onSuccess {
-                state = it
-                problem = null
-            }.onFailure { err ->
-                if (isUnsupportedHostCall(err)) unsupported = true else problem = problemOf(err)
-            }
-        if (activeProject != null) {
-            runCatching { connection.call(PlaybookCalls.Read, PlaybookCallParams(activeProject)) }
-                .onSuccess { playbook = it }
-        }
-    }
-
-    LaunchedEffect(core, activeProject) { refreshAll() }
-
-    fun updatePolicy(
-        feedback: String,
-        transform: (AttentionPolicy) -> AttentionPolicy,
-    ) {
-        val current = state?.snapshot?.policy ?: return
-        val next = transform(current)
-        val connection = hub.live(core).connection ?: return
-        Haptics.select()
-        state = state?.copy(snapshot = state!!.snapshot.copy(policy = next))
-        scope.launch {
-            runCatching { connection.call(PhoneCall.SetAttentionPolicy, next) }
-                .onSuccess { updated ->
-                    state = updated
-                    statusBanner = feedback
-                    problem = null
-                }.onFailure { err ->
-                    state = state?.copy(snapshot = state!!.snapshot.copy(policy = current))
-                    problem = problemOf(err)
-                    Haptics.errorReject()
-                }
-        }
-    }
+    val sheet = remember(hub, core, project) { PlaybookSheetState(hub, core, project) }
+    LaunchedEffect(sheet) { sheet.refresh() }
 
     SikemuxSheet(onDismissRequest = onClose) {
         Column(
@@ -121,55 +62,16 @@ fun PlaybookSheet(
                     .verticalScroll(rememberScrollState())
                     .padding(bottom = SikemuxSpace.s4),
         ) {
-            PlaybookSheetHeader(statusBanner = statusBanner, problem = problem, unsupported = unsupported)
-            val current = if (unsupported) null else state
-            if (current == null) return@Column
+            PlaybookSheetHeader(sheet.status, sheet.problem, sheet.unsupported)
+            val current = sheet.attention.takeUnless { sheet.unsupported } ?: return@Column
             PlaybookAttentionSection(
                 current = current,
-                onUpdatePolicy = ::updatePolicy,
-                onReleaseDeck = {
-                    val connection = hub.live(core).connection ?: return@PlaybookAttentionSection
-                    scope.launch {
-                        runCatching {
-                            connection.call(PhoneCall.FlushDecisionDeck, FlushDeckParams(activeProject, false))
-                        }.onSuccess { res ->
-                            statusBanner = "Released ${res.released} asks from deck"
-                            Haptics.askApprove()
-                            refreshAll()
-                        }.onFailure { err ->
-                            problem = problemOf(err)
-                            Haptics.errorReject()
-                        }
-                    }
-                },
-            )
-            PlaybookOutboundSection(
-                current = current,
-                onReleaseBundle = { id, target ->
-                    val connection = hub.live(core).connection ?: return@PlaybookOutboundSection
-                    scope.launch {
-                        runCatching {
-                            connection.call(PhoneCall.ReleaseOutboundBundle, ReleaseBundleParams(id, false))
-                        }.onSuccess {
-                            statusBanner = "Released $target"
-                            refreshAll()
-                        }
-                    }
-                },
+                onUpdatePolicy = { feedback, transform -> scope.launch { sheet.updatePolicy(feedback, transform) } },
+                onReleaseDeck = { scope.launch { sheet.releaseDeck() } },
             )
             PlaybookGraduationSection(
-                candidates = playbook?.graduationCandidates.orEmpty(),
-                onDecide = { candidate, approve ->
-                    val connection = hub.live(core).connection ?: return@PlaybookGraduationSection
-                    val proj = activeProject ?: return@PlaybookGraduationSection
-                    scope.launch {
-                        decideGraduation(connection, proj, candidate, approve).onSuccess { updated ->
-                            playbook = updated
-                            statusBanner = if (approve) "Graduated rule to Playbook" else "Dismissed offer"
-                            if (approve) Haptics.askApprove()
-                        }
-                    }
-                },
+                candidates = sheet.playbook?.graduationCandidates.orEmpty(),
+                onDecide = { candidate, approve -> scope.launch { sheet.decide(candidate, approve) } },
             )
         }
     }
@@ -214,28 +116,6 @@ private fun PlaybookSheetHeader(
         )
     }
 }
-
-private suspend fun decideGraduation(
-    connection: uniffi.sikemux_mobile.ConnectionInterface,
-    project: String,
-    candidate: PlaybookGraduationCandidate,
-    approve: Boolean,
-): Result<PlaybookSnapshot> =
-    if (approve) {
-        runCatching {
-            connection.call(
-                PlaybookCalls.Graduate,
-                GraduateRuleCallParams(project, candidate.id, candidate.proposedRule),
-            )
-        }
-    } else {
-        runCatching {
-            connection.call(
-                PlaybookCalls.DismissGraduation,
-                DismissGraduationCallParams(project, candidate.id),
-            )
-        }
-    }
 
 @Composable
 private fun PlaybookAttentionSection(
@@ -298,45 +178,6 @@ private fun PlaybookAttentionSection(
                         .background(palette.warn.copy(alpha = 0.14f))
                         .padding(horizontal = 7.dp, vertical = 2.dp),
             )
-        }
-    }
-}
-
-@Composable
-private fun PlaybookOutboundSection(
-    current: AttentionStateView,
-    onReleaseBundle: (id: String, target: String) -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val rules = current.outbound.rules.orEmpty()
-    val bundled = current.outbound.bundled.orEmpty()
-    if (rules.isEmpty() && bundled.isEmpty()) return
-    InsetSectionLabel(text = "Outbound limits")
-    InsetCard {
-        rules.forEachIndexed { index, rule ->
-            if (index > 0) InsetDivider()
-            OutboundRuleRow(rule)
-        }
-        bundled.forEach { item ->
-            InsetDivider()
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-                modifier = Modifier.fillMaxWidth().padding(SikemuxSpace.s3),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(text = item.target, style = typography.ui(14f, FontWeight.Medium), color = palette.ink)
-                    Text(
-                        text = item.summary,
-                        style = typography.meta,
-                        color = palette.tertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                SikemuxChip(title = "Release", primary = true, onClick = { onReleaseBundle(item.id, item.target) })
-            }
         }
     }
 }

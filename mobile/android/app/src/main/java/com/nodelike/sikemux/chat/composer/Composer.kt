@@ -56,6 +56,9 @@ data class ComposerChat(
     // The agents the host can start, each once, for handing the chat over.
     val agents: List<String> = emptyList(),
     val recent: List<RecentModel> = emptyList(),
+    val project: String? = null,
+    // The connected provider paying for the chat's turns, when one is.
+    val paidBy: String? = null,
 )
 
 // What the chat screen draws in and around the composer, and what it does when asked.
@@ -69,13 +72,10 @@ class ComposerSlots(
     val place: (@Composable () -> Unit)? = null,
     // Pulling an empty composer up opens what was sent before; absent when nothing was.
     val onRecent: (() -> Unit)? = null,
-    val onPickFromStash: (() -> Unit)? = null,
-    // The whole draft went to the stash as the prompt with this id, for the screen to offer Undo.
-    val onStashed: (String) -> Unit = {},
 )
 
 // The bottom of a chat: what waits on the person docked above, the menus over it, and the box with its bar of attach,
-// stash, YOLO, model and effort, context, and send or stop.
+// YOLO, model and effort, context, and send or stop.
 @Composable
 fun Composer(
     session: ComposerSession,
@@ -151,10 +151,9 @@ private fun Writing(
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val draft = session.draft
-    val sender = remember(session, focus) { ComposerSender(session, focus, scope, haptics) }
+    val sender = remember(session) { ComposerSender(session, scope, haptics) }
     sender.chat = chat
     sender.onSent = onSent
-    sender.onStashed = slots.onStashed
     var adding by remember { mutableStateOf(false) }
     var configuring by remember { mutableStateOf(false) }
     val sendable by remember(sender) { derivedStateOf { sender.sendable } }
@@ -192,9 +191,10 @@ private fun Writing(
             ChatPickers(session, chat) {
                 configuring = true
                 session.readModels()
+                chat.paidBy?.let { session.readRoute(chat.provider, it, chat.project) }
             }
         },
-        primary = { ChatPrimary(session, chat, sendable, sender::send, sender::stashPrompt) },
+        primary = { ChatPrimary(session, chat, sendable, sender::send) },
     )
 
     AttachSheet(
@@ -203,8 +203,6 @@ private fun Writing(
         onDismissRequest = { adding = false },
         onAttach = { session.attach(it, focus.caret) },
         onProblem = { session.notice = it },
-        onPickFromStash = slots.onPickFromStash,
-        onStashPrompt = if (sendable && !draft.uploading) sender::stashPrompt else null,
     )
     if (configuring) Settings(session, chat) { configuring = false }
 }
@@ -241,10 +239,22 @@ private fun Settings(
     onDismiss: () -> Unit,
 ) {
     val head = session.head ?: return
+    val route = session.route?.takeIf { it.id == chat.paidBy }
+    val picked = session.picked(head.model)
+    val turned = head.turned
+    val model =
+        remember(picked, route, chat.paidBy, chat.provider, turned) {
+            when {
+                picked == null -> null
+                chat.paidBy != null -> paidModels(chat.provider, chat.paidBy, picked, route)
+                turned -> picked
+                else -> ownModels(picked)
+            }
+        }
     ConfigSheet(
         provider = chat.provider,
         catalog = chat.catalog,
-        model = session.picked(head.model),
+        model = model,
         effort = session.picked(head.effort),
         speed = session.picked(head.speed),
         onPick = { picker, value ->
@@ -262,7 +272,11 @@ private fun Settings(
         hostName = chat.hostName,
         expiredCache = session.expiredCache,
         onSummarise = session::setSummarise,
-        recent = chat.recent,
+        recent =
+            remember(model, chat.paidBy, chat.recent) {
+                if (model == null || chat.paidBy == null) chat.recent else paidRecent(chat.paidBy, model, chat.recent)
+            },
+        payer = chat.paidBy?.let { route?.label ?: it },
     )
 }
 

@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.home
 
 import androidx.compose.runtime.Immutable
+import com.nodelike.sikemux.asks.isShown
 import com.nodelike.sikemux.asks.isWaiting
 import com.nodelike.sikemux.auth.DevicePlatform
 import com.nodelike.sikemux.auth.ServerSummary
@@ -118,6 +119,11 @@ data class HostActivityCounts(
     val asks: Int = 0,
     val working: Int = 0,
 )
+
+fun shownCallsOf(
+    view: DeviceView?,
+    nowMs: Long = System.currentTimeMillis(),
+): List<PersonCall> = view?.calls?.filter { it.isShown(nowMs) }.orEmpty()
 
 fun openCallsOf(
     view: DeviceView?,

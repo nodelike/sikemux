@@ -47,9 +47,6 @@ class AccountStore(
     val state: StateFlow<AccountState> = mutableState.asStateFlow()
     val hosts = HostReader(api, scope, mutableState)
 
-    private val mutableStash = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val stashChanges: SharedFlow<Unit> = mutableStash
-
     private val mutableNewDevices = MutableSharedFlow<WireDevice>(extraBufferCapacity = 4)
     val newDevices: SharedFlow<WireDevice> = mutableNewDevices
 
@@ -363,10 +360,6 @@ class AccountStore(
 
     private inner class LiveEvents : LiveAccount.Listener {
         override fun hostsChanged() = hosts.read()
-
-        override fun stashChanged() {
-            mutableStash.tryEmit(Unit)
-        }
 
         override fun deviceAdded(key: String) {
             scope.launch {
