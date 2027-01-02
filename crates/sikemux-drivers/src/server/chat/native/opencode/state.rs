@@ -348,7 +348,9 @@ impl Session {
                 else {
                     return Vec::new();
                 };
-                call.metadata = data["metadata"].clone();
+                if !data["metadata"].is_null() {
+                    call.metadata = data["metadata"].clone();
+                }
                 vec![Effect::Update(tools::running(id, call, &self.cwd))]
             }
             "session.tool.success" => {
@@ -1214,6 +1216,20 @@ mod tests {
         assert_eq!(progressed["status"], "in_progress");
         assert_eq!(progressed["rawOutput"]["metadata"], tool_calls);
 
+        // A subsequent null-metadata progress event must not clobber previously recorded metadata.
+        let null_progress = session.handle(&json!({
+            "type": "session.tool.progress",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_exec_1",
+                "metadata": null
+            }
+        }));
+        let Effect::Update(still_progressed) = &null_progress[0] else {
+            panic!("expected progress tool update");
+        };
+        assert_eq!(still_progressed["rawOutput"]["metadata"], tool_calls);
+
         // If success omits metadata (null), previously received progress metadata is preserved.
         let success = session.handle(&json!({
             "type": "session.tool.success",
@@ -1229,6 +1245,69 @@ mod tests {
         };
         assert_eq!(done["status"], "completed");
         assert_eq!(done["rawOutput"]["metadata"], tool_calls);
+
+        // Non-execute tools (e.g., streaming shell output) must NOT emit rawOutput on progress.
+        let _ = session.handle(&json!({
+            "type": "session.tool.input.started",
+            "data": { "sessionID": "ses-1", "id": "call_sh_1", "name": "shell" }
+        }));
+        let _ = session.handle(&json!({
+            "type": "session.tool.called",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_sh_1",
+                "name": "shell",
+                "input": { "command": "cargo test" }
+            }
+        }));
+        let shell_progress = session.handle(&json!({
+            "type": "session.tool.progress",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_sh_1",
+                "metadata": { "output": "lots of streaming stdout..." }
+            }
+        }));
+        let Effect::Update(shell_update) = &shell_progress[0] else {
+            panic!("expected shell progress update");
+        };
+        assert!(
+            shell_update.get("rawOutput").is_none(),
+            "shell progress must not attach streaming metadata as rawOutput"
+        );
+
+        // Large execute toolCalls batches are capped in progress updates while preserving total count.
+        let _ = session.handle(&json!({
+            "type": "session.tool.input.started",
+            "data": { "sessionID": "ses-1", "id": "call_exec_big", "name": "execute" }
+        }));
+        let big_calls: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "tool": "sikemux-tools.guide",
+                    "status": "completed",
+                    "input": { "topic": format!("t{i}") },
+                    "output": "very large output payload omitted from progress"
+                })
+            })
+            .collect();
+        let big_progress = session.handle(&json!({
+            "type": "session.tool.progress",
+            "data": {
+                "sessionID": "ses-1",
+                "id": "call_exec_big",
+                "metadata": { "toolCalls": big_calls }
+            }
+        }));
+        let Effect::Update(big_update) = &big_progress[0] else {
+            panic!("expected big progress update");
+        };
+        let emitted = big_update["rawOutput"]["metadata"]["toolCalls"]
+            .as_array()
+            .expect("projected toolCalls");
+        assert_eq!(emitted.len(), 16);
+        assert!(emitted[0].get("output").is_none());
+        assert_eq!(big_update["rawOutput"]["metadata"]["toolCallCount"], 25);
 
         // OpenCode websearch emits kind: "search".
         let ws = session.handle(&json!({

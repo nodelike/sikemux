@@ -43,7 +43,7 @@ pub(super) fn reword(
             ("delegate", "agents")
         }
         "Write" | "write_file" | "write" => {
-            if row.target.eq_ignore_ascii_case(name) {
+            if row.path.is_none() && row.target.eq_ignore_ascii_case(name) {
                 row.target.clear();
             }
             ("write", "file-plus")

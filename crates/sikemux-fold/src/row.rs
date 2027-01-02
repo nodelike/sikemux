@@ -80,17 +80,31 @@ pub(super) fn row(
     row
 }
 
+const MAX_CODE_MODE_TOOL_CALLS: usize = 16;
+const MAX_CODE_SCAN_BYTES: usize = 16_384;
+const MAX_CODE_IDENT_BYTES: usize = 96;
+const MAX_CODE_PATH_BYTES: usize = 512;
+
 pub(super) fn has_code_mode_tool_calls(raw_output: Option<&Value>) -> bool {
     code_mode_tool_calls(raw_output).is_some()
 }
 
-fn code_mode_tool_calls(raw_output: Option<&Value>) -> Option<&[Value]> {
+fn code_mode_tool_calls(raw_output: Option<&Value>) -> Option<(&[Value], usize)> {
     let output = raw_output?;
     let calls = output
         .pointer("/metadata/toolCalls")
         .or_else(|| output.get("toolCalls"))?
         .as_array()?;
-    (!calls.is_empty()).then_some(calls.as_slice())
+    if calls.is_empty() {
+        return None;
+    }
+    let reported_total = output
+        .pointer("/metadata/toolCallCount")
+        .or_else(|| output.get("toolCallCount"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(calls.len());
+    Some((calls.as_slice(), reported_total.max(calls.len())))
 }
 
 fn code_mode_code<'a>(
@@ -107,12 +121,39 @@ fn code_mode_code<'a>(
     from(full_input).or_else(|| from(raw_input))
 }
 
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn valid_code_token(raw: &str, max_bytes: usize) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_bytes
+        || trimmed.chars().any(is_unsafe_display_char)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn is_code_mode_execute(
     tool: &ToolCall,
     full_input: Option<&Value>,
     raw_output: Option<&Value>,
 ) -> bool {
-    if tool.kind.as_deref() == Some("execute") {
+    if tool.kind.as_deref() == Some("execute")
+        || label(&tool.title).0.is_some()
+        || proxied_mcp_target(tool.raw_input.as_ref()).is_some()
+        || proxied_mcp_target(full_input).is_some()
+    {
         return false;
     }
     let named_execute = tool_name(tool).is_some_and(|name| name.eq_ignore_ascii_case("execute"))
@@ -132,20 +173,22 @@ fn code_mode_row(
     full_input: Option<&Value>,
     raw_output: Option<&Value>,
 ) -> ToolRow {
-    if let Some(calls) = code_mode_tool_calls(raw_output) {
+    if let Some((calls, total_calls)) = code_mode_tool_calls(raw_output) {
+        let examined = calls.len().min(MAX_CODE_MODE_TOOL_CALLS);
         let folded: Vec<ToolRow> = calls
             .iter()
+            .take(MAX_CODE_MODE_TOOL_CALLS)
             .filter_map(|entry| {
                 let name = entry
                     .get("tool")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())?;
+                    .and_then(|name| valid_code_token(name, MAX_CODE_IDENT_BYTES))?;
                 Some(fold_code_mode_subcall(name, entry.get("input")))
             })
             .collect();
         if !folded.is_empty() {
-            return combine_code_mode_rows(folded);
+            let skipped = total_calls.saturating_sub(examined);
+            return combine_code_mode_rows(folded, skipped);
         }
     }
     if let Some(code) = code_mode_code(tool.raw_input.as_ref(), full_input) {
@@ -165,19 +208,12 @@ fn code_mode_row(
             if extracted.len() > 3 {
                 target.push_str(&format!(", +{} more", extracted.len() - 3));
             }
+            let target = truncate_subject(&target);
             let mut row = said(ToolAction::Other, "run", Some("code"), target, None);
             row.family = ToolFamily::Other;
             row.intent = ToolIntent::Use;
             return row;
         }
-        let target = safe_code_preview(code).unwrap_or_default();
-        let mut row = said(ToolAction::Other, "code", Some("code"), target, None);
-        if row.target.is_empty() {
-            row.activity = None;
-        }
-        row.family = ToolFamily::Other;
-        row.intent = ToolIntent::Use;
-        return row;
     }
     let mut row = said(ToolAction::Other, "run", Some("code"), String::new(), None);
     row.activity = None;
@@ -232,7 +268,7 @@ fn fold_code_mode_subcall(tool_id: &str, input: Option<&Value>) -> ToolRow {
                         ["path", "filePath", "file_path"]
                             .into_iter()
                             .find_map(|key| map.get(key)?.as_str())
-                            .filter(|p| !p.is_empty())
+                            .and_then(|p| valid_code_token(p, MAX_CODE_PATH_BYTES))
                             .map(str::to_owned)
                     })
                 })
@@ -270,11 +306,11 @@ fn format_sub_summary(row: &ToolRow) -> String {
     }
 }
 
-fn combine_code_mode_rows(mut rows: Vec<ToolRow>) -> ToolRow {
-    if rows.len() == 1 {
+fn combine_code_mode_rows(mut rows: Vec<ToolRow>, skipped: usize) -> ToolRow {
+    if rows.len() == 1 && skipped == 0 {
         return rows.pop().unwrap_or_default();
     }
-    let count = rows.len();
+    let count = rows.len() + skipped;
     let same_verb = rows.first().is_some_and(|first| {
         let verb = effective_verb(first);
         rows.iter()
@@ -303,13 +339,15 @@ fn combine_code_mode_rows(mut rows: Vec<ToolRow>) -> ToolRow {
         .position(|row| row.family != ToolFamily::Housekeeping)
         .unwrap_or(0);
     let mut primary = rows.remove(primary_idx);
-    let extra = if rows.len() == 1 {
+    let rest_total = rows.len() + skipped;
+    let extra = if rest_total == 1 {
         rows.first()
             .map(|other| truncate_subject(&format!("+ {}", format_sub_summary(other))))
     } else {
         let verbs: Vec<&str> = rows.iter().take(2).map(effective_verb).collect();
-        let text = if rows.len() > 2 {
-            format!("+ {}, +{} more", verbs.join(", "), rows.len() - 2)
+        let remaining = rest_total.saturating_sub(verbs.len());
+        let text = if remaining > 0 {
+            format!("+ {}, +{remaining} more", verbs.join(", "))
         } else {
             format!("+ {}", verbs.join(", "))
         };
@@ -344,10 +382,13 @@ fn parse_js_prop(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
                 .get(at)
                 .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'$'))
             {
+                if at - start >= MAX_CODE_IDENT_BYTES {
+                    return None;
+                }
                 at += 1;
             }
             let name = std::str::from_utf8(bytes.get(start..at)?).ok()?;
-            (!name.is_empty()).then(|| (name.to_owned(), at))
+            valid_code_token(name, MAX_CODE_IDENT_BYTES).map(|clean| (clean.to_owned(), at))
         }
         b'[' => {
             at += 1;
@@ -363,6 +404,7 @@ fn parse_js_prop(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
             while let Some(&b) = bytes.get(at) {
                 if b == quote {
                     let name = std::str::from_utf8(bytes.get(start..at)?).ok()?;
+                    let clean = valid_code_token(name, MAX_CODE_IDENT_BYTES)?;
                     at += 1;
                     while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
                         at += 1;
@@ -370,9 +412,9 @@ fn parse_js_prop(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
                     if bytes.get(at).copied() != Some(b']') {
                         return None;
                     }
-                    return (!name.is_empty()).then(|| (name.to_owned(), at + 1));
+                    return Some((clean.to_owned(), at + 1));
                 }
-                if b == b'\\' || b == b'\n' || b == b'\r' {
+                if b == b'\\' || b < 0x20 || b == 0x7f || at - start >= MAX_CODE_IDENT_BYTES {
                     return None;
                 }
                 at += 1;
@@ -386,11 +428,12 @@ fn parse_js_prop(bytes: &[u8], mut at: usize) -> Option<(String, usize)> {
 /// Extracts `tools.<name>(...)` and `tools["<server>"].<tool>(...)` calls from Code Mode JS
 /// before runtime `toolCalls` metadata is available.
 fn extract_code_tools(code: &str) -> Vec<String> {
-    let bytes = code.as_bytes();
+    let raw = code.as_bytes();
+    let bytes = raw.get(..raw.len().min(MAX_CODE_SCAN_BYTES)).unwrap_or(raw);
     let needle = b"tools";
     let mut found = Vec::new();
     let mut i = 0;
-    while i + needle.len() <= bytes.len() && found.len() < 16 {
+    while i + needle.len() <= bytes.len() && found.len() < MAX_CODE_MODE_TOOL_CALLS {
         if bytes.get(i..i + needle.len()) != Some(needle) {
             i += 1;
             continue;
@@ -431,20 +474,6 @@ fn extract_code_tools(code: &str) -> Vec<String> {
         }
     }
     found
-}
-
-fn safe_code_preview(code: &str) -> Option<String> {
-    let line = code.lines().find(|line| !line.trim().is_empty())?.trim();
-    if looks_secret(line) || looks_pii(line) {
-        return None;
-    }
-    let has_inline_secret = line
-        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'))
-        .any(|chunk| has_secret_token_shape(chunk) || looks_auth_header(chunk));
-    if has_inline_secret {
-        return None;
-    }
-    Some(truncate_subject(line))
 }
 
 fn action_word(action: ToolAction) -> &'static str {
@@ -1107,7 +1136,7 @@ fn dedup_row(row: &mut ToolRow, args: &Map<String, Value>) {
         Some(verb) => !verb.is_empty() && verb.eq_ignore_ascii_case(&row.target),
         None => row.target.eq_ignore_ascii_case(action_word(row.action)),
     };
-    if matches_verb {
+    if row.path.is_none() && matches_verb {
         if let Some(arg_target) = meaningful_argument(args).or_else(|| tool_summary_fallback(args))
         {
             row.target = arg_target;
@@ -1863,7 +1892,8 @@ fn has_email_token(text: &str) -> bool {
         }
         chunk
             .split([
-                ':', '=', '?', '&', '/', ',', ';', '<', '>', '"', '\'', '(', ')', '[', ']',
+                ':', '=', '?', '&', '/', ',', ';', '<', '>', '"', '\'', '`', '(', ')', '[', ']',
+                '{', '}',
             ])
             .any(is_email_address)
     })

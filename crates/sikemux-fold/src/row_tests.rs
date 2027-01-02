@@ -1433,22 +1433,153 @@ fn opencode_code_mode_execute_handles_single_homogeneous_housekeeping_and_pure_j
     assert_eq!(mixed.target, "Track crypto brief");
     assert_eq!(mixed.detail.as_deref(), Some("+ guide work"));
 
-    // Pure JS with no tool calls shows safe first-line preview
-    let pure_js = exec_row(
-        json!({ "code": "const total = items.length;\nreturn total;" }),
-        json!({ "metadata": { "toolCalls": [], "truncated": false } }),
-    );
-    assert_eq!(pure_js.verb.as_deref(), Some("code"));
-    assert_eq!(pure_js.icon.as_deref(), Some("code"));
-    assert_eq!(pure_js.target, "const total = items.length;");
+    // Pure JS with no tool calls never leaks raw JS (neither benign nor secret/PII-bearing)
+    for raw_js in [
+        "const total = items.length;\nreturn total;",
+        "const headers = { Authorization: \"Bearer sk-live-secret-123456\" };",
+        "const apiKey = \"hunter2\";",
+        "const to = `alice@example.com`;",
+    ] {
+        let row = exec_row(
+            json!({ "code": raw_js }),
+            json!({ "metadata": { "toolCalls": [], "truncated": false } }),
+        );
+        assert_eq!(row.verb.as_deref(), Some("run"));
+        assert_eq!(row.icon.as_deref(), Some("code"));
+        assert_eq!(row.target, "", "raw JS must never leak: {raw_js}");
+    }
 
-    // Pure JS containing a secret token is scrubbed
-    let secret_js = exec_row(
-        json!({ "code": "const tok = \"ghp_0123456789abcdefghijklmnop\";" }),
-        json!({ "metadata": { "toolCalls": [] } }),
+    // Template-literal / brace-delimited emails are also redacted in generic tool args
+    for pii in [
+        "`alice@example.com`",
+        "mailto:${alice@example.com}",
+        "{bob.smith@nodelike.io}",
+    ] {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": pii }));
+        assert_eq!(
+            row.target, "",
+            "template/brace email should be redacted: {pii}"
+        );
+    }
+
+    // Legitimate MCP tools named `execute` are never hijacked as OpenCode Code Mode
+    let direct_pg = *tools::call(
+        json!({
+            "toolCallId": "pg-1",
+            "name": "execute",
+            "title": "mcp__postgres__execute",
+            "kind": "other",
+            "rawInput": { "sql": "SELECT 1" }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .row;
+    assert_eq!(direct_pg.verb.as_deref(), Some("execute"));
+    assert_eq!(direct_pg.target, "SELECT 1");
+    assert_eq!(direct_pg.server.as_deref(), Some("postgres"));
+
+    let nested_pg = exec_row(
+        json!({ "code": "return await tools.postgres.execute({ sql: \"SELECT 1\" });" }),
+        json!({
+            "metadata": {
+                "toolCalls": [{
+                    "tool": "postgres.execute",
+                    "status": "completed",
+                    "input": { "sql": "SELECT 1" }
+                }]
+            }
+        }),
     );
-    assert_eq!(secret_js.verb.as_deref(), Some("code"));
-    assert_eq!(secret_js.target, "");
+    assert_eq!(nested_pg.verb.as_deref(), Some("execute"));
+    assert_eq!(nested_pg.target, "SELECT 1");
+    assert_eq!(nested_pg.server.as_deref(), Some("postgres"));
+
+    let proxied_pg = *tools::call(
+        json!({
+            "toolCallId": "pg-proxied",
+            "name": "execute",
+            "title": "execute",
+            "kind": "other",
+            "rawInput": {
+                "ServerName": "postgres",
+                "ToolName": "execute",
+                "Arguments": { "sql": "SELECT 1" }
+            }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .row;
+    assert_eq!(proxied_pg.verb.as_deref(), Some("execute"));
+    assert_eq!(proxied_pg.target, "SELECT 1");
+    assert_eq!(proxied_pg.server.as_deref(), Some("postgres"));
+
+    // Large toolCalls batches stay bounded while reporting accurate total counts
+    let many_calls: Vec<Value> = (0..25)
+        .map(|i| {
+            json!({
+                "tool": "sikemux-tools.call",
+                "input": { "name": "web", "arguments": { "action": "search", "query": format!("topic {i}") } }
+            })
+        })
+        .collect();
+    let bounded_many = exec_row(
+        json!({ "code": "await Promise.all([...])" }),
+        json!({ "metadata": { "toolCalls": many_calls } }),
+    );
+    assert_eq!(bounded_many.verb.as_deref(), Some("search"));
+    assert_eq!(bounded_many.target, "topic 0");
+    assert_eq!(bounded_many.detail.as_deref(), Some("+24 more"));
+
+    // Untrusted control/bidi chars and oversized identifiers are rejected cleanly
+    let hostile = exec_row(
+        json!({ "code": format!("tools[\"\x1b[31mevil\"].run(); tools[\"{}\"].x();", "a".repeat(200)) }),
+        json!({
+            "metadata": {
+                "toolCalls": [
+                    { "tool": "evil\u{202E}tool", "input": {} },
+                    { "tool": format!("srv.{}", "x".repeat(200)), "input": {} }
+                ]
+            }
+        }),
+    );
+    assert_eq!(hostile.verb.as_deref(), Some("run"));
+    assert_eq!(hostile.target, "");
+
+    // Files literally named `read`, `edit`, or `write` must never be blanked by dedup_row / own::reword
+    let read_named_file = *tools::call(
+        json!({
+            "toolCallId": "f-read",
+            "name": "read",
+            "title": "read",
+            "kind": "read",
+            "locations": [{ "path": "/repo/read" }],
+            "rawInput": { "path": "/repo/read" }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .row;
+    assert_eq!(read_named_file.target, "read");
+    assert_eq!(read_named_file.path.as_deref(), Some("/repo/read"));
+
+    let write_named_file = *tools::call(
+        json!({
+            "toolCallId": "f-write",
+            "name": "write",
+            "title": "write",
+            "kind": "edit",
+            "locations": [{ "path": "/repo/write" }],
+            "rawInput": { "path": "/repo/write" }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .row;
+    assert_eq!(write_named_file.verb.as_deref(), Some("write"));
+    assert_eq!(write_named_file.target, "write");
+    assert_eq!(write_named_file.path.as_deref(), Some("/repo/write"));
 }
 
 #[test]

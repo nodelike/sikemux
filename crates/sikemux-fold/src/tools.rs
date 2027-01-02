@@ -785,9 +785,8 @@ fn short_input_at(input: Option<&Value>, depth: u8) -> Option<Value> {
     (!kept.is_empty()).then_some(Value::Object(kept))
 }
 
-/// A call as the transcript keeps it, from the latest of everything the agent
-/// said of it.
-pub(super) fn call(raw: &Map<String, Value>) -> ToolCall {
+/// Parses a tool call's fields without computing its folded row yet.
+pub(super) fn call_fields(raw: &Map<String, Value>) -> ToolCall {
     let kind = text(raw.get("kind")).map(str::to_owned);
     let title = text(raw.get("title")).unwrap_or_default().to_owned();
     let mut input = short_input(raw.get("rawInput"));
@@ -818,7 +817,12 @@ pub(super) fn call(raw: &Map<String, Value>) -> ToolCall {
         name: text(raw.get("name")).map(str::to_owned),
         row: Default::default(),
     }
-    .with_row_from(raw.get("rawInput"), raw.get("rawOutput"))
+}
+
+/// A call as the transcript keeps it, from the latest of everything the agent
+/// said of it.
+pub(super) fn call(raw: &Map<String, Value>) -> ToolCall {
+    call_fields(raw).with_row_from(raw.get("rawInput"), raw.get("rawOutput"))
 }
 
 pub(super) trait WithRow {

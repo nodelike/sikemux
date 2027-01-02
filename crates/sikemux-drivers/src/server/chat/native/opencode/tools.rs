@@ -112,6 +112,46 @@ pub fn pending(id: &str, name: &str, cwd: &Path) -> Value {
     })
 }
 
+const MAX_PROGRESS_TOOL_CALLS: usize = 16;
+
+/// Projects bounded Code Mode `metadata.toolCalls` for live progress updates without
+/// attaching large streaming metadata (such as shell output) to every tick.
+fn progress_tool_calls(call: &Call) -> Option<Value> {
+    if canonical(&call.name) != "execute" {
+        return None;
+    }
+    let calls = call
+        .metadata
+        .get("toolCalls")
+        .and_then(Value::as_array)
+        .filter(|calls| !calls.is_empty())?;
+    let projected: Vec<Value> = calls
+        .iter()
+        .take(MAX_PROGRESS_TOOL_CALLS)
+        .map(|entry| {
+            let mut item = Map::new();
+            if let Some(tool) = entry.get("tool").and_then(Value::as_str) {
+                item.insert("tool".to_owned(), json!(tool));
+            }
+            if let Some(status) = entry.get("status").and_then(Value::as_str) {
+                item.insert("status".to_owned(), json!(status));
+            }
+            if let Some(input) = entry.get("input") {
+                if !input.is_null() {
+                    item.insert("input".to_owned(), input.clone());
+                }
+            }
+            Value::Object(item)
+        })
+        .collect();
+    let mut metadata = Map::new();
+    metadata.insert("toolCalls".to_owned(), Value::Array(projected));
+    if calls.len() > MAX_PROGRESS_TOOL_CALLS {
+        metadata.insert("toolCallCount".to_owned(), json!(calls.len()));
+    }
+    Some(json!({ "metadata": Value::Object(metadata) }))
+}
+
 /// A call whose input OpenCode has written, now running.
 pub fn running(id: &str, call: &Call, cwd: &Path) -> Value {
     let mut update = json!({
@@ -123,9 +163,9 @@ pub fn running(id: &str, call: &Call, cwd: &Path) -> Value {
         "locations": locations(&call.name, &call.input, cwd),
         "rawInput": raw_input(&call.name, &call.input, cwd),
     });
-    if !call.metadata.is_null() {
+    if let Some(raw_output) = progress_tool_calls(call) {
         if let Some(fields) = update.as_object_mut() {
-            fields.insert("rawOutput".to_owned(), raw_output(&call.metadata));
+            fields.insert("rawOutput".to_owned(), raw_output);
         }
     }
     update

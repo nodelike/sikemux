@@ -856,7 +856,7 @@ impl Fold {
             let ChatPart::Tool { tool, .. } = part else {
                 return;
             };
-            let restated = tools::call(patch);
+            let restated = tools::call_fields(patch);
             let title_changed = !restated.title.is_empty() && restated.title != tool.title;
             if !restated.title.is_empty() {
                 tool.title = restated.title;
@@ -877,7 +877,8 @@ impl Fold {
                 tool.raw_input = restated.raw_input;
                 tool.description = restated.description;
             }
-            let output_changed = row::has_code_mode_tool_calls(patch.get("rawOutput"));
+            let output_changed = tool.kind.as_deref() != Some("execute")
+                && row::has_code_mode_tool_calls(patch.get("rawOutput"));
             let keep_shell_row = !raw_changed
                 && !output_changed
                 && tool.row.action == sikemux_view::chat::ToolAction::Execute
