@@ -290,9 +290,13 @@ impl AttentionKernel {
         let mut immediate_open: u32 = 0;
         for call in open_calls {
             match call.lane {
-                AttentionLane::DecisionDeck => deck_queued = deck_queued.saturating_add(1),
+                AttentionLane::DecisionDeck if call.deck_release_at.is_some() => {
+                    deck_queued = deck_queued.saturating_add(1);
+                }
                 AttentionLane::Immediate => immediate_open = immediate_open.saturating_add(1),
-                AttentionLane::FoldedDigest | AttentionLane::Unknown => {}
+                AttentionLane::DecisionDeck
+                | AttentionLane::FoldedDigest
+                | AttentionLane::Unknown => {}
             }
         }
         let next_deck_at =
@@ -329,6 +333,12 @@ impl super::part::Part for AttentionKernel {
     }
 }
 
+pub fn is_deck_queued(call: &PersonCall) -> bool {
+    call.waits_on_person()
+        && call.lane == AttentionLane::DecisionDeck
+        && call.deck_release_at.is_some()
+}
+
 pub fn is_urgent_breakthrough(call: &PersonCall) -> bool {
     call.outbound_hold
         || call.tab.is_some()
@@ -355,7 +365,8 @@ fn classify_with(
     if call.raised_at <= flushed_through {
         return (AttentionLane::DecisionDeck, None);
     }
-    let release = next_deck_window_ms(policy, call.raised_at, over_cap);
+    let release = next_deck_window_ms(policy, call.raised_at, over_cap)
+        .or_else(|| over_cap.then(|| local_midnight_ms(call.raised_at).saturating_add(DAY_MS)));
     let deferred = release.filter(|&at| at > now_ms || over_cap || is_quiet(policy, now_ms));
     (AttentionLane::DecisionDeck, deferred)
 }
