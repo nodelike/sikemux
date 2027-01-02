@@ -25,7 +25,7 @@ const SHOWN: f32 = 10.;
 const NAME_MOST: f32 = 260.;
 /// A long name narrows to this to leave room for where it lives.
 const NAME_LEAST: f32 = 200.;
-/// What a row's name, where it lives and state share.
+/// What a row's name, where it lives and state share, with the panel's side borders.
 const WORDS: f32 = 440.;
 const MARK: f32 = 20.;
 const STATE_GAP: f32 = 8.;
@@ -131,7 +131,7 @@ fn name_width(rows: &[SwitchRow], window: &mut Window, cx: &mut Context<Workbenc
         });
         rest = rest.max(detail + state);
     }
-    name.min((WORDS - rest).clamp(NAME_LEAST, NAME_MOST))
+    name.min((WORDS - 2. * f32::from(theme::border()) - rest).clamp(NAME_LEAST, NAME_MOST))
 }
 
 /// The panel over the dimmed window. `pick` opens the row clicked.
