@@ -500,7 +500,9 @@ pub fn choose_before_start(
     match row {
         Some(row) if row["id"] == "model" => launch.model = Some(value),
         Some(row) if sikemux_fold::pickers::is_effort(row) => launch.effort = Some(value),
-        None if config_id == "model" => launch.model = Some(value),
+        None if config_id == "model" && launch.model_provider.is_some() => {
+            launch.model = Some(value)
+        }
         _ => return Err(format!("{config_id} is chosen once the chat starts").into()),
     }
     chat.set_current(launch);
@@ -540,7 +542,10 @@ pub fn choose_while_asleep(
             .filter(|row| row["id"] == "model" || sikemux_fold::pickers::is_effort(row))
         {
             let is_model = row["id"] == "model";
-            if is_model && !pickers::choices_offer(&row["options"], &value) {
+            if is_model
+                && agent.model_provider.is_some()
+                && !pickers::choices_offer(&row["options"], &value)
+            {
                 let name = agent
                     .model_provider
                     .as_deref()
