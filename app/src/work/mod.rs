@@ -677,7 +677,7 @@ impl Page {
 
 /// What the empty composer over an open ask says: what it does to the ask, and whom else it
 /// reaches, `to`.
-fn ask_hint(call: &PersonCall, to: Option<&str>, chosen: bool) -> String {
+pub(crate) fn ask_hint(call: &PersonCall, to: Option<&str>, chosen: bool) -> String {
     let to = to.filter(|name| !name.is_empty());
     if chosen {
         return t!("Add a note (optional)…").to_owned();
@@ -694,7 +694,7 @@ fn ask_hint(call: &PersonCall, to: Option<&str>, chosen: bool) -> String {
     };
     match to {
         Some(name) if call.from_person.is_none() && name == call.asker.name => {
-            t!("Answer @{name}, or ask anything…", name = name)
+            t!("Answer in your own words, or leave a note…").to_owned()
         }
         Some(name) => t!(
             "Answer {asker}, or ask @{name} anything…",

@@ -1,8 +1,7 @@
-//! The composers outside a chat, each the chat's own, one line tall: the one a call is answered
-//! with on its page, which sends the call's answer in place of a message, or with ⌘⏎ a note to
-//! its asker that leaves the call open; the one in a Work, where Return sends a message and ⌘⏎
-//! settles the ask over it with what is written; and the one over an artifact on a desk, which
-//! writes one about the call linking it, else to the desk's agent about it.
+//! The composers outside a chat, each the chat's own, one line tall: the one under an open ask, on
+//! its own page or in its Work, where Return sends a message that leaves it open and ⌘⏎ settles it
+//! with what is written; and the one over an artifact on a desk, which writes about the call
+//! linking it, else to the desk's agent about it.
 
 use std::rc::Rc;
 
@@ -34,7 +33,7 @@ const WORK: &str = "work:";
 /// What a composer outside a chat writes about.
 pub(crate) enum About<'a> {
     Call(&'a str),
-    /// A call whose own card takes the answer, so what is written here leaves it open.
+    /// A call whose asker has a chat here: Return writes to it and leaves the call open.
     Note(&'a str),
     /// Artifact `id` on the desk of `agent`.
     Page {
@@ -66,7 +65,7 @@ impl<'a> About<'a> {
     }
 }
 
-/// The ask a Work's composer settles, as it stood when the Work was last drawn.
+/// The ask a composer settles, as it stood when the page over it was last drawn.
 #[derive(Clone, PartialEq)]
 pub struct Settles {
     pub id: String,
@@ -188,7 +187,7 @@ fn is_written(bench: &Workbench, owner: &str, cx: &App) -> bool {
         .is_some_and(|composing| !composing.draft.read(cx).value().trim().is_empty())
 }
 
-/// What a Work's composer says over an ask: the choice ⌘⏎ goes with, and once something is
+/// What a composer says under an ask it settles: the choice ⌘⏎ goes with, and once something is
 /// written, what Return does with it.
 fn settle_binding(
     bench: &Workbench,
@@ -375,17 +374,19 @@ fn call_context(call: &PersonCall) -> ChatContext {
 }
 
 impl Workbench {
-    /// The composer named `owner`, made the first time it draws, its empty draft saying `hint`.
+    /// The composer named `owner`, made the first time it draws, its empty draft saying `hint`,
+    /// settling `ask` when one is open over it.
     pub(crate) fn reply_view(
         &mut self,
         owner: &str,
         hint: SharedString,
+        ask: Option<Settles>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
         let composing = self.made_reply(owner, window, cx)?;
         composing.on_work = false;
-        composing.hold_ask(None, cx);
+        composing.hold_ask(ask, cx);
         composing.say(hint, cx);
         Some(composing.view.clone())
     }
@@ -416,7 +417,7 @@ impl Workbench {
         self.chats.replies.get_mut(owner)
     }
 
-    /// [`Self::reply_view`] as a Work draws it, settling `ask` when one is open over it.
+    /// [`Self::reply_view`] as a Work draws it.
     pub(crate) fn work_view(
         &mut self,
         owner: &str,
@@ -946,8 +947,8 @@ mod tests {
             "work request draft must clear on submit"
         );
 
-        // A forwarded teammate ask has a remote agent_id, so its page has no composer: Cmd+Enter
-        // in the card's own field submits the answer directly.
+        // A forwarded teammate ask has a remote agent_id, so its composer writes to no chat: it
+        // only answers, with Cmd+Enter.
         window.update(|_, cx| {
             bench.update(cx, |bench, cx| {
                 bench.open_in_asks("fwd-1", "worker-1", cx);
@@ -959,13 +960,14 @@ mod tests {
                 bench.read(cx).composing(&note_owner("fwd-1")).is_none(),
                 "an asker with no chat here has nowhere to take a message"
             );
-            let field = (bench.read(cx).calls.read(cx))
-                .held_field("fwd-1")
-                .expect("forwarded ask field mounted")
+            let draft = (bench.read(cx))
+                .composing(&owner("fwd-1"))
+                .expect("forwarded ask composer mounted")
+                .draft
                 .clone();
-            field.update(cx, |field, cx| {
-                field.focus(window, cx);
-                field.replace("Ship it", window, cx);
+            draft.update(cx, |draft, cx| {
+                draft.focus(window, cx);
+                draft.replace("Ship it", window, cx);
             });
         });
         settle(window);
@@ -995,8 +997,8 @@ mod tests {
         assert_eq!(fwd_answered.id, "fwd-1");
         assert_eq!(fwd_answered.words.as_deref(), Some("Ship it"));
 
-        // A local agent's ask has a composer under its card: Cmd+Enter there writes to that chat
-        // (PromptChat) and leaves the ask open.
+        // A local agent's ask has one composer: Return writes to that chat (PromptChat) and leaves
+        // the ask open, and Cmd+Enter settles it with the words.
         window.update(|_, cx| {
             bench.update(cx, |bench, cx| {
                 bench.open_in_asks("ask-1", "worker-1", cx);
@@ -1019,7 +1021,7 @@ mod tests {
         settle(window);
         while asked.try_recv().is_ok() {}
 
-        window.simulate_keystrokes("secondary-enter");
+        window.simulate_keystrokes("enter");
         settle(window);
 
         let mut follow_up_agent: Option<String> = None;
@@ -1036,8 +1038,36 @@ mod tests {
         }
         assert!(
             !ask_answered,
-            "Cmd+Enter in the message composer keeps a local agent's ask open"
+            "Return in the composer keeps a local agent's ask open"
         );
         assert_eq!(follow_up_agent.as_deref(), Some("worker-1"));
+
+        window.update(|window, cx| {
+            let draft = (bench.read(cx))
+                .composing(&ask_owner)
+                .expect("composer stays for the answer")
+                .draft
+                .clone();
+            draft.update(cx, |draft, cx| {
+                draft.focus(window, cx);
+                draft.replace("Yes, it is green", window, cx);
+            });
+        });
+        settle(window);
+        while asked.try_recv().is_ok() {}
+        window.simulate_keystrokes("secondary-enter");
+        settle(window);
+        let mut settled: Option<AnswerCallParams> = None;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, _reply) = ask {
+                settled = method.params_of::<call::AnswerCall>().or(settled);
+                assert!(
+                    method.params_of::<call::PromptChat>().is_none(),
+                    "Cmd+Enter settles the ask and sends no message"
+                );
+            }
+        }
+        let settled = settled.expect("Cmd+Enter settles a local agent's ask");
+        assert_eq!(settled.words.as_deref(), Some("Yes, it is green"));
     }
 }

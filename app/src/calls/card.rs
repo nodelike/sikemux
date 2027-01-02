@@ -619,21 +619,16 @@ pub(super) fn card(
 /// opened. `in_pick` is the point against the chief's pick. A notice has nothing to choose.
 pub(super) fn answer_block(
     call: &PersonCall,
-    mut in_pick: Option<prose::InPick>,
+    in_pick: Option<prose::InPick>,
     through: Through,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<gpui_kit::Div> {
     let cards = through.cards;
     let t = Tokens::get(cx).clone();
-    let (field, chosen, sending, waiting) = {
+    let (field, chosen) = {
         let cards = cards.read(cx);
-        (
-            cards.held_field(&call.id),
-            cards.chosen(call),
-            cards.sending(&call.id),
-            cards.waits_for_update(call),
-        )
+        (cards.held_field(&call.id), cards.chosen(call))
     };
     if field.is_none() {
         let (cards, call) = (cards.clone(), call.clone());
@@ -650,15 +645,7 @@ pub(super) fn answer_block(
         return None;
     }
     let typed = typed(call, cards, cx);
-    let options = drawn_options(call);
-    let rows = options.iter().map(|option| {
-        let against = match call.pick.as_ref() == Some(&option.id) {
-            true => in_pick.take(),
-            false => None,
-        };
-        let state = (sending, waiting);
-        option_row(call, option, &chosen, state, against, cards, &t)
-    });
+    let rows = choice_rows(call, in_pick, through, &t, cx);
     let hint = match call.is_work_request() || call.is_org_project_request() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
@@ -666,13 +653,46 @@ pub(super) fn answer_block(
     let note = match &field {
         Some(field) => {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
-            note_row(field, (hint, typed), focused, !options.is_empty(), &t).into_any_element()
+            note_row(field, (hint, typed), focused, !rows.is_empty(), &t).into_any_element()
         }
         None => div()
             .h(px(crate::theme::dense(ROW_HEIGHT)))
             .into_any_element(),
     };
-    Some(answers(rows, note, &t))
+    Some(answers(rows, Some(note), &t))
+}
+
+/// The choices of `call` alone, where a composer under them takes the person's own words.
+pub(super) fn choices(
+    call: &PersonCall,
+    in_pick: Option<prose::InPick>,
+    through: Through,
+    cx: &App,
+) -> Option<gpui_kit::Div> {
+    let t = Tokens::get(cx);
+    let rows = choice_rows(call, in_pick, through, t, cx);
+    (!rows.is_empty()).then(|| answers(rows, None, t))
+}
+
+fn choice_rows(
+    call: &PersonCall,
+    mut in_pick: Option<prose::InPick>,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> Vec<BaseButton> {
+    let held = through.cards.read(cx);
+    let chosen = held.chosen(call);
+    let state = (held.sending(&call.id), held.waits_for_update(call));
+    (drawn_options(call).iter())
+        .map(|option| {
+            let against = match call.pick.as_ref() == Some(&option.id) {
+                true => in_pick.take(),
+                false => None,
+            };
+            option_row(call, option, &chosen, state, against, through.cards, t)
+        })
+        .collect()
 }
 
 /// Whether the card of `call` holds words of the person's own.
@@ -682,8 +702,8 @@ fn typed(call: &PersonCall, cards: &Entity<Cards>, cx: &App) -> bool {
 }
 
 /// What answers `call` with what its card holds, under the line that says its asker is updating
-/// it. An ask's own page has nothing to `dismiss`: it is already open there, and its header
-/// snoozes it.
+/// it. An ask's own page has nothing to `dismiss`: its header snoozes it, the composer under it
+/// settles it, and its tab is taken over from the tab's own row.
 pub(super) fn foot(
     call: &PersonCall,
     dismiss: Option<&crate::ui::list_picker::Dismiss>,
@@ -817,7 +837,7 @@ pub(super) fn foot(
             .gap(SPACE_1)
             .children(open_ask)
             .children(answer_anyway),
-        (Some(_), Some(TabTakeoverState::Waiting)) => {
+        (Some(_), Some(TabTakeoverState::Waiting)) if !on_page => {
             let (bench_take, id_take, dismiss_take) =
                 (bench.clone(), call.id.clone(), dismiss.clone());
             let take_over = Button::new(
@@ -892,6 +912,7 @@ pub(super) fn foot(
                 .child(return_btn)
                 .child(done_btn)
         }
+        _ if on_page => return div().flex().flex_col().children(status),
         _ => div()
             .flex()
             .items_center()
@@ -1084,10 +1105,10 @@ pub(super) fn option_row(
         .children(pick)
 }
 
-/// The options as one bordered block of rows, with the note field as its last.
+/// The options as one bordered block of rows, with the note field as its last when it has one.
 pub(super) fn answers(
-    rows: impl Iterator<Item = BaseButton>,
-    note: impl IntoElement,
+    rows: Vec<BaseButton>,
+    note: Option<AnyElement>,
     t: &Tokens,
 ) -> gpui_kit::Div {
     let mut block = div()
@@ -1097,19 +1118,20 @@ pub(super) fn answers(
         .border_color(t.line)
         .rounded(px(8.))
         .overflow_hidden();
-    for (ix, row) in rows.enumerate() {
+    let last = rows.len().checked_sub(1).filter(|_| note.is_none());
+    for (ix, row) in rows.into_iter().enumerate() {
         block = block.child(
             div()
                 .when(ix > 0, |row| {
                     row.border_t(crate::theme::border()).border_color(t.line)
                 })
-                .child(match ix {
-                    0 => row.rounded_t(px(7.)),
-                    _ => row,
-                }),
+                .child(
+                    row.when(ix == 0, |row| row.rounded_t(px(7.)))
+                        .when(Some(ix) == last, |row| row.rounded_b(px(7.))),
+                ),
         );
     }
-    block.child(note)
+    block.children(note)
 }
 
 /// The chief's pick on an option.

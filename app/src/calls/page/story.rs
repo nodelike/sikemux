@@ -15,7 +15,7 @@ pub(super) struct Chat<'a> {
     pub beside: bool,
 }
 
-/// `call` as its own page draws it, with no card around it: the shared choices and foot, under a
+/// `call` as its own page draws it, with no card around it: the shared choices, under a
 /// bigger preview and all of its context, with a teammate's note over it.
 pub(super) fn story_card(
     call: &PersonCall,
@@ -91,7 +91,7 @@ pub(super) fn story_card(
         cx,
     );
     let context = context_block(call, has_options, through, prose, window, &t, cx);
-    let answers = answer_block(call, in_pick, through, window, cx).map(|answers| {
+    let answers = choices(call, in_pick, through, cx).map(|answers| {
         answers
             .mt(px(14.))
             .bg(t.surface_card)
@@ -336,7 +336,7 @@ fn hero_preview(
         });
         let open_art = call.page.as_ref().map(|linked| {
             let (bench, id, page_id) = (through.bench.clone(), call.id.clone(), linked.id.clone());
-            let hover = t.surface_hover;
+            let (hover, on_desk) = (t.surface_hover, through.on_desk);
             BaseButton::new(SharedString::from(format!("call-hero-open-{}", call.id)))
                 .h(px(24.))
                 .px(px(8.))
@@ -353,7 +353,10 @@ fn hero_preview(
                 .hover(move |s| s.bg(hover))
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let _ = bench.update(cx, |bench, cx| bench.open_call_page(&id, &page_id, cx));
+                    open_from(on_desk, &bench, cx, |cx| {
+                        let _ =
+                            bench.update(cx, |bench, cx| bench.open_call_page(&id, &page_id, cx));
+                    });
                 })
                 .child(ui::icon(Icon::Resize, 11.5).text_color(t.text_secondary))
                 .child(t!("Open"))

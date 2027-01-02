@@ -5,13 +5,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{canvas, StatefulInteractiveElement};
-use sikemux_view::calls::{CallOption, CallWork, WorkStage};
+use sikemux_view::calls::{CallWork, WorkStage};
 use sikemux_view::teammates::Teammate;
 
 use super::super::prose::{self, Prose};
 use super::super::*;
-use super::actions::{accent_deck_button, later_button};
-use super::{org_request, Page};
+use super::org_request;
 
 /// Under this width Later and the ways to answer a request do not fit in one row.
 const ROOMY: f32 = 460.;
@@ -366,192 +365,24 @@ pub(in crate::calls) fn turns_down(id: &str) -> bool {
     matches!(id, DECLINE | "discard" | "reject")
 }
 
-fn option_mark(option: &CallOption) -> Icon {
-    match option.id.as_str() {
-        ACCEPT => Icon::HandOff,
-        id if turns_down(id) => Icon::Close,
-        _ => Icon::Check,
-    }
-}
-
-/// How the ways to answer a request are drawn now: while an answer is `sending`, and where the
-/// column is `tight` and they share its width, wearing their words alone.
-#[derive(Clone, Copy)]
-pub(super) struct Row {
-    pub sending: bool,
-    pub tight: bool,
-}
-
-/// One way to answer the request, taken at once by a click; the one Return takes is filled.
-pub(super) fn way(
-    id: String,
-    (mark, label): (Icon, SharedString),
-    armed: bool,
-    row: Row,
-    t: &Tokens,
-) -> BaseButton {
-    let edge = t.border_strong;
-    let lit = t.accent.opacity(0.9);
-    let ink = if armed { t.on_accent } else { t.text_primary };
-    let mark_ink = if armed { t.on_accent } else { t.text_secondary };
-    let Row { sending, tight } = row;
-    BaseButton::new(SharedString::from(id))
-        .h(px(30.))
-        .px(px(11.))
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .rounded(px(7.))
-        .border(theme::border())
-        .text_size(theme::ui_text(13.))
-        .font_weight(if armed {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(ink)
-        .disabled(sending)
-        .map(|button| match tight {
-            true => button.flex_auto().min_w_0().justify_center(),
-            false => button.flex_none().max_w_full(),
-        })
-        .map(|button| match armed {
-            true => (button.bg(t.accent).border_color(t.accent))
-                .when(!sending, |button| button.hover(move |style| style.bg(lit))),
-            false => (button.bg(t.surface_composer).border_color(t.line))
-                .when(!sending, |button| {
-                    button.hover(move |style| style.border_color(edge))
-                }),
-        })
-        .when(!tight, |button| {
-            button.child(ui::icon(mark, 13.).text_color(mark_ink))
-        })
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .child(label),
-        )
-}
-
-/// The way that answers with `option`.
-pub(super) fn option_way(
-    call: &PersonCall,
-    option: &CallOption,
-    mark: Icon,
-    armed: Option<&str>,
-    row: Row,
-    bench: &WeakEntity<Workbench>,
-    t: &Tokens,
-) -> AnyElement {
-    let (bench, id, picked) = (bench.clone(), call.id.clone(), option.id.clone());
-    way(
-        format!("call-work-{}-{}", option.id, call.id),
-        (mark, option.label.clone().into()),
-        armed == Some(option.id.as_str()),
-        row,
-        t,
+/// Keeps in `tight` whether the column of `call` has little room, redrawing once it changes.
+pub(super) fn fits(call: &PersonCall, tight: &Rc<Cell<bool>>) -> impl IntoElement {
+    let roomy = match call.org_project_request {
+        Some(_) => ORG_ROOMY,
+        None => ROOMY,
+    };
+    let tight = tight.clone();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let now = bounds.size.width < px(roomy);
+            if tight.replace(now) != now {
+                ui::redraw_after_paint(window, cx);
+            }
+        },
     )
-    .when_some(option.detail.clone(), |button, detail| {
-        button.tooltip(ui::tooltip(detail))
-    })
-    .on_click(move |_, window, cx| {
-        let _ = bench.update(cx, |bench, cx| {
-            bench.take_request_call(&id, Some(&picked), window, cx)
-        });
-    })
-    .into_any_element()
-}
-
-/// The foot of a request's call: the ways to answer it, or a notice's one way to put it
-/// away. It keeps whether it was last drawn `tight`, where the ways take the row to themselves
-/// and Snooze in the header puts the request off. None for a kind this build does not know.
-pub(super) fn actions(
-    call: &PersonCall,
-    page: &WeakEntity<Page>,
-    through: Through,
-    tight: &Rc<Cell<bool>>,
-    cx: &App,
-) -> Option<gpui_kit::Div> {
-    let t = Tokens::get(cx);
-    let (sending, armed) = {
-        let cards = through.cards.read(cx);
-        (
-            cards.sending(&call.id),
-            cards.effective_pick(call).map(|option| option.id.clone()),
-        )
-    };
-    let org_request = call.org_project_request.as_ref();
-    let request = match (org_request, &call.work) {
-        (Some(_), _) | (_, Some(CallWork::Request { .. })) => true,
-        (_, Some(CallWork::Status { .. })) => false,
-        (_, None | Some(CallWork::Unknown)) => return None,
-    };
-    let crowded = request && tight.get();
-    let later = later_button(call, page, sending, t).filter(|_| !crowded);
-    let row = Row {
-        sending,
-        tight: crowded,
-    };
-    let armed = armed.as_deref();
-    let ways: Vec<AnyElement> = if let Some(request) = org_request {
-        org_request::ways(call, request, armed, row, through.bench, t)
-    } else if request {
-        (call.options.iter())
-            .map(|option| {
-                let mark = option_mark(option);
-                option_way(call, option, mark, armed, row, through.bench, t)
-            })
-            .collect()
-    } else {
-        let (bench, id) = (through.bench.clone(), call.id.clone());
-        vec![accent_deck_button(
-            SharedString::from(format!("call-work-seen-{}", call.id)),
-            t!("Got it").to_owned(),
-            sending,
-            t,
-        )
-        .on_click(move |_, window, cx| {
-            let _ = bench.update(cx, |bench, cx| {
-                bench.take_request_call(&id, None, window, cx)
-            });
-        })
-        .into_any_element()]
-    };
-    let roomy = org_request.map_or(ROOMY, |_| ORG_ROOMY);
-    let fits = {
-        let tight = tight.clone();
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                let now = bounds.size.width < px(roomy);
-                if tight.replace(now) != now {
-                    ui::redraw_after_paint(window, cx);
-                }
-            },
-        )
-        .absolute()
-        .inset_0()
-    };
-    Some(
-        div()
-            .relative()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .pt(px(10.))
-            .pb(px(10.))
-            .flex()
-            .when(org_request.is_none(), |row| row.flex_wrap())
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .child(fits)
-            .children(later)
-            .when(!crowded, |row| row.child(div().flex_1()))
-            .children(ways),
-    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(test)]

@@ -1061,7 +1061,7 @@ impl Render for ReaderFoot {
             let name = bench.agent_by_id(chief)?.name.unwrap_or_default();
             let hint = t!("Message @{name} about this artifact", name = name);
             let owner = crate::calls::reply::page_owner(&id, chief);
-            let view = bench.reply_view(&owner, hint.into(), window, cx)?;
+            let view = bench.reply_view(&owner, hint.into(), None, window, cx)?;
             Some((owner, view))
         });
         let Some((owner, view)) = made.ok().flatten() else {

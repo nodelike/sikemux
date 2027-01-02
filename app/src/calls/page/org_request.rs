@@ -6,7 +6,7 @@ use sikemux_view::org_catalog::{OrgProjectRequestCall, ProjectRequestKind};
 use sikemux_view::teammates::Teammate;
 
 use super::super::*;
-use super::work::{first_name, option_way, said, tag, way, Row};
+use super::work::{first_name, said, tag};
 use crate::org_requests;
 
 pub(super) fn tag_of(request: &OrgProjectRequestCall, brief: bool, t: &Tokens) -> ui::Tag {
@@ -129,45 +129,4 @@ pub(super) fn details(
         .into_iter()
         .flatten()
         .collect()
-}
-
-/// Reject it, change it first, or approve it as asked: the way on is last, as in a sheet.
-pub(super) fn ways(
-    call: &PersonCall,
-    request: &OrgProjectRequestCall,
-    armed: Option<&str>,
-    row: Row,
-    bench: &WeakEntity<Workbench>,
-    t: &Tokens,
-) -> Vec<AnyElement> {
-    let mut ways: Vec<AnyElement> = (call.options.iter().rev())
-        .map(|option| {
-            let mark = match option.id.as_str() {
-                "approve" => Icon::Check,
-                _ => Icon::Close,
-            };
-            option_way(call, option, mark, armed, row, bench, t)
-        })
-        .collect();
-    if org_requests::can_change(request) {
-        let (bench, id) = (bench.clone(), call.id.clone());
-        // Beside Approve, a narrow page leaves room for the first word alone.
-        let words = match row.tight {
-            true => t!("Change…"),
-            false => t!("Change & Approve…"),
-        };
-        let change = way(
-            format!("call-work-change-{}", call.id),
-            (Icon::Pencil, words.into()),
-            false,
-            row,
-            t,
-        )
-        .accessibility_label(t!("Change & Approve…"))
-        .on_click(move |_, window, cx| {
-            let _ = bench.update(cx, |bench, cx| bench.review_asked_request(&id, window, cx));
-        });
-        ways.insert(ways.len().min(1), change.into_any_element());
-    }
-    ways
 }

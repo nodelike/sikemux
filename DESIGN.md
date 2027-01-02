@@ -31,7 +31,8 @@ made for other apps.
   text, never a filled tag. The button that settles it shows `⌘↩`, and no other key is drawn.
 - An ask is one card over a chat and under the bell: the choices, `Or answer in your own words…`
   and `Go with this`. It sits on the card surface (`surface_card`: white in a light theme, the
-  raised step in a dark one) with one hairline, never a tint of warn or accent.
+  raised step in a dark one) with one hairline, never a tint of warn or accent. The card is the
+  only place an ask has a field of its own: where a composer stands under it, that takes the words.
 - On its own page an ask has no card around it. Its words stand on the page's surface, and only
   what is attached and the choices are on `surface_card`, so no card ever holds another.
 - Inside its Work an ask has no card. It is the top of the page's one column, its words before
@@ -52,7 +53,7 @@ made for other apps.
 - Back goes where the person came from. What a Work opened leads its bar with `Back to Work`, and an
   ask opened from a Work says `← Work`; only an ask opened from the list says `← Asks`. `⌘[`, the
   window's arrow, `Esc` on an ask and closing the last tab all go the same way.
-- That page has one box, on purpose. `Return` writes to the chat and leaves the ask open; `⌘↩` or
+- An ask's own page and its Work share one box, on purpose. `Return` writes to the chat and leaves the ask open; `⌘↩` or
   the filled button settles it, with what is typed going along as a note, or as the answer when
   nothing is chosen. What is chosen stands in the box as a chip that lets go of it. `1` to `9`
   choose only while no box has the focus.
@@ -60,8 +61,6 @@ made for other apps.
   reason's size and ink with the label a step stronger. It stays there when another option is
   chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
   or selecting its words never chooses the option.
-- Anywhere but its Work an ask is only answered on its card. The composer under it on its own page
-  writes to the asker's chat and leaves the ask open, and its hint says so.
 - While an ask's agent works a new version in, its foot says so in one line, dots then the
   agent's and the artifact's own pills, over `Snooze` and `Answer anyway`. Until that is
   pressed only the person's own words can settle it: no other button shows, the old preview dims

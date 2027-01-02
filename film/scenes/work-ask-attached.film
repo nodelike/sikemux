@@ -20,7 +20,7 @@ key cmd-alt-7
 settle 10
 key cmd-k
 settle 3
-click "Faster cart prices"
+click "Cart price cache"
 settle 3
 snap work-ask-attached-dark
 prefer themeId aura-day
