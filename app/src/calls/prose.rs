@@ -198,7 +198,7 @@ impl ProseStyles {
     ) -> Self {
         let t = Tokens::get(cx);
         let bench = through.bench.clone();
-        let (place, on_work) = (through.target.place().clone(), through.on_work);
+        let (place, on_desk) = (through.target.place().clone(), through.on_desk);
         let held = call.clone();
         let on_link: OnLink = Rc::new(move |href: &str, window: &mut Window, cx: &mut App| {
             // A link inside an option opens without also choosing it.
@@ -206,7 +206,7 @@ impl ProseStyles {
             if let Some(dismiss) = &dismiss {
                 dismiss(window, cx);
             }
-            open_from(on_work, &bench, cx, |cx| {
+            open_from(on_desk, &bench, cx, |cx| {
                 let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
                     .unwrap_or_else(|_| held.desk().to_owned());
                 crate::chat::link::open(href, &desk, &bench, window, cx);
@@ -551,7 +551,7 @@ impl AskProse {
             target: &target,
             cards: &cards,
             bench,
-            on_work: true,
+            on_desk: true,
         };
         let options = super::card::drawn_options(&call);
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call, options);

@@ -399,7 +399,7 @@ impl Workbench {
                 self.filling_view().is_some()
                     || (self.tab()).is_some_and(|tab| matches!(tab.pane, Pane::Split { .. }))
             }
-            "navigation.back" => self.visits.can_go_back,
+            "navigation.back" => self.can_go_back(cx),
             "navigation.forward" => self.visits.can_go_forward,
             _ => true,
         }

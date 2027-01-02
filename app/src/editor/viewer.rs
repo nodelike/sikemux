@@ -34,7 +34,7 @@ use crate::theme::{
     TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
 use crate::toast;
-use crate::ui::{self, MenuRow};
+use crate::ui::{self, IconButton, MenuRow};
 use crate::workbench::Workbench;
 use sikemux_calls::call;
 use sikemux_calls::harness::DeliverableInfoParams;
@@ -635,6 +635,7 @@ pub(super) fn pane(
     bench: &Workbench,
     this: &Entity<Workbench>,
     key: &FileKey,
+    back: Option<IconButton>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -717,11 +718,11 @@ pub(super) fn pane(
             })
         })
         .child(match (table, slides) {
-            (Some(table), _) => sheet_bar(this, key, viewer, table, cx),
-            (None, Some(slides)) => deck_bar(this, key, viewer, slides, cx),
+            (Some(table), _) => sheet_bar(this, key, viewer, table, back, cx),
+            (None, Some(slides)) => deck_bar(this, key, viewer, slides, back, cx),
             (None, None) => {
                 let name = bench.desks.read(cx).file_title(path);
-                bar(this, key, viewer, name, cx).into_any_element()
+                bar(this, key, viewer, name, back, cx).into_any_element()
             }
         })
         .child(div().flex_1().min_h_0().flex().flex_col().child(body))
@@ -944,6 +945,24 @@ fn bytes(bytes: Vec<u8>, t: &Tokens) -> AnyElement {
 /// How tall the bar over a viewer is.
 const BAR_HEIGHT: f32 = 32.;
 
+/// The bar over a text file opened from somewhere else on its desk: the way back there, and the
+/// file's name.
+pub(super) fn name_bar(path: &Path, back: IconButton, t: &Tokens) -> Div {
+    let name = (path.file_name()).map(|name| name.to_string_lossy().into_owned());
+    ledger_bar(t)
+        .pl(SPACE_3)
+        .gap(SPACE_2H)
+        .child(back)
+        .child(ui::icon(Icon::File, 14.).text_color(t.text_tertiary))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_primary)
+                .children(name),
+        )
+}
+
 /// The strip a workbook's or a deck's bar is laid out in. Its hairline is a child and not a
 /// border, which is drawn over what the bar holds and would hide a find field's underline.
 fn ledger_bar(t: &Tokens) -> Div {
@@ -1004,6 +1023,7 @@ fn sheet_bar(
     key: &FileKey,
     viewer: &Viewer,
     table: &Entity<TableState<Sheet>>,
+    back: Option<IconButton>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -1043,6 +1063,7 @@ fn sheet_bar(
         }
     };
     ledger_bar(&t)
+        .children(back.map(|back| div().flex_none().pl(SPACE_2).child(back)))
         .child(
             div()
                 .w(px(76.))
@@ -1359,6 +1380,7 @@ fn deck_bar(
     key: &FileKey,
     viewer: &Viewer,
     slides: &Entity<Slides>,
+    back: Option<IconButton>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -1368,6 +1390,7 @@ fn deck_bar(
     ledger_bar(&t)
         .pl(SPACE_3)
         .gap(SPACE_2H)
+        .children(back)
         .child(
             div()
                 .flex_none()
@@ -1506,6 +1529,7 @@ fn bar(
     key: &FileKey,
     viewer: &Viewer,
     name: String,
+    back: Option<IconButton>,
     cx: &App,
 ) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
@@ -1535,6 +1559,7 @@ fn bar(
         .border_b(crate::theme::border())
         .border_color(t.border)
         .text_size(crate::theme::ui_text(TEXT_XS))
+        .children(back)
         .child(ui::icon(Icon::File, 14.).text_color(t.text_tertiary))
         .child(div().text_color(t.text_primary).child(name))
         .children(about.map(|about| {

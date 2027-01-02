@@ -20,7 +20,7 @@ use super::{Document, FileKey, OpenAt};
 use crate::core::Asks;
 use crate::picture::{Picture, Remote};
 use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_XS};
-use crate::ui::{self, FindBar};
+use crate::ui::{self, FindBar, IconButton};
 use crate::workbench::Workbench;
 
 actions!(markdown_preview, [FindInPreview]);
@@ -92,6 +92,7 @@ pub(super) fn toolbar(
     key: &super::FileKey,
     look: Look,
     mode: Mode,
+    back: Option<IconButton>,
     cx: &App,
 ) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
@@ -129,6 +130,7 @@ pub(super) fn toolbar(
         .border_b(crate::theme::border())
         .border_color(t.border)
         .text_size(crate::theme::ui_text(TEXT_XS))
+        .children(back.map(|back| div().flex_1().flex().child(back)))
         .child(choice(
             "markdown-source",
             match look {

@@ -204,7 +204,7 @@ pub struct Workbench {
     pub desks: Entity<crate::desk::Desks>,
     pub(crate) desk_news: crate::desk::DeskNews,
     /// The Work kept in sight while its desk shows what was opened from it.
-    pub(crate) kept_work: Option<crate::desk::KeptWork>,
+    pub(crate) leaving: Vec<crate::desk::Spot>,
     pub sims: Entity<crate::sim::pane::Simulators>,
     pub desktop: Arc<sikemux_desktop::DesktopManager>,
     _sim_news: Subscription,
@@ -576,7 +576,7 @@ impl Workbench {
             parts: Parts::new(cx),
             panes: crate::panes::Panes::default(),
             desk_news: crate::desk::DeskNews::new(&desks, window, cx),
-            kept_work: None,
+            leaving: Vec::new(),
             desks,
             _sim_news: cx.subscribe(&sims, Self::hear_sims),
             sims,
@@ -594,11 +594,15 @@ impl Workbench {
         bench.parts.stage_follows(&bench.sims, cx);
         bench.parts.stage_follows(&bench.desks, cx);
         bench.desk_news.follow(&bench.desks, &bench.sims, cx);
-        let mut lit = false;
+        let (mut lit, mut back) = (false, false);
         cx.observe(&bench.desks, move |bench, _, cx| {
             let now = bench.work_in_front(cx);
             if std::mem::replace(&mut lit, now) != now {
                 bench.parts.redraw_set(PartSet::SIDE, cx);
+            }
+            let now = bench.desk_to_step_back(cx).is_some();
+            if std::mem::replace(&mut back, now) != now {
+                bench.parts.redraw_set(PartSet::BAR, cx);
             }
         })
         .detach();

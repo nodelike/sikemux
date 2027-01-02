@@ -356,6 +356,7 @@ impl Workbench {
             return false;
         };
         match self.stored_desk_kind(&agent, cx) {
+            DeskKind::Calls if self.go_back_on_desk(&agent, cx) => true,
             DeskKind::Simulator | DeskKind::Calls | DeskKind::Tasks => {
                 self.desks
                     .update(cx, |desks, cx| desks.show_kind(&agent, DeskKind::Pages, cx));
@@ -517,6 +518,11 @@ impl Workbench {
 
     /// Brings the agent and its desk's pages to the front, with the page wanted in the keys.
     pub(crate) fn bring_pages_forward(&mut self, agent: &str, cx: &mut Context<Self>) {
+        self.note_trail(agent, cx);
+        self.turn_desk_to_pages(agent, cx);
+    }
+
+    fn turn_desk_to_pages(&mut self, agent: &str, cx: &mut Context<Self>) {
         self.bring_for_desk(agent, cx);
         self.desks.update(cx, |desks, cx| {
             desks.turn_to_pages(agent, cx);
@@ -556,7 +562,7 @@ impl Workbench {
         Url: std::future::Future<Output = Result<String, String>> + Send + 'static,
     {
         let preserve_tab = self.protected_preview_artifact_tab(agent, cx);
-        self.bring_pages_forward(agent, cx);
+        self.turn_desk_to_pages(agent, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
         let into = ArtifactTab {
@@ -993,6 +999,7 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
+        self.note_trail(&desk, cx);
         if engine.project_tab(&call_tab.tab_id, &desk).is_ok() {
             self.bring_for_desk(&desk, cx);
             self.desks.update(cx, |desks, cx| {
@@ -1057,6 +1064,7 @@ impl Workbench {
         };
         match front {
             CallFront::Simulator { agent_id, .. } => {
+                self.note_trail(&agent_id, cx);
                 self.bring_for_desk(&agent_id, cx);
                 self.show_simulator(&agent_id, cx);
             }
@@ -1067,7 +1075,7 @@ impl Workbench {
                 ..
             } => {
                 let open = self.desks.read(cx).live_tab(&agent_id, &tab_id).is_some();
-                let desk = self.keeping_work().unwrap_or(&agent_id).to_owned();
+                let desk = (self.opening_from_work()).unwrap_or_else(|| agent_id.clone());
                 self.bring_pages_forward(&desk, cx);
                 self.ensure_desk_open(&desk, cx);
                 if open && desk != agent_id {

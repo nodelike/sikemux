@@ -496,7 +496,9 @@ fn aside(call: &PersonCall, through: Through, t: &Tokens, cx: &App) -> AnyElemen
                     .icon(Icon::Bell)
                     .item(cx)
                     .on_click(move |_, _, cx| {
-                        let _ = bench.update(cx, |bench, cx| bench.open_ask(&id, cx));
+                        open_from(true, &bench, cx, |cx| {
+                            let _ = bench.update(cx, |bench, cx| bench.open_ask(&id, cx));
+                        });
                     }),
             )
         },

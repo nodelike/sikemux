@@ -22,26 +22,12 @@ fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
         )
 }
 
-pub(super) fn list_header(active_count: usize, t: &Tokens, _cx: &App) -> gpui_kit::Div {
-    header_bar(
-        div().child(list::header_label(active_count, t).pl(px(10.))),
-        t,
-    )
-}
-
-pub(super) fn detail_header(
-    call: &PersonCall,
-    nav: Option<&(usize, usize, Option<String>, Option<String>)>,
-    snooze_open: bool,
-    page: &WeakEntity<Page>,
-    bench: &WeakEntity<Workbench>,
-    t: &Tokens,
-    cx: &App,
-) -> gpui_kit::Div {
+/// The way back from an ask: to the Work the page was opened from, else to the list of asks.
+fn back_button(from_work: bool, page: &WeakEntity<Page>, t: &Tokens) -> impl IntoElement {
     let hover = t.surface_hover;
     let ink = t.text_primary;
     let page_back = page.clone();
-    let back = BaseButton::new("calls-detail-back")
+    BaseButton::new("calls-detail-back")
         .h(px(24.))
         .pl(px(4.))
         .pr(px(8.))
@@ -55,10 +41,48 @@ pub(super) fn detail_header(
         .text_color(t.text_secondary)
         .hover(move |style| style.bg(hover).text_color(ink))
         .on_click(move |_, _, cx| {
-            let _ = page_back.update(cx, |page, cx| page.back_to_list(cx));
+            let _ = page_back.update(cx, |page, cx| {
+                if !page.back_to_work(cx) {
+                    page.back_to_list(cx);
+                }
+            });
         })
         .child(ui::icon(Icon::ArrowLeft, 13.))
-        .child(t!("Asks"));
+        .child(match from_work {
+            true => t!("Work"),
+            false => t!("Asks"),
+        })
+}
+
+pub(super) fn list_header(
+    active_count: usize,
+    from_work: bool,
+    page: &WeakEntity<Page>,
+    t: &Tokens,
+) -> gpui_kit::Div {
+    header_bar(
+        div()
+            .flex()
+            .items_center()
+            .children(from_work.then(|| back_button(true, page, t)))
+            .child(list::header_label(active_count, t).pl(px(10.))),
+        t,
+    )
+}
+
+pub(super) fn detail_header(
+    call: &PersonCall,
+    nav: Option<&(usize, usize, Option<String>, Option<String>)>,
+    snooze_open: bool,
+    from_work: bool,
+    page: &WeakEntity<Page>,
+    bench: &WeakEntity<Workbench>,
+    cx: &App,
+) -> gpui_kit::Div {
+    let t = &Tokens::get(cx).clone();
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let back = back_button(from_work, page, t);
 
     let crumb = div()
         .flex()

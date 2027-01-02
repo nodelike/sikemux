@@ -87,12 +87,12 @@ fn opened_one(
             let (opening, at) = (PathBuf::from(path), *line);
             let (place, held) = (through.target.place().clone(), call.clone());
             let frame = frame.clicks(move |_, _, cx| {
-                bench
-                    .update(cx, |bench, cx| {
+                open_from(true, &bench, cx, |cx| {
+                    let _ = bench.update(cx, |bench, cx| {
                         let desk = bench.desk_showing(&place, &held);
                         bench.open_file_on_desk(&desk, opening.clone(), at, None, cx)
-                    })
-                    .ok();
+                    });
+                });
             });
             let name = Path::new(path)
                 .file_name()

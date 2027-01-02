@@ -45,8 +45,8 @@ pub(super) struct Through<'a> {
     pub(super) target: &'a Target,
     pub(super) cards: &'a Entity<Cards>,
     pub(super) bench: &'a WeakEntity<Workbench>,
-    /// Whether the card is part of a Work, which stays in sight beside what is opened from it.
-    pub(super) on_work: bool,
+    /// Whether the card is on a Work or the Asks page, which Back returns to from what it opens.
+    pub(super) on_desk: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,12 +182,12 @@ fn row_opens(
     dismiss: Option<&crate::ui::list_picker::Dismiss>,
     act: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
 ) -> crate::chat::page::Opens {
-    let (bench, dismiss, on_work) = (through.bench.clone(), dismiss.cloned(), through.on_work);
+    let (bench, dismiss, on_desk) = (through.bench.clone(), dismiss.cloned(), through.on_desk);
     std::rc::Rc::new(move |window, cx| {
         if let Some(dismiss) = &dismiss {
             dismiss(window, cx);
         }
-        open_from(on_work, &bench, cx, |cx| {
+        open_from(on_desk, &bench, cx, |cx| {
             let _ = bench.update(cx, |bench, cx| act(bench, cx));
         });
     })
@@ -361,7 +361,7 @@ pub(super) fn linked_page(
         target,
         cards,
         bench,
-        on_work,
+        on_desk,
     } = through;
     let owner = call.about.as_ref().unwrap_or(&call.asker);
     let stale = cards.read(cx).waits_for_update(call);
@@ -397,7 +397,7 @@ pub(super) fn linked_page(
                     if let Some(dismiss) = &dismiss {
                         dismiss(window, cx);
                     }
-                    open_from(on_work, &bench, cx, |cx| {
+                    open_from(on_desk, &bench, cx, |cx| {
                         let _ =
                             bench.update(cx, |bench, cx| bench.open_call_page(&call, &page, cx));
                     });
@@ -694,13 +694,13 @@ pub(super) fn foot(
         target,
         cards,
         bench,
-        on_work,
+        on_desk,
     } = through;
     let t = Tokens::get(cx).clone();
     let on_page = dismiss.is_none();
     let status = updating::pill(call, target, 11.5_f32.into(), bench, cx)
         .and_then(|agent| {
-            updating::status(call, agent, dismiss, 11.5_f32.into(), (bench, on_work), cx)
+            updating::status(call, agent, dismiss, 11.5_f32.into(), (bench, on_desk), cx)
         })
         .map(|line| div().mt(px(14.)).flex().child(line));
     let dismiss = dismiss.cloned().unwrap_or_else(|| Rc::new(|_, _| {}));

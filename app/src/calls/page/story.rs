@@ -45,16 +45,16 @@ pub(super) fn story_card(
         .icon(Icon::Message)
         .sized(24., 8., 12.)
         .on_click(move |_, _, cx| {
-            bench
-                .update(cx, |bench, cx| {
+            open_from(true, &bench, cx, |cx| {
+                let _ = bench.update(cx, |bench, cx| {
                     // A child agent's desk never holds asks, so its chat opens alone.
                     if bench.is_child_agent(&asker) {
                         bench.open_agent_from(&asker, target.clone(), cx);
                     } else {
-                        bench.open_ask(&id, cx);
+                        bench.open_ask_beside_chat(&id, cx);
                     }
-                })
-                .ok();
+                });
+            });
         })
     });
     let tail = open_chat.map(|btn| {
@@ -522,10 +522,10 @@ pub(in crate::calls) fn link_tile(
             .child(link.url.clone())
     });
     let bench = through.bench.clone();
-    let (place, held, on_work) = (
+    let (place, held, on_desk) = (
         through.target.place().clone(),
         call.clone(),
-        through.on_work,
+        through.on_desk,
     );
     let href = link.url.clone();
     let hover = crate::see_through::hovered_surface(t);
@@ -562,7 +562,7 @@ pub(in crate::calls) fn link_tile(
         )
         .child(ui::icon(Icon::ExternalLink, 12.).text_color(t.text_tertiary))
         .on_click(move |_, window, cx| {
-            open_from(on_work, &bench, cx, |cx| {
+            open_from(on_desk, &bench, cx, |cx| {
                 let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
                     .unwrap_or_else(|_| held.desk().to_owned());
                 crate::chat::link::open(&href, &desk, &bench, window, cx);

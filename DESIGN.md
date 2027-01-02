@@ -36,8 +36,8 @@ made for other apps.
 - Inside its Work an ask has no card. It is the top of the page's one column, its words before
   what is attached: who, the question, the context, the evidence, what would be sent, the rows,
   what would run, then the choices, each in its own hairline. An artifact, link or live tab is a
-  row that opens on the desk beside the Work, never a preview in it; a picture opens there too, in
-  our own viewer, without choosing it. Other asks on that Work are rows under it, `Also on this
+  row that opens on the desk in the Work's place, never a preview in it; a picture opens there too,
+  in our own viewer, without choosing it. Other asks on that Work are rows under it, `Also on this
   work`.
 - Evidence is a plain line behind a quiet tick, up to three of them. A longer list shows its first
   two and `Show 5 more`, so the choices stay in sight.
@@ -46,9 +46,11 @@ made for other apps.
   toast also says it is off the list.
 - `Return unfinished` and `Done` show once: on the bar over the lent tab while that is in sight,
   on the ask when it is not.
-- What a Work opens stands on the right and the Work takes the chat's place on the left, so the
-  thing and the question are read together with one box between them. `Back to the chat` in the
-  Work's bar brings the chat back. Closing the last tab gives the Work the desk again, as it stood.
+- What a Work opens takes its place on the desk, as it does from a chat or Files. Nothing else
+  moves: the chat stays on the left.
+- Back goes where the person came from. What a Work opened leads its bar with `Back to Work`, and an
+  ask opened from a Work says `← Work`; only an ask opened from the list says `← Asks`. `⌘[`, the
+  window's arrow, `Esc` on an ask and closing the last tab all go the same way.
 - That page has one box, on purpose. `Return` writes to the chat and leaves the ask open; `⌘↩` or
   the filled button settles it, with what is typed going along as a note, or as the answer when
   nothing is chosen. What is chosen stands in the box as a chip that lets go of it. `1` to `9`

@@ -439,6 +439,7 @@ impl Workbench {
                 (agent.to_owned(), seq)
             });
         let id = id.to_owned();
+        let mut trail = self.leaving.clone();
         let read_target = at.clone();
         cx.spawn(async move |bench, cx| {
             let mut active = pending;
@@ -476,6 +477,9 @@ impl Workbench {
                                 desks.begin_opening_artifact(&agent, &id, title.clone(), cx)
                             });
                             active = Some((agent.clone(), seq));
+                            bench.desks.update(cx, |desks, _| {
+                                desks.set_trail(&agent, std::mem::take(&mut trail));
+                            });
                         }
                         let resolved_title = page
                             .page

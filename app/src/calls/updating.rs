@@ -23,7 +23,7 @@ pub(super) fn status(
     agent: AnyElement,
     dismiss: Option<&ui::list_picker::Dismiss>,
     face: PillFace,
-    (bench, on_work): (&WeakEntity<Workbench>, bool),
+    (bench, on_desk): (&WeakEntity<Workbench>, bool),
     cx: &App,
 ) -> Option<gpui_kit::Div> {
     let t = Tokens::get(cx);
@@ -46,7 +46,7 @@ pub(super) fn status(
         CallUpdateState::Updating => {
             let line = line.child(part(dots(&call.id, t))).child(agent);
             Some(
-                match artifact(call, updating, dismiss, face, (bench, on_work), cx) {
+                match artifact(call, updating, dismiss, face, (bench, on_desk), cx) {
                     Some(artifact) => line.child(Updates {
                         words: part(t!("is updating")).into_any_element(),
                         artifact: div()
@@ -337,7 +337,7 @@ fn artifact(
     updating: &CallUpdating,
     dismiss: Option<&ui::list_picker::Dismiss>,
     face: PillFace,
-    (bench, on_work): (&WeakEntity<Workbench>, bool),
+    (bench, on_desk): (&WeakEntity<Workbench>, bool),
     cx: &App,
 ) -> Option<AnyElement> {
     let page = updating.page_id.clone()?;
@@ -349,7 +349,7 @@ fn artifact(
             if let Some(dismiss) = &dismiss {
                 dismiss(window, cx);
             }
-            open_from(on_work, &bench, cx, |cx| {
+            open_from(on_desk, &bench, cx, |cx| {
                 let _ = bench.update(cx, |bench, cx| bench.open_call_page(&call, &page, cx));
             });
         }

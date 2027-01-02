@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{div, AnyElement, Context, IntoElement, ParentElement, Styled};
+use gpui_kit::{div, AnyElement, App, Context, IntoElement, ParentElement, Styled};
 use sikemux_view::layout::ProjectLayout;
 
 use crate::hosts::Place;
@@ -63,6 +63,10 @@ impl Workbench {
         self.visits.can_go_back = self.opened_task.is_some() || self.next_visit(-1).is_some();
         self.visits.can_go_forward =
             self.visits.ask_forward.is_some() || self.next_visit(1).is_some();
+    }
+
+    pub(crate) fn can_go_back(&self, cx: &App) -> bool {
+        self.visits.can_go_back || self.desk_to_step_back(cx).is_some()
     }
 
     /// The visit a step back, or forward for `by` of 1, would bring forward.
@@ -222,6 +226,12 @@ impl Workbench {
             self.note_visit();
             return;
         }
+        if by < 0 {
+            if let Some(agent) = self.desk_to_step_back(cx) {
+                self.go_back_on_desk(&agent, cx);
+                return;
+            }
+        }
         loop {
             let visits = &mut self.visits;
             let from = match by < 0 {
@@ -271,7 +281,7 @@ pub fn arrows(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .glyph(11.)
                 .quiet(false)
                 .turned(std::f32::consts::PI)
-                .disabled(!bench.visits.can_go_back)
+                .disabled(!bench.can_go_back(cx))
                 .on_click(|_, window, cx| crate::keymap::dispatch(actions::GoBack::ID, window, cx)),
         )
         .child(

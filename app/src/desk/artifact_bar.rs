@@ -99,9 +99,8 @@ pub(super) fn populate(
     let send_pins = (draft_pins > 0).then(|| send_pins_button(agent, draft_pins, cx));
     let more = more_menu(bench, agent, &input, starred, draft_pins, cx);
 
-    let back_to_ask = input
-        .asked_call_id
-        .map(|call_id| back_to_ask_button(call_id, agent, cx));
+    let back = super::trail::back_button(bench, agent, cx)
+        .or_else(|| (input.asked_call_id).map(|call_id| back_to_ask_button(call_id, agent, cx)));
     let share = share_button(bench, &input.id, &input.title, narrow, cx);
 
     let width_watch = {
@@ -122,7 +121,7 @@ pub(super) fn populate(
 
     bar.relative()
         .child(width_watch)
-        .children(back_to_ask)
+        .children(back)
         .child(title_cluster)
         .children(send_pins)
         .children(share)

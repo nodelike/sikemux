@@ -20,6 +20,7 @@ use super::{
 };
 use crate::chat::Press;
 use crate::core::Target;
+use crate::desk::Spot;
 use crate::hosts::Place;
 use crate::rail::PlaceMark;
 use crate::toast;
@@ -36,6 +37,8 @@ pub(crate) struct AskWanted {
     since: Instant,
     /// Nothing until its chat is asked for, then the agent whose chat came forward once it has.
     chat: Option<Option<String>>,
+    /// The places that led to it, which Back goes through.
+    trail: Vec<Spot>,
 }
 
 impl Workbench {
@@ -66,7 +69,7 @@ impl Workbench {
     /// The agent whose desk shows `call` at `place`: the one in front when its Work is being read
     /// or its chat lists the call, else the first whose chat does.
     pub(crate) fn desk_showing(&self, place: &Place, call: &PersonCall) -> String {
-        let reading = self.keeping_work().map(str::to_owned);
+        let reading = self.opening_from_work();
         let listing = || {
             let (.., front) = self.front_agent()?;
             listed_in(call, &front).then_some(front)
@@ -168,10 +171,26 @@ impl Workbench {
     /// Opens the chat that shows ask `id`, on whichever host it waits, with the ask on the desk
     /// beside it.
     pub(crate) fn open_ask(&mut self, id: &str, cx: &mut Context<Self>) {
+        // A Work whose own desk lists the ask opens it right there, as wide as it is.
+        let here = self.opening_from_work().filter(|agent| {
+            !self.is_child_agent(agent)
+                && (self.call_at(id)).is_some_and(|(place, call)| {
+                    place == self.place() && call.state == CallState::Open && listed_in(call, agent)
+                })
+        });
+        match here {
+            Some(agent) => self.open_in_asks(id, &agent, cx),
+            None => self.open_ask_beside_chat(id, cx),
+        }
+    }
+
+    /// Opens ask `id` on its own chat's desk, whatever is in front.
+    pub(crate) fn open_ask_beside_chat(&mut self, id: &str, cx: &mut Context<Self>) {
         self.ask_wanted = Some(AskWanted {
             id: id.to_owned(),
             since: Instant::now(),
             chat: None,
+            trail: self.leaving.clone(),
         });
         self.fulfill_ask(cx);
     }
@@ -209,6 +228,8 @@ impl Workbench {
         self.calls
             .update(cx, |cards, cx| cards.open(&wanted.id, cx));
         self.show_calls(&chat, cx);
+        self.desks
+            .update(cx, |desks, _| desks.set_trail(&chat, wanted.trail));
         self.put_chat_beside_desk(&chat, cx);
         let page = crate::desk::call_page(self, &chat, cx);
         page.update(cx, |page, cx| page.open_detail(&wanted.id, cx));

@@ -603,17 +603,19 @@ impl Page {
     }
 
     fn open_source(&self, source: &Source, cx: &mut App) {
-        self.with_bench(cx, |bench, cx| match source {
-            Source::Ask(id) => bench.open_ask(id, cx),
-            Source::Chat(agent) => bench.open_agent(agent, cx),
-            Source::Link(url) => cx.open_url(url),
+        crate::desk::open_from(true, &self.bench, cx, |cx| {
+            self.with_bench(cx, |bench, cx| match source {
+                Source::Ask(id) => bench.open_ask(id, cx),
+                Source::Chat(agent) => bench.open_agent(agent, cx),
+                Source::Link(url) => cx.open_url(url),
+            })
         });
     }
 
     fn open_output(&self, page: &str, item: &WorkItem, cx: &mut App) {
         crate::desk::open_from(true, &self.bench, cx, |cx| {
             self.with_bench(cx, |bench, cx| {
-                let desk = bench.keeping_work().map(str::to_owned);
+                let desk = bench.opening_from_work();
                 let desk = desk.or_else(|| item.agent.clone());
                 let at = bench.target();
                 bench.open_page(page, desk.as_deref(), at, cx);

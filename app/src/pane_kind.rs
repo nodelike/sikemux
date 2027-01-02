@@ -168,6 +168,7 @@ pub fn draw(
                 drawn.place,
                 target,
                 drawn.in_front,
+                None,
                 window,
                 cx,
             ))
@@ -209,12 +210,6 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             });
             if let Some(focus) = focus {
                 window.focus(focus, cx);
-                crate::keyboard::reclaim_native_keyboard(window);
-            }
-        }
-        PaneKind::Agent if bench.work_beside(target, cx) => {
-            if let Some(work) = crate::desk::work_focus(bench, target, cx) {
-                work.focus(window, cx);
                 crate::keyboard::reclaim_native_keyboard(window);
             }
         }

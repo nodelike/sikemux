@@ -1,5 +1,5 @@
 # An ask in its Work with an artifact, a link and the live tab its agent hands over: rows on the
-# page, each opening on the desk beside it. Each shot in Dark and in Light.
+# page, each opening on the desk in the Work's place, and Back. Each shot in Dark and in Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -32,6 +32,9 @@ snap work-ask-opened-light
 prefer themeId aura-noir
 settle 3
 snap work-ask-opened-dark
+key cmd-[
+settle 3
+snap work-ask-back-dark
 click "Take over"
 settle 4
 snap work-ask-tab-dark

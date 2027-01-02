@@ -101,7 +101,7 @@ impl InChat {
             target: &self.target,
             cards: &self.cards,
             bench: &self.bench,
-            on_work: false,
+            on_desk: false,
         };
         let toggle = move |cx: &mut App| {
             this.update(cx, |chat, cx| {
@@ -322,7 +322,7 @@ pub(super) fn popover(
         target: &target,
         cards,
         bench: &weak,
-        on_work: false,
+        on_desk: false,
     };
     let (rendered, select, focus, scroll) =
         cards.update(cx, |cards, cx| cards.popover_prose(&open, cx));

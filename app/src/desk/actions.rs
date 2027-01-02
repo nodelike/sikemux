@@ -541,8 +541,8 @@ impl Workbench {
         if !empty {
             return;
         }
-        if self.work_beside(agent, cx) {
-            return self.show_tasks(agent, cx);
+        if self.desk_in_front(agent) && self.go_back_on_desk(agent, cx) {
+            return;
         }
         let Some((core, view)) = self.home_of(agent) else {
             return;
@@ -555,7 +555,7 @@ impl Workbench {
     }
 
     /// The host whose strips hold the agent, this one or the one in front, and its view.
-    fn home_of(&self, agent: &str) -> Option<(Target, &DeviceView)> {
+    pub(super) fn home_of(&self, agent: &str) -> Option<(Target, &DeviceView)> {
         let holds = |(_, view): &(_, &DeviceView)| agent_place_in(view, agent).is_some();
         let held = self.reached_views().find(holds);
         match held {
@@ -963,15 +963,14 @@ impl Workbench {
         self.show_desk_kind(agent, DeskKind::Tasks, cx);
     }
 
-    /// Whether Work is in sight: on the desk of the chat in front, or in that chat's place.
+    /// Whether Work is in sight on the desk of the chat in front.
     pub(crate) fn work_in_front(&self, cx: &App) -> bool {
         self.screen().is_none()
             && self.front_agent().is_some_and(|(_, _, agent)| {
-                let on_desk = self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
+                self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
                     && (self.home_of(&agent))
                         .and_then(|(_, view)| desk_place_in(view, &agent))
-                        .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk));
-                on_desk || self.work_beside(&agent, cx)
+                        .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk))
             })
     }
 
@@ -979,12 +978,10 @@ impl Workbench {
         if self.is_child_agent(agent) && matches!(kind, DeskKind::Calls | DeskKind::Tasks) {
             return;
         }
+        self.note_trail(agent, cx);
         self.desks
             .update(cx, |desks, cx| desks.show_kind(agent, kind, cx));
         self.ensure_desk_open(agent, cx);
-        if kind == DeskKind::Tasks {
-            self.work_is_back(agent, cx);
-        }
     }
 
     /// What mode the desk is switched to: its simulator, calls or tasks, else pages (its tabs).
@@ -1035,6 +1032,7 @@ impl Workbench {
             };
             self.editors.update(cx, |editors, _| editors.reveal(at));
         }
+        self.note_trail(agent, cx);
         self.put_on_desk(agent, DeskItem::File(path), true, cx);
     }
 
@@ -1051,6 +1049,7 @@ impl Workbench {
                 desks.titles.insert(path.clone(), title.to_owned());
             });
         }
+        self.note_trail(agent, cx);
         self.put_on_desk(agent, DeskItem::File(path), true, cx);
     }
 
@@ -1317,9 +1316,6 @@ impl Workbench {
         };
         if self.narrow_desk(&desk, view, cx) {
             return;
-        }
-        if self.work_beside(agent, cx) {
-            return self.show_tasks(agent, cx);
         }
         match self.panes.shutting(&desk) {
             true => {

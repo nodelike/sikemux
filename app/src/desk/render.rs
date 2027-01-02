@@ -148,7 +148,7 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
 }
 
 /// Where the keys go in the agent's Work.
-pub(crate) fn work_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
+fn work_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let page = bench.desks.read(cx).work_pages.get(agent)?;
     Some(crate::work::focus_of(page, cx))
 }
@@ -184,7 +184,7 @@ pub fn pane(
     let shown = match kind {
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
-        DeskKind::Tasks => tasks_desk(bench, agent, false, cx),
+        DeskKind::Tasks => tasks_desk(bench, agent, cx),
         DeskKind::Pages | DeskKind::Files | DeskKind::Terminals => {
             pages_desk(bench, drawn, agent, window, cx)
         }
@@ -1057,6 +1057,7 @@ fn pages_desk(
                 drawn.place,
                 &path.to_string_lossy(),
                 drawn.in_front,
+                super::trail::back_button(bench, agent, cx),
                 window,
                 cx,
             ),
@@ -1117,10 +1118,7 @@ fn pages_desk(
         .as_deref()
         .and_then(|page_id| bench.pages.page(page_id))
         .and_then(|page| page.from_teammate.clone());
-    let foot = shown
-        .as_ref()
-        .filter(|_| !bench.work_beside(agent, cx))
-        .map(|_| page_foot(bench, agent, cx));
+    let foot = shown.as_ref().map(|_| page_foot(bench, agent, cx));
     if foot.is_none() {
         bench.with_engine(cx, |engine| {
             engine.set_foot(agent, None);
@@ -1575,87 +1573,88 @@ fn navigation(
     let (back_owner, back_tab) = (front_owner.to_owned(), front_tab_id.clone());
     let (fwd_owner, fwd_tab) = (front_owner.to_owned(), front_tab_id.clone());
     let (reload_owner, reload_tab) = (front_owner.to_owned(), front_tab_id);
-    bar.child(
-        IconButton::new("desk-back", Icon::Chevron, t!("Back"))
-            .glyph(11.)
-            .turned(std::f32::consts::PI)
-            .disabled(!front.is_some_and(|tab| tab.can_go_back))
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| match (is_projected, back_tab.as_deref()) {
-                    (true, Some(tab_id)) => engine.history_tab(&back_owner, tab_id, -1),
-                    _ => engine.history(&back_owner, -1),
+    bar.children(super::trail::back_button(bench, agent, cx))
+        .child(
+            IconButton::new("desk-back", Icon::Chevron, t!("Back"))
+                .glyph(11.)
+                .turned(std::f32::consts::PI)
+                .disabled(!front.is_some_and(|tab| tab.can_go_back))
+                .on_click(cx.listener(move |bench, _, _, cx| {
+                    bench.with_engine(cx, |engine| match (is_projected, back_tab.as_deref()) {
+                        (true, Some(tab_id)) => engine.history_tab(&back_owner, tab_id, -1),
+                        _ => engine.history(&back_owner, -1),
+                    })
+                })),
+        )
+        .child(
+            IconButton::new("desk-forward", Icon::Chevron, t!("Forward"))
+                .glyph(11.)
+                .disabled(!front.is_some_and(|tab| tab.can_go_forward))
+                .on_click(cx.listener(move |bench, _, _, cx| {
+                    bench.with_engine(cx, |engine| match (is_projected, fwd_tab.as_deref()) {
+                        (true, Some(tab_id)) => engine.history_tab(&fwd_owner, tab_id, 1),
+                        _ => engine.history(&fwd_owner, 1),
+                    })
+                })),
+        )
+        .child(
+            IconButton::new("desk-reload", Icon::Refresh, t!("Reload"))
+                .glyph(12.)
+                .on_click(cx.listener(move |bench, _, _, cx| {
+                    bench.with_engine(cx, |engine| match (is_projected, reload_tab.as_deref()) {
+                        (true, Some(tab_id)) => engine.reload_tab_by_id(&reload_owner, tab_id),
+                        _ => engine.reload(&reload_owner),
+                    })
+                })),
+        )
+        .children(page.map(|page| {
+            let floating = (bench.desks.read(cx).floating.as_ref())
+                .is_some_and(|floating| floating.agent == agent);
+            let focused = page.address.read(cx).focus_handle(cx).is_focused(window);
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(26.))
+                .ml(SPACE_1)
+                .flex()
+                .items_center()
+                .rounded(radius_2())
+                .border(crate::theme::border())
+                .border_color(if focused {
+                    t.border_selected
+                } else {
+                    gpui_kit::transparent_black()
                 })
-            })),
-    )
-    .child(
-        IconButton::new("desk-forward", Icon::Chevron, t!("Forward"))
-            .glyph(11.)
-            .disabled(!front.is_some_and(|tab| tab.can_go_forward))
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| match (is_projected, fwd_tab.as_deref()) {
-                    (true, Some(tab_id)) => engine.history_tab(&fwd_owner, tab_id, 1),
-                    _ => engine.history(&fwd_owner, 1),
+                .bg(if focused {
+                    t.surface_sunken.opacity(0.8)
+                } else {
+                    t.text_primary.opacity(0.05)
                 })
-            })),
-    )
-    .child(
-        IconButton::new("desk-reload", Icon::Refresh, t!("Reload"))
-            .glyph(12.)
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.with_engine(cx, |engine| match (is_projected, reload_tab.as_deref()) {
-                    (true, Some(tab_id)) => engine.reload_tab_by_id(&reload_owner, tab_id),
-                    _ => engine.reload(&reload_owner),
+                .when(!focused, |field| {
+                    field.hover(move |field| field.bg(t.text_primary.opacity(0.08)))
                 })
-            })),
-    )
-    .children(page.map(|page| {
-        let floating = (bench.desks.read(cx).floating.as_ref())
-            .is_some_and(|floating| floating.agent == agent);
-        let focused = page.address.read(cx).focus_handle(cx).is_focused(window);
-        div()
-            .flex_1()
-            .min_w_0()
-            .h(px(26.))
-            .ml(SPACE_1)
-            .flex()
-            .items_center()
-            .rounded(radius_2())
-            .border(crate::theme::border())
-            .border_color(if focused {
-                t.border_selected
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .bg(if focused {
-                t.surface_sunken.opacity(0.8)
-            } else {
-                t.text_primary.opacity(0.05)
-            })
-            .when(!focused, |field| {
-                field.hover(move |field| field.bg(t.text_primary.opacity(0.08)))
-            })
-            .when(!floating, |field| {
-                let pill = front.map(|tab| profile_pill(bench, front_owner, tab, cx));
-                field
-                    .children(pill.map(|pill| {
-                        div()
-                            .flex_none()
-                            .pl(px(3.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(pill)
-                            .child(div().w(px(1.)).h(px(14.)).bg(t.border))
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&page.address).appearance(false)),
-                    )
-                    .children(front.and_then(|tab| login::key(bench, tab, cx)))
-            })
-    }))
+                .when(!floating, |field| {
+                    let pill = front.map(|tab| profile_pill(bench, front_owner, tab, cx));
+                    field
+                        .children(pill.map(|pill| {
+                            div()
+                                .flex_none()
+                                .pl(px(3.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(pill)
+                                .child(div().w(px(1.)).h(px(14.)).bg(t.border))
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&page.address).appearance(false)),
+                        )
+                        .children(front.and_then(|tab| login::key(bench, tab, cx)))
+                })
+        }))
 }
 
 /// Compact inline Browser Profile pill inside the address bar with flat row-action popover.
@@ -1895,21 +1894,9 @@ fn work_page(
     page
 }
 
-/// The Work page under its bar, on its agent's desk or, when `beside` one, in the chat's place
-/// with a way back to the chat.
-pub(crate) fn tasks_desk(
-    bench: &Workbench,
-    agent: &str,
-    beside: bool,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
+/// The Work page under its bar.
+fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
     let page = work_page(bench, agent, cx);
-    let chat = beside.then(|| {
-        let agent = agent.to_owned();
-        IconButton::new("work-show-chat", Icon::Message, t!("Back to the chat"))
-            .compact()
-            .on_click(cx.listener(move |bench, _, _, cx| bench.open_agent(&agent, cx)))
-    });
     div()
         .relative()
         .flex_1()
@@ -1930,8 +1917,7 @@ pub(crate) fn tasks_desk(
                         .child(crate::work::band(&page, bench, cx))
                         .child(div().flex_1())
                         .children(crate::work::search_of(&page, cx))
-                        .children(crate::work::more(&page, bench, cx))
-                        .children(chat),
+                        .children(crate::work::more(&page, bench, cx)),
                 )
                 .child(div().flex_1().min_h_0().child(page)),
         )
@@ -1952,6 +1938,7 @@ fn simulator_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -
         .child(
             second_row(cx)
                 .gap(SPACE_1)
+                .children(super::trail::back_button(bench, agent, cx))
                 .children(crate::sim::pane::picker(bench, agent, cx))
                 .when(bench.sims.read(cx).acting(agent), |row| {
                     row.child(ui::icon(Icon::Pointer, 11.).text_color(t.accent))

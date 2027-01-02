@@ -3,7 +3,6 @@
 mod actions;
 mod address;
 mod artifact_bar;
-mod beside;
 mod dialog;
 mod downloads;
 mod engine;
@@ -14,6 +13,7 @@ mod pins;
 mod render;
 mod snip;
 mod tabs;
+mod trail;
 mod versions;
 mod width;
 
@@ -39,14 +39,14 @@ use crate::workbench::{Strip, Workbench};
 
 pub use actions::prepare;
 pub(crate) use actions::DeskNews;
-pub(crate) use beside::{open_from, KeptWork};
 pub(crate) use engine::window_pointer;
 pub(crate) use engine::PageFiles;
 pub use engine::{run, spawn};
 use engine::{runtime, DeskHost};
 pub use render::pane;
-pub(crate) use render::{call_page, page_focus, tasks_desk, terminal_button, work_focus};
+pub(crate) use render::{call_page, page_focus, terminal_button};
 use render::{idle_blank, shown_address};
+pub(crate) use trail::{open_from, Spot};
 #[cfg(test)]
 use {
     actions::sim_active_agents,
@@ -68,6 +68,8 @@ pub struct Desks {
     known: HashMap<String, HashSet<String>>,
     /// What each agent's desk shows: its pages, its simulator or its calls.
     pub(crate) kinds: HashMap<String, DeskKind>,
+    /// The places that led to what each desk shows, oldest first, which Back goes through.
+    trails: HashMap<String, Vec<Spot>>,
     /// Each desk's calls page, made the first time the desk shows its calls.
     call_pages: HashMap<String, Entity<crate::calls::Page>>,
     /// The composer over each desk's artifacts, made the first time one shows.
@@ -88,7 +90,6 @@ pub struct Desks {
     pub(crate) page_files: Arc<PageFiles>,
     /// The files and task terminals on each agent's desk, beside its pages, in the order they came.
     pub(crate) items: HashMap<String, Vec<DeskItem>>,
-    /// The mod to show once its core lists it on the agent's desk.
     /// What a picture is called on the desk, when its file's own name is only a code.
     titles: HashMap<PathBuf, String>,
     /// The item each desk shows in front of its pages, while it shows one.
@@ -525,6 +526,7 @@ impl Desks {
             snips: HashMap::new(),
             pictures: width::Pictures::default(),
             pins_shown: pins::PinsShown::default(),
+            trails: HashMap::new(),
             opening_artifacts: HashMap::new(),
             opening_seq: 0,
             bar_narrow: Default::default(),
@@ -633,6 +635,7 @@ impl Desks {
         self.pages.retain(|(_, a), _| a != agent);
         self.known.remove(agent);
         self.kinds.remove(agent);
+        self.trails.remove(agent);
         self.call_pages.remove(agent);
         self.page_feet.remove(agent);
         self.work_pages.remove(agent);
@@ -725,6 +728,9 @@ impl Desks {
         }
         if kind == DeskKind::Simulator && self.sim_tabs.insert(agent.to_owned()) {
             self.arrived(agent, SIM_TAB.to_owned());
+        }
+        if kind == DeskKind::Tasks {
+            self.trails.remove(agent);
         }
         self.kinds.insert(agent.to_owned(), kind);
         cx.notify();

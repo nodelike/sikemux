@@ -25,7 +25,7 @@ use crate::hosts::Place;
 use crate::keyboard::TakesKeys;
 use crate::text_size::Surface;
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_XS};
-use crate::ui;
+use crate::ui::{self, IconButton};
 use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeReset};
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
@@ -332,12 +332,14 @@ impl Editors {
 }
 
 /// The editor for `path`, opened the first time it is drawn.
+#[allow(clippy::too_many_arguments)]
 pub fn pane(
     bench: &Workbench,
     this: &Entity<Workbench>,
     place: &Place,
     path: &str,
     in_front: bool,
+    back: Option<IconButton>,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
@@ -345,7 +347,7 @@ pub fn pane(
     let path = key.path.clone();
     let t = Tokens::get(cx).clone();
     if bench.editors.read(cx).viewers.contains_key(&key) {
-        return viewer::pane(bench, this, &key, cx);
+        return viewer::pane(bench, this, &key, back, cx);
     }
     if viewer::not_text(&path) {
         let opening = key;
@@ -507,8 +509,12 @@ pub fn pane(
                     ),
             )
         })
-        .when_some(preview::look(&path), |pane, look| {
-            pane.child(preview::toolbar(&this, &key, look, document.mode, cx))
+        .map(|pane| match (preview::look(&path), back) {
+            (Some(look), back) => {
+                pane.child(preview::toolbar(&this, &key, look, document.mode, back, cx))
+            }
+            (None, Some(back)) => pane.child(viewer::name_bar(&path, back, &t)),
+            (None, None) => pane,
         })
         .map(|pane| match (document.mode, document.rendered.as_ref()) {
             (preview::Mode::Preview, Some(Rendered::Markdown(markdown))) => {

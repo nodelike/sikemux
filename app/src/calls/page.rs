@@ -147,6 +147,37 @@ impl Page {
         self.detail.is_some()
     }
 
+    pub(crate) fn shown(&self) -> Option<&str> {
+        self.detail.as_deref()
+    }
+
+    /// Opens something from a key pressed on this page, once the page is free to be read.
+    fn open_from_here(
+        &self,
+        cx: &mut Context<Self>,
+        open: impl FnOnce(&mut Workbench, &mut Context<Workbench>) + 'static,
+    ) {
+        let bench = self.bench.clone();
+        cx.defer(move |cx| {
+            open_from(true, &bench, cx, |cx| {
+                let _ = bench.update(cx, open);
+            })
+        });
+    }
+
+    /// Goes back to the Work this page was opened from, and says whether there was one.
+    fn back_to_work(&self, cx: &mut Context<Self>) -> bool {
+        let (bench, agent) = (self.bench.clone(), self.agent.clone());
+        let from_work = (bench.read_with(cx, |bench, cx| bench.way_back(&agent, cx)))
+            .is_ok_and(|spot| matches!(spot, Some(crate::desk::Spot::Work(_))));
+        if from_work {
+            cx.defer(move |cx| {
+                let _ = bench.update(cx, |bench, cx| bench.go_back_on_desk(&agent, cx));
+            });
+        }
+        from_work
+    }
+
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.detail_was_active = false;
@@ -266,13 +297,9 @@ impl Page {
                 let nothing_held = self.cards.read(cx).answer(open, cx).is_none();
                 let id = open.id.clone();
                 if nothing_held && open.tab.is_some() {
-                    let _ = self
-                        .bench
-                        .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
+                    self.open_from_here(cx, move |bench, cx| bench.take_over_call_tab(&id, cx));
                 } else if nothing_held && names_simulator(open) {
-                    let _ = self
-                        .bench
-                        .update(cx, |bench, cx| bench.open_call_front(&id, cx));
+                    self.open_from_here(cx, move |bench, cx| bench.open_call_front(&id, cx));
                 } else {
                     self.go_with(&id, cx);
                 }
@@ -301,7 +328,7 @@ impl Page {
             "escape" => {
                 if self.snooze_open {
                     self.close_overlays(cx);
-                } else {
+                } else if !self.back_to_work(cx) {
                     self.back_to_list(cx);
                 }
                 cx.stop_propagation();
@@ -345,7 +372,7 @@ impl Render for Page {
             target: &target,
             cards: &self.cards,
             bench: &self.bench,
-            on_work: false,
+            on_desk: true,
         };
         let this = cx.entity().downgrade();
 
@@ -398,12 +425,16 @@ impl Render for Page {
             None
         };
 
+        let from_work = matches!(
+            bench.read(cx).way_back(&self.agent, cx),
+            Some(crate::desk::Spot::Work(_))
+        );
         let Some((open, nav)) = detail_view else {
             self.rendered = None;
             self.select.clear();
             let has_vault = !vault_cards.is_empty();
             let waiting = calls.iter().filter(|call| !call.is_updating()).count();
-            let header = list_header(waiting + vault_cards.len(), &t, cx);
+            let header = list_header(waiting + vault_cards.len(), from_work, &this, &t);
             let show_list =
                 !calls.is_empty() || !snoozed.is_empty() || !forwarded.is_empty() || !has_vault;
             let list = show_list.then(|| {
@@ -451,9 +482,9 @@ impl Render for Page {
             &open,
             nav.as_ref(),
             self.snooze_open,
+            from_work,
             &this,
             &self.bench,
-            &t,
             cx,
         );
         let arrows =

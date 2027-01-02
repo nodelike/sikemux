@@ -95,14 +95,6 @@ pub fn agent_view(
         _ => None,
     };
     let agent = project.and_then(|project| bench.agent_at(drawn.place, &project.id, agent));
-    if let Some(agent) = (agent.as_ref()).filter(|agent| bench.work_beside(&agent.id, cx)) {
-        return ui::pane_frame(cx)
-            .flex()
-            .flex_col()
-            .child(crate::ui::grain::pane_ground(Some(&agent.id), 0., cx))
-            .child(crate::desk::tasks_desk(bench, &agent.id, true, cx))
-            .into_any_element();
-    }
     let header = agent
         .as_ref()
         .zip(project)
