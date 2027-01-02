@@ -273,34 +273,35 @@ dispatch_and_wait() {
     fi
 
     if [[ "$mode" == "host" ]]; then
-      local queued_host_job
-      queued_host_job="$(gh api "repos/$ORCHESTRATOR_REPO/actions/runs/$run_id/jobs?per_page=50" \
-        --jq '[.jobs[] | select((.name | endswith("(own Mac)")) and .status == "queued")] | first | .name // ""' 2>/dev/null || true)"
-      if [[ -n "$queued_host_job" ]]; then
-        local now
-        now="$(date +%s)"
-        if [[ -z "$host_queued_since" ]]; then
-          host_queued_since="$now"
-          last_host_probe_at="$now"
-        elif (( now - host_queued_since >= HOST_QUEUE_TIMEOUT_SECONDS )); then
-          echo "::warning::Job '$queued_host_job' stayed queued on $HOST_RUNNER_NAME for ${HOST_QUEUE_TIMEOUT_SECONDS}s; cancelling run $run_id and failing over to $CLOUD_RUNNER"
-          gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
-          ACTIVE_RUN_ID=""
-          return 42
-        elif (( now - last_host_probe_at >= HOST_PROBE_INTERVAL_SECONDS )); then
-          last_host_probe_at="$now"
-          local runner_state
-          runner_state="$(check_host_runner_state)"
-          if [[ "$runner_state" == "offline" || "$runner_state" == "missing" ]]; then
-            echo "::warning::Host runner $HOST_RUNNER_NAME is $runner_state while job '$queued_host_job' is queued; cancelling run $run_id and failing over to $CLOUD_RUNNER"
+      local jobs_resp queued_host_job
+      if jobs_resp="$(gh api "repos/$ORCHESTRATOR_REPO/actions/runs/$run_id/jobs?per_page=50" 2>/dev/null)" \
+        && queued_host_job="$(jq -r 'if (.jobs | type) == "array" then ([.jobs[] | select((.name | endswith("(own Mac)")) and .status == "queued")] | first | .name // "") else error("missing jobs array") end' <<<"$jobs_resp" 2>/dev/null)"; then
+        if [[ -n "$queued_host_job" ]]; then
+          local now
+          now="$(date +%s)"
+          if [[ -z "$host_queued_since" ]]; then
+            host_queued_since="$now"
+            last_host_probe_at="$now"
+          elif (( now - host_queued_since >= HOST_QUEUE_TIMEOUT_SECONDS )); then
+            echo "::warning::Job '$queued_host_job' stayed queued on $HOST_RUNNER_NAME for ${HOST_QUEUE_TIMEOUT_SECONDS}s; cancelling run $run_id and failing over to $CLOUD_RUNNER"
             gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
             ACTIVE_RUN_ID=""
             return 42
+          elif (( now - last_host_probe_at >= HOST_PROBE_INTERVAL_SECONDS )); then
+            last_host_probe_at="$now"
+            local runner_state
+            runner_state="$(check_host_runner_state)"
+            if [[ "$runner_state" == "offline" || "$runner_state" == "missing" ]]; then
+              echo "::warning::Host runner $HOST_RUNNER_NAME is $runner_state while job '$queued_host_job' is queued; cancelling run $run_id and failing over to $CLOUD_RUNNER"
+              gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
+              ACTIVE_RUN_ID=""
+              return 42
+            fi
           fi
+        else
+          host_queued_since=""
+          last_host_probe_at=0
         fi
-      else
-        host_queued_since=""
-        last_host_probe_at=0
       fi
     fi
 

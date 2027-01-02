@@ -143,9 +143,9 @@ jobs:
               compare_json="$(gh api "repos/$GH_REPO/compare/$mobile_green...$mobile_latest_sha" 2>/dev/null || true)"
               ios_untouched="$(jq -r '
                 if (.status == "ahead" or .status == "identical") and (.files != null) and ((.files | length) < 300) then
-                  if ([.files[].filename | select(
+                  if ([.files[] | .filename, (.previous_filename // empty) | select(
                     (startswith("mobile/") and (startswith("mobile/android/") | not)) or
-                    test("^(crates/sikemux-(mobile|client|crypto|wire|view|calls|markdown)/|crates/sikemux-plugin-api/src/(codehost/mod|error)\\.rs$|crates/sikemux-corekit/src/fuzzy\\.rs$|crates/sikemux-core/src/assets/agent-catalog\\.json$|patches/|Cargo\\.(toml|lock)$|rust-toolchain\\.toml$|shared/|helpers/notch/(Sources/NotchKit/|settings\\.json$|Fonts/)|scripts/(install-xcodegen\\.sh$|generate-wire-types\\.mjs$|generate-notch-(icons|sources)\\.mjs$|wire/|lib/)|brand/mark/|app/assets/icons/|packaging/icons/|server/protocol/(src/release\\.json$|vectors/)|\\.github/actions/setup-(rust|sccache|xcode-ios)/)")
+                    test("^(crates/sikemux-(mobile|client|crypto|wire|view|calls|markdown)/|crates/sikemux-plugin-api/src/(codehost/mod|error)\\.rs$|crates/sikemux-corekit/src/fuzzy\\.rs$|crates/sikemux-core/src/assets/agent-catalog\\.json$|patches/|Cargo\\.(toml|lock)$|\\.cargo/config(\\.toml)?$|rust-toolchain\\.toml$|shared/|helpers/notch/(Sources/NotchKit/|settings\\.json$|Fonts/)|scripts/(install-xcodegen\\.sh$|generate-wire-types\\.mjs$|generate-notch-(icons|sources)\\.mjs$|check-swift-format\\.sh$|check-ios-arch\\.mjs$|ios-arch\\.json$|prune-rust-caches\\.sh$|dispatch-mac-release\\.sh$|probe-mac-runner\\.sh$|wire/|lib/)|brand/mark/|app/assets/icons/|packaging/icons/|server/protocol/(src/release\\.json$|vectors/)|\\.github/workflows/mobile-(ci|release)\\.yml$|\\.github/actions/setup-(rust|sccache|xcode-ios)/)")
                   )] | length) == 0 then "true" else "false" end
                 else "false" end
               ' <<<"$compare_json" 2>/dev/null || echo "false")"
@@ -184,6 +184,10 @@ jobs:
           # already failed (avoiding repeated 12h retries and burned mobile-claim-* build numbers).
           # Manual workflow_dispatch or a new green commit on main always triggers the next run.
           release_runs="$(gh api "repos/$GH_REPO/actions/workflows/mobile-release.yml/runs?per_page=30")"
+          # Check 1: direct SHA match via display_title (explicit 40-hex inputs.sha), historical
+          # workflow_run, or workflow_dispatch with empty inputs.sha (.head_sha == main HEAD).
+          # Never fall back to .head_sha for schedule runs: a schedule run's .head_sha is main
+          # HEAD at cron time, not necessarily the green candidate commit it actually built.
           failed_same_row="$(jq -r --arg sha "$candidate" --arg self "$GITHUB_RUN_ID" '
             [.workflow_runs[] |
               select(
@@ -191,28 +195,57 @@ jobs:
                 (.event == "schedule" or .event == "workflow_dispatch" or .event == "workflow_run") and
                 .status == "completed" and
                 (.conclusion == "failure" or .conclusion == "timed_out") and
-                (((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) == $sha)
+                ((
+                  (.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) //
+                  (if .event == "workflow_run" or (.event == "workflow_dispatch" and ((.display_title | contains("nightly from ")) | not)) then .head_sha else null end)
+                ) == $sha)
               )
             ] | sort_by(.created_at) | last // empty |
             "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
           ' <<<"$release_runs")"
+          # Check 2: schedule runs (and workflow_dispatch with short refs) record their exact
+          # target SHA and run_id on the annotated mobile-claim-* tag; match by exact run_id so
+          # a cancelled run's claim tag on this SHA never cross-matches an older failed run.
           if [[ -z "$failed_same_row" ]]; then
-            claimed_tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/mobile-claim-" 2>/dev/null \
-              | jq -r --arg sha "$candidate" '[.[] | select(.object.sha == $sha) | .ref | sub("^refs/tags/"; "")] | last // empty' || true)"
-            if [[ -n "$claimed_tag" ]]; then
-              candidate_date="$(gh api "repos/$GH_REPO/commits/$candidate" --jq '.commit.committer.date // empty' 2>/dev/null || true)"
-              failed_same_row="$(jq -r --arg self "$GITHUB_RUN_ID" --arg since "$candidate_date" '
-                [.workflow_runs[] |
-                  select(
-                    (.id | tostring) != $self and
-                    .event == "schedule" and
-                    .status == "completed" and
-                    (.conclusion == "failure" or .conclusion == "timed_out") and
-                    ($since == "" or .created_at >= $since)
-                  )
-                ] | sort_by(.created_at) | last // empty |
-                "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
-              ' <<<"$release_runs")"
+            has_failed_run="$(jq -r --arg self "$GITHUB_RUN_ID" '
+              any(.workflow_runs[];
+                (.id | tostring) != $self and
+                (.event == "schedule" or .event == "workflow_dispatch" or .event == "workflow_run") and
+                .status == "completed" and
+                (.conclusion == "failure" or .conclusion == "timed_out")
+              )
+            ' <<<"$release_runs")"
+            if [[ "$has_failed_run" == true ]]; then
+              claim_tag_shas="$(gh api "repos/$GH_REPO/git/matching-refs/tags/mobile-claim-" 2>/dev/null \
+                | jq -r '[.[] | select(.object.type == "tag")] | sort_by(.ref | [scan("[0-9]+|[^0-9]+") | tonumber? // .]) | .[-30:][].object.sha' || true)"
+              matched_run_ids=""
+              while IFS= read -r tag_obj_sha; do
+                [[ -n "$tag_obj_sha" ]] || continue
+                tag_run_id="$(gh api "repos/$GH_REPO/git/tags/$tag_obj_sha" 2>/dev/null \
+                  | jq -r --arg sha "$candidate" '
+                    if .object.sha == $sha then
+                      (.message | try (capture("run_id=(?<id>[0-9]+)").id) catch empty)
+                    else empty end
+                  ' || true)"
+                if [[ -n "$tag_run_id" ]]; then
+                  matched_run_ids="${matched_run_ids:+$matched_run_ids }$tag_run_id"
+                fi
+              done <<<"$claim_tag_shas"
+              if [[ -n "$matched_run_ids" ]]; then
+                failed_same_row="$(jq -r --arg self "$GITHUB_RUN_ID" --arg ids "$matched_run_ids" '
+                  ($ids | split(" ")) as $matched |
+                  [.workflow_runs[] |
+                    select(
+                      (.id | tostring) != $self and
+                      (.event == "schedule" or .event == "workflow_dispatch" or .event == "workflow_run") and
+                      .status == "completed" and
+                      (.conclusion == "failure" or .conclusion == "timed_out") and
+                      ((.id | tostring) as $id | $matched | index($id) != null)
+                    )
+                  ] | sort_by(.created_at) | last // empty |
+                  "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
+                ' <<<"$release_runs")"
+              fi
             fi
           fi
           if [[ -n "$failed_same_row" ]]; then
@@ -313,13 +346,25 @@ jobs:
 
       # Each store keeps a build number for good once it has taken it, so the number is claimed
       # before either builds, and a run that fails later never hands it to the next one.
+      # Store run_id on the annotated tag so scheduled retries match failures by exact run_id.
       - name: Claim the nightly's build number
         if: needs.plan.outputs.channel == 'nightly'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.plan.outputs.sha }}
           VERSION: ${{ needs.plan.outputs.version }}
-        run: gh api --silent -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/mobile-claim-$VERSION" -f "sha=$SHA"
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          tag_sha="$(jq -n \
+            --arg tag "mobile-claim-$VERSION" \
+            --arg message "run_id=$RUN_ID" \
+            --arg object "$SHA" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{tag: $tag, message: $message, object: $object, type: "commit", tagger: {name: "github-actions[bot]", email: "41898282+github-actions[bot]@users.noreply.github.com", date: $date}}' \
+            | gh api -X POST "repos/$GITHUB_REPOSITORY/git/tags" --input - --jq .sha)"
+          gh api --silent -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/mobile-claim-$VERSION" \
+            -f "sha=$tag_sha"
 
   # No job that installs or builds the dependencies holds a signing key, and no job that holds one
   # runs them or anything they built: the builds come out unsigned, and the jobs on the release
