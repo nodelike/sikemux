@@ -23,6 +23,10 @@ const EDGE: f32 = 42.;
 const ROW: f32 = 36.;
 const SHOWN: f32 = 10.;
 const NAME_MOST: f32 = 260.;
+/// A long name narrows to this to leave room for where it lives.
+const NAME_LEAST: f32 = 200.;
+/// What a row's name, where it lives and state share.
+const WORDS: f32 = 428.;
 const MARK: f32 = 20.;
 const STATE_GAP: f32 = 8.;
 const STATE_MARK: f32 = 16.;
@@ -120,9 +124,14 @@ impl Columns {
             name: 0.,
             state: 0.,
         };
+        let mut detail: f32 = 0.;
         for row in rows {
             let name = ui::text_width(&row.name, TEXT_MD, FontWeight::MEDIUM, window, cx);
-            columns.name = columns.name.max(f32::from(name).ceil()).min(NAME_MOST);
+            columns.name = columns.name.max(f32::from(name).ceil());
+            if let Some(said) = &row.detail {
+                let width = ui::text_width(said, TEXT_XS_H, FontWeight::NORMAL, window, cx);
+                detail = detail.max(f32::from(width).ceil() + f32::from(SPACE_2));
+            }
             if let Some(state) = &row.state {
                 let words = state.words.map_or(0., |words| {
                     let said = words.said();
@@ -132,6 +141,8 @@ impl Columns {
                 columns.state = columns.state.max(words + STATE_MARK);
             }
         }
+        let left = WORDS - columns.state - detail;
+        columns.name = columns.name.min(left.clamp(NAME_LEAST, NAME_MOST));
         columns
     }
 }

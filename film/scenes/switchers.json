@@ -1,8 +1,8 @@
 [
   {
-    "when": "product page cache",
+    "when": "return window",
     "steps": [
-      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "kind": "taste", "title": "Product page cache", "question": "Which store should the product pages read from?", "choices": [{ "label": "Redis", "detail": "Shared by all three servers." }, { "label": "SQLite", "detail": "Nothing new to run." }], "pick": "Redis" }, "ms": 400 }
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "kind": "taste", "title": "Return window", "question": "How long should shoppers have to send something back?", "choices": [{ "label": "30 days", "detail": "What the help page says today." }, { "label": "60 days", "detail": "Covers gifts bought early." }], "pick": "30 days" }, "ms": 400 }
     ]
   },
   {
@@ -14,6 +14,9 @@
   },
   {
     "when": "refund totals",
-    "steps": [{ "say": "The refund totals add up on every order since March." }]
+    "steps": [
+      { "tool": "Bash", "input": { "command": "pnpm test", "description": "Run the tests" }, "result": "ok", "ms": 6000 },
+      { "say": "The refund totals add up on every order since March." }
+    ]
   }
 ]

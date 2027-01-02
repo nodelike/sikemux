@@ -6,19 +6,6 @@ window 1440 900
 prefer themeId aura-noir
 prefer starAsked true
 replies switchers.json
-project design-system shop
-project docs-site shop
-project invoice-service shop
-project warehouse-sync shop
-project mobile-app shop
-project returns-portal shop
-project email-templates shop
-project infra shop
-project payments-api shop
-chat Juno
-title "Retry a declined card once before telling the shopper"
-say "Retry a declined card once"
-settle 3
 project storefront shop
 servers chief-header-servers.json
 published storefront srv_nodelike/org_1
@@ -26,6 +13,36 @@ published payments-api srv_nodelike/org_2
 settle 3
 core setSpaces chief-header-spaces.json
 settle 2
+open README.md
+settle 1
+open terminal
+settle 1
+core renameProject {"projectId":"blog","newName":"company-blog"}
+core renameProject {"projectId":"infra","newName":"shop-infra"}
+core renameProject {"projectId":"dotfiles","newName":"mac-dotfiles"}
+core renameProject {"projectId":"ios-app","newName":"shopper-ios"}
+project email shop
+core renameProject {"projectId":"email","newName":"email-templates"}
+project invoices shop
+core renameProject {"projectId":"invoices","newName":"invoice-service"}
+project mobile shop
+core renameProject {"projectId":"mobile","newName":"mobile-app"}
+chat Otter
+title "Check the refund totals"
+say "Check the refund totals"
+settle 2
+project returns shop
+core renameProject {"projectId":"returns","newName":"returns-portal"}
+chat Wren
+title "Pick the return window"
+say "Set the return window for the spring sale"
+settle 6
+project warehouse shop
+core renameProject {"projectId":"warehouse","newName":"warehouse-sync"}
+chat Juno
+title "Retry a declined card once before telling the shopper"
+say "Retry a declined card once"
+settle 3
 core openSpaceChief {"space":"nodelike"}
 front Chief space-home:nodelike
 settle 2
@@ -35,22 +52,7 @@ settle 2
 core openChief {"project":"storefront"}
 front Chief storefront
 settle 2
-chat Wren
-title "Cache the product pages"
-say "Speed up the product page cache"
-settle 6
-open README.md
-settle 1
-open terminal
-settle 1
 chat Yuu
-settle 2
-chat Otter
-title "Check the refund totals"
-say "Check the refund totals"
-settle 4
-chat Mira
-title "Bundle the storefront"
 settle 3
 move 1400,880 0.2
 modifiers ctrl
@@ -66,8 +68,8 @@ key ctrl-`
 modifiers ctrl
 settle 2
 snap switcher-projects-dark
-key ctrl-shift-`
-key ctrl-shift-`
+key ctrl-~
+key ctrl-~
 modifiers ctrl
 settle 2
 snap switcher-projects-end-dark
@@ -88,8 +90,8 @@ key ctrl-`
 modifiers ctrl
 settle 2
 snap switcher-projects-light
-key ctrl-shift-`
-key ctrl-shift-`
+key ctrl-~
+key ctrl-~
 modifiers ctrl
 settle 2
 snap switcher-projects-end-light

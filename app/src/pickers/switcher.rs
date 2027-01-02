@@ -16,6 +16,9 @@ use crate::rail::{chief_of, standing, PlaceMark};
 use crate::ui;
 use crate::workbench::{Strip, Workbench};
 
+/// Letters of a folder's path that fit beside its name.
+const PATH_MOST: usize = 36;
+
 /// The modifier the person holds while stepping, which opens the place when let go.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Held {
@@ -202,8 +205,10 @@ pub fn overlay(
             place,
             mark,
             name,
-            detail: its_own_folder
-                .then(|| ui::path::tilde(&project.path.to_string_lossy(), home.as_deref()).into()),
+            detail: its_own_folder.then(|| {
+                let path = ui::path::tilde(&project.path.to_string_lossy(), home.as_deref());
+                ui::path::middle(&path, PATH_MOST).into()
+            }),
             state: state(bench, &folded, &here, &project.id, cx),
         }
     });

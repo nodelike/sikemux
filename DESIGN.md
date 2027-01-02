@@ -105,9 +105,9 @@ made for other apps.
   asks only mid-turn. Both say so in a toast with Undo.
 - `⌃Tab` lists the recent tabs while Ctrl is held, and ``⌃` `` the projects, in one panel: mark,
   name, where it lives and how it stands, each column in line on every row. A chat with no title
-  goes by its project. Ten rows show, and the list follows the one stepped to. Held for 180 ms, `⌘` swaps the handles of
-  the rail's first nine chats for `⌘1` to `⌘9` at the row's right edge; at rest no row
-  shows a number.
+  goes by its project. Ten rows show, and the list follows the one stepped to.
+- Held for 180 ms, `⌘` swaps the handles of the rail's first nine chats for `⌘1` to `⌘9` at the
+  row's right edge; at rest no row shows a number.
 - A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting
   go does: open on the left or right, open here, or swap in here. Over the composer it goes in
   the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
