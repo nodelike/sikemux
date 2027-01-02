@@ -8,7 +8,8 @@ use crate::{pause, remaining, SimulatorManager};
 
 use super::devices::{attached, near_deadline, Device};
 use super::screen::{
-    elements_from, launching, read_screen, report, settled_state, Read, HOME_SCREEN, SYSTEM,
+    elements_from, is_launching, launching, read_screen, report, settled_state_with_read, Read,
+    HOME_SCREEN, SYSTEM,
 };
 use super::typing::non_status_bar_changed;
 use super::{
@@ -16,8 +17,8 @@ use super::{
     MAX_LOG_LINE, MAX_LOG_LINES, SETTLE_MARGIN,
 };
 
-/// Launches an app, or, when a launch this agent sent is still under way,
-/// waits for that one rather than starting the app over.
+/// Launches an app, or, when an identical launch this agent sent is still under way
+/// (and has not reached the front yet), waits for that one rather than starting the app over.
 pub(super) async fn launch(
     manager: &SimulatorManager,
     agent_id: &str,
@@ -25,30 +26,41 @@ pub(super) async fn launch(
 ) -> Result<Value, String> {
     let device = attached(manager, agent_id)?;
     let before = read_screen(manager, &device).await?;
+    let android = is_android(&device.udid);
     let bundle = params
         .get("bundleId")
         .and_then(Value::as_str)
         .ok_or("bundleId is required")?;
-    let pid = match manager.launch_in_flight(agent_id, bundle, LAUNCH_IN_FLIGHT) {
-        Some(pid) => pid,
+    let arguments = params.get("arguments");
+    let environment = params.get("environment");
+    let reusable_in_flight = manager
+        .launch_in_flight(agent_id, bundle, arguments, environment, LAUNCH_IN_FLIGHT)
+        .filter(|in_flight_pid| !read_shows_app(&before, *in_flight_pid, bundle, android));
+    let (mut pid, previous_pid) = match reusable_in_flight {
+        Some(pid) => (pid, None),
         None => {
+            manager.forget_launch(agent_id, bundle);
+            let previous_pid = read_shows_app(&before, None, bundle, android)
+                .then_some(before.pid)
+                .flatten();
             let mut fields = Map::new();
             fields.insert("udid".to_owned(), device.udid.clone().into());
             fields.insert("bundleId".to_owned(), bundle.into());
-            for key in ["arguments", "environment"] {
-                if let Some(value) = params.get(key) {
-                    fields.insert(key.to_owned(), value.clone());
-                }
+            if let Some(value) = arguments {
+                fields.insert("arguments".to_owned(), value.clone());
+            }
+            if let Some(value) = environment {
+                fields.insert("environment".to_owned(), value.clone());
             }
             let fields = Value::Object(fields);
-            manager.note_launch(agent_id, bundle, None);
+            manager.note_launch(agent_id, bundle, None, arguments, environment);
             let budget = remaining()
                 .unwrap_or(Duration::from_secs(60))
                 .saturating_sub(SETTLE_MARGIN);
-            match manager.request_within("launch", fields, budget).await {
+            let pid = match manager.request_within("launch", fields, budget).await {
                 Ok(launched) => {
                     let pid = launched.get("pid").and_then(Value::as_i64);
-                    manager.note_launch(agent_id, bundle, pid);
+                    manager.note_launch(agent_id, bundle, pid, arguments, environment);
                     pid
                 }
                 Err(error) if error.contains("in time") => None,
@@ -56,17 +68,27 @@ pub(super) async fn launch(
                     manager.forget_launch(agent_id, bundle);
                     return Err(error);
                 }
-            }
+            };
+            (pid, previous_pid)
         }
     };
-    let in_front = match pid {
-        Some(pid) => wait_for_front(manager, &device, pid).await?,
-        None => false,
-    };
+    let (mut in_front, observed_pid) =
+        wait_for_front(manager, &device, pid, bundle, previous_pid).await?;
+    if pid.is_none() {
+        pid = observed_pid;
+    }
     if in_front {
         manager.forget_launch(agent_id, bundle);
     }
-    let mut state = settled_state(manager, agent_id, Some(before), report(params)?).await?;
+    let (mut state, latest) =
+        settled_state_with_read(manager, agent_id, Some(before), report(params)?).await?;
+    if !in_front && read_matches_launch(&latest, pid, bundle, android, previous_pid) {
+        in_front = true;
+        if pid.is_none() {
+            pid = latest.pid;
+        }
+        manager.forget_launch(agent_id, bundle);
+    }
     if let Some(state) = state.as_object_mut() {
         state.insert("pid".to_owned(), pid.into());
         if !in_front {
@@ -82,31 +104,84 @@ pub(super) async fn launch(
     Ok(state)
 }
 
+fn read_shows_app(read: &Read, pid: Option<i64>, bundle: &str, android: bool) -> bool {
+    if is_launching(read) {
+        return false;
+    }
+    pid.is_some_and(|target| read.pid == Some(target))
+        || read.bundle_id.as_deref() == Some(bundle)
+        || (android && read.app == bundle)
+}
+
+fn read_matches_launch(
+    read: &Read,
+    pid: Option<i64>,
+    bundle: &str,
+    android: bool,
+    previous_pid: Option<i64>,
+) -> bool {
+    if is_launching(read) {
+        return false;
+    }
+    let bundle_matches =
+        read.bundle_id.as_deref() == Some(bundle) || (android && read.app == bundle);
+    match pid {
+        Some(target_pid) => read.pid == Some(target_pid) || (read.pid.is_none() && bundle_matches),
+        None => bundle_matches && !(previous_pid.is_some() && read.pid == previous_pid),
+    }
+}
+
+fn reply_matches_launch(
+    reply: &Value,
+    pid: Option<i64>,
+    bundle: &str,
+    android: bool,
+    previous_pid: Option<i64>,
+) -> Option<Option<i64>> {
+    let screen = elements_from(reply, None);
+    if launching(&screen) {
+        return None;
+    }
+    let front_pid = frontmost_pid(reply);
+    let bundle_matches =
+        frontmost_bundle_id(reply).as_deref() == Some(bundle) || (android && screen.0 == bundle);
+    match pid {
+        Some(target_pid) => (front_pid == Some(target_pid)
+            || (front_pid.is_none() && bundle_matches))
+            .then_some(front_pid),
+        None => (bundle_matches && !(previous_pid.is_some() && front_pid == previous_pid))
+            .then_some(front_pid),
+    }
+}
+
 /// A newly installed app takes a few seconds to open the first time, longer than
 /// any screen change is waited for, so a launch waits until its process is in front
 /// and has drawn more than a blank launch screen.
 async fn wait_for_front(
     manager: &SimulatorManager,
     device: &Device,
-    pid: i64,
-) -> Result<bool, String> {
+    pid: Option<i64>,
+    bundle: &str,
+    previous_pid: Option<i64>,
+) -> Result<(bool, Option<i64>), String> {
+    let android = is_android(&device.udid);
     for _ in 0..LAUNCH_READS {
         if near_deadline() {
-            return Ok(false);
+            return Ok((false, None));
         }
         let reply = manager
             .request("tree", json!({ "udid": device.udid }))
             .await
             .ok();
-        let drawn = reply.as_ref().is_some_and(|reply| {
-            frontmost_pid(reply) == Some(pid) && !launching(&elements_from(reply, None))
-        });
-        if drawn {
-            return Ok(true);
+        if let Some(observed_pid) = reply
+            .as_ref()
+            .and_then(|reply| reply_matches_launch(reply, pid, bundle, android, previous_pid))
+        {
+            return Ok((true, observed_pid));
         }
         pause(manager.steps().settle).await?;
     }
-    Ok(false)
+    Ok((false, None))
 }
 
 pub(crate) fn frontmost_pid(reply: &Value) -> Option<i64> {

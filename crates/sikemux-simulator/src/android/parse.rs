@@ -389,6 +389,81 @@ pub(super) fn launch_command(activity: &str, arguments: Option<&Value>) -> Strin
     format!("am start -S -n {}{extras}", quoted(activity))
 }
 
+pub(super) fn parse_am_start_error(output: &str) -> Option<String> {
+    let mut errors = Vec::new();
+    for line in output.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("Error:")
+            || line.starts_with("Error type ")
+            || line.starts_with("Exception occurred")
+            || line.contains("SecurityException:")
+        {
+            errors.push(line);
+        }
+    }
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+pub(super) fn parse_launcher_activities(output: &str, package: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let Some((pkg, cls)) = line.split_once('/') else {
+            continue;
+        };
+        if pkg == package
+            && !cls.is_empty()
+            && !cls.chars().any(char::is_whitespace)
+            && !seen.iter().any(|existing| existing == line)
+        {
+            seen.push(line.to_owned());
+        }
+    }
+    seen
+}
+
+/// Picks the primary launcher activity when a package exposes multiple `MAIN`/`LAUNCHER`
+/// entries (such as an app's main activity alongside a secondary shortcut or `<activity-alias>`).
+pub(super) fn pick_primary_launcher_activity(
+    package: &str,
+    candidates: &[String],
+) -> Option<String> {
+    let rank = |component: &str| -> u8 {
+        let Some((pkg, cls)) = component.split_once('/') else {
+            return u8::MAX;
+        };
+        if pkg != package || cls.is_empty() {
+            return u8::MAX;
+        }
+        let short = cls.rsplit('.').next().unwrap_or(cls).to_ascii_lowercase();
+        let is_alias = short.ends_with("alias");
+        if !is_alias
+            && matches!(
+                short.as_str(),
+                "mainactivity"
+                    | "launcheractivity"
+                    | "homeactivity"
+                    | "entryactivity"
+                    | "startactivity"
+                    | "splashactivity"
+                    | "rootactivity"
+            )
+        {
+            0
+        } else if !is_alias && (short.contains("main") || short.contains("launcher")) {
+            1
+        } else if !is_alias {
+            2
+        } else {
+            3
+        }
+    };
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| rank(c) < u8::MAX)
+        .min_by_key(|(idx, c)| (rank(c), *idx))
+        .map(|(_, c)| c.clone())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DeviceState {
     Ready,
@@ -809,6 +884,7 @@ pub(super) fn tree(read: &Value, scale: f64, launcher: Option<&str>, pid: Option
         "elements": [{
             "type": "Application",
             "label": label,
+            "bundleId": package,
             "pid": pid,
             "frame": frame(&read["bounds"]),
             "children": children,

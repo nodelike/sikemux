@@ -79,14 +79,21 @@ const MOST_WAIT: Duration = Duration::from_secs(300);
 const CANCELLED: &str = "the simulator call was cancelled";
 const OVERRAN: &str = "the simulator call ran out of time; call sim state to see where it got to";
 
+struct InFlightLaunch {
+    at: Instant,
+    pid: Option<i64>,
+    arguments: Option<Value>,
+    environment: Option<Value>,
+}
+
 struct Attachment {
     device: Device,
     project: String,
     numbers: Numbering,
     /// The last read the agent was told about, to report changes against.
     read: Option<(String, Vec<Numbered>)>,
-    /// Apps this agent launched that have not come to the front yet: when, and their pid once known.
-    launches: HashMap<String, (Instant, Option<i64>)>,
+    /// Apps this agent launched that have not come to the front yet: when, pid once known, and launch args.
+    launches: HashMap<String, InFlightLaunch>,
     /// The log each cursor was numbered by, per process, as the helper names it.
     log_generations: HashMap<Option<String>, i64>,
     /// When the agent last called a simulator tool.
@@ -1299,26 +1306,51 @@ impl SimulatorManager {
         self.shared.locked().attachments.get(agent_id)?.read.clone()
     }
 
-    /// A launch of `bundle` this agent sent within `window` that has not reached the front: its pid, once known.
+    /// A launch of `bundle` with matching `arguments`/`environment` this agent sent within
+    /// `window` that has not reached the front yet: its pid, once known.
     pub(crate) fn launch_in_flight(
         &self,
         agent_id: &str,
         bundle: &str,
+        arguments: Option<&Value>,
+        environment: Option<&Value>,
         window: Duration,
     ) -> Option<Option<i64>> {
         let shared = self.shared.locked();
-        let (at, pid) = shared.attachments.get(agent_id)?.launches.get(bundle)?;
-        (at.elapsed() < window).then_some(*pid)
+        let entry = shared.attachments.get(agent_id)?.launches.get(bundle)?;
+        (entry.at.elapsed() < window
+            && entry.arguments.as_ref() == arguments
+            && entry.environment.as_ref() == environment)
+            .then_some(entry.pid)
     }
 
-    pub(crate) fn note_launch(&self, agent_id: &str, bundle: &str, pid: Option<i64>) {
+    pub(crate) fn note_launch(
+        &self,
+        agent_id: &str,
+        bundle: &str,
+        pid: Option<i64>,
+        arguments: Option<&Value>,
+        environment: Option<&Value>,
+    ) {
         if let Some(attachment) = self.shared.locked().attachments.get_mut(agent_id) {
             let at = attachment
                 .launches
                 .get(bundle)
-                .filter(|_| pid.is_some())
-                .map_or_else(Instant::now, |(at, _)| *at);
-            attachment.launches.insert(bundle.to_owned(), (at, pid));
+                .filter(|entry| {
+                    pid.is_some()
+                        && entry.arguments.as_ref() == arguments
+                        && entry.environment.as_ref() == environment
+                })
+                .map_or_else(Instant::now, |entry| entry.at);
+            attachment.launches.insert(
+                bundle.to_owned(),
+                InFlightLaunch {
+                    at,
+                    pid,
+                    arguments: arguments.cloned(),
+                    environment: environment.cloned(),
+                },
+            );
         }
     }
 

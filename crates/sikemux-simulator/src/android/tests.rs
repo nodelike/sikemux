@@ -1857,3 +1857,137 @@ fn forget_clears_cached_panel_across_restarts() {
     assert!(!android.panels.locked().contains_key("emulator-5554"));
     assert!(!android.displays.locked().contains_key("emulator-5554"));
 }
+
+#[tokio::test]
+async fn launch_surfaces_am_start_error_and_handles_delivered_existing_instance() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let mode = log_dir.path().join("mode");
+    std::fs::write(&mode, "error").unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  shell)
+    shift
+    case "$*" in
+      *"resolve-activity"*"LAUNCHER"*) echo "com.example.academy/.MainActivity" ;;
+      *"pidof"*) echo "4040" ;;
+      *"am start"*)
+        if [ "$(cat '{mode}')" = "error" ]; then
+          echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+          echo "Error type 3"
+          echo "Error: Activity class {{com.example.academy/com.example.academy.MainActivity}} does not exist."
+        else
+          echo "Starting: Intent {{ cmp=com.example.academy/.MainActivity }}"
+          echo "Warning: Activity not started, intent has been delivered to currently running top-most instance."
+        fi
+        ;;
+    esac
+    ;;
+esac
+"#,
+        mode = mode.display(),
+    );
+    let (_sdk, android) = fake_sdk(&script);
+
+    let err = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("am start Error: output must fail launch");
+    assert!(
+        err.contains("Activity class") && err.contains("does not exist"),
+        "{err}"
+    );
+
+    std::fs::write(&mode, "delivered").unwrap();
+    let started = Instant::now();
+    let delivered = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.example.academy" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("delivered intent should succeed with running pid");
+    assert_eq!(delivered["pid"], json!(4040));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "delivered intent must not wait out PID-change loop: {:?}",
+        started.elapsed()
+    );
+
+    let built_tree = tree(
+        &json!({
+            "package": "com.example.academy",
+            "bounds": [0, 0, 1080, 2400],
+            "nodes": [],
+        }),
+        3.0,
+        None,
+        None,
+    );
+    assert_eq!(
+        built_tree["elements"][0]["bundleId"],
+        json!("com.example.academy")
+    );
+}
+
+#[tokio::test]
+async fn launch_resolves_primary_activity_when_multiple_launcher_icons_exist() {
+    let log_dir = tempfile::tempdir().unwrap();
+    let log = log_dir.path().join("adb.log");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  get-state) echo "device" ;;
+  shell)
+    shift
+    case "$*" in
+      *"resolve-activity"*"LAUNCHER"*)
+        echo "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false"
+        echo "android/com.android.internal.app.ResolverActivity"
+        ;;
+      *"query-activities"*"LAUNCHER"*)
+        echo "Activity #0:"
+        echo "  priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false"
+        echo "  com.nodelike.sikemux/com.nodelike.sikemux.QuickDictateAlias"
+        echo "Activity #1:"
+        echo "  priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false"
+        echo "  com.nodelike.sikemux/.app.MainActivity"
+        ;;
+      *"pidof"*) echo "5050" ;;
+      *"am start"*) echo "Starting: Intent {{ cmp=com.nodelike.sikemux/.app.MainActivity }}" ;;
+    esac
+    ;;
+esac
+"#,
+        log = log.display(),
+    );
+    let (_sdk, android) = fake_sdk(&script);
+    let launched = android
+        .request(
+            "launch",
+            fields(json!({ "udid": "adb:pixel", "bundleId": "com.nodelike.sikemux" })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("multi-launcher package should launch primary MainActivity");
+    assert_eq!(launched["pid"], json!(5050));
+
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        ran.contains("am start -S -n 'com.nodelike.sikemux/.app.MainActivity'"),
+        "must launch MainActivity rather than ResolverActivity or QuickDictateAlias: {ran}"
+    );
+    assert!(
+        !ran.contains("ResolverActivity"),
+        "must never launch Android's ResolverActivity: {ran}"
+    );
+}

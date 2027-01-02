@@ -11,7 +11,8 @@ use crate::SimResult;
 use super::logcat::Logcat;
 use super::parse::{
     install_args, insufficient_storage_error, is_insufficient_storage, is_transient_adb_error,
-    launch_command, low_storage_warning_for, parse_df_k, parse_package_sizes, quoted,
+    launch_command, low_storage_warning_for, parse_am_start_error, parse_df_k,
+    parse_launcher_activities, parse_package_sizes, pick_primary_launcher_activity, quoted,
     reinstall_refused_storage_error, DataSpace, ReinstallSpaceCheck,
 };
 use super::{
@@ -310,12 +311,31 @@ impl Android {
                 ),
             )
             .await?;
-        Ok(resolved
-            .lines()
-            .last()
-            .map(str::trim)
-            .filter(|line| line.contains('/'))
-            .map(str::to_owned))
+        let direct = parse_launcher_activities(&resolved, package);
+        if let Some(activity) = pick_primary_launcher_activity(package, &direct) {
+            return Ok(Some(activity));
+        }
+        // Multiple enabled LAUNCHER activities make resolve-activity return the system chooser
+        // (e.g. android/com.android.internal.app.ResolverActivity); query all package activities.
+        let ambiguous = resolved.lines().any(|line| {
+            let line = line.trim();
+            line.split_once('/')
+                .is_some_and(|(pkg, cls)| !pkg.is_empty() && pkg != package && !cls.is_empty())
+        });
+        if !ambiguous {
+            return Ok(None);
+        }
+        let queried = self
+            .shell(
+                serial,
+                &format!(
+                    "cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER {}",
+                    quoted(package)
+                ),
+            )
+            .await?;
+        let candidates = parse_launcher_activities(&queried, package);
+        Ok(pick_primary_launcher_activity(package, &candidates))
     }
 
     pub(super) async fn launch(
@@ -346,18 +366,31 @@ impl Android {
         self.pids
             .locked()
             .remove(&(serial.to_owned(), package.to_owned()));
-        self.shell(serial, &launch_command(&activity, arguments))
+        let output = self
+            .shell(serial, &launch_command(&activity, arguments))
             .await?;
-        let mut pid = None;
-        for _ in 0..20 {
-            let now = self.pids_of(serial, package).await;
-            if let Some(fresh) = now.iter().copied().find(|pid| !previous.contains(pid)) {
-                pid = Some(fresh);
-                break;
-            }
-            pid = now.first().copied();
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Some(error) = parse_am_start_error(&output) {
+            return Err(format!("could not launch {package}: {error}"));
         }
+        let pid = if output.contains("Warning: Activity not started") {
+            self.pids_of(serial, package).await.into_iter().next()
+        } else {
+            let pid_wait = crate::remaining().map_or(Duration::from_secs(8), |left| {
+                left.saturating_sub(Duration::from_secs(4))
+                    .min(Duration::from_secs(8))
+            });
+            let deadline = Instant::now() + pid_wait;
+            loop {
+                let now = self.pids_of(serial, package).await;
+                if let Some(fresh) = now.iter().copied().find(|pid| !previous.contains(pid)) {
+                    break Some(fresh);
+                }
+                if Instant::now() >= deadline {
+                    break now.first().copied();
+                }
+                crate::pause(Duration::from_millis(150)).await?;
+            }
+        };
         if let Some(pid) = pid {
             self.pids
                 .locked()

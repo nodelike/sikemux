@@ -3660,6 +3660,154 @@ done
         assert_eq!(std::fs::read_to_string(&state_file).unwrap(), "shutdown");
     }
 
+    #[test]
+    fn sim_launch_relaunches_without_terminate_and_matches_bundle_when_pid_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        let screen = dir.path().join("screen");
+        std::fs::write(&mode, "null-pid-late-front").unwrap();
+        std::fs::write(&screen, "home").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}"
+      ;;
+    *'"type":"screen"'*)
+      echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}"
+      ;;
+    *'"type":"launch"'*)
+      cur=$(cat '{mode}')
+      case "$cur" in
+        null-pid-late-front)
+          printf 'app-a' > '{screen}'
+          echo "{{\"id\":$id,\"type\":\"result\",\"pid\":null}}"
+          ;;
+        stuck-on-home)
+          printf 'home' > '{screen}'
+          echo "{{\"id\":$id,\"type\":\"result\",\"pid\":null}}"
+          ;;
+        relaunch-b)
+          printf 'app-b' > '{screen}'
+          echo "{{\"id\":$id,\"type\":\"result\",\"pid\":2002}}"
+          ;;
+        relaunch-c)
+          printf 'app-c' > '{screen}'
+          echo "{{\"id\":$id,\"type\":\"result\",\"pid\":3003}}"
+          ;;
+      esac
+      ;;
+    *'"type":"tree"'*)
+      cur=$(cat '{screen}')
+      case "$cur" in
+        home)
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Home Screen\",\"pid\":10,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"Button\",\"label\":\"Sikemux\",\"traits\":[\"LaunchIcon\"],\"frame\":{{\"x\":40,\"y\":200,\"width\":60,\"height\":60}}}}]}}]}}"
+          ;;
+        app-a)
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Sikemux\",\"bundleId\":\"com.nodelike.sikemux\",\"pid\":1001,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Screen A\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}"
+          ;;
+        app-b)
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Sikemux\",\"bundleId\":\"com.nodelike.sikemux\",\"pid\":2002,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Screen B\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}"
+          ;;
+        app-c)
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Sikemux\",\"bundleId\":\"com.nodelike.sikemux\",\"pid\":3003,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Screen C\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}"
+          ;;
+      esac
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+            screen = screen.display(),
+        );
+        let (_helper_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-launch", "/tmp", method, &params)
+        };
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+
+        // 1. Even if launch returns pid=null (e.g. slow cold start), wait_for_front matches by
+        // bundleId, picks up the observed pid, and does NOT falsely claim "still launching".
+        let first = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux", "arguments": ["--scene", "a"] }),
+        )
+        .expect("first launch");
+        assert!(
+            first.get("launching").is_none(),
+            "must not report still launching: {first}"
+        );
+        assert_eq!(first["pid"], json!(1001), "{first}");
+
+        // 2. If a launch genuinely fails to reach the front (stuck on Home Screen with pid=null),
+        // calling sim.launch again WITHOUT sim.terminate with DIFFERENT arguments must send a
+        // fresh launch rather than staying wedged on the stale in-flight entry.
+        std::fs::write(&mode, "stuck-on-home").unwrap();
+        let stalled = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux", "arguments": ["--scene", "stall"] }),
+        )
+        .expect("stalled launch");
+        assert!(stalled.get("launching").is_some(), "{stalled}");
+
+        // Calling with the SAME args while still on Home Screen coalesces and does not relaunch.
+        let launches_before_wait = std::fs::read_to_string(&log)
+            .unwrap()
+            .matches(r#""type":"launch""#)
+            .count();
+        let waited = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux", "arguments": ["--scene", "stall"] }),
+        )
+        .expect("wait on identical in-flight launch");
+        assert!(waited.get("launching").is_some(), "{waited}");
+        let launches_after_wait = std::fs::read_to_string(&log)
+            .unwrap()
+            .matches(r#""type":"launch""#)
+            .count();
+        assert_eq!(launches_after_wait, launches_before_wait);
+
+        // Calling with DIFFERENT args (without sim.terminate) must relaunch cleanly.
+        std::fs::write(&mode, "relaunch-b").unwrap();
+        let relaunched_b = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux", "arguments": ["--scene", "b"] }),
+        )
+        .expect("relaunch with new args");
+        assert!(
+            relaunched_b.get("launching").is_none(),
+            "must not report still launching: {relaunched_b}"
+        );
+        assert_eq!(relaunched_b["pid"], json!(2002), "{relaunched_b}");
+
+        // 3. Even if an in-flight launch was left behind, once the app is ALREADY in front,
+        // calling sim.launch again with the SAME args without sim.terminate must relaunch fresh.
+        manager.note_launch(
+            "agent-launch",
+            "com.nodelike.sikemux",
+            Some(2002),
+            Some(&json!(["--scene", "b"])),
+            None,
+        );
+        std::fs::write(&mode, "relaunch-c").unwrap();
+        let relaunched_c = call(
+            "sim.launch",
+            json!({ "bundleId": "com.nodelike.sikemux", "arguments": ["--scene", "b"] }),
+        )
+        .expect("relaunch while already in front");
+        assert!(
+            relaunched_c.get("launching").is_none(),
+            "must not report still launching: {relaunched_c}"
+        );
+        assert_eq!(relaunched_c["pid"], json!(3003), "{relaunched_c}");
+    }
+
     /// An agent's whole round on a real simulator:
     /// `SIKEMUX_SIM_EXECUTABLE=… cargo test --lib simulator -- --ignored`.
     #[test]
