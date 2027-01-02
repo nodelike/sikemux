@@ -1,5 +1,5 @@
-# One count under the composer for a chat that both watches and has runs scheduled, with the
-# split in its tooltip and in the popover it opens.
+# One count under the composer for what a chat has scheduled and what its project has, with each
+# listed in the popover it opens.
 stage 1440 900
 window 1440 900
 replies composer-triggers.json
@@ -22,10 +22,10 @@ settle 6
 front Wren
 settle 3
 snap composer-triggers-dark
-move "1 watching · 4 scheduled" 1
+move "5 scheduled" 1
 settle 2
 snap composer-triggers-hover-dark
-click "1 watching · 4 scheduled"
+click "5 scheduled"
 settle 2
 snap composer-triggers-open-dark
 key escape

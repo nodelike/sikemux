@@ -1,5 +1,5 @@
-# What a teammate's agent asked on a shared project: the chat it does not touch, the Work's Team
-# section that lists it, and Settings → Team. Shot in Dark, then Light.
+# A teammate's agent asks on a shared project: the chat it leaves alone, and Settings → Team.
+# Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -20,10 +20,6 @@ a2a Maya Juno proj_storefront checkout "Which checkout direction did you land on
 settle 8
 move 720,150
 snap team-asked-chat-dark
-key cmd-alt-7
-settle 3
-move 720,150
-snap team-asked-work-dark
 settings team
 settle 3
 move 720,150
@@ -31,9 +27,6 @@ snap team-asked-settings-dark
 key escape
 settle 1
 prefer themeId aura-day
-settle 3
-snap team-asked-work-light
-key cmd-alt-7
 settle 3
 move 720,150
 snap team-asked-chat-light
