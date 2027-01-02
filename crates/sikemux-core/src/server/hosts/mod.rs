@@ -2211,6 +2211,9 @@ mod tests {
             .expect("add ee server");
 
         let peer_ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .expect("peer loopback addr")
             .alpns(vec![LINK_ALPN.to_vec()])
             .bind()
             .await
