@@ -156,7 +156,15 @@ made for other apps.
   model's name too long is cut in its middle, alike on each of its lines, and the meters have all
   the rest. An account that holds resets says how many
   are left under its meters, with their kinds and the first one's last day. Header, rows and footer
-  share one margin on both sides. Accounts without limits wait behind a plain "N more accounts".
+  share one margin on both sides. Accounts with limits come first, then those without, which say why
+  at the row's end; the rail keeps the same order.
+- The person picks which accounts Plan limits shows, each computer for itself. The plan, or why
+  there are no limits, stands flush right over the times; pointing at the row, or the keyboard
+  reaching it, swaps it in place for a crossed eye that hides the account. Hidden accounts leave
+  the rail and wait behind "N hidden" at the popover's foot, their rows whole but for a quieter
+  name, with an open eye that brings them back. With none hidden the foot says "Add an account";
+  with all hidden they are simply listed under a line that says so. Hiding changes only what is
+  shown: a hidden account is still read and still takes new chats. The rail has no eyes.
 - An account goes by the name its agent gives for it and a masked email, "Sam · sam…e@acme.com",
   beside the agent's own icon and never a face. With no such name the masked email stands alone;
   the agent's name shows only when neither is known. A signed-out account keeps the name and email

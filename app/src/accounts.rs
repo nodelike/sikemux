@@ -10,8 +10,8 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
@@ -267,14 +267,14 @@ pub fn label(bench: &Workbench, profile: &Profile) -> String {
     who(bench, &Place::This, profile).label()
 }
 
-/// `label`, drawn on one line.
-pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
+/// `label`, drawn on one line with its name in `ink`.
+pub fn who_line(who: &Identity, size: f32, ink: Hsla, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let named = |name: String| {
         crate::ui::text(name, size, FontWeight::MEDIUM)
             .min_w_0()
             .truncate()
-            .text_color(t.text_primary)
+            .text_color(ink)
     };
     let line = div()
         .min_w_0()
@@ -293,7 +293,7 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
                     .text_color(t.icon_quiet),
             )
             .child(mail(email).flex_shrink(crate::palette::META_GIVES_WAY)),
-        (None, Some(email)) => line.child(mail(email).text_color(t.text_primary)),
+        (None, Some(email)) => line.child(mail(email).text_color(ink)),
         _ => line.child(named(who.label())),
     }
 }

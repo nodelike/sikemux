@@ -11,9 +11,10 @@ use gpui_kit::base::Popover;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, Anchor, Animation, AnimationExt, AnyElement, App, Context, Div, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Role, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Task, Transformation, WeakEntity, Window,
+    div, px, Anchor, Animation, AnimationExt, AnyElement, App, Context, Div, ElementId,
+    FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
+    Transformation, WeakEntity, Window,
 };
 use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::agent_accounts::KeptReset;
@@ -26,6 +27,7 @@ use sikemux_view::agent_accounts::{
     masked_within, Identity, Profile, ResetKind, ResetOutcome, Usage, UsageWindow,
     ACCOUNT_NEEDS_VERIFICATION, LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
 };
+use sikemux_view::prefs::PreferenceChange;
 use sikemux_view::workspace::LauncherInfo;
 
 use crate::core::Target;
@@ -90,8 +92,11 @@ pub struct Reveal {
     opened: Option<String>,
     /// How far to the side the page now drawn slides in from, once one has been turned.
     turned: Option<f32>,
-    /// Whether the accounts with no limits to draw are listed.
-    more: bool,
+    /// Whether the accounts the person hid are listed.
+    unfolded: bool,
+    /// The fold's button, which takes the keyboard when the eye that held it is folded away.
+    fold: Option<FocusHandle>,
+    scroll: ScrollHandle,
     undo: Option<Undo>,
     reading: Option<Task<()>>,
     pending: Option<Pending>,
@@ -415,6 +420,61 @@ fn agents(bench: &Workbench) -> Vec<Agent<'_>> {
         .collect()
 }
 
+/// Every account in the order both the popover and the rail list them: those with limits to draw,
+/// then the rest.
+fn in_order<'a, 'b>(agents: &'b [Agent<'a>]) -> Vec<(&'b Agent<'a>, &'b Shown<'a>)> {
+    let mut accounts: Vec<_> = (agents.iter())
+        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
+        .collect();
+    accounts.sort_by_key(|(_, shown)| !shown.has_limits());
+    accounts
+}
+
+/// The accounts the person hid on this computer, by key.
+fn hidden(bench: &Workbench) -> &[String] {
+    (bench.preferences.as_ref()).map_or(&[], |kept| &kept.hidden_limit_accounts)
+}
+
+fn is_hidden(hidden: &[String], agent: &Agent, shown: &Shown) -> bool {
+    hidden.contains(&shown.key(agent.provider))
+}
+
+/// Folds the account `key` away on this computer, or brings it back.
+fn hide_or_show(
+    bench: &mut Workbench,
+    key: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let mut kept = hidden(bench).to_vec();
+    let hides = !kept.iter().any(|hidden| hidden == key);
+    let keys: Vec<String> = (agents(bench).iter())
+        .flat_map(|agent| agent.accounts.iter().map(|shown| shown.key(agent.provider)))
+        .collect();
+    let all_were = keys.iter().all(|key| kept.contains(key));
+    if hides {
+        kept.push(key.to_owned());
+    } else {
+        kept.retain(|hidden| hidden != key);
+    }
+    let some_are = keys.iter().any(|key| kept.contains(key));
+    let change = PreferenceChange::HiddenLimitAccounts(kept);
+    // Kept here at once, so a second press before the core answers adds to the first.
+    if let Some(preferences) = bench.preferences.as_mut() {
+        change.clone().apply(preferences);
+    }
+    crate::settings::set(bench, change);
+    let reveal = &mut bench.accounts.limits;
+    // With every account hidden they were all in view, and stay so as the first comes back.
+    reveal.unfolded = some_are && (reveal.unfolded || all_were);
+    if hides && !reveal.unfolded {
+        if let Some(fold) = &reveal.fold {
+            fold.focus(window, cx);
+        }
+    }
+    redraw(bench, cx);
+}
+
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// What every piece of the popover draws from.
@@ -424,6 +484,7 @@ struct View<'a> {
     reveal: &'a Reveal,
     /// Whether smart accounts places new chats, so a pick pins them rather than moving any.
     smart: bool,
+    hidden: &'a [String],
     dismiss: Dismiss,
 }
 
@@ -503,7 +564,9 @@ fn opened_or_closed(bench: &mut Workbench, open: bool, cx: &mut Context<Workbenc
         // A reset still counting down is what the person comes back for.
         reveal.opened = (reveal.pending.as_ref()).map(|pending| pending.reset.account.clone());
         reveal.turned = None;
-        reveal.more = false;
+        reveal.unfolded = false;
+        reveal.scroll = ScrollHandle::new();
+        reveal.fold.get_or_insert_with(|| cx.focus_handle());
         crate::accounts::read(bench, cx);
         if reading_is_old(bench, ui::time::now_ms()) {
             start_reading(bench, cx);
@@ -522,10 +585,22 @@ fn listed(bench: &Workbench) -> Vec<Agent<'_>> {
         .collect()
 }
 
+/// The rail's rows: the popover's own, without the hidden ones.
+fn rail_accounts<'a, 'b>(
+    bench: &Workbench,
+    agents: &'b [Agent<'a>],
+) -> Vec<(&'b Agent<'a>, &'b Shown<'a>)> {
+    let hidden = hidden(bench);
+    let mut accounts = in_order(agents);
+    accounts.retain(|(agent, shown)| !is_hidden(hidden, agent, shown));
+    accounts
+}
+
 /// The rail's own section: the accounts of the agents it lists, folding under one heading.
 pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let agents = listed(bench);
-    if agents.is_empty() {
+    let count = rail_accounts(bench, &agents).len();
+    if count == 0 {
         return None;
     }
     let this = cx.weak_entity();
@@ -534,7 +609,7 @@ pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<
     let heading = super::folding(ui::Group::new(t!("Limits"), ""), SECTION, bench, cx)
         .first()
         .heading_only()
-        .total(Some(agents.iter().map(|agent| agent.accounts.len()).sum()))
+        .total(Some(count))
         .actions(refresh_button("refresh-rail-limits", &view, &agents, cx));
     // The rows' columns are measured from their words, which takes the window.
     let body = motion::with_window(move |window, cx| {
@@ -562,6 +637,7 @@ fn rail_view(bench: &Workbench, this: WeakEntity<Workbench>) -> View<'_> {
         now: ui::time::now_ms(),
         reveal: &bench.accounts.limits,
         smart: bench.accounts.smart(),
+        hidden: hidden(bench),
         // A press on the rail has already closed the popover.
         dismiss: Rc::new(|_, _| ()),
     }
@@ -613,8 +689,7 @@ fn rail_rows(
     let percents = scaled(RAIL_PERCENT, cx) * if both { 2. } else { 1. };
     let left = room - 2. * gap - percents;
     let email_room = (left - 40.).max(scaled(RAIL_EMAIL, cx));
-    let accounts: Vec<_> = (agents.iter())
-        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
+    let accounts: Vec<_> = (rail_accounts(bench, &agents).into_iter())
         .map(|(agent, shown)| {
             let state = (!shown.has_limits()).then(|| rail_state(shown, cx));
             let email_room = match &state {
@@ -872,6 +947,7 @@ fn popover(
         now: ui::time::now_ms(),
         reveal: &bench.accounts.limits,
         smart: bench.accounts.smart(),
+        hidden: hidden(bench),
         dismiss,
     };
     let room = (window.viewport_size().height - px(AROUND)).max(px(160.));
@@ -924,7 +1000,7 @@ fn caps(text: &'static str, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_tertiary)
 }
 
-fn header(columns: &Columns, cx: &App) -> Div {
+fn header(columns: &Columns, metered: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_none()
@@ -938,8 +1014,11 @@ fn header(columns: &Columns, cx: &App) -> Div {
                 .min_w_0()
                 .text_color(t.text_primary),
         )
-        .child(cell(columns.percent, caps(t!("USED"), cx)))
-        .child(cell(columns.when, div()))
+        .when(metered, |header| {
+            header
+                .child(cell(columns.percent, caps(t!("USED"), cx)))
+                .child(cell(columns.when, div()))
+        })
 }
 
 /// Every account, and the way into each.
@@ -951,16 +1030,38 @@ fn list(
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx);
-    let (rows, rest): (Vec<_>, Vec<_>) = (agents.iter())
-        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
-        .partition(|(_, shown)| shown.has_limits());
-    let bare = rows.is_empty();
-    // With no limits to draw, the accounts say why without a press.
-    let more = view.reveal.more || bare;
-    let shown: Vec<_> = rows.iter().map(|(_, shown)| *shown).collect();
-    let columns = Columns::of(&shown, LimitLine::Listed, view.now, window, cx);
+    let accounts = in_order(agents);
+    let metered: Vec<_> = (accounts.iter().map(|(_, shown)| *shown))
+        .filter(|shown| shown.has_limits())
+        .collect();
+    // Measured with the hidden ones too, so that opening the fold moves no meter.
+    let columns = Columns::of(&metered, LimitLine::Listed, view.now, window, cx);
+    let (folded, kept): (Vec<_>, Vec<_>) =
+        (accounts.into_iter()).partition(|(agent, shown)| is_hidden(view.hidden, agent, shown));
+    let fold = match (folded.len(), kept.len()) {
+        (0, _) => Fold::Empty,
+        (_, 0) => Fold::Everything,
+        (count, above) => Fold::Some { count, above },
+    };
+    let unfolded = match fold {
+        Fold::Empty => false,
+        Fold::Everything => true,
+        Fold::Some { .. } => view.reveal.unfolded,
+    };
+    let lot = match fold {
+        Fold::Everything => Lot::AllHidden,
+        _ => Lot::Folded,
+    };
+    let any_metered = (kept.iter())
+        .chain(folded.iter().filter(|_| unfolded))
+        .any(|(_, shown)| shown.has_limits());
+    let row = |agent: &Agent, shown: &Shown, lot: Lot| match shown.has_limits() {
+        true => account(view, agent, shown, lot, &columns, cx),
+        false => other(view, agent, shown, lot, cx),
+    };
     let list = div()
         .id("plan-limits-list")
+        .track_scroll(&view.reveal.scroll)
         .max_h(room)
         .overflow_y_scroll()
         .px(px(6.))
@@ -969,37 +1070,160 @@ fn list(
         .flex_col()
         .gap(px(1.))
         .children(
-            rows.iter()
-                .map(|(agent, shown)| account(view, agent, shown, &columns, cx)),
+            kept.iter()
+                .map(|(agent, shown)| row(agent, shown, Lot::Kept)),
         )
-        .when(more, |list| {
-            list.when(!bare, |list| {
-                list.child(
-                    div()
-                        .flex_none()
-                        .mx(px(-6.))
-                        .my(px(5.))
-                        .h(theme::border())
-                        .bg(t.border),
+        .when(unfolded, |list| {
+            list.child(match lot {
+                Lot::AllHidden => ui::text(
+                    t!("Every account is hidden. Point at one and click its eye to bring it back."),
+                    TEXT_2XS_H,
+                    FontWeight::NORMAL,
                 )
+                .flex_none()
+                .whitespace_normal()
+                .px(SPACE_2)
+                .pt(px(2.))
+                .pb(px(10.))
+                .text_color(t.text_secondary),
+                _ => div()
+                    .flex_none()
+                    .mx(px(-6.))
+                    .my(px(5.))
+                    .h(theme::border())
+                    .bg(t.border),
             })
-            .children(
-                rest.iter()
-                    .map(|(agent, shown)| other(view, agent, shown, cx)),
-            )
+            .children(folded.iter().map(|(agent, shown)| row(agent, shown, lot)))
             .child(add_row(view, cx))
         });
     div()
         .flex()
         .flex_col()
-        .child(header(&columns, cx))
+        .child(header(&columns, any_metered, cx))
         .child(list)
-        .child(footer(view, agents, rest.len(), bare, cx))
+        .child(footer(view, agents, fold, room, cx))
+}
+
+/// How many accounts the popover's fold holds.
+#[derive(Clone, Copy)]
+enum Fold {
+    Empty,
+    Some {
+        count: usize,
+        above: usize,
+    },
+    /// Every account there is, so they are listed with no fold to open.
+    Everything,
+}
+
+/// Which part of the popover's list an account is in.
+#[derive(Clone, Copy, PartialEq)]
+enum Lot {
+    Kept,
+    Folded,
+    AllHidden,
+}
+
+impl Lot {
+    /// The ink of its account's name.
+    fn ink(self, t: &Tokens) -> Hsla {
+        match self {
+            Self::Folded => t.text_secondary,
+            _ => t.text_primary,
+        }
+    }
+}
+
+/// The right end of an account's row: its plan or its state, which gives way in place to the eye
+/// that hides the account or brings it back.
+#[derive(IntoElement)]
+struct Corner {
+    eye: IconButton,
+    id: ElementId,
+    /// The row's hover group.
+    row: SharedString,
+    tag: Option<AnyElement>,
+    /// Whether the eye stands there with nothing pointing at the row.
+    rests: bool,
+}
+
+impl RenderOnce for Corner {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_keyed_state(self.id, cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let keyed = focus.is_focused(window) && window.last_input_was_keyboard();
+        let tag = self.tag.map(|tag| {
+            div()
+                .min_w_0()
+                .flex()
+                .when(keyed, |tag| tag.opacity(0.))
+                .group_hover(self.row.clone(), |tag| tag.opacity(0.))
+                .child(tag)
+        });
+        div()
+            .relative()
+            .flex_none()
+            .min_w(px(17.))
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .justify_end()
+            .children(tag)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-5.))
+                    .top(px(-3.))
+                    .when(!keyed && !self.rests, |eye| eye.opacity(0.))
+                    .group_hover(self.row, |eye| eye.opacity(1.))
+                    .child(self.eye.track_focus(&focus)),
+            )
+    }
+}
+
+fn corner(
+    view: &View,
+    agent: &Agent,
+    shown: &Shown,
+    lot: Lot,
+    row: SharedString,
+    tag: Option<AnyElement>,
+) -> Corner {
+    let key = shown.key(agent.provider);
+    let account = shown.who.label();
+    let (icon, tip, label) = match lot {
+        Lot::Kept => (
+            Icon::EyeOff,
+            t!("Hide"),
+            t!("Hide {account}", account = account),
+        ),
+        Lot::Folded | Lot::AllHidden => (
+            Icon::Eye,
+            t!("Show"),
+            t!("Show {account}", account = account),
+        ),
+    };
+    let id = |part: &str| ElementId::from(SharedString::from(format!("plan-limits-{part}-{key}")));
+    Corner {
+        rests: tag.is_none() && lot != Lot::Kept,
+        id: id("eye-focus"),
+        row,
+        tag,
+        eye: IconButton::new(id("eye"), icon, label)
+            .width(22.)
+            .height(22.)
+            .glyph(12.)
+            .quiet(false)
+            .tip(tip)
+            .on_click(view.on(move |bench, window, cx| hide_or_show(bench, &key, window, cx))),
+    }
 }
 
 /// Whose account it is, beside the mark that says which agent's.
-fn who(shown: &Shown, cx: &App) -> Div {
-    crate::accounts::who_line(&shown.who, TEXT_XS_H, cx).line_height(px(scaled(16., cx)))
+fn who(shown: &Shown, ink: Hsla, cx: &App) -> Div {
+    crate::accounts::who_line(&shown.who, TEXT_XS_H, ink, cx).line_height(px(scaled(16., cx)))
 }
 
 /// The agent's mark, with a dot on it when new chats start on this account.
@@ -1307,7 +1531,14 @@ fn resets_left(id: String, label: f32, shown: &Shown, now: u64, cx: &App) -> Opt
 
 /// An account's row: whose it is over a meter for each limit and the resets it holds. Pressing it
 /// turns the popover to the account.
-fn account(view: &View, agent: &Agent, shown: &Shown, columns: &Columns, cx: &App) -> AnyElement {
+fn account(
+    view: &View,
+    agent: &Agent,
+    shown: &Shown,
+    lot: Lot,
+    columns: &Columns,
+    cx: &App,
+) -> AnyElement {
     let t = Tokens::get(cx);
     let key = shown.key(agent.provider);
     let id = |part: &str| format!("plan-limits-{part}-{key}");
@@ -1315,7 +1546,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, columns: &Columns, cx: &Ap
     let name = div()
         .id(SharedString::from(id("who")))
         .min_w_0()
-        .child(who(shown, cx))
+        .child(who(shown, lot.ink(t), cx))
         .tooltip(ui::tooltip(shown.who.label()));
     let head = div()
         .flex()
@@ -1340,7 +1571,14 @@ fn account(view: &View, agent: &Agent, shown: &Shown, columns: &Columns, cx: &Ap
                         .text_color(t.text_tertiary),
                 ),
         )
-        .children(tier_pill(shown, cx).map(|tier| tier.flex_none()));
+        .child(corner(
+            view,
+            agent,
+            shown,
+            lot,
+            group.clone(),
+            tier_pill(shown, cx).map(IntoElement::into_any_element),
+        ));
     let limits = shown
         .limits()
         .into_iter()
@@ -1591,42 +1829,69 @@ fn limits(view: &View, shown: &Shown, window: &mut Window, cx: &App) -> Div {
         )
 }
 
-fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) -> Div {
+fn footer(view: &View, agents: &[Agent], fold: Fold, room: gpui_kit::Pixels, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let more = view.reveal.more;
-    let label = match others {
-        0 => t!("Add an account").to_owned(),
-        1 => t!("1 more account").to_owned(),
-        count => t!("{count} more accounts", count = count),
+    let words = |id: &'static str| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .test_support()
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .text_color(t.text_tertiary)
+            .hover(|words| words.text_color(t.text_primary))
     };
-    let disclose = div()
-        .id("plan-limits-more")
-        .role(Role::Button)
-        .aria_label(t!("More accounts"))
-        .aria_expanded(view.reveal.more)
-        .test_support()
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .text_color(t.text_tertiary)
-        .hover(|more| more.text_color(t.text_primary))
-        .clicks(view.set(|reveal| reveal.more = !reveal.more))
-        .child(ui::text(label, TEXT_2XS_H, FontWeight::NORMAL))
-        .child(motion::animated(
-            "plan-limits-more-chevron",
-            if more { -motion::fold_angle(true) } else { 0. },
-            motion::LANE_FOLD,
-            {
-                let ink = t.text_tertiary;
-                move |turned| {
-                    ui::icon(Icon::Chevron, 10.)
-                        .text_color(ink)
-                        .with_transformation(Transformation::rotate(gpui_kit::Radians(turned)))
-                        .into_any_element()
-                }
-            },
-        ));
+    let start = match fold {
+        Fold::Everything => None,
+        Fold::Empty => Some(
+            words("plan-limits-add")
+                .gap(px(5.))
+                .aria_label(t!("Add an account"))
+                .clicks(add_account(view))
+                .child(ui::icon(Icon::Plus, 10.))
+                .child(ui::text(
+                    t!("Add an account"),
+                    TEXT_2XS_H,
+                    FontWeight::NORMAL,
+                )),
+        ),
+        Fold::Some { count, above } => {
+            let label = t!("{count} hidden", count = count);
+            let open = view.reveal.unfolded;
+            let chevron = motion::animated(
+                "plan-limits-hidden-chevron",
+                if open { -motion::fold_angle(true) } else { 0. },
+                motion::LANE_FOLD,
+                {
+                    let ink = t.text_tertiary;
+                    move |turned| {
+                        ui::icon(Icon::Chevron, 10.)
+                            .text_color(ink)
+                            .with_transformation(Transformation::rotate(gpui_kit::Radians(turned)))
+                            .into_any_element()
+                    }
+                },
+            );
+            Some(
+                words("plan-limits-hidden")
+                    .gap(px(3.))
+                    .aria_label(label.clone())
+                    .aria_expanded(open)
+                    .when_some(view.reveal.fold.as_ref(), |words, focus| {
+                        words.track_focus(&focus.clone().tab_index(0).tab_stop(true))
+                    })
+                    .clicks(view.set(move |reveal| {
+                        reveal.unfolded = !reveal.unfolded;
+                        if reveal.unfolded {
+                            bring_fold_up(&reveal.scroll, above, room);
+                        }
+                    }))
+                    .child(ui::text(label, TEXT_2XS_H, FontWeight::NORMAL))
+                    .child(chevron),
+            )
+        }
+    };
     div()
         .flex_none()
         .h(px(FOOT))
@@ -1637,7 +1902,7 @@ fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) ->
         .gap(px(2.))
         .border_t(theme::border())
         .border_color(t.border)
-        .when(!bare, |footer| footer.child(disclose))
+        .children(start)
         .child(div().flex_1())
         .child(refresh_button("refresh-limits", view, agents, cx))
         .child(
@@ -1650,6 +1915,22 @@ fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) ->
                 bench.open_settings(crate::settings::Page::Agents, window, cx);
             })),
         )
+}
+
+/// Scrolls the list so that the fold opening under its first `above` rows starts a third of the
+/// way down it, when the list is too long to show whole.
+fn bring_fold_up(scroll: &ScrollHandle, above: usize, room: gpui_kit::Pixels) {
+    let Some(last) = above
+        .checked_sub(1)
+        .and_then(|at| scroll.bounds_for_item(at))
+    else {
+        return;
+    };
+    let fold = last.bottom() - scroll.bounds().top();
+    let mut offset = scroll.offset();
+    // Drawing the list holds this to how far it can scroll.
+    offset.y = offset.y.min((room / 3. - fold).min(px(0.)));
+    scroll.set_offset(offset);
 }
 
 fn small_button(id: &'static str, icon: Icon, label: String) -> IconButton {
@@ -1718,32 +1999,65 @@ fn nothing_ink(shown: &Shown, t: &Tokens) -> (FontWeight, Hsla) {
 }
 
 /// An account with no limits to draw: why, and the way to sign in when that is it.
-fn other(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Stateful<Div> {
+fn other(view: &View, agent: &Agent, shown: &Shown, lot: Lot, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let row = one_line(format!("plan-limits-other-{}", shown.key(agent.provider)))
-        .child(mark(agent, shown, MARK, None, cx))
-        .child(who(shown, cx).flex_1());
+    let key = shown.key(agent.provider);
+    let group = SharedString::from(format!("plan-limits-row-{key}"));
     let state = |text: String, weight, ink| {
         ui::text(text, TEXT_3XS_H, weight)
             .flex_none()
             .text_color(ink)
     };
-    if shown.signed_out {
-        return row
-            .hover(|row| row.bg(t.surface_hover))
-            .clicks(sign_in(view, agent.provider, shown))
-            .child(state(
-                t!("Signed out").into(),
-                FontWeight::NORMAL,
-                t.text_tertiary,
-            ))
-            .child(state(t!("Sign in").into(), FontWeight::NORMAL, t.text_secondary).underline());
-    }
-    let (weight, ink) = nothing_ink(shown, t);
-    row.when_some(shown.no_limits_reason(), |row, reason| {
-        row.tooltip(ui::tooltip(reason))
+    let (why, weight, ink) = match shown.signed_out {
+        true => (
+            t!("Signed out").to_owned(),
+            FontWeight::NORMAL,
+            t.text_tertiary,
+        ),
+        false => {
+            let (weight, ink) = nothing_ink(shown, t);
+            (shown.nothing(), weight, ink)
+        }
+    };
+    let name = div()
+        .id(SharedString::from(format!("plan-limits-who-{key}")))
+        .flex_1()
+        .min_w_0()
+        .child(who(shown, lot.ink(t), cx))
+        .when_some(
+            shown.no_limits_reason().filter(|_| !shown.signed_out),
+            |name, reason| name.tooltip(ui::tooltip(reason)),
+        );
+    one_line(group.to_string())
+        .aria_label(format!("{}, {why}", shown.who.label()))
+        .test_support()
+        .group(group.clone())
+        .hover(|row| row.bg(t.surface_hover))
+        .child(mark(agent, shown, MARK, None, cx))
+        .child(name)
+        .when(shown.signed_out, |row| {
+            row.role(Role::Button)
+                .clicks(sign_in(view, agent.provider, shown))
+                .child(
+                    state(t!("Sign in").into(), FontWeight::NORMAL, t.text_secondary).underline(),
+                )
+        })
+        .child(corner(
+            view,
+            agent,
+            shown,
+            lot,
+            group,
+            Some(state(why, weight, ink).into_any_element()),
+        ))
+        .into_any_element()
+}
+
+/// Opens the settings that add an account.
+fn add_account<E>(view: &View) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    view.leaving(|bench, window, cx| {
+        bench.open_settings(crate::settings::Page::Agents, window, cx);
     })
-    .child(state(shown.nothing(), weight, ink))
 }
 
 fn add_row(view: &View, cx: &App) -> Stateful<Div> {
@@ -1751,9 +2065,7 @@ fn add_row(view: &View, cx: &App) -> Stateful<Div> {
     one_line("plan-limits-add".into())
         .text_color(t.text_tertiary)
         .hover(|row| row.bg(t.surface_hover).text_color(t.text_primary))
-        .clicks(view.leaving(|bench, window, cx| {
-            bench.open_settings(crate::settings::Page::Agents, window, cx);
-        }))
+        .clicks(add_account(view))
         .child(
             div()
                 .size(px(MARK))

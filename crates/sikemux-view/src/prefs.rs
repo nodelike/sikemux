@@ -111,6 +111,9 @@ pub struct Preferences {
     pub tab_rail_scope: TabRailScope,
     pub tab_rail_all_agents: bool,
     pub folded_rail_groups: Vec<String>,
+    /// The accounts Plan limits keeps in its fold and out of the rail. An account's id can be
+    /// someone else's on another computer, so each computer keeps its own.
+    pub hidden_limit_accounts: Vec<String>,
     pub project_sort: ProjectSort,
     pub recent_command_keys: Vec<String>,
     pub front_copies: BTreeMap<String, String>,
@@ -238,6 +241,7 @@ preference_changes! {
     TabRailScope tab_rail_scope: TabRailScope => Host,
     TabRailAllAgents tab_rail_all_agents: bool => Host,
     FoldedRailGroups folded_rail_groups: Vec<String> => Host,
+    HiddenLimitAccounts hidden_limit_accounts: Vec<String> => Host,
     ProjectSort project_sort: ProjectSort => Host,
     RecentCommandKeys recent_command_keys: Vec<String> => Host,
     FrontCopies front_copies: BTreeMap<String, String> => Host,
@@ -462,6 +466,7 @@ impl Default for Preferences {
             tab_rail_scope: TabRailScope::default(),
             tab_rail_all_agents: false,
             folded_rail_groups: vec!["settled".to_owned()],
+            hidden_limit_accounts: Vec::new(),
             project_sort: ProjectSort::default(),
             recent_command_keys: Vec::new(),
             front_copies: BTreeMap::new(),

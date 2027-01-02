@@ -5,9 +5,9 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, ClickEvent, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce, SharedString,
-    StatefulInteractiveElement, Styled, Transformation, Window,
+    div, px, relative, AnyElement, App, ClickEvent, ElementId, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce,
+    SharedString, StatefulInteractiveElement, Styled, Transformation, Window,
 };
 
 use super::{icon, kbd, text};
@@ -50,6 +50,8 @@ pub struct IconButton {
     bare: bool,
     radius: Option<Pixels>,
     label: SharedString,
+    tip: Option<SharedString>,
+    focus: Option<FocusHandle>,
     tip_beside: bool,
     tipped: bool,
     focusable: bool,
@@ -75,6 +77,8 @@ impl IconButton {
             bare: false,
             radius: None,
             label: label.into(),
+            tip: None,
+            focus: None,
             tip_beside: false,
             tipped: true,
             focusable: true,
@@ -84,6 +88,18 @@ impl IconButton {
 
     pub fn focusable(mut self, focusable: bool) -> Self {
         self.focusable = focusable;
+        self
+    }
+
+    /// Takes the keyboard through `focus`, for what draws differently while it is there.
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    /// What its tooltip says when its label says more, as which row it acts on.
+    pub fn tip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tip = Some(tip.into());
         self
     }
 
@@ -235,9 +251,11 @@ impl RenderOnce for IconButton {
         let glyph = icon(self.icon, self.glyph).text_color(ink);
         BaseButton::new(self.id.clone())
             .focusable(self.focusable)
+            .when_some(self.focus, |button, focus| button.track_focus(&focus))
             .group(GROUP)
             .when(self.tipped, |button| {
-                button.tooltip(super::tooltip_placed(self.label.clone(), self.tip_beside))
+                let tip = self.tip.unwrap_or_else(|| self.label.clone());
+                button.tooltip(super::tooltip_placed(tip, self.tip_beside))
             })
             .accessibility_label(self.label)
             .size(px(self.size))

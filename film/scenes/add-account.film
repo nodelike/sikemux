@@ -15,9 +15,6 @@ settle 15
 click "Plan limits"
 move 500,300
 settle 2
-click "More accounts"
-move 500,300
-settle 1
 snap add-account-limits-dark
 prefer themeId aura-day
 settle 2

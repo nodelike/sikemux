@@ -316,7 +316,12 @@ fn account_row(
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .child(accounts::who_line(&who, TEXT_XS, cx))
+        .child(accounts::who_line(
+            &who,
+            TEXT_XS,
+            Tokens::get(cx).text_primary,
+            cx,
+        ))
         .when(in_use, |label| label.child(ui::Tag::new(t!("In use"))));
     div()
         .flex()
@@ -529,7 +534,7 @@ fn screen(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Option<sign_
                             sign_in::choice(
                                 SharedString::from(format!("sign-in-again-{id}")),
                                 ui::mark(&profile.provider, 18., cx),
-                                accounts::who_line(&who, TEXT_SM, cx),
+                                accounts::who_line(&who, TEXT_SM, Tokens::get(cx).text_primary, cx),
                                 t!("Signed out"),
                                 cx,
                             )

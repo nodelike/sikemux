@@ -1,5 +1,5 @@
-# Plan limits from the rail's footer: the button at rest, the popover, the rest of the
-# accounts, an account's own page, and one with resets, a reset held back for five seconds.
+# Plan limits from the rail's footer: the button at rest, the popover, one account
+# hidden, an account's own page, and one with resets, a reset held back for five seconds.
 stage 1440 900
 window 1440 900
 replies plan-limits-chat.json
@@ -18,11 +18,14 @@ click "Plan limits"
 move 500,300
 settle 2
 snap plan-limits
-click "More accounts"
+click "Hide Edon · edo…a@gmail.com"
+move 500,300
+settle 1
+click "1 hidden"
 move 500,300
 settle 1
 snap plan-limits-more
-click "More accounts"
+click "1 hidden"
 click "stu…e@gmail.com"
 move 500,300
 settle 1

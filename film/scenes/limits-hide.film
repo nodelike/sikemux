@@ -1,0 +1,56 @@
+# Hiding accounts from Plan limits, dark: at rest, the eye in the tag's place, three hidden,
+# their fold open, and every account hidden, with the rail's LIMITS following.
+stage 1440 900
+window 1440 900
+replies plan-limits-chat.json
+prefer themeId aura-noir
+prefer tabRailAllAgents true
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+settle 6
+key cmd-w
+wait 1
+chat Vega claude claude-opus-5-5
+title "Move checkout onto payment intents"
+say "Move the checkout onto payment intents."
+limits plan-limits.json
+settle 15
+snap limits-hide-rail
+click "Plan limits"
+move 500,300
+settle 2
+snap limits-hide-rest
+move "Edon · edo…a@acme.dev"
+settle 1
+snap limits-hide-hover
+move "Hide Edon · edo…a@acme.dev"
+wait 1
+snap limits-hide-eye
+click "Hide stu…e@gmail.com"
+settle 1
+click "Hide Edon · edo…a@gmail.com"
+settle 1
+click "Hide Edon Berisha · edo…a@acme.dev"
+move 500,300
+settle 2
+snap limits-hide-folded
+click "3 hidden"
+move 500,300
+settle 1
+snap limits-hide-fold
+move "stu…e@gmail.com"
+settle 1
+snap limits-hide-fold-hover
+click "Hide Edon · edo…a@acme.dev"
+settle 1
+click "Hide Acme Studio · stu…o@acme.dev"
+settle 1
+click "Hide Acme Studio · stu…o@acme.dev"
+settle 1
+click "Hide edo…a@gmail.com"
+move 500,300
+settle 2
+snap limits-hide-all
+key escape
+settle 1
+snap limits-hide-all-rail
