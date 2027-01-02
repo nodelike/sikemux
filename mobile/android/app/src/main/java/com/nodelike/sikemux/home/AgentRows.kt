@@ -27,6 +27,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.NeedsYouDot
+import com.nodelike.sikemux.chat.TurnMark
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.ProjectPlace
 import com.nodelike.sikemux.core.RemoteAgent

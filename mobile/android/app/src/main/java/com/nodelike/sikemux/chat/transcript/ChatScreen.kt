@@ -20,6 +20,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
 import com.nodelike.sikemux.browser.rememberBrowserTabs
+import com.nodelike.sikemux.chat.dock.DockMoment
+import com.nodelike.sikemux.chat.dock.WorkTray
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.HostFiles
@@ -40,7 +42,7 @@ fun ChatScreen(
     navigation: ChatScreenNavigation = ChatScreenNavigation(),
     outbox: ChatOutboxOverlay = ChatOutboxOverlay(),
     permissionDockSlot: @Composable (ChatSessionState) -> Unit = {},
-    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable () -> Unit)?) -> Unit = { _, _, _ -> },
+    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable (DockMoment) -> Unit)?) -> Unit = { _, _, _ -> },
     initialFindQuery: String? = null,
     scrollToLatestTick: Int = 0,
     openRecentTick: Int = 0,
@@ -58,7 +60,6 @@ fun ChatScreen(
     val header = rememberHeaderInfo(hub, session, hostSnap, state, info)
 
     var menuOpen by remember { mutableStateOf(false) }
-    var liveSheetOpen by remember { mutableStateOf(false) }
     var recentSheetOpen by remember { mutableStateOf(false) }
     var findOpen by remember { mutableStateOf(false) }
     var revealRowId by remember { mutableStateOf<String?>(null) }
@@ -93,7 +94,7 @@ fun ChatScreen(
     val browserTabs = rememberBrowserTabs(hub, session.core, session.agentId, following = !header.watchOnly)
     val browserState by browserTabs.state.collectAsState()
     var browserOpen by remember { mutableStateOf(false) }
-    val liveWork = remember(state.rows) { LiveWork.from(state.rows) }
+    val work = rememberDockWork(session.agentId, view, state.rows)
     val showOffline = !hostSnap.isOpen && (phoneOffline || !hostSnap.quietReconnect)
     val isClosed = hostSnap.phase is HostPhase.Offline
     val closedProblem = (hostSnap.phase as? HostPhase.Offline)?.problem.orEmpty()
@@ -165,8 +166,26 @@ fun ChatScreen(
                 isClosed = isClosed,
                 closedProblem = closedProblem,
                 hostName = header.hostName,
-                provider = header.provider,
-                liveWork = liveWork,
+                workTray =
+                    if (work.any) {
+                        { moment ->
+                            WorkTray(
+                                work = work,
+                                acts =
+                                    dockActs(
+                                        hub,
+                                        session,
+                                        state,
+                                        header,
+                                        hostSnap.catalog,
+                                        navigation,
+                                    ) { openSubagent = it },
+                                moment = moment,
+                            )
+                        }
+                    } else {
+                        null
+                    },
                 findOpen = findOpen,
                 findState = findState,
                 findController = findController,
@@ -176,7 +195,6 @@ fun ChatScreen(
                     findController.close()
                     findOpen = false
                 },
-                onOpenLiveSheet = { liveSheetOpen = true },
                 permissionDockSlot = permissionDockSlot,
                 composerSlot = composerSlot,
                 phoneOffline = phoneOffline,
@@ -188,19 +206,12 @@ fun ChatScreen(
         session = session,
         state = state,
         header = header,
-        liveWork = liveWork,
         navigation = navigation,
         menuOpen = menuOpen,
-        liveSheetOpen = liveSheetOpen,
         recentSheetOpen = recentSheetOpen,
         onDismissMenu = { menuOpen = false },
         onOpenFind = { findOpen = true },
         onOpenRecent = { recentSheetOpen = true },
-        onDismissLive = { liveSheetOpen = false },
-        onOpenSubagent = { id ->
-            liveSheetOpen = false
-            openSubagent = id
-        },
         onDismissRecent = { recentSheetOpen = false },
     )
     openSubagent?.let { id ->

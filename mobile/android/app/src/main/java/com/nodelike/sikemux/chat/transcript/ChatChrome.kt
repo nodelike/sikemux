@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.dock.DockMoment
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.AgentNames
 import com.nodelike.sikemux.core.ChatAccounts
@@ -265,17 +266,15 @@ internal fun ChatBottomDock(
     isClosed: Boolean,
     closedProblem: String,
     hostName: String,
-    provider: String,
-    liveWork: LiveWork,
+    workTray: (@Composable (DockMoment) -> Unit)?,
     findOpen: Boolean,
     findState: FindUiState,
     findController: ChatFindController,
     onRetryHost: () -> Unit,
     onDismissNotice: () -> Unit,
     onCloseFind: () -> Unit,
-    onOpenLiveSheet: () -> Unit,
     permissionDockSlot: @Composable (ChatSessionState) -> Unit,
-    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable () -> Unit)?) -> Unit,
+    composerSlot: @Composable (ChatSessionState, Boolean, (@Composable (DockMoment) -> Unit)?) -> Unit,
     phoneOffline: Boolean = false,
 ) {
     if (showOffline) {
@@ -300,13 +299,7 @@ internal fun ChatBottomDock(
         )
     } else {
         permissionDockSlot(state)
-        val liveStrip: (@Composable () -> Unit)? =
-            if (liveWork.any) {
-                { LiveStripBar(work = liveWork, provider = provider, onOpen = onOpenLiveSheet) }
-            } else {
-                null
-            }
-        composerSlot(state, showOffline, liveStrip)
+        composerSlot(state, showOffline, workTray)
     }
 }
 

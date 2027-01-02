@@ -1,4 +1,4 @@
-package com.nodelike.sikemux.home
+package com.nodelike.sikemux.chat
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -126,7 +126,7 @@ fun TurnMark(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val share = if (turn.state == TurnPhase.WAITING) ringShare(turn.wait, nowMs) else null
-    val time = rowMinutes(turn, nowMs)
+    val time = turnMinutes(turn, nowMs)
     val tint =
         when {
             turn.state == TurnPhase.NEEDS_YOU -> palette.warn
@@ -175,7 +175,7 @@ private fun ringShare(
     return min(1f, max(0f, (nowMs - wait.startedAt).toFloat() / expected.toFloat()))
 }
 
-private fun rowMinutes(
+internal fun turnMinutes(
     turn: TurnState,
     nowMs: Long,
 ): String? =

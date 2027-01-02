@@ -70,8 +70,8 @@ internal fun ComposerBox(
     val dictation = dictationIn(target)
     Column(modifier.fillMaxWidth()) {
         ComposerVoiceBanner(target)
-        above()
         if (dictation != null && promises) DictationPromise(dictation)
+        above()
         ComposerCard(
             focused = focused,
             borderColor = if (dictation != null) SikemuxTheme.palette.borderStrong else edge,

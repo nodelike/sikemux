@@ -7,7 +7,7 @@ import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.normalized
 
 // The line over a turn's running work: what the agent does now and since when the turn runs. It stands on the row at
-// `start`, the one its settled line will stand on.
+// `start`, the one its settled line will stand on. `calls` are what it folds, and `peek` the newest thought.
 @Immutable
 data class LiveLine(
     val start: Int = 0,
@@ -15,6 +15,8 @@ data class LiveLine(
     val sinceMs: Long? = null,
     val peek: String? = null,
     val open: Boolean = false,
+    val calls: List<ChatPart.Tool> = emptyList(),
+    val thinking: Boolean = false,
 )
 
 internal object ChatDetailFolding {
@@ -84,7 +86,16 @@ internal object ChatDetailFolding {
     ): LiveLine? {
         if (detail.normalized() != ChatDetail.QUIET || !hasLiveWork(rows)) return null
         val start = liveTurnStart(rows) ?: return null
-        return LiveLine(start, doing, sinceMs, liveThoughtPeek(rows, start), open)
+        val work = rows.messages.subList(start, rows.messages.size).flatMap { it.parts }
+        return LiveLine(
+            start = start,
+            doing = doing,
+            sinceMs = sinceMs,
+            peek = liveThoughtPeek(rows, start),
+            open = open,
+            calls = work.filterIsInstance<ChatPart.Tool>().filter(::partTuckedWhileLive),
+            thinking = work.lastOrNull() is ChatPart.Thought,
+        )
     }
 
     // A thought's words without the marks markdown sets them in.

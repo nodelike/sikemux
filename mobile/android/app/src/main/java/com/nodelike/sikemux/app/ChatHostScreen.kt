@@ -195,6 +195,9 @@ internal fun ChatHostScreen(
             ChatScreenNavigation(
                 onBack = onBack,
                 onOpenAgent = { nextId -> container.router.push(Route.Chat(core, nextId)) },
+                onOpenTeammate = { mate ->
+                    container.router.push(Route.Chat(mate.hostId ?: core, mate.agentId))
+                },
                 onOpenArtifact = { pageId, title -> container.router.push(Route.Artifact(core, pageId, title)) },
                 onOpenUrl = { url -> openExternalUrl(context, url) },
                 onOpenAway = if (shownAgent != null) ({ awaySheetOpen = true }) else null,
@@ -219,7 +222,7 @@ internal fun ChatHostScreen(
         scrollToLatestTick = scrollToLatestTick,
         openRecentTick = openRecentTick,
         detail = chatDetail,
-        composerSlot = { _, _, liveStrip ->
+        composerSlot = { _, _, workTray ->
             ChatComposerArea(
                 core = core,
                 container = container,
@@ -229,7 +232,7 @@ internal fun ChatHostScreen(
                 focus = focus,
                 openCalls = openCalls,
                 askerFaceOf = askerFaceOf,
-                liveStrip = liveStrip,
+                workTray = workTray,
                 onSent = { scrollToLatestTick += 1 },
                 onRecent = if (hasRecent) ({ openRecentTick += 1 }) else null,
             )

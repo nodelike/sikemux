@@ -32,6 +32,8 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.NeedsYouDot
+import com.nodelike.sikemux.chat.TurnMark
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostCalls

@@ -5,8 +5,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -26,6 +29,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.dock.DockFrame
+import com.nodelike.sikemux.chat.dock.DockMoment
+import com.nodelike.sikemux.chat.dock.DockPart
 import com.nodelike.sikemux.core.CatalogAgent
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.LIMITS
@@ -66,8 +72,8 @@ data class ComposerChat(
 class ComposerSlots(
     // The chat's calls waiting on the person, docked above the composer while no permission is.
     val calls: (@Composable () -> Unit)? = null,
-    // What is still going, on the composer's top edge while nothing more urgent is.
-    val strip: (@Composable () -> Unit)? = null,
+    // What is going on around the chat, docked under those.
+    val tray: (@Composable (DockMoment) -> Unit)? = null,
     // Where the chat runs, said quietly under the box.
     val place: (@Composable () -> Unit)? = null,
     // Pulling an empty composer up opens what was sent before; absent when nothing was.
@@ -89,10 +95,7 @@ fun Composer(
 ) {
     Column(modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, top = SikemuxSpace.s2, bottom = 6.dp)) {
         if (chat.watchOnly) {
-            if (!PermissionBanner(session, chat)) {
-                slots.calls?.invoke()
-                slots.strip?.invoke()
-            }
+            ComposerDock(session, slots)
             Watching()
         } else {
             Writing(session, mentions, chat, focus, onSent, slots, hostFiles)
@@ -101,21 +104,32 @@ fun Composer(
     }
 }
 
+// One dock on the composer's top edge: the permission or else the calls, then what is going on. Under the keyboard a
+// permission keeps it to itself.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PermissionBanner(
+private fun ComposerDock(
     session: ComposerSession,
-    chat: ComposerChat,
-): Boolean {
+    slots: ComposerSlots,
+    covered: Boolean = false,
+) {
     val requests = session.permissions
-    if (requests.isEmpty()) return false
-    PermissionDock(
-        requests = requests,
-        agentLabel = AgentLooks.label(chat.catalog, chat.provider),
-        answering = session.answering,
-        onAnswer = { requestId, optionId -> session.answer(requestId, optionId) },
-        modifier = Modifier.padding(bottom = SikemuxSpace.s2),
-    )
-    return true
+    val asked = requests.isNotEmpty()
+    val calls = slots.calls.takeIf { !asked && !covered }
+    val tray = slots.tray.takeIf { !covered && !(asked && WindowInsets.isImeVisible) }
+    val parts =
+        buildList {
+            if (asked) {
+                add(
+                    DockPart("permission") {
+                        PermissionDock(requests, session.answering, onAnswer = session::answer)
+                    },
+                )
+            }
+            calls?.let { add(DockPart("calls", it)) }
+            tray?.let { add(DockPart("work") { it(DockMoment(permission = asked, calls = calls != null)) }) }
+        }
+    DockFrame(parts)
 }
 
 @Composable
@@ -160,8 +174,6 @@ private fun Writing(
     val empty by remember(draft) { derivedStateOf { draft.text.isEmpty() } }
 
     val target = remember(session) { DictationTarget.chat(session.core, session.agentId) }
-    val hasPermissions = PermissionBanner(session, chat)
-    if (!hasPermissions) slots.calls?.invoke()
     val menus = Menus(session, mentions)
     val onRecent by rememberUpdatedState(slots.onRecent)
     ComposerBox(
@@ -185,7 +197,7 @@ private fun Writing(
         promises = true,
         above = {
             session.notice?.let { Notice(it) }
-            if (!hasPermissions && !menus) slots.strip?.invoke()
+            ComposerDock(session, slots, covered = menus)
         },
         middle = {
             ChatPickers(session, chat) {

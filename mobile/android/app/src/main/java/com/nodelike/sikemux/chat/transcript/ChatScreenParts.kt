@@ -9,6 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import com.nodelike.sikemux.chat.dock.Teammate
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.AgentNames
 import com.nodelike.sikemux.core.ChatInfo
@@ -35,6 +36,7 @@ data class ChatOutboxOverlay(
 data class ChatScreenNavigation(
     val onBack: () -> Unit = {},
     val onOpenAgent: (String) -> Unit = {},
+    val onOpenTeammate: (Teammate) -> Unit = {},
     val onOpenArtifact: (String, String) -> Unit = { _, _ -> },
     val onOpenUrl: (String) -> Unit = {},
     val onOpenAway: (() -> Unit)? = null,
@@ -209,20 +211,15 @@ internal fun ChatScreenSheets(
     session: ChatSession,
     state: ChatSessionState,
     header: ChatScreenHeaderInfo,
-    liveWork: LiveWork,
     navigation: ChatScreenNavigation,
     menuOpen: Boolean,
-    liveSheetOpen: Boolean,
     recentSheetOpen: Boolean,
     onDismissMenu: () -> Unit,
     onOpenFind: () -> Unit,
     onOpenRecent: () -> Unit,
-    onDismissLive: () -> Unit,
-    onOpenSubagent: (String) -> Unit,
     onDismissRecent: () -> Unit,
 ) {
     val context = LocalContext.current
-    val steerable = state.rows.head.capabilities.steering == true && state.rows.running && !header.watchOnly
     if (menuOpen) {
         val prompts = session.recentPrompts()
         val showRecent = !header.watchOnly && prompts.isNotEmpty() && navigation.onPickRecentPrompt != null
@@ -236,21 +233,6 @@ internal fun ChatScreenSheets(
             onCopyLink = { copyToClipboard(context, session.shareLink(), label = "Chat link") },
             onStopChat = if (!header.watchOnly && state.attached == ChatAttached.Live) session::stopChat else null,
             onStopped = navigation.onBack,
-        )
-    }
-    if (liveSheetOpen) {
-        LiveSheetDialog(
-            work = liveWork,
-            provider = header.provider,
-            steerable = steerable,
-            canAct = !header.watchOnly,
-            stoppingTasks = state.stoppingTasks,
-            onDismiss = onDismissLive,
-            onDropHandoff = session::dropHandoff,
-            onStopTask = session::stopTask,
-            onOpenSubagent = onOpenSubagent,
-            onSteerQueued = session::steerQueued,
-            onDropQueued = session::dropQueued,
         )
     }
     if (recentSheetOpen && navigation.onPickRecentPrompt != null) {

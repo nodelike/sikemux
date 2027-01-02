@@ -173,18 +173,19 @@ internal fun WakeBody(
 // One call as a line, opening onto what it has to show. A wake says it in the core's words for it; elsewhere it goes
 // by its own.
 @Composable
-private fun TraceCallRow(
+internal fun TraceCallRow(
     part: ChatPart.Tool,
     scope: TraceScope,
     modifier: Modifier = Modifier,
     wake: WakeEntry.Tool? = null,
+    opens: Boolean = part.hasDetail,
 ) {
     val palette = SikemuxTheme.palette
     val ctx = scope.ctx
     val tool = part.tool
     val row = tool.row
     val foldKey = FoldKeys.call(tool.toolCallId)
-    val open = part.hasDetail && ctx.isFoldOpen(foldKey, false)
+    val open = opens && ctx.isFoldOpen(foldKey, false)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val (icon, tint) = toolVisual(tool, palette)
@@ -198,7 +199,7 @@ private fun TraceCallRow(
             listOfNotNull(kind, "$verb ${row.target}".trim(), end).joinToString(", ")
         }
     val tap =
-        if (part.hasDetail) {
+        if (opens) {
             Modifier
                 .pressFill(pressed, palette.active, radius = 5.dp)
                 .clickable(interactionSource = interaction, indication = null, role = Role.Button) {

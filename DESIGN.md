@@ -219,6 +219,9 @@ made for other apps.
   lasts for good, and is ink-filled as Send is, on the top request only. The other ways to say
   yes are quietly filled and no is bare. When they don't fit on one row they are full-width lines,
   names at the left, the main one on top.
+- On phones a permission is always the same three lines: the shield and title with `‹ 1 of 2 ›` at
+  the right, the command on one line that scrolls sideways and fades at the edge with more, then
+  `No` and `Yes` at the right. The agent's other answers sit behind `…`, in its own words.
 - When the requests are too tall for the pane they alone scroll, down to one line, and the bar
   shows while part of one is out of sight; questions, queued messages and the message box stay
   put. Only a pane too short for that line cuts the message box. A sheet under 160 wide halves
@@ -385,6 +388,7 @@ made for other apps.
   the reply grows into the window's room; what a short one leaves folds once as the turn
   ends. Under reduced motion the lines snap, at most once every 0.8 s, and behind another app
   they land as they come. Caught up, shut away or out of sight, it draws no frames.
+- On phones the live window grows to 100 tall, about three rows.
 - The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
   stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
   left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on
@@ -456,6 +460,9 @@ made for other apps.
   waiting, and failed or finished unseen, four before `{count} more`. Each is a 30 tall row: face,
   `@Name`, what it does or asks, time, state mark, chevron. A press opens its chat. With none
   left the part is gone.
+- On phones the dock has 36 tall rows and shows a permission, else the asks, then one open list
+  over one line of counts, 48 tall. A press on a count opens its list in place of the other. The
+  keyboard folds the lists, and beside a permission it hides them and the counts.
 - What a project can run is a Command, never a task or process: the desk's `+` lists them by name
   under Commands, one that runs with the live dot, whose click shows its terminal. The Playbook's
   Settings adds, changes and stops them.

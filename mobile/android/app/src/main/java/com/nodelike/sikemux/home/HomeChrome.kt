@@ -11,11 +11,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,28 +18,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import kotlinx.coroutines.delay
-
-@Composable
-fun rememberMinuteClockMs(): Long {
-    val active = LocalAnimationsActive.current
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(active) {
-        if (!active) return@LaunchedEffect
-        nowMs = System.currentTimeMillis()
-        while (true) {
-            val current = System.currentTimeMillis()
-            val remainder = 60_000L - (current % 60_000L)
-            delay(remainder.coerceAtLeast(1_000L))
-            nowMs = System.currentTimeMillis()
-        }
-    }
-    return nowMs
-}
 
 @Composable
 fun HomeEmptyState(

@@ -5,8 +5,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,9 +13,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -26,7 +26,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
@@ -35,20 +34,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.chat.dock.DOCK_ROW
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.fadeScrollEdges
 import com.nodelike.sikemux.haptics.Haptics
 
-private val CARD_SHAPE = RoundedCornerShape(SikemuxRadius.card)
-private val ROW_MIN_HEIGHT = 40.dp
+private val LIST_ROOM = DOCK_ROW * 4.5f
 
+// A part of the dock above a chat's composer: one line, or a line that opens to them all.
 @Composable
 fun CallRows(
     calls: List<PersonCall>,
@@ -61,20 +60,13 @@ fun CallRows(
     val ordered = remember(calls) { calls.sortedByDescending { it.raisedAt } }
     var expanded by remember { mutableStateOf(false) }
 
-    Column(
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .clip(CARD_SHAPE)
-                .background(palette.raised)
-                .border(1.dp, palette.border, CARD_SHAPE),
-    ) {
+    Column(modifier = modifier.fillMaxWidth()) {
         if (ordered.size == 1) {
             CallRowItem(
                 call = ordered.first(),
                 lead = {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(14.dp)) {
-                        BrandMark(PhoneIcons.Bell, size = 13.dp, tint = palette.warn)
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(16.dp)) {
+                        BrandMark(PhoneIcons.Bell, size = 14.dp, tint = palette.warn)
                     }
                 },
                 onClick = {
@@ -98,13 +90,20 @@ fun CallRows(
                 enter = expandVertically() + fadeIn(),
                 exit = shrinkVertically() + fadeOut(),
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                val scroll = rememberScrollState()
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = LIST_ROOM)
+                            .fadeScrollEdges(scroll)
+                            .verticalScroll(scroll),
+                ) {
                     ordered.forEach { call ->
-                        Hairline(color = palette.border)
                         CallRowItem(
                             call = call,
                             lead = {
-                                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(14.dp)) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.size(16.dp)) {
                                     AskerMark(
                                         asker = call.asker,
                                         face = faceOf(call.asker.agentId),
@@ -135,22 +134,17 @@ private fun CallFoldHeader(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = ROW_MIN_HEIGHT)
+                .defaultMinSize(minHeight = DOCK_ROW)
                 .clickable(role = Role.Button, onClick = onToggle)
-                .padding(
-                    start = SikemuxSpace.s3,
-                    end = SikemuxSpace.s2h,
-                    top = SikemuxSpace.s2,
-                    bottom = SikemuxSpace.s2,
-                ),
+                .padding(horizontal = SikemuxSpace.s3),
     ) {
-        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(14.dp)) {
-            BrandMark(PhoneIcons.Bell, size = 13.dp, tint = palette.warn)
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(16.dp)) {
+            BrandMark(PhoneIcons.Bell, size = 14.dp, tint = palette.warn)
         }
         if (expanded) {
             Text(
@@ -203,19 +197,14 @@ private fun CallRowItem(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     Row(
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
         verticalAlignment = Alignment.CenterVertically,
         modifier =
             Modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = ROW_MIN_HEIGHT)
+                .defaultMinSize(minHeight = DOCK_ROW)
                 .clickable(role = Role.Button, onClick = onClick)
-                .padding(
-                    start = SikemuxSpace.s3,
-                    end = SikemuxSpace.s2h,
-                    top = SikemuxSpace.s2,
-                    bottom = SikemuxSpace.s2,
-                ),
+                .padding(horizontal = SikemuxSpace.s3),
     ) {
         lead()
         Text(

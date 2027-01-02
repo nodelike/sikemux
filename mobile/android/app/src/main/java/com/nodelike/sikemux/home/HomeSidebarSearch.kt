@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.chat.TurnMark
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.core.problemOf
