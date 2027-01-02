@@ -963,11 +963,13 @@ impl Workbench {
         self.show_desk_kind(agent, DeskKind::Tasks, cx);
     }
 
-    /// Whether Work is in sight on the desk of the chat in front.
+    /// Whether the desk of the chat in front shows Work, or something a Work there opened.
     pub(crate) fn work_in_front(&self, cx: &App) -> bool {
         self.screen().is_none()
             && self.front_agent().is_some_and(|(_, _, agent)| {
-                self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
+                let in_work = self.stored_desk_kind(&agent, cx) == DeskKind::Tasks
+                    || self.came_from_work(&agent, cx);
+                in_work
                     && (self.home_of(&agent))
                         .and_then(|(_, view)| desk_place_in(view, &agent))
                         .is_some_and(|(_, _, desk)| !self.panes.shutting(&desk))

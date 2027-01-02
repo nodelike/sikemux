@@ -99,6 +99,13 @@ impl Workbench {
         self.way_back_at(agent, cx).map(|(_, spot)| spot)
     }
 
+    /// Whether a Work led to what `agent`'s desk shows, straight or through its ask.
+    pub(super) fn came_from_work(&self, agent: &str, cx: &App) -> bool {
+        (self.desks.read(cx).trails.get(agent))
+            .and_then(|trail| trail.first())
+            .is_some_and(|spot| matches!(spot, Spot::Work(_)))
+    }
+
     /// The way back from the desk in sight, for the window's own Back.
     pub(crate) fn desk_to_step_back(&self, cx: &App) -> Option<String> {
         if self.screen().is_some() {
