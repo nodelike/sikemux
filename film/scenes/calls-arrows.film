@@ -35,19 +35,20 @@ settle 1
 key s
 settle 9
 snap calls-arrows-two-first
-key cmd-k
-settle 2
-snap calls-arrows-two-first-alone
 click "Next ask"
 move 900,700 0.3
 settle 2
-snap calls-arrows-two-last-alone
+snap calls-arrows-two-last
 key cmd-k
 settle 2
-snap calls-arrows-two-last
+snap calls-arrows-two-last-alone
+click "Previous ask"
+move 900,700 0.3
+settle 2
+snap calls-arrows-two-first-alone
 key s
 settle 9
-snap calls-arrows-one
+snap calls-arrows-one-alone
 key cmd-k
 settle 2
-snap calls-arrows-one-alone
+snap calls-arrows-one
