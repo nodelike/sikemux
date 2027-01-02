@@ -12,7 +12,7 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, cloud, dedupe, on_mod, park, push_reminders, rundeck, Due, Firing, FiringGuard, Late,
+    check, cloud, dedupe, park, push_reminders, rundeck, Due, Firing, FiringGuard, Late,
     ReplicatedTrigger, Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
@@ -232,7 +232,6 @@ impl Triggers {
         let saved: Saved = kept.load();
         let mirrored_kept = Kept::new(data_dir, MIRRORED_FILE);
         let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
-        let watched = Mutex::new(on_mod::watched(&saved));
         let parked = Mutex::new(park::index(&saved));
         let mail_state = super::mail::MailTriggerStore::new(data_dir);
         let dedupe = dedupe::DedupeStore::new(data_dir);
@@ -245,8 +244,6 @@ impl Triggers {
             mail_wake: Arc::new(tokio::sync::Notify::new()),
             mail_state,
             dedupe,
-            watched,
-            gathering: Mutex::default(),
             parked,
             ci_looking: Mutex::default(),
             ci_recently_fired: Mutex::default(),
@@ -374,7 +371,6 @@ impl Triggers {
                     | TriggerWhen::Daily { .. } => trigger.next_at.is_some(),
                     TriggerWhen::Ci { .. }
                     | TriggerWhen::Webhook { .. }
-                    | TriggerWhen::Mod { .. }
                     | TriggerWhen::Mail { .. } => true,
                 }
             });
@@ -575,7 +571,6 @@ impl Triggers {
         let mut state = self.state.locked();
         let out = change(&mut state);
         self.kept.save(&*state);
-        *self.watched.locked() = on_mod::watched(&state);
         *self.parked.locked() = park::index(&state);
         drop(state);
         self.wake.now();
@@ -697,7 +692,6 @@ impl Triggers {
         }
         if changed {
             self.kept.save(&*state);
-            *self.watched.locked() = on_mod::watched(&state);
             *self.parked.locked() = park::index(&state);
         }
         let next = state

@@ -19,8 +19,8 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, cloud, mail, on_mod, park, push_reminders, rundeck, webhook_filter, FiringGuard,
-    Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
+    check, ci, cloud, mail, park, push_reminders, rundeck, webhook_filter, FiringGuard, Trigger,
+    MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
     MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
 
@@ -152,28 +152,9 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
         Some(_) => return Err("check must be a shell command".into()),
     };
-    let watch = match params.get("mod") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(on)) => {
-            if ci.is_some()
-                || park.is_some()
-                || given(params, "webhook")
-                || given(params, "check")
-                || TIMES.iter().any(|key| given(params, key))
-            {
-                return Err("A mod trigger fires when a document in its collection is added or changed, so give it no time, ci, process, agent, check or webhook".into());
-            }
-            Some(on_mod::Watch::asked(core, on.trim(), params.get("where"))?)
-        }
-        Some(_) => {
-            return Err(
-                "mod must be a mod's id and one of its collections, such as posts/drafts".into(),
-            )
-        }
-    };
     let is_webhook = matches!(params.get("webhook"), Some(Value::Bool(true)));
-    if watch.is_none() && !is_webhook && given(params, "where") {
-        return Err("where goes with mod or webhook".into());
+    if !is_webhook && given(params, "where") {
+        return Err("where goes with webhook".into());
     }
     let mail_watch = match params.get("mail") {
         None | Some(Value::Null) => None,
@@ -181,12 +162,11 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             if ci.is_some()
                 || park.is_some()
                 || rundeck.is_some()
-                || watch.is_some()
                 || given(params, "webhook")
                 || given(params, "check")
                 || TIMES.iter().any(|key| given(params, key))
             {
-                return Err("A mail trigger fires when a matching email arrives, so give it no time, ci, process, agent, rundeck, mod, check or webhook".into());
+                return Err("A mail trigger fires when a matching email arrives, so give it no time, ci, process, agent, rundeck, check or webhook".into());
             }
             Some(mail::MailWatch::from_params(core, spec_val)?)
         }
@@ -202,10 +182,6 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
                 .map(|m| (m.account_alias.clone(), m.summary()))
                 .unwrap_or_default();
             (TriggerWhen::Mail { account, summary }, None, None)
-        }
-        _ if watch.is_some() => {
-            let on = watch.as_ref().map(on_mod::Watch::on).unwrap_or_default();
-            (TriggerWhen::Mod { on }, None, None)
         }
         _ if park.is_some() => {
             let at = park.as_ref().map_or(now, |(_, _, at)| *at);
@@ -303,7 +279,6 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             park: park.clone().map(|(park, _, _)| park),
             rundeck: rundeck.clone().map(|(run, _)| run),
             check,
-            watch: watch.clone(),
             mail: mail_watch.clone(),
             external_request: None,
             webhook_filter: webhook_filter.clone(),
@@ -363,12 +338,6 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     match (&trigger.when, next_at) {
         (TriggerWhen::Ci { on }, _) => {
             answer.insert("note".into(), format!("Once CI on {on} ends, {what} It says how CI went, so end your turn now rather than waiting or polling.").into());
-        }
-        (TriggerWhen::Mod { on }, _) => {
-            answer.insert("note".into(), format!("Each time anyone but you adds or changes documents in {on}{}, {what} The documents are named, a few seconds of changes at once; read them with mod_read.", match watch.as_ref().is_some_and(on_mod::Watch::filtered) {
-                true => " that match where",
-                false => "",
-            }).into());
         }
         (TriggerWhen::Webhook { url }, _) => {
             answer.insert("url".into(), url.clone().into());
@@ -490,7 +459,6 @@ pub(crate) async fn add_own(
             park: None,
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: None,
             webhook_filter: None,
@@ -580,7 +548,6 @@ pub(crate) fn schedule_wait_chaser(
             park: None,
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: None,
             webhook_filter: None,
@@ -748,7 +715,6 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                 .webhook_filter
                 .as_ref()
                 .map(webhook_filter::WebhookFilter::to_value)
-                .or_else(|| trigger.watch.as_ref().and_then(on_mod::Watch::where_value))
             {
                 if let Some(map) = obj.as_object_mut() {
                     map.insert("where".into(), where_value);
@@ -893,7 +859,6 @@ pub(crate) fn add_external_request_watch(
             park: None,
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: Some(watch),
             webhook_filter: None,

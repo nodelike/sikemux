@@ -20,7 +20,7 @@ use super::super::workspace::HeldChat;
 use super::super::Core;
 use super::api::unhook;
 use super::{
-    check, ci, on_mod, push_reminders, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger,
+    check, ci, push_reminders, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger,
     MAX_HELD_REQUESTS,
 };
 
@@ -30,7 +30,6 @@ pub(crate) fn next_after(when: &TriggerWhen, due: u64, now: u64) -> Option<u64> 
         TriggerWhen::Once { .. }
         | TriggerWhen::Webhook { .. }
         | TriggerWhen::Ci { .. }
-        | TriggerWhen::Mod { .. }
         | TriggerWhen::Mail { .. } => None,
         TriggerWhen::Every { seconds } => {
             let step = seconds * 1000;
@@ -110,9 +109,6 @@ pub(crate) fn resume(core: &Arc<Core>) {
                 }
             }));
             resumed.push(trigger.clone());
-            if trigger.watch.is_some() {
-                return true;
-            }
             if trigger.ci.is_some() || trigger.rundeck.is_some() {
                 trigger.next_at = Some(now);
                 return true;
@@ -146,11 +142,6 @@ pub(crate) fn resume(core: &Arc<Core>) {
     }
     if resumed.iter().any(|trigger| trigger.park.is_some()) {
         core.harness().changed();
-    }
-    for trigger in &resumed {
-        if trigger.watch.as_ref().is_some_and(on_mod::Watch::waiting) {
-            on_mod::gather(core, trigger.id);
-        }
     }
     for firing in missed {
         if let Some(Late::ChatClosed(due)) = firing.late {
@@ -515,9 +506,6 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         (false, Some(_)) => {
             format!("It fires on each request to its address; {cancel_hint} stops it.")
         }
-        (false, None) if trigger.watch.is_some() => {
-            format!("It fires again on the next changes; {cancel_hint} stops it.")
-        }
         (false, None) => core
             .triggers()
             .shown(&trigger.agent_id)
@@ -541,7 +529,6 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
     let coalesce = (matches!(trigger.when, TriggerWhen::Every { .. })
         && firing.request.is_none()
         && trigger.check.is_none()
-        && trigger.watch.is_none()
         && trigger.mail.is_none()
         && trigger.ci.is_none()
         && trigger.park.is_none()
@@ -1331,7 +1318,6 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
                 ci,
                 rundeck: trigger.rundeck.clone(),
                 check,
-                watch: trigger.watch.clone(),
                 mail: trigger.mail.clone(),
                 external_request: trigger.external_request.clone(),
                 webhook_filter: trigger.webhook_filter.clone(),
@@ -1423,7 +1409,6 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 park: None,
                 rundeck: item.rundeck,
                 check: item.check,
-                watch: item.watch,
                 mail: item.mail,
                 external_request: item.external_request,
                 webhook_filter: item.webhook_filter,
@@ -1498,7 +1483,6 @@ pub(crate) fn stood_down(
                     ci: trigger.ci,
                     rundeck: trigger.rundeck,
                     check: trigger.check,
-                    watch: trigger.watch,
                     mail: trigger.mail,
                     external_request: trigger.external_request,
                     webhook_filter: trigger.webhook_filter,
@@ -1550,7 +1534,6 @@ mod tests {
             park: None,
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: None,
             webhook_filter: None,

@@ -98,13 +98,6 @@ pub struct MovePane {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeskModParams {
-    pub agent: String,
-    pub id: String,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OpenDeskTerminalParams {
     pub agent: String,
 }

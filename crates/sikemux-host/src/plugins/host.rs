@@ -122,7 +122,6 @@ impl PluginHost {
             "microsoft",
             "m365",
             "web",
-            "mod",
             "page",
             "vault",
             "git",

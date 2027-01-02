@@ -767,7 +767,6 @@ fn trigger_schedule_parts(trigger: &Trigger) -> (TriggerKind, TriggerScheduleSpe
             },
         ),
         TriggerWhen::Webhook { .. } => (TriggerKind::Webhook, empty),
-        TriggerWhen::Mod { .. } => (TriggerKind::Mod, empty),
         TriggerWhen::Mail { .. } => (TriggerKind::Mail, empty),
         TriggerWhen::Ci { .. } => (TriggerKind::Ci, empty),
     }
@@ -1405,7 +1404,6 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
         park: None,
         rundeck: None,
         check: None,
-        watch: None,
         mail: None,
         external_request: None,
         webhook_filter: None,

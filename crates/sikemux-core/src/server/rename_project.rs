@@ -564,8 +564,6 @@ async fn rename_now(
         .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);
     core.pictures()
         .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);
-    core.mods()
-        .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);
     core.hosts()
         .team
         .rename_project(&old_path, &new_path, &old_worktrees, &new_worktrees);

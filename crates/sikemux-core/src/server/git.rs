@@ -24,7 +24,7 @@ use sikemux_view::workspace::{ProjectCodeHost, ProjectGit, ProjectPull, PullChec
 use super::changed::Topic;
 use crate::git::{blame, changes, commit, remote, revisions, status, watch, worktree};
 
-use super::access::{Needs, Peer, Program};
+use super::access::{Needs, Peer};
 use super::calls::Row;
 use super::{Core, CoreResult};
 
@@ -56,11 +56,6 @@ macro_rules! methods {
     };
     (@call $run:path, $core:ident, (core), $($arg:ident),*) => { $run($core, $($arg),*) };
     (@call $run:path, $core:ident, (), $($arg:ident),*) => { $run($($arg),*) };
-}
-
-/// Whether `method` only reads, which any program, a mod among them, may do.
-pub(super) fn reads(method: &str) -> bool {
-    row(method).is_some_and(|row| matches!(row.program, Program::Anyone))
 }
 
 /// Refuses a device a repository outside the workspace's projects or attached repos.

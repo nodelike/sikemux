@@ -559,7 +559,6 @@ pub enum TriggerWhen {
     Daily { minute: u32, weekdays: Vec<u8> },
     Webhook { url: String },
     Ci { on: String },
-    Mod { on: String },
     Mail { account: String, summary: String },
 }
 

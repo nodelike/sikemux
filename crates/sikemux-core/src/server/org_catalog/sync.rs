@@ -3518,7 +3518,6 @@ fn absorb_repo_into_project(core: &Core, absorbed: &AbsorbedRepo) -> CoreResult<
     core.person_calls()
         .move_project(&moving, &mut Items::default());
     now::move_project(core, &moving, &mut Items::default());
-    core.mods().move_project(&moving, &mut Items::default());
     core.hosts()
         .team
         .move_project(&moving, &mut Items::default());

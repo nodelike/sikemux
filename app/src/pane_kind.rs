@@ -98,7 +98,7 @@ pub fn listed_on(page: TabRailPage) -> Option<PaneKind> {
         TabRailPage::Agents => PaneKind::Agent,
         TabRailPage::Terminals => PaneKind::Terminal,
         TabRailPage::Files => PaneKind::Files,
-        TabRailPage::Pages | TabRailPage::Mods => return None,
+        TabRailPage::Pages => return None,
     })
 }
 

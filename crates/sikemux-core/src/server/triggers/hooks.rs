@@ -47,7 +47,6 @@ pub(crate) fn park_in_line(
             park: Some(park),
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: None,
             webhook_filter: None,
@@ -101,7 +100,6 @@ pub(crate) fn park_for_thing(
             park: Some(park),
             rundeck: None,
             check: None,
-            watch: None,
             mail: None,
             external_request: None,
             webhook_filter: None,
@@ -184,26 +182,6 @@ pub(crate) fn line_left(core: &Arc<Core>, agent_id: &str, cwd: &str, command: &s
     });
 }
 
-pub(crate) fn mod_removed(core: &Arc<Core>, mod_id: &str) {
-    if !core.triggers().watched.locked().contains(mod_id) {
-        return;
-    }
-    let on_it = |trigger: &Trigger| {
-        trigger
-            .watch
-            .as_ref()
-            .is_some_and(|watch| watch.is_on(mod_id))
-    };
-    let gone: Vec<Trigger> = core.triggers().change(|state| {
-        let (gone, kept) = std::mem::take(&mut state.triggers)
-            .into_iter()
-            .partition(on_it);
-        state.triggers = kept;
-        gone
-    });
-    gone.iter().for_each(|trigger| show(core, trigger));
-}
-
 pub(crate) fn pushed(
     core: &super::super::Core,
     dir: &std::path::Path,
@@ -264,7 +242,6 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     park: None,
                     rundeck: None,
                     check: None,
-                    watch: None,
                     mail: None,
                     external_request: None,
                     webhook_filter: None,

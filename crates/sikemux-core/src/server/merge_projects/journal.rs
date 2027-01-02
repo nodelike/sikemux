@@ -67,7 +67,6 @@ pub(super) struct StoreItems {
     pub calls: Items,
     pub pins: Items,
     pub now: Items,
-    pub mods: Items,
     /// Its agents on other hosts.
     pub team: Items,
 }

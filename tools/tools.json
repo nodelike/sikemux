@@ -23,7 +23,6 @@
     {"name": "web", "description": "SSRF-guarded, untrusted-tainted web search and web fetch for any harness."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
-    {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
     {"name": "theme", "description": "Inspect or restyle Sikemux's own UI when asked."},
     {"name": "project", "description": "Plan-first Space/Org project management (Space @Chief only)."},
     {"name": "org", "description": "Org governance: groups, members, grants, requests, audit, fleet, policies, plan/apply."}
@@ -776,57 +775,17 @@
     },
     {
       "name": "ui_open",
-      "row": {"verb": "show", "kind": "read", "icon": "window", "target": ["{path}:{line}", "{path}", "{mod}", "{kind}"]},
+      "row": {"verb": "show", "kind": "read", "icon": "window", "target": ["{path}:{line}", "{path}", "{kind}"]},
       "method": "ui.open",
-      "description": "Open a file (:line), diff, terminal, preview, or mod on the desk.",
+      "description": "Open a file (:line), diff, terminal, or preview on the desk.",
       "properties": {
-        "kind": {"enum": ["file", "diff", "terminal", "preview", "mod"]},
+        "kind": {"enum": ["file", "diff", "terminal", "preview"]},
         "path": {"type": "string"},
-        "mod": {"type": "string", "description": "With kind mod: its folder's name"},
         "line": {"type": "integer", "minimum": 1},
         "executionId": {"type": "string"},
         "focus": {"type": "boolean"}
       },
       "required": ["kind"],
-      "gatewayOnly": true
-    },
-    {
-      "name": "mod_read",
-      "row": {"verb": "read", "kind": "read", "icon": "puzzle", "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}", "{collection}/{id}", "{collection}"]},
-      "method": "mod.read",
-      "description": "Read mod collections or documents.",
-      "properties": {
-        "mod": {"type": "string"},
-        "collection": {"type": "string"},
-        "id": {"type": "string"},
-        "after": {"type": "string"}
-      },
-      "required": ["mod"],
-      "gatewayOnly": true
-    },
-    {
-      "name": "mod_write",
-      "row": {"verb": "change", "kind": "edit", "icon": "puzzle", "target": ["{mod}"]},
-      "method": "mod.write",
-      "description": "Write a mod's data, all or none.",
-      "properties": {
-        "mod": {"type": "string"},
-        "writes": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "collection": {"type": "string"},
-              "id": {"type": "string"},
-              "set": {"type": "object"},
-              "patch": {"type": "object"},
-              "remove": {"type": "boolean"}
-            },
-            "required": ["collection", "id"]
-          }
-        }
-      },
-      "required": ["mod", "writes"],
       "gatewayOnly": true
     },
     {
@@ -1288,8 +1247,7 @@
         "rundeck": {"description": "Execution id or URL", "type": "string"},
         "process": {"description": "executionId", "type": "string"},
         "agent": {"description": "Target worker", "type": "string"},
-        "mod": {"description": "mod/collection", "type": "string"},
-        "where": {"description": "mod/webhook filter", "type": "object"},
+        "where": {"description": "webhook filter", "type": "object"},
         "mail": {"description": "mail watch filter", "type": "object"},
         "until": {"description": "ready/done/needs_you/idle/any", "type": "string"},
         "timeout": {"description": "Max wait (s)", "type": "integer", "minimum": 60, "maximum": 86400},

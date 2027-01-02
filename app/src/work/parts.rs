@@ -340,7 +340,6 @@ pub(super) fn trigger_words(when: &TriggerWhen) -> String {
         }
         TriggerWhen::Webhook { .. } => t!("Webhook").to_owned(),
         TriggerWhen::Ci { on } => t!("CI on {branch}", branch = on),
-        TriggerWhen::Mod { on } => t!("When {collection} changes", collection = on),
         TriggerWhen::Mail { summary, .. } => t!("Mail: {summary}", summary = summary),
     }
 }
@@ -350,7 +349,7 @@ pub(super) fn trigger_icon(when: &TriggerWhen) -> Icon {
         TriggerWhen::Once { .. } | TriggerWhen::Every { .. } | TriggerWhen::Daily { .. } => {
             Icon::Timer
         }
-        TriggerWhen::Webhook { .. } | TriggerWhen::Mod { .. } => Icon::Bolt,
+        TriggerWhen::Webhook { .. } => Icon::Bolt,
         TriggerWhen::Ci { .. } => Icon::Github,
         TriggerWhen::Mail { .. } => Icon::Inbox,
     }

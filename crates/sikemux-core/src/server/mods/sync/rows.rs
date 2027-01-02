@@ -60,16 +60,6 @@ pub(super) struct Outgoing {
     pub changed: i64,
 }
 
-/// A document a merge changed, with who its newest stamp names and what it reads as now, none
-/// once removed.
-pub(super) struct MergedIn {
-    pub module: String,
-    pub collection: String,
-    pub id: String,
-    pub by: String,
-    pub doc: Option<Map<String, Value>>,
-}
-
 /// Who changed a document, and what it reads as now, none once removed.
 type Changed = (String, Option<Map<String, Value>>);
 
@@ -321,20 +311,6 @@ fn opened(transaction: &Connection, module: &str, sid: &str) -> CoreResult<()> {
     Ok(())
 }
 
-/// The collections of `module` that hold documents, as change paths.
-fn paths_of(transaction: &Connection, module: &str) -> CoreResult<Vec<String>> {
-    let mut statement = transaction
-        .prepare_cached(
-            "SELECT DISTINCT collection FROM documents WHERE mod = ?1 AND value IS NOT NULL",
-        )
-        .map_err(failed)?;
-    let rows = statement
-        .query_map(params![module], |row| row.get::<_, String>(0))
-        .map_err(failed)?;
-    rows.map(|collection| Ok(format!("{module}/{}", collection.map_err(failed)?)))
-        .collect()
-}
-
 fn naming_keys(transaction: &Connection) -> CoreResult<HashMap<String, Vec<u8>>> {
     let mut statement = transaction
         .prepare_cached("SELECT mod, key FROM namings")
@@ -397,21 +373,13 @@ impl Store {
         })
     }
 
-    /// Takes in `arrivals` in order, in one transaction, and answers the collections whose
-    /// documents now read differently, as change paths.
-    pub(super) fn take_in(
-        &self,
-        arrivals: Vec<Incoming>,
-        now: u64,
-    ) -> CoreResult<(BTreeSet<String>, Vec<MergedIn>)> {
+    /// Takes in `arrivals` in order, in one transaction.
+    pub(super) fn take_in(&self, arrivals: Vec<Incoming>, now: u64) -> CoreResult<()> {
         self.changing(|transaction, clock| {
             let mut books = Books::default();
-            let mut paths = BTreeSet::new();
-            let mut merged = Vec::new();
             for arrival in arrivals {
                 match arrival {
                     Incoming::Purge(module) => {
-                        paths.extend(paths_of(transaction, &module)?);
                         books.forget(&module);
                         forget(transaction, &module)?;
                     }
@@ -427,7 +395,7 @@ impl Store {
                         document,
                         place,
                     } => {
-                        let changed = merge_in(
+                        merge_in(
                             transaction,
                             (clock, &mut books, now),
                             (&module, &sid, &collection, &id),
@@ -435,16 +403,6 @@ impl Store {
                             place,
                         )?;
                         opened(transaction, &module, &sid)?;
-                        if let Some((by, doc)) = changed {
-                            paths.insert(format!("{module}/{collection}"));
-                            merged.push(MergedIn {
-                                module,
-                                collection,
-                                id,
-                                by,
-                                doc,
-                            });
-                        }
                     }
                     Incoming::Unopened(copy) => {
                         if held(transaction, &copy)? {
@@ -472,7 +430,7 @@ impl Store {
                 }
             }
             books.save(transaction)?;
-            Ok((paths, merged))
+            Ok(())
         })
     }
 

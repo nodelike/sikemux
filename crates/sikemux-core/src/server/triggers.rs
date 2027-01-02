@@ -1,6 +1,6 @@
-//! Scheduled, webhook, CI, mod, and park triggers that prompt chats or create board cards.
+//! Scheduled, webhook, CI, and park triggers that prompt chats or create board cards.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,6 @@ mod dispatch;
 mod github;
 mod hooks;
 pub mod mail;
-mod on_mod;
 mod park;
 pub(crate) mod push_reminders;
 pub(crate) mod repo_path;
@@ -54,10 +53,9 @@ pub(crate) use dispatch::{
     sanitize_external_wait_text, settle, stood_down,
 };
 pub(crate) use hooks::{
-    delivered, in_use_freed, line_left, line_turn_came, mod_removed, park_for_thing, park_in_line,
-    pushed, HookDelivery,
+    delivered, in_use_freed, line_left, line_turn_came, park_for_thing, park_in_line, pushed,
+    HookDelivery,
 };
-pub(crate) use on_mod::{written as mod_written, Written as ModWritten};
 
 const FILE: &str = "triggers.json";
 const MIRRORED_FILE: &str = "mirrored-triggers.json";
@@ -113,8 +111,6 @@ struct Trigger {
     rundeck: Option<rundeck::RundeckRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<check::Check>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,8 +330,6 @@ struct ReplicatedTrigger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<check::Check>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    watch: Option<on_mod::Watch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     external_request: Option<super::external_requests::ExternalRequestWatch>,
@@ -358,8 +352,6 @@ pub(crate) struct Triggers {
     pub(crate) mail_wake: Arc<tokio::sync::Notify>,
     pub(crate) mail_state: mail::MailTriggerStore,
     dedupe: dedupe::DedupeStore,
-    watched: Mutex<HashSet<String>>,
-    gathering: Mutex<HashSet<u64>>,
     parked: Mutex<park::ParkIndex>,
     ci_looking: Mutex<HashMap<u64, Option<bool>>>,
     ci_recently_fired: Mutex<VecDeque<(String, String, u64)>>,
@@ -387,7 +379,6 @@ impl super::part::Part for Triggers {
         if !waiting_on_ci(core).is_empty() {
             super::codehost::ci::start(core);
         }
-        on_mod::gather_waiting(core);
         push_reminders::sync_all_active_async(core);
         vec![
             super::part::on_wake(core, |core| &core.triggers().wake, settle),

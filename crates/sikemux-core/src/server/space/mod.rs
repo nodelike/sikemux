@@ -111,10 +111,6 @@ impl SharedSpace {
 
 impl super::part::Part for SharedSpace {}
 
-pub(crate) fn is_space_namespace(id: &str) -> bool {
-    id.starts_with("space-")
-}
-
 pub(crate) fn is_org_space_namespace(id: &str) -> bool {
     id.starts_with("space-o-") || id.starts_with("space-op-")
 }

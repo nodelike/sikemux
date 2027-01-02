@@ -762,7 +762,6 @@ fn keeps_text(method: &str) -> bool {
         family,
         "plugins"
             | "mail"
-            | "mod"
             | "theme"
             | "memory"
             | "research"
@@ -1298,19 +1297,6 @@ async fn dispatch(
         "theme.read" => DispatchOutcome::Ready(super::themes::tools::read(core, &request)),
         "theme.set" => DispatchOutcome::Pending(Box::pin(super::themes::tools::set(core, request))),
         "ui.open" => DispatchOutcome::Pending(Box::pin(ui_open(core, request))),
-        "mod.read" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mods::tool_read(core, request.params)
-                .await
-                .map_err(|error| error.to_string())
-        })),
-        "mod.write" => {
-            let agent = super::caller::agent_of(&request, "mod_write")?;
-            DispatchOutcome::Pending(Box::pin(async move {
-                super::mods::tool_write(core, &agent, request.params)
-                    .await
-                    .map_err(|error| error.to_string())
-            }))
-        }
         "vault.list" => DispatchOutcome::Pending(Box::pin(async move {
             super::agent_vault::tool_list_dispatch(core, &request).await
         })),
@@ -2803,10 +2789,6 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
             let title = run.label.unwrap_or(run.task_id);
             set_param(&mut request.params, "title", title.into());
         }
-    }
-    if kind.as_deref() == Some("mod") {
-        let id = required_text(&request.params, "mod")?.to_owned();
-        super::mods::check_shows(core, &id).await?;
     }
     if kind.as_deref() == Some("preview") {
         if request.agent_id.is_none() {

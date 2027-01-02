@@ -189,8 +189,6 @@ crate::calls! {
     "closePane" ClosePane (crate::layout::PaneParams) -> ();
     "separatePane" SeparatePane (crate::layout::SeparatePane) -> String;
     "movePane" MovePane (crate::layout::MovePane) -> ();
-    "openDeskMod" OpenDeskMod (crate::layout::DeskModParams) -> ();
-    "closeDeskMod" CloseDeskMod (crate::layout::DeskModParams) -> ();
     "openDeskTerminal" OpenDeskTerminal (crate::layout::OpenDeskTerminalParams) -> sikemux_wire::protocol::SessionId;
     "closeDeskTerminal" CloseDeskTerminal (crate::layout::DeskTerminalParams) -> ();
     "resizeSplit" ResizeSplit (crate::layout::ResizeSplit) -> ();
@@ -233,27 +231,6 @@ crate::calls! {
     "foundProjects" FoundProjects (crate::params::NoParams) -> sikemux_view::sessions::FoundProjects;
     "sshConfigFile" SshConfigFile (crate::params::NoParams) -> String;
     "preferences" Preferences (crate::params::NoParams) -> sikemux_view::prefs::Preferences;
-    "mods" Mods (crate::params::NoParams) -> crate::mods::ModList;
-    "modPage" ModPage (crate::mods::ModParams) -> crate::mods::ModPage;
-    "modRead" ModRead (crate::mods::BridgeParams) -> serde_json::Value;
-    "modWrite" ModWrite (crate::mods::BridgeParams) -> crate::mods::BridgeWrite;
-    "modChanged" ModChanged (crate::mods::ModParams) -> Option<crate::mods::ModChange>;
-    "undoModChange" UndoModChange (crate::mods::ModBatchParams) -> ();
-    "dismissModChange" DismissModChange (crate::mods::ModBatchParams) -> ();
-    "allowMod" AllowMod (crate::mods::AllowParams) -> ();
-    "setModBadge" SetModBadge (crate::mods::BadgeParams) -> ();
-    // phone-compat: 0.2.4
-    "pinMod" PinMod (crate::mods::PinModParams) -> ();
-    // phone-compat: 0.2.4
-    "turnModOff" TurnModOff (crate::mods::OffParams) -> ();
-    // phone-compat: 0.2.4
-    "removeMod" RemoveMod (crate::mods::ModParams) -> ();
-    // phone-compat: 0.2.4
-    "addExampleMod" AddExampleMod (crate::mods::ModParams) -> ();
-    // phone-compat: 0.2.4
-    "previewRepoMod" PreviewRepoMod (crate::mods::RepoParams) -> crate::mods::RepoMod;
-    // phone-compat: 0.2.4
-    "installRepoMod" InstallRepoMod (crate::mods::InstallRepoParams) -> String;
     // phone-compat: 0.2.4
     "stashPrompt" StashPrompt (crate::stash::StashPromptParams) -> crate::stash::StashedPrompt;
     // phone-compat: 0.2.4

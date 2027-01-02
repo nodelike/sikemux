@@ -9,8 +9,6 @@
 //! key: a random key kept as one more sealed document of the mod, at an id of all zeros, so ids
 //! stay the same when the vault key is replaced.
 
-mod folder_rows;
-mod folders;
 pub(crate) mod personal;
 mod rows;
 
@@ -30,11 +28,9 @@ use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
 use super::super::account::api::{host_send_any_on, retry_after, Upload};
-use super::super::changed::{ChangedCore, Topic, What};
 use super::super::connection::blocking;
 use super::super::parts::Parts;
 use super::super::remote_state::RemoteParts;
-use super::super::triggers::{mod_written, ModWritten};
 use super::super::vault::{open_bound, random_key, seal_bound, Key};
 use super::super::{Core, CoreError, CoreResult};
 use super::data::Document;
@@ -42,7 +38,7 @@ use crate::accounts::protocol::{AccountEvent, AccountEventType};
 use crate::accounts::vault::{
     ModDocument, ModDocumentPut, ModsPulled, ModsPurged, ModsPush, ModsPushed,
 };
-use rows::{Incoming, MergedIn, Outgoing, SealedCopy, Sent};
+use rows::{Incoming, Outgoing, SealedCopy, Sent};
 
 /// A burst of writes, such as an agent's list of them, goes in one push.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -85,12 +81,6 @@ pub(crate) struct Sync {
     swept_at: Mutex<u64>,
     /// The account this host last synced with; nothing is sent once it is signed in to another.
     account: Mutex<Option<String>>,
-    /// The mods whose changes the account had no room for, as their problem says.
-    full: Mutex<BTreeSet<String>>,
-    /// The mods whose folder to look at again, here or on the account.
-    folders: Mutex<BTreeSet<String>>,
-    /// Every mod's folder is to be looked at, as when the core starts or the account changes.
-    every_folder: AtomicBool,
     /// The person's files too large to sync, each told of once.
     too_large: Mutex<BTreeSet<String>>,
 }
@@ -99,23 +89,6 @@ impl Sync {
     /// A document changed here, so the account hears of it in a moment.
     pub(super) fn changed(&self) {
         self.wake.notify_one();
-    }
-
-    /// The folders of the mods `ids` changed here, so the account hears of it in a moment.
-    pub(super) fn folders_changed(&self, ids: &[String]) {
-        if ids.is_empty() {
-            return;
-        }
-        self.folders.locked().extend(ids.iter().cloned());
-        self.wake.notify_one();
-    }
-
-    /// Why the mod `id`'s changes are not reaching the account's other hosts, if they are not.
-    pub(super) fn problem(&self, id: &str) -> Option<String> {
-        self.full.locked().contains(id).then(|| {
-            "Not syncing: this account's mod data is full. Remove a mod's data to make room."
-                .to_owned()
-        })
     }
 
     fn pull_soon(&self) {
@@ -244,7 +217,6 @@ enum Next {
 pub(super) async fn run(core: Weak<Core>) {
     let Some(wake) = core.upgrade().map(|core| {
         core.mods().sync.pull.store(true, Ordering::Release);
-        core.mods().sync.every_folder.store(true, Ordering::Release);
         core.mods().sync.wake.clone()
     }) else {
         return;
@@ -298,10 +270,6 @@ async fn round(core: &Arc<Core>) -> CoreResult<Next> {
         *sync.account.locked() = Some(account.clone());
         sync.purged.locked().clear();
         sync.pull.store(true, Ordering::Release);
-        sync.every_folder.store(true, Ordering::Release);
-        if !std::mem::take(&mut *sync.full.locked()).is_empty() {
-            super::settled_changed(core);
-        }
     }
     let sealing = (&key, generation);
     let worker = core.clone();
@@ -328,84 +296,19 @@ async fn round(core: &Arc<Core>) -> CoreResult<Next> {
     if let Some(wait) = purge(core).await? {
         return Ok(Next::Later(wait));
     }
-    let folders_wait = folders::step(core).await?;
     if let Some(wait) = name(core, sealing).await? {
         return Ok(Next::Later(wait));
     }
-    let next = push(core, sealing).await?;
-    let files_wait = folders::files(core).await?;
-    Ok(
-        match (next, folders_wait.into_iter().chain(files_wait).min()) {
-            (Next::Idle, Some(wait)) => Next::Later(wait),
-            (Next::Later(next), Some(wait)) => Next::Later(next.min(wait)),
-            (next, _) => next,
-        },
-    )
+    push(core, sealing).await
 }
 
-/// Takes in what the account sent, in the order it gives, and tells open panes what changed.
+/// Takes in what the account sent, in the order it gives.
 async fn take_in(core: &Arc<Core>, arrivals: Vec<Incoming>) -> CoreResult<()> {
     if arrivals.is_empty() {
         return Ok(());
     }
-    let purged: Vec<String> = (arrivals.iter())
-        .filter_map(|arrival| match arrival {
-            Incoming::Purge(module) => Some(module.clone()),
-            _ => None,
-        })
-        .collect();
     let worker = core.clone();
-    let (mut paths, merged) =
-        blocking(move || worker.mods().data.take_in(arrivals, epoch_ms())).await?;
-    folders::purged(core, purged).await?;
-    let files = format!("/{}", folder_rows::FILES);
-    paths.retain(|path| !path.ends_with(&files));
-    for MergedIn {
-        module,
-        collection,
-        id,
-        by,
-        doc,
-    } in &merged
-    {
-        if module == personal::MODULE {
-            continue;
-        }
-        let of_folder = collection == folder_rows::FILES
-            || (collection == super::data::OWN && id == folder_rows::FOLDER);
-        if of_folder {
-            core.mods()
-                .sync
-                .folders_changed(std::slice::from_ref(module));
-            continue;
-        }
-        if let Some(doc) = doc {
-            let written = ModWritten {
-                collection,
-                id,
-                doc,
-            };
-            mod_written(core, module, by, &[written]);
-        }
-    }
-    announce(core, paths);
-    Ok(())
-}
-
-/// Tells open panes which collections changed, and every client when a mod's badge did.
-fn announce(core: &Core, mut paths: BTreeSet<String>) {
-    paths.retain(|path| !path.starts_with(&format!("{}/", personal::MODULE)));
-    let own = format!("/{}", super::data::OWN);
-    if paths.iter().any(|path| path.ends_with(&own)) {
-        super::settled_changed(core);
-    }
-    if !paths.is_empty() {
-        core.changed(What::ReadIn(
-            Topic::ModData,
-            None,
-            Some(paths.into_iter().collect()),
-        ));
-    }
+    blocking(move || worker.mods().data.take_in(arrivals, epoch_ms())).await
 }
 
 /// Reads what changed since `since`, a page at a time. When the server starts over because this
@@ -474,17 +377,17 @@ async fn pull(core: &Arc<Core>, sealing: (&Key, i64), mut since: i64) -> CoreRes
             eprintln!("sikemux core: the account's mod data is behind what this host read; sending this host's copy back");
         }
         let worker = core.clone();
-        let paths = blocking(move || {
+        blocking(move || {
             let data = &worker.mods().data;
-            let paths = match lost {
-                true => data.send_all_again(&listed).map(|()| BTreeSet::new())?,
-                false => data.drop_unlisted(&listed)?,
-            };
-            data.pulled_to(since)?;
-            Ok(paths)
+            match lost {
+                true => data.send_all_again(&listed)?,
+                false => {
+                    data.drop_unlisted(&listed)?;
+                }
+            }
+            data.pulled_to(since)
         })
         .await?;
-        announce(core, paths);
     }
     Ok(())
 }
@@ -694,29 +597,12 @@ async fn send_push(
         tokio::time::sleep(wait).await;
     }
     *core.mods().sync.last_push.locked() = Some(Instant::now());
-    let modules: BTreeSet<String> = (documents.iter())
-        .map(|document| document.r#mod.clone())
-        .collect();
     let push = ModsPush {
         generation,
         documents,
     };
     let path = "/v1/mods/documents";
-    let answer = ask(core, Method::POST, path, Some(serde_json::to_value(push)?)).await?;
-    let shown = {
-        let mut full = core.mods().sync.full.locked();
-        let before = full.len();
-        match answer {
-            Answer::Full => full.extend(modules),
-            Answer::Got(_) => full.retain(|module| !modules.contains(module)),
-            Answer::Wait(_) => {}
-        }
-        full.len() != before
-    };
-    if shown {
-        super::settled_changed(core);
-    }
-    Ok(answer)
+    ask(core, Method::POST, path, Some(serde_json::to_value(push)?)).await
 }
 
 /// Fails once this host is signed in to another account than the round began with.

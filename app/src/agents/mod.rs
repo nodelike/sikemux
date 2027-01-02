@@ -111,7 +111,7 @@ fn page_panel(bench: &Workbench, page: TabRailPage, cx: &mut Context<Workbench>)
             .into_any_element(),
         TabRailPage::Terminals => terminals_page(bench, cx),
         TabRailPage::Pages => crate::pages::list::page(bench, cx),
-        TabRailPage::Agents | TabRailPage::Mods => agents_page(bench, cx),
+        TabRailPage::Agents => agents_page(bench, cx),
     }
 }
 

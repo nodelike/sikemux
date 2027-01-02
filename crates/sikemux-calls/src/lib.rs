@@ -53,7 +53,6 @@ pub mod memory;
 pub mod merge_projects;
 pub mod messages;
 pub mod model_providers;
-pub mod mods;
 pub mod move_agent;
 pub mod names;
 pub mod new_project;

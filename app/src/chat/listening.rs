@@ -478,7 +478,6 @@ fn chat_trigger_row(
 ) -> AnyElement {
     let (icon, icon_color) = match &trigger.when {
         TriggerWhen::Ci { .. } => (Icon::Github, t.live),
-        TriggerWhen::Mod { .. } => (Icon::Bolt, t.live),
         TriggerWhen::Mail { .. } => (Icon::Inbox, t.live),
         TriggerWhen::Webhook { .. } => (Icon::Bolt, t.text_secondary),
         TriggerWhen::Once { .. } | TriggerWhen::Every { .. } | TriggerWhen::Daily { .. } => {
@@ -700,10 +699,7 @@ fn automation_row(
 }
 
 fn is_waiting(when: &TriggerWhen) -> bool {
-    matches!(
-        when,
-        TriggerWhen::Ci { .. } | TriggerWhen::Mod { .. } | TriggerWhen::Mail { .. }
-    )
+    matches!(when, TriggerWhen::Ci { .. } | TriggerWhen::Mail { .. })
 }
 
 fn is_timed(when: &TriggerWhen) -> bool {
@@ -724,7 +720,7 @@ fn automation_mark(when: &TriggerWhen, from_github: bool) -> Option<Icon> {
             Some(Icon::Timer)
         }
         TriggerWhen::Mail { .. } => Some(Icon::Inbox),
-        TriggerWhen::Ci { .. } | TriggerWhen::Mod { .. } => None,
+        TriggerWhen::Ci { .. } => None,
     }
 }
 
@@ -840,7 +836,6 @@ fn detail_of(when: &TriggerWhen, next_at: Option<u64>) -> String {
     match when {
         TriggerWhen::Webhook { .. } => t!("on each request").to_owned(),
         TriggerWhen::Ci { on } => t!("when CI on {on} ends", on = on),
-        TriggerWhen::Mod { on } => t!("when {on} changes", on = on),
         TriggerWhen::Mail { account, summary } => t!(
             "on mail in {account} ({summary})",
             account = account,
@@ -865,7 +860,7 @@ fn detail_of(when: &TriggerWhen, next_at: Option<u64>) -> String {
 
 fn short_when(when: &TriggerWhen, next_at: Option<u64>) -> String {
     match when {
-        TriggerWhen::Ci { on } | TriggerWhen::Mod { on } => on.clone(),
+        TriggerWhen::Ci { on } => on.clone(),
         TriggerWhen::Mail { account, .. } => account.clone(),
         TriggerWhen::Webhook { .. } => t!("webhook").to_owned(),
         TriggerWhen::Every { .. } => super::live::repeats(when).unwrap_or_default(),

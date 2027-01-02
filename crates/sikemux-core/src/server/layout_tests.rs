@@ -256,13 +256,19 @@ async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_kee
 #[test]
 fn saved_swarm_and_devices_tabs_are_dropped_now_that_they_open_without_tabs() {
     for kind in ["swarm", "hosts"] {
-        let mut pane = json!({ "type": "view", "id": "p1", "kind": kind, "target": "" });
+        let mut pane: Pane = serde_json::from_value(serde_json::json!({
+            "type": "view",
+            "id": "p1",
+            "kind": kind,
+            "target": ""
+        }))
+        .unwrap();
         assert!(
-            !keep_saved(&mut pane),
+            !keep_shown(&mut pane, &|kind, _| kind != PaneKind::Unknown),
             "a saved {kind} tab should not survive"
         );
     }
-    let mut split = json!({
+    let mut split: Pane = serde_json::from_value(serde_json::json!({
         "type": "split",
         "id": "s1",
         "dir": "row",
@@ -271,11 +277,11 @@ fn saved_swarm_and_devices_tabs_are_dropped_now_that_they_open_without_tabs() {
             { "type": "view", "id": "p2", "kind": "swarm", "target": "" },
         ],
         "sizes": [50, 50],
-    });
-    assert!(keep_saved(&mut split));
-    let kept: Pane = serde_json::from_value(split).unwrap();
+    }))
+    .unwrap();
+    assert!(keep_shown(&mut split, &|kind, _| kind != PaneKind::Unknown));
     assert!(matches!(
-        kept,
+        split,
         Pane::View {
             kind: PaneKind::Terminal,
             ..

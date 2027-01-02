@@ -31,8 +31,6 @@ pub enum Topic {
     Memory,
     Playbook,
     Pages,
-    Mods,
-    ModData,
     Stopping,
     HandingOver,
     HostStats,

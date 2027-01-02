@@ -266,7 +266,6 @@ pub enum TabRailPage {
     Terminals,
     Files,
     Pages,
-    Mods,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

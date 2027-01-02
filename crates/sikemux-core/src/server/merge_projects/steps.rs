@@ -80,7 +80,6 @@ impl StoreItems {
             calls: Items::look(),
             pins: Items::look(),
             now: Items::look(),
-            mods: Items::look(),
             team: Items::look(),
         }
     }
@@ -98,7 +97,6 @@ impl StoreItems {
         (core.harness().questions).move_project(moving, &mut self.questions, name_of);
         core.person_calls().move_project(moving, &mut self.calls);
         now::move_project(core, moving, &mut self.now);
-        core.mods().move_project(moving, &mut self.mods);
         core.hosts().team.move_project(moving, &mut self.team);
         pins::move_project(core, moving, &mut self.pins)?;
         Ok(())
@@ -113,7 +111,6 @@ impl StoreItems {
             (&mut self.calls, other.calls),
             (&mut self.pins, other.pins),
             (&mut self.now, other.now),
-            (&mut self.mods, other.mods),
             (&mut self.team, other.team),
         ] {
             own.ids.extend(more.ids);
