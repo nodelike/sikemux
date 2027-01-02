@@ -628,7 +628,7 @@ fn list(
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
     use gpui_kit::AppContext as _;
     use serde_json::json;
     use sikemux_calls::call;
@@ -814,6 +814,79 @@ mod tests {
             },
         );
         view
+    }
+
+    fn view_with_three_projects() -> DeviceView {
+        let mut view = view_with_project();
+        for id in ["project-2", "project-3"] {
+            let mut project = view.workspace.projects[0].clone();
+            project.id = id.into();
+            view.workspace.projects.push(project);
+        }
+        view.layout.active_project = Some("project-1".into());
+        view
+    }
+
+    fn activated_projects(asked: &mut mpsc::UnboundedReceiver<Ask>) -> Vec<String> {
+        (drain(asked).iter())
+            .filter_map(|ask| match ask {
+                Ask::Call(method) => method.params_of::<call::ActivateProject>(),
+                _ => None,
+            })
+            .map(|params| params.project)
+            .collect()
+    }
+
+    /// Opens the project switcher with Ctrl held, on the second of three projects.
+    fn hold_projects(bench: &Entity<Workbench>, window: &mut VisualTestContext) {
+        window.simulate_modifiers_change(Modifiers::control());
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| bench.step_place(1, window, cx));
+        });
+        settle(window);
+    }
+
+    /// macOS hands the window a right click when Ctrl is held.
+    #[gpui::test]
+    fn a_row_opens_on_a_click_with_ctrl_held(cx: &mut TestAppContext) {
+        let (bench, window, updates, mut asked) = start_bench(cx);
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_three_projects()),
+            ))
+            .expect("view sent");
+        settle(window);
+        hold_projects(&bench, window);
+        drain(&mut asked);
+
+        let row = window.debug_bounds("switch-row-2").expect("third row");
+        window.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+        window.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+        settle(window);
+
+        assert_eq!(activated_projects(&mut asked), ["project-3"]);
+        window.update(|_, cx| assert!(bench.read(cx).overlays.switcher.is_none()));
+    }
+
+    #[gpui::test]
+    fn arrows_and_enter_work_in_the_project_switcher(cx: &mut TestAppContext) {
+        let (bench, window, updates, mut asked) = start_bench(cx);
+        updates
+            .send(Update::View(
+                Place::This,
+                Box::new(view_with_three_projects()),
+            ))
+            .expect("view sent");
+        settle(window);
+        hold_projects(&bench, window);
+        drain(&mut asked);
+
+        window.simulate_keystrokes("ctrl-down ctrl-up ctrl-down ctrl-enter");
+        settle(window);
+
+        assert_eq!(activated_projects(&mut asked), ["project-3"]);
+        window.update(|_, cx| assert!(bench.read(cx).overlays.switcher.is_none()));
     }
 
     #[gpui::test]

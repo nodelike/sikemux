@@ -140,11 +140,21 @@ impl Workbench {
     }
 
     pub fn switcher_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.overlays.switcher.is_some() && event.keystroke.key == "escape" {
-            self.end_switch(false, cx);
-            cx.stop_propagation();
+        let Some(switcher) = self.overlays.switcher.as_mut() else {
+            return self.recents_key(&event.keystroke, cx);
+        };
+        let mut step = |by| {
+            switcher.at = ui::list_picker::stepped(switcher.at, by, switcher.places.len());
+            self.parts.redraw(&self.parts.finder, cx);
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => self.end_switch(false, cx),
+            "enter" => self.end_switch(true, cx),
+            "up" => step(-1),
+            "down" => step(1),
+            _ => return,
         }
-        self.recents_key(&event.keystroke, cx);
+        cx.stop_propagation();
     }
 
     fn end_switch(&mut self, open: bool, cx: &mut Context<Self>) {

@@ -1,12 +1,13 @@
 //! The list ⌃Tab and ⌃` step through while ⌃ is held: one panel, its columns in line on every row.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, point, px, AnyElement, Context, Div, ElementId,
-    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, linear_color_stop, linear_gradient, point, px, AnyElement, ClickEvent, Context, Div,
+    ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::switcher::Held;
@@ -26,7 +27,7 @@ const NAME_MOST: f32 = 260.;
 /// A long name narrows to this to leave room for where it lives.
 const NAME_LEAST: f32 = 200.;
 /// What a row's name, where it lives and state share.
-const WORDS: f32 = 428.;
+const WORDS: f32 = 440.;
 const MARK: f32 = 20.;
 const STATE_GAP: f32 = 8.;
 const STATE_MARK: f32 = 16.;
@@ -112,39 +113,26 @@ pub(crate) struct SwitchList<'a> {
     pub rows: Vec<SwitchRow>,
 }
 
-/// How wide the name and state columns are on every row.
-struct Columns {
-    name: f32,
-    state: f32,
-}
-
-impl Columns {
-    fn of(rows: &[SwitchRow], window: &mut Window, cx: &mut Context<Workbench>) -> Self {
-        let mut columns = Self {
-            name: 0.,
-            state: 0.,
+/// How wide the name column is on every row.
+fn name_width(rows: &[SwitchRow], window: &mut Window, cx: &mut Context<Workbench>) -> f32 {
+    let (mut name, mut rest): (f32, f32) = (0., 0.);
+    for row in rows {
+        let mut wide = |said: &SharedString, size, weight| {
+            f32::from(ui::text_width(said, size, weight, window, cx)).ceil()
         };
-        let mut detail: f32 = 0.;
-        for row in rows {
-            let name = ui::text_width(&row.name, TEXT_MD, FontWeight::MEDIUM, window, cx);
-            columns.name = columns.name.max(f32::from(name).ceil());
-            if let Some(said) = &row.detail {
-                let width = ui::text_width(said, TEXT_XS_H, FontWeight::NORMAL, window, cx);
-                detail = detail.max(f32::from(width).ceil() + f32::from(SPACE_2));
-            }
-            if let Some(state) = &row.state {
-                let words = state.words.map_or(0., |words| {
-                    let said = words.said();
-                    let width = ui::text_width(&said, TEXT_XS, FontWeight::MEDIUM, window, cx);
-                    f32::from(width).ceil() + STATE_GAP
-                });
-                columns.state = columns.state.max(words + STATE_MARK);
-            }
-        }
-        let left = WORDS - columns.state - detail;
-        columns.name = columns.name.min(left.clamp(NAME_LEAST, NAME_MOST));
-        columns
+        name = name.max(wide(&row.name, TEXT_MD, FontWeight::MEDIUM));
+        let detail = row.detail.as_ref().map_or(0., |said| {
+            wide(said, TEXT_XS_H, FontWeight::NORMAL) + f32::from(SPACE_2)
+        });
+        let state = row.state.as_ref().map_or(0., |state| {
+            let words = state.words.map_or(0., |words| {
+                wide(&words.said(), TEXT_XS, FontWeight::MEDIUM) + STATE_GAP
+            });
+            f32::from(SPACE_3) + words + STATE_MARK
+        });
+        rest = rest.max(detail + state);
     }
+    name.min((WORDS - rest).clamp(NAME_LEAST, NAME_MOST))
 }
 
 /// The panel over the dimmed window. `pick` opens the row clicked.
@@ -169,12 +157,22 @@ pub(crate) fn overlay(
     let down = list.following.offset(at, count, room);
     let over = list_height(count) - room;
 
-    let columns = Columns::of(&list.rows, window, cx);
+    let name = name_width(&list.rows, window, cx);
     let rows: Vec<AnyElement> = (list.rows.into_iter())
         .map(|row| {
             let (place, pick) = (row.place, pick.clone());
-            self::row((list.id, place), row, place == list.at, &columns, &t)
-                .clicks(cx.listener(move |bench, _, _, cx| pick(bench, place, cx)))
+            let pick = cx.listener(move |bench, _: &ClickEvent, _, cx| pick(bench, place, cx));
+            let pick = Rc::new(pick);
+            let held_pick = pick.clone();
+            self::row((list.id, place), row, place == list.at, name, &t)
+                .debug_selector(|| format!("switch-row-{place}"))
+                .clicks(move |event, window, cx| pick(event, window, cx))
+                // macOS makes a click with ⌃ held a right click.
+                .on_aux_click(move |event, window, cx| {
+                    if event.is_secondary() {
+                        held_pick(event, window, cx);
+                    }
+                })
                 .into_any_element()
         })
         .collect();
@@ -263,7 +261,7 @@ fn row(
     id: impl Into<ElementId>,
     row: SwitchRow,
     chosen: bool,
-    columns: &Columns,
+    name: f32,
     t: &Tokens,
 ) -> gpui_kit::Stateful<Div> {
     let (hover, quiet) = match chosen {
@@ -286,7 +284,7 @@ fn row(
         .child(
             ui::text(row.name, TEXT_MD, FontWeight::MEDIUM)
                 .flex_none()
-                .w(px(columns.name))
+                .w(px(name))
                 .truncate()
                 .text_color(t.text_primary),
         )
@@ -302,31 +300,26 @@ fn row(
             .truncate()
             .text_color(quiet),
         )
-        .child(
+        .children(row.state.map(|state| {
+            let words = state.words.map(|words| {
+                let tint = match words {
+                    // On a light theme's chosen row amber alone is hard to read.
+                    StateWords::NeedsYou if chosen && !t.dark => {
+                        t.warn.blend(t.text_primary.opacity(0.1))
+                    }
+                    StateWords::NeedsYou => t.warn,
+                    StateWords::New => quiet,
+                };
+                ui::text(words.said(), TEXT_XS, FontWeight::MEDIUM).text_color(tint)
+            });
             div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .justify_end()
                 .gap(px(STATE_GAP))
-                .w(px(columns.state))
-                .children(row.state.into_iter().flat_map(|state| {
-                    let words = state.words.map(|words| {
-                        let tint = match words {
-                            // On a light theme's chosen row amber alone is hard to read.
-                            StateWords::NeedsYou if chosen && !t.dark => {
-                                t.warn.blend(t.text_primary.opacity(0.1))
-                            }
-                            StateWords::NeedsYou => t.warn,
-                            StateWords::New => quiet,
-                        };
-                        ui::text(words.said(), TEXT_XS, FontWeight::MEDIUM)
-                            .text_color(tint)
-                            .into_any_element()
-                    });
-                    words.into_iter().chain([state.mark])
-                })),
-        )
+                .children(words)
+                .child(state.mark)
+        }))
 }
 
 fn mark(mark: SwitchMark, chosen: bool, t: &Tokens) -> Div {
@@ -380,10 +373,13 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
     // Each language puts the key where its own sentence has it.
     let release = t!("Release {held} to open", held = HELD_KEY);
     let (before, after) = release.split_once(HELD_KEY).unwrap_or((&release, ""));
-    let part = |said: &str| {
-        let said = said.trim();
-        (!said.is_empty()).then(|| words(SharedString::from(said.to_owned())))
-    };
+    // A comma or a particle that touches the key in the sentence touches it here too.
+    let space = |said: &str| px(if said.is_empty() { 0. } else { 6. });
+    let (lead, trail) = (before.trim_end(), after.trim_start());
+    let (lead_gap, trail_gap) = (
+        space(&before[lead.len()..]),
+        space(&after[..after.len() - trail.len()]),
+    );
     div()
         .flex()
         .flex_none()
@@ -402,10 +398,9 @@ fn foot(key: SharedString, held: Held, t: &Tokens, cx: &Context<Workbench>) -> D
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .children(part(before))
+                .child(words(lead.to_owned().into()).mr(lead_gap))
                 .child(cap(held.glyph().into()))
-                .children(part(after)),
+                .child(words(trail.to_owned().into()).ml(trail_gap)),
         )
 }
 
