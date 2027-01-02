@@ -23,7 +23,7 @@ snap limits-hide-rest-light
 move 1290,250
 settle 1
 snap limits-hide-hover-light
-move "Hide Edon · edo…a@acme.dev"
+move 1400,259
 wait 1
 snap limits-hide-eye-light
 click "Hide stu…e@gmail.com"

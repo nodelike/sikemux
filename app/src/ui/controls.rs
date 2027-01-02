@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -5,8 +6,8 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, ClickEvent, ElementId, Entity, FocusHandle, FontWeight,
-    Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce,
+    canvas, div, px, relative, AnyElement, App, Bounds, ClickEvent, ElementId, Entity, FocusHandle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Radians, RenderOnce,
     SharedString, StatefulInteractiveElement, Styled, Transformation, Window,
 };
 
@@ -32,6 +33,14 @@ pub const LABEL_LINE: f32 = 1.4;
 /// at a glyph's size from one that can.
 const DISABLED_STRENGTH: f32 = 0.4;
 
+/// Where an icon button's tooltip opens: under the pointer, to its left, or above the button.
+#[derive(Clone, Copy)]
+enum TipSide {
+    Under,
+    Beside,
+    Above,
+}
+
 /// A glyph you press: the rails' header actions at 26px, their add buttons at 18px.
 #[derive(IntoElement)]
 pub struct IconButton {
@@ -52,7 +61,7 @@ pub struct IconButton {
     label: SharedString,
     tip: Option<SharedString>,
     focus: Option<FocusHandle>,
-    tip_beside: bool,
+    tip_side: TipSide,
     tipped: bool,
     focusable: bool,
     on_click: Option<OnClick>,
@@ -79,7 +88,7 @@ impl IconButton {
             label: label.into(),
             tip: None,
             focus: None,
-            tip_beside: false,
+            tip_side: TipSide::Under,
             tipped: true,
             focusable: true,
             on_click: None,
@@ -106,7 +115,13 @@ impl IconButton {
     /// Its tooltip opens to the pointer's left rather than under it, as for one of a column of
     /// buttons at a pane's right edge.
     pub fn tip_beside(mut self) -> Self {
-        self.tip_beside = true;
+        self.tip_side = TipSide::Beside;
+        self
+    }
+
+    /// Its tooltip opens above it and stays clear of what is under it.
+    pub fn tip_above(mut self) -> Self {
+        self.tip_side = TipSide::Above;
         self
     }
 
@@ -255,7 +270,21 @@ impl RenderOnce for IconButton {
             .group(GROUP)
             .when(self.tipped, |button| {
                 let tip = self.tip.unwrap_or_else(|| self.label.clone());
-                button.tooltip(super::tooltip_placed(tip, self.tip_beside))
+                match self.tip_side {
+                    TipSide::Under => button.tooltip(super::tooltip(tip)),
+                    TipSide::Beside => button.tooltip(super::tooltip_beside(tip)),
+                    TipSide::Above => {
+                        let area = Rc::new(Cell::new(Bounds::default()));
+                        button
+                            .relative()
+                            .tooltip(super::tooltip_above(tip, area.clone()))
+                            .child(
+                                canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
+                                    .absolute()
+                                    .inset_0(),
+                            )
+                    }
+                }
             })
             .accessibility_label(self.label)
             .size(px(self.size))

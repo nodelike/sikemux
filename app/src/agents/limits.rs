@@ -1178,7 +1178,17 @@ impl RenderOnce for Corner {
                     .top(px(-3.))
                     .when(!keyed && !self.rests, |eye| eye.opacity(0.))
                     .group_hover(self.row, |eye| eye.opacity(1.))
-                    .child(self.eye.track_focus(&focus)),
+                    .child(self.eye.track_focus(&focus))
+                    .when(keyed, |eye| {
+                        eye.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(radius_2())
+                                .border(theme::border())
+                                .border_color(Tokens::get(cx).border_selected),
+                        )
+                    }),
             )
     }
 }
@@ -1217,7 +1227,7 @@ fn corner(
             .glyph(12.)
             .quiet(false)
             .tip(tip)
-            .tip_beside()
+            .tip_above()
             .on_click(view.on(move |bench, window, cx| hide_or_show(bench, &key, window, cx))),
     }
 }

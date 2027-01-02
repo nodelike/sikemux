@@ -63,7 +63,7 @@ pub use find_bar::FindBar;
 pub use find_field::FindField;
 pub use floats::{
     card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip,
-    tooltip_placed, MenuRow, FLOAT_INSET, PANEL_INSET,
+    tooltip_above, tooltip_beside, MenuRow, FLOAT_INSET, PANEL_INSET,
 };
 pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;

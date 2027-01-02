@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::base::Selectable;
@@ -6,10 +7,10 @@ use gpui_kit::component::Side;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, Anchor, AnimationExt, AnyElement, AnyView, App, AppContext, Context, Div, ElementId,
-    FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement, ParentElement, Render,
-    RenderOnce, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled,
-    Window,
+    div, point, px, Anchor, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, Context,
+    Div, ElementId, FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement,
+    ParentElement, Pixels, Point, Render, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
 
 use super::text;
@@ -516,8 +517,19 @@ impl MenuRow {
 /// A short label that appears after a pointer rests on its anchor.
 pub struct TooltipView {
     text: SharedString,
-    beside: bool,
+    place: TipPlace,
 }
+
+#[derive(Clone, Copy)]
+enum TipPlace {
+    UnderPointer,
+    BesidePointer,
+    /// Its bottom right corner this far from the pointer.
+    Corner(Point<Pixels>),
+}
+
+/// The gap between a control and the tooltip above it.
+const ABOVE: f32 = 3.;
 
 /// How far left of the pointer a tooltip beside it ends: clear of a 24px button's glyph,
 /// wherever on the button the pointer is.
@@ -541,45 +553,60 @@ impl Render for TooltipView {
             .line_height(crate::theme::ui_text(TEXT_LG))
             .text_color(t.text_primary)
             .child(self.text.clone())
-            .when(self.beside, |tip| {
-                tip.flex_none().mr(px(BESIDE)).whitespace_nowrap()
+            .map(|tip| match self.place {
+                TipPlace::UnderPointer => tip,
+                TipPlace::BesidePointer => tip.flex_none().mr(px(BESIDE)).whitespace_nowrap(),
+                TipPlace::Corner(from) => {
+                    tip.flex_none().mr(-from.x).mb(-from.y).whitespace_nowrap()
+                }
             })
             .with_animation(
                 "tooltip-in",
                 motion::entrance(motion::TOOLTIP_IN),
                 |tip, shown| tip.opacity(shown),
             );
-        match self.beside {
-            // A box of no size sits at the pointer, and the tip overflows it leftwards, half
-            // above and half below.
-            true => div()
-                .size_0()
-                .flex()
-                .items_center()
-                .justify_end()
-                .child(tip)
-                .into_any_element(),
-            false => tip.into_any_element(),
+        // A box of no size sits at the pointer, and a placed tip overflows it leftwards.
+        let at_pointer = div().size_0().flex().justify_end();
+        match self.place {
+            TipPlace::UnderPointer => tip.into_any_element(),
+            TipPlace::BesidePointer => at_pointer.items_center().child(tip).into_any_element(),
+            TipPlace::Corner(_) => at_pointer.items_end().child(tip).into_any_element(),
         }
     }
 }
 
 /// What `.tooltip()` takes, for a tooltip that says `text`.
 pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    tooltip_placed(text, false)
+    tooltip_placed(text, |_| TipPlace::UnderPointer)
 }
 
 /// The same, `beside` the pointer rather than under it: level with it and to its left. For a
 /// column of controls at a pane's right edge, where a tooltip under the pointer covers the
 /// control below and runs past the pane.
-pub fn tooltip_placed(
+pub fn tooltip_beside(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    tooltip_placed(text, |_| TipPlace::BesidePointer)
+}
+
+/// The same, above the control wherever on it the pointer is, their right edges in line. For a
+/// control with something to read close below it.
+pub fn tooltip_above(
     text: impl Into<SharedString>,
-    beside: bool,
+    control: Rc<Cell<Bounds<Pixels>>>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    tooltip_placed(text, move |window| {
+        let corner = control.get().top_right() - point(px(0.), px(ABOVE));
+        TipPlace::Corner(corner - window.mouse_position())
+    })
+}
+
+fn tooltip_placed(
+    text: impl Into<SharedString>,
+    place: impl Fn(&Window) -> TipPlace,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();
-    move |_, cx| {
-        let text = text.clone();
-        cx.new(|_| TooltipView { text, beside }).into()
+    move |window, cx| {
+        let (text, place) = (text.clone(), place(window));
+        cx.new(|_| TooltipView { text, place }).into()
     }
 }
 

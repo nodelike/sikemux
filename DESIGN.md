@@ -160,7 +160,8 @@ made for other apps.
   at the row's end; the rail keeps the same order.
 - The person picks which accounts Plan limits shows, each computer for itself. The plan, or why
   there are no limits, stands flush right over the times; pointing at the row, or the keyboard
-  reaching it, swaps it in place for a crossed eye that hides the account. Hidden accounts leave
+  reaching it, swaps it in place for a crossed eye that hides the account, ringed while the
+  keyboard is on it, its tooltip above it and clear of the numbers. Hidden accounts leave
   the rail and wait behind "N hidden" at the popover's foot, their rows whole but for a quieter
   name, with an open eye that brings them back. With none hidden the foot says "Add an account";
   with all hidden they are simply listed under a line that says so. Hiding changes only what is
