@@ -435,7 +435,7 @@ impl Workbench {
                 let seq = self.desks.update(cx, |desks, cx| {
                     desks.begin_opening_artifact(agent, id, title.clone(), cx)
                 });
-                self.bring_pages_forward(agent, Some(Opened::Artifact(id.to_owned())), cx);
+                self.bring_pages_forward(agent, Some(Opened::Artifact(vec![id.to_owned()])), cx);
                 self.ensure_desk_open(agent, cx);
                 (agent.to_owned(), seq)
             });
@@ -479,7 +479,7 @@ impl Workbench {
                             });
                             active = Some((agent.clone(), seq));
                             bench.desks.update(cx, |desks, _| {
-                                let to = Opened::Artifact(id.clone());
+                                let to = Opened::Artifact(vec![id.clone()]);
                                 desks.set_trail(&agent, std::mem::take(&mut trail), Some(to));
                             });
                         }

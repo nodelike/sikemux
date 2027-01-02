@@ -753,6 +753,7 @@ impl Desks {
 
     /// Takes in the agent's pages as the browser lists them, new ones last in the strip.
     fn take_strip(&mut self, agent: &str, strip: BrowserSnapshot) {
+        self.follow_new_versions(agent, strip.tabs.iter());
         let ids: HashSet<String> = strip.tabs.iter().map(|tab| tab.id.clone()).collect();
         let projected_ids: HashSet<String> = self
             .projected
@@ -779,6 +780,7 @@ impl Desks {
     }
 
     fn take_projected(&mut self, agent: &str, projected: Vec<ProjectedTab>) {
+        self.follow_new_versions(agent, projected.iter().map(|lent| &lent.tab));
         let own_ids: HashSet<String> = self
             .strips
             .get(agent)
@@ -1231,7 +1233,7 @@ mod tests {
         window.update(|_, cx| {
             desks.update(cx, |desks, cx| {
                 let open = |desks: &mut Desks, cx: &mut Context<Desks>| {
-                    let to = Opened::Artifact(ARTIFACT.into());
+                    let to = Opened::Artifact(vec![ARTIFACT.into()]);
                     desks.set_trail("agent", from_work.clone(), Some(to));
                     desks.turn_to_pages("agent", cx);
                     desks.strips.insert("agent".into(), strip("artifact"));
@@ -1265,6 +1267,68 @@ mod tests {
                 assert_eq!(desks.trail_of("agent"), from_work);
                 desks.turn_to_pages("agent", cx);
                 assert!(desks.trail_of("agent").is_empty());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn the_way_back_stays_as_an_artifact_changes_version(cx: &mut gpui::TestAppContext) {
+        const FIRST: &str = "a18995d9aa354261815d9622f688aa4a";
+        const SECOND: &str = "b18995d9aa354261815d9622f688aa4b";
+        let window = cx.add_empty_window();
+        let desks = window.update(|window, cx| cx.new(|cx| Desks::new(window, cx)));
+        let showing = |id: &str, title: &str| {
+            let mut artifact = tab("artifact", "file:///artifact", true);
+            artifact.local_file = Some(format!("/pages/{id}.html").into());
+            artifact.artifact_group = Some(("project:shop".into(), title.into()));
+            artifact
+        };
+        let strip = |tab: BrowserTab| BrowserSnapshot {
+            active_tab_id: Some(tab.id.clone()),
+            tabs: vec![tab],
+        };
+        let lent = |tab: BrowserTab| {
+            vec![ProjectedTab {
+                owner_agent_id: "owner".into(),
+                tab,
+                active_on_desk: true,
+            }]
+        };
+        let from_work = vec![Spot::Work("agent".into())];
+        window.update(|_, cx| {
+            desks.update(cx, |desks, cx| {
+                let open = |desks: &mut Desks| {
+                    let to = Opened::Artifact(vec![FIRST.into()]);
+                    desks.set_trail("agent", from_work.clone(), Some(to));
+                };
+                desks.turn_to_pages("agent", cx);
+
+                // The person picks a version, which may have had another title.
+                desks.take_strip("agent", strip(showing(FIRST, "Plan")));
+                open(desks);
+                desks.follow_version("agent", "artifact", SECOND);
+                assert_eq!(desks.trail_of("agent"), from_work);
+                desks.take_strip("agent", strip(showing(SECOND, "Old plan")));
+                assert_eq!(desks.trail_of("agent"), from_work);
+                desks.pick_page("agent", "artifact", cx);
+                assert_eq!(desks.trail_of("agent"), from_work);
+
+                // The agent shows the artifact again, then another one in the same tab.
+                desks.take_strip("agent", strip(showing(FIRST, "Plan")));
+                open(desks);
+                desks.take_strip("agent", strip(showing(SECOND, "Plan")));
+                assert_eq!(desks.trail_of("agent"), from_work);
+                desks.take_strip("agent", strip(showing(FIRST, "Plan")));
+                open(desks);
+                desks.take_strip("agent", strip(showing(SECOND, "Budget")));
+                assert!(desks.trail_of("agent").is_empty());
+
+                desks.strips.remove("agent");
+                desks.take_projected("agent", lent(showing(FIRST, "Plan")));
+                open(desks);
+                desks.follow_version("agent", "artifact", SECOND);
+                desks.take_projected("agent", lent(showing(SECOND, "Old plan")));
+                assert_eq!(desks.trail_of("agent"), from_work);
             })
         });
     }

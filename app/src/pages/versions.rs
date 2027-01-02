@@ -192,7 +192,10 @@ impl Workbench {
                         if !local {
                             bench.pages.record_staged_place(&id, at.place());
                         }
-                        let files = bench.desks.read(cx).page_files.clone();
+                        let files = bench.desks.update(cx, |desks, _| {
+                            desks.follow_version(&agent, &tab, &id);
+                            desks.page_files.clone()
+                        });
                         Some(bench.swap_artifact_version(
                             &agent,
                             &tab,

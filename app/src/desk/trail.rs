@@ -27,8 +27,8 @@ pub(crate) enum Opened {
     Kind(DeskKind),
     /// A file or a terminal, by its key.
     Item(String),
-    /// An artifact, by its id, whichever tab holds it.
-    Artifact(String),
+    /// An artifact, by the ids of its versions shown so far, whichever tab holds it.
+    Artifact(Vec<String>),
     /// A browser tab, by its id.
     Page(String),
 }
@@ -37,12 +37,18 @@ impl Opened {
     fn is_in(&self, tab: &BrowserTab) -> bool {
         match self {
             Opened::Page(id) => &tab.id == id,
-            Opened::Artifact(id) => {
-                tab.local_file.as_deref().and_then(page_id_of) == Some(id.as_str())
-            }
+            Opened::Artifact(_) => artifact_in(tab).is_some_and(|id| self.is_artifact(id)),
             Opened::Kind(_) | Opened::Item(_) => false,
         }
     }
+
+    fn is_artifact(&self, id: &str) -> bool {
+        matches!(self, Opened::Artifact(versions) if versions.iter().any(|one| one == id))
+    }
+}
+
+fn artifact_in(tab: &BrowserTab) -> Option<&str> {
+    tab.local_file.as_deref().and_then(page_id_of)
 }
 
 /// How the person came to one thing on a desk.
@@ -95,7 +101,7 @@ impl Desks {
                     return false;
                 }
                 match self.opening_artifacts.get(agent) {
-                    Some(opening) => *opened == Opened::Artifact(opening.id.clone()),
+                    Some(opening) => opened.is_artifact(&opening.id),
                     None => {
                         (self.displayed_page(agent)).is_some_and(|page| opened.is_in(page.tab()))
                     }
@@ -117,19 +123,55 @@ impl Desks {
 
     /// Turns the desk to the browser tab the person picked in its strip.
     pub(super) fn pick_page(&mut self, agent: &str, tab: &str, cx: &mut Context<Self>) {
-        let lent = self.projected.get(agent).into_iter().flatten();
-        let own = self
-            .strips
-            .get(agent)
-            .into_iter()
-            .flat_map(|strip| &strip.tabs);
-        let holds = (own.chain(lent.map(|lent| &lent.tab)))
-            .find(|held| held.id == tab)
-            .zip(self.trails.get(agent).and_then(|trail| trail.to.as_ref()))
-            .is_some_and(|(held, to)| to.is_in(held));
+        let holds = self.trail_is_in(agent, tab);
         self.leave_trail(agent, |_| holds);
         self.cancel_opening_artifact(agent, cx);
         self.turn_to_pages(agent, cx);
+    }
+
+    /// The browser tab `tab` in the strip of `agent`'s desk, its own or one lent to it.
+    fn tab_in_strip(&self, agent: &str, tab: &str) -> Option<&BrowserTab> {
+        let lent = (self.projected.get(agent).into_iter().flatten()).map(|lent| &lent.tab);
+        let own = (self.strips.get(agent).into_iter()).flat_map(|strip| &strip.tabs);
+        own.chain(lent).find(|held| held.id == tab)
+    }
+
+    fn trail_is_in(&self, agent: &str, tab: &str) -> bool {
+        (self.tab_in_strip(agent, tab))
+            .zip(self.trails.get(agent).and_then(|trail| trail.to.as_ref()))
+            .is_some_and(|(held, to)| to.is_in(held))
+    }
+
+    /// Keeps the way back of the artifact in `tab` as the tab turns to its version `id`.
+    pub(crate) fn follow_version(&mut self, agent: &str, tab: &str, id: &str) {
+        if !self.trail_is_in(agent, tab) {
+            return;
+        }
+        if let Some(Opened::Artifact(versions)) =
+            (self.trails.get_mut(agent)).and_then(|trail| trail.to.as_mut())
+        {
+            if !versions.iter().any(|one| one == id) {
+                versions.push(id.to_owned());
+            }
+        }
+    }
+
+    /// Follows an artifact its agent showed again into the same tab, before `tabs` are taken in.
+    pub(super) fn follow_new_versions<'a>(
+        &mut self,
+        agent: &str,
+        tabs: impl Iterator<Item = &'a BrowserTab>,
+    ) {
+        if !self.trails.contains_key(agent) {
+            return;
+        }
+        for tab in tabs.filter(|tab| tab.artifact_group.is_some()) {
+            let same = (self.tab_in_strip(agent, &tab.id))
+                .is_some_and(|held| held.artifact_group == tab.artifact_group);
+            if let Some(id) = artifact_in(tab).filter(|_| same) {
+                self.follow_version(agent, &tab.id, id);
+            }
+        }
     }
 
     /// Ties a way back still waiting for its tab to `tab`, or drops it when none opened.
